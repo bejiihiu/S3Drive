@@ -1,0 +1,20 @@
+[package]
+name = "s3drive-cache"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Two-layer block cache for S3Drive: byte-bounded moka L1 in RAM and a BLAKE3-verified disk L2 with dirty/pinned protection"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true }
+moka = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-utils = { path = "../s3drive-utils" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
