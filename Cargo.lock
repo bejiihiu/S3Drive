@@ -276,6 +276,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-namespace"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "s3drive-storage"
 version = "0.1.0"
 dependencies = [
