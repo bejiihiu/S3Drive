@@ -1,0 +1,15 @@
+[package]
+name = "s3drive-storage"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "ObjectStore contract over one bucket of file objects, with no provider SDK types"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }

@@ -1,6 +1,70 @@
-[package]
-name = "S3Drive"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "2"
+members = [
+    "crates/s3drive-core",
+    "crates/s3drive-storage",
+    "crates/s3drive-utils",
+    "crates/s3drive-config",
+    "crates/s3drive-telemetry",
+]
 
-[dependencies]
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.0"
+
+[workspace.lints.cargo]
+# several workspace dependencies are reserved for crates that land in later
+# waves (provider, cache, service); unused-until-then is intentional staging,
+# not dead weight to delete.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[workspace.dependencies]
+# runtime
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+aws-sdk-s3 = "1.166.0"
+winfsp = "0.13.3+winfsp-2.1"
+windows = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Security_Cryptography_DataProtection", "Win32_Security_Credentials"] }
+windows-service = "0.8.1"
+keyring = "4.2.0"
+
+# async plumbing
+bytes = "1.12.2"
+futures-util = "0.3.34"
+tokio-util = { version = "0.7.20", default-features = false }
+
+# config / serialization
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+# cli
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+
+# errors / logging / metrics
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "json"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
+
+# hashing / ids / random
+blake3 = "1.8.9"
+sha2 = "0.11.3"
+rand = "0.10.5"
+getrandom = "0.4.4"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+# cache / rate limiting
+moka = { version = "0.12.16", features = ["future"] }
+governor = { version = "0.10.4", default-features = false, features = ["std", "jitter"] }
