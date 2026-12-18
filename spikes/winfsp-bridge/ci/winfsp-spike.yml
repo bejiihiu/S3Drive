@@ -1,0 +1,57 @@
+# winfsp bridge spike: build + mount selftest on a clean windows runner.
+# recipe assumptions are spelled out inline: every step exists because the
+# spike needed it on the dev host (see docs/research/winfsp-spike.md).
+name: winfsp-spike
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "spikes/winfsp-bridge/**"
+
+jobs:
+  build-and-selftest:
+    runs-on: windows-latest
+    steps:
+      # rustup is preinstalled; pin the msvc target explicitly because the
+      # crate's delay-load path only really works there (gnu just warns that
+      # the dll loads at process start).
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # vcvars: gives the msvc linker (link.exe) and INCLUDE/LIB paths.
+      # without INCLUDE, bindgen cannot parse <windows.h> for winfsp-sys.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      # llvm: bindgen in winfsp-sys 0.12.2 shells into libclang.
+      # choco's llvm package ships libclang.dll + the matching clang
+      # builtin headers in one tree, unlike the pip libclang piecemeal setup
+      # that needed a shim dir on the dev host.
+      - name: Install LLVM (libclang for bindgen)
+        shell: pwsh
+        run: choco install llvm -y --no-progress
+
+      # winfsp runtime 2.2: the spike builds against the bundled 2.1 import
+      # lib (default features, no `system`), so the msi is only needed so the
+      # selftest has a live driver to mount against. this install mode is
+      # runtime-only (bin/ + SxS/, no inc/ or lib/) which is fine here.
+      - name: Install WinFsp 2.2 runtime
+        shell: pwsh
+        run: choco install winfsp -y --no-progress
+
+      - name: Build spike (msvc)
+        working-directory: spikes/winfsp-bridge
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      # z: is free on a fresh runner. selftest mounts, lists, reads both
+      # fixture files, checks writes are denied, unmounts. exit code 0 only
+      # on full PASS.
+      - name: Mount selftest on Z:
+        working-directory: spikes/winfsp-bridge
+        shell: pwsh
+        run: .\target\x86_64-pc-windows-msvc\release\winfsp-bridge-spike.exe Z: --selftest

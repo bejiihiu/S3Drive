@@ -1,0 +1,28 @@
+[package]
+name = "winfsp-bridge-spike"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+publish = false
+description = "read-only winfsp spike: tokio bridge for async callbacks + sync-callback channel bridge"
+
+# own workspace so this nested crate never joins the root package graph
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+winfsp = "0.13.3+winfsp-2.1"
+widestring = "1"
+anyhow = "1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
+
+[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13.3+winfsp-2.1", features = ["delayload"] }
+
+[profile.release]
+lto = "thin"
