@@ -1,0 +1,11 @@
+[package]
+name = "s3drive-namespace"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+description = "Namespace core for S3Drive: Windows-safe path validation, native/managed S3 key mapping, and an in-memory metadata index"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
