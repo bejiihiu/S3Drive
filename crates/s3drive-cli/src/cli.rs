@@ -27,6 +27,28 @@ pub enum Command {
     /// Check the configuration document and print its summary.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Look at or trim the on-disk block cache.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommand {
+    /// Show what the cache directory holds. Read-only.
+    Inspect {
+        /// Cache root to use instead of the configured one.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Remove clean blocks. Dirty (staged) and pinned blocks are always kept.
+    Clear {
+        /// Cache root to use instead of the configured one.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Confirm that the clean blocks may go.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -79,5 +101,23 @@ mod tests {
     #[test]
     fn the_tree_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn cache_inspect_and_clear_parse() {
+        let inspect = Cli::try_parse_from(["s3drive", "cache", "inspect"]).unwrap();
+        assert!(matches!(
+            inspect.command,
+            Command::Cache(CacheCommand::Inspect { dir: None })
+        ));
+        let clear =
+            Cli::try_parse_from(["s3drive", "cache", "clear", "--yes", "--dir", "d:/c"]).unwrap();
+        match clear.command {
+            Command::Cache(CacheCommand::Clear { dir, yes }) => {
+                assert!(yes);
+                assert_eq!(dir, Some(PathBuf::from("d:/c")));
+            }
+            other => panic!("expected cache clear, got {other:?}"),
+        }
     }
 }
