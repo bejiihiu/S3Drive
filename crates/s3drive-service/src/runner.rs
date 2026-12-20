@@ -109,17 +109,10 @@ fn run_service_main() -> Result<(), ServiceError> {
 
     let body_token = shutdown.clone();
     let outcome = runtime.block_on(async move {
-        let task = tokio::spawn(async move { body(body_token).await });
+        let mut task = tokio::spawn(async move { body(body_token).await });
         tokio::select! {
-            joined = task => match joined {
-                Ok(result) => result,
-                Err(join) => Err(ServiceError::Control(format!("service body panicked: {join}"))),
-            },
-            () = shutdown.cancelled() => {
-                // The body watches the same token; give it a moment to unwind
-                // its own I/O before the SCM sees Stopped.
-                Ok(())
-            }
+            joined = &mut task => join_outcome(joined),
+            () = shutdown.cancelled() => settle_body(&mut task, SHUTDOWN_GRACE).await,
         }
     });
 
@@ -132,6 +125,38 @@ fn run_service_main() -> Result<(), ServiceError> {
     };
     report_with_exit(&status, ServiceState::Stopped, exit_code)?;
     outcome
+}
+
+/// How long the body gets to unwind after a stop was requested. The SCM is
+/// told Stopped once the body returned or this ran out.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Wait for the body after a stop. It watches the same token and should return
+/// on its own; waiting for it means the SCM sees Stopped only after the last
+/// store call is done, and the grace keeps a body that ignores the token from
+/// parking the stop forever.
+async fn settle_body(
+    task: &mut tokio::task::JoinHandle<Result<(), ServiceError>>,
+    grace: Duration,
+) -> Result<(), ServiceError> {
+    match tokio::time::timeout(grace, task).await {
+        Ok(joined) => join_outcome(joined),
+        Err(_) => Err(ServiceError::Control(format!(
+            "the service body did not stop within {grace:?}"
+        ))),
+    }
+}
+
+/// The body's own answer, or the reason it never gave one.
+fn join_outcome(
+    joined: std::result::Result<Result<(), ServiceError>, tokio::task::JoinError>,
+) -> Result<(), ServiceError> {
+    match joined {
+        Ok(result) => result,
+        Err(join) => Err(ServiceError::Control(format!(
+            "service body panicked: {join}"
+        ))),
+    }
 }
 
 fn report(
@@ -172,3 +197,53 @@ fn report_with_exit_accept(
 /// Name registered with the SCM. Kept here so the dispatcher and the manager
 /// cannot drift apart.
 pub const SERVICE_NAME: &str = "S3Drive";
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_that_stops_on_its_own_is_waited_for() {
+        let mut task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        });
+        settle_body(&mut task, Duration::from_secs(5))
+            .await
+            .expect("a body that returns is a clean stop");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ignores_the_token_hits_the_grace() {
+        let mut task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        });
+        let error = settle_body(&mut task, Duration::from_millis(10))
+            .await
+            .expect_err("the grace has to end the wait");
+        assert!(error.to_string().contains("did not stop"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_body_reports_its_own_error() {
+        let mut task =
+            tokio::spawn(async { Err(ServiceError::Control("mount went away".to_owned())) });
+        let error = settle_body(&mut task, Duration::from_secs(5))
+            .await
+            .expect_err("a body error is not a clean stop");
+        assert!(error.to_string().contains("mount went away"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_body_is_reported_not_swallowed() {
+        let mut task: tokio::task::JoinHandle<Result<(), ServiceError>> =
+            tokio::spawn(async { panic!("boom") });
+        let error = settle_body(&mut task, Duration::from_secs(5))
+            .await
+            .expect_err("a panic in the body is a failed service");
+        assert!(error.to_string().contains("panicked"), "{error}");
+    }
+}
