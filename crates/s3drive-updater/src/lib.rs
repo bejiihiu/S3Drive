@@ -110,9 +110,10 @@ impl Updater {
         let health = DoctorHealthCheck::new(SystemProcessRunner::new(
             std::time::Duration::from_secs(config.health_timeout_secs),
         ));
+        let http = UreqClient::with_budget(config.download_budget(config.max_download_bytes));
         Self::new(
             config,
-            Box::new(UreqClient::new()),
+            Box::new(http),
             Box::new(service),
             Box::new(replace::WindowsReplacer::new()),
             Box::new(health),

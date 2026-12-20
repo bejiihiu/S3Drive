@@ -64,6 +64,9 @@ pub enum UpdateError {
     #[error("the download of {name} passed {limit} bytes and was stopped")]
     TooLarge { name: String, limit: u64 },
 
+    #[error("the download of {name} did not finish within {timeout_ms} ms and was stopped")]
+    DownloadTimeout { name: String, timeout_ms: u64 },
+
     #[error("the download of {name} does not match its digest: expected {expected}, got {actual}")]
     DigestMismatch {
         name: String,

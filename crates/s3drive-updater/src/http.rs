@@ -150,18 +150,30 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// The real client: blocking `ureq` over rustls.
+///
+/// `budget` bounds the whole exchange — connect, headers and body — so the
+/// transport refuses to sit on a stalled peer even before the download loop
+/// notices. The loop enforces the tighter per-asset deadline.
 pub struct UreqClient {
     agent: ureq::Agent,
 }
 
 impl UreqClient {
     pub fn new() -> Self {
+        Self::with_budget(Duration::from_secs(
+            crate::config::DEFAULT_DOWNLOAD_TIMEOUT_SECS,
+        ))
+    }
+
+    pub fn with_budget(budget: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(USER_AGENT)
             .http_status_as_error(false)
             .https_only(true)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(budget))
+            .timeout_global(Some(budget))
             .timeout_per_read(Some(READ_TIMEOUT))
             .build();
         Self {

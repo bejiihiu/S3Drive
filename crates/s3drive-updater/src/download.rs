@@ -3,9 +3,14 @@
 //! The file is written as `<name>.part`, hashed while it travels, and only
 //! renamed to `<name>` once the digest matches. A mismatch removes the partial
 //! file: the staging directory never holds bytes the updater has not proved.
+//!
+//! Time is bounded as well as size: the caller passes a budget, the copy loop
+//! checks it between reads, and a server that trickles bytes cannot keep the
+//! apply alive past the deadline.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
@@ -23,10 +28,14 @@ pub struct StagedFile {
 }
 
 /// Download `asset` into `directory` and verify it before returning the path.
+///
+/// `budget` bounds the transfer: when it runs out the partial file is removed
+/// and [`UpdateError::DownloadTimeout`] is returned.
 pub fn stage(
     client: &dyn HttpClient,
     asset: &AssetSpec,
     directory: &Path,
+    budget: Duration,
 ) -> Result<StagedFile, UpdateError> {
     std::fs::create_dir_all(directory)
         .map_err(|source| UpdateError::io("could not create", directory, source))?;
@@ -50,7 +59,7 @@ pub fn stage(
         }
     }
 
-    let outcome = write_and_hash(&mut response, &part, asset);
+    let outcome = write_and_hash(&mut response, &part, asset, budget);
     match outcome {
         Ok((digest, bytes)) => {
             std::fs::rename(&part, &landed)
@@ -70,17 +79,20 @@ pub fn stage(
 }
 
 /// Copy the body to `part`, hashing as it goes, and compare only when the whole
-/// file is on disk.
+/// file is on disk. The deadline is checked between reads, so a body that never
+/// ends is stopped by time as well as by the declared size.
 fn write_and_hash(
     response: &mut crate::http::HttpResponse,
     part: &Path,
     asset: &AssetSpec,
+    budget: Duration,
 ) -> Result<(Digest, u64), UpdateError> {
     let mut file = std::fs::File::create(part)
         .map_err(|source| UpdateError::io("could not create", part, source))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK];
     let mut total: u64 = 0;
+    let deadline = Instant::now() + budget;
 
     loop {
         let read = response
@@ -100,6 +112,12 @@ fn write_and_hash(
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])
             .map_err(|source| UpdateError::io("could not write", part, source))?;
+        if Instant::now() >= deadline {
+            return Err(UpdateError::DownloadTimeout {
+                name: asset.name.clone(),
+                timeout_ms: budget.as_millis() as u64,
+            });
+        }
     }
 
     file.sync_all()
@@ -182,13 +200,16 @@ mod tests {
         dir
     }
 
+    /// A budget no test download comes close to.
+    const GENEROUS: Duration = Duration::from_secs(600);
+
     #[test]
     fn a_verified_download_lands_under_its_own_name() {
         let dir = temp_dir("ok");
         let body = b"a tiny binary".to_vec();
         let asset = spec(sha256_of(&body), body.len() as u64);
         let http = FakeHttp::new(200, &body);
-        let staged = stage(&http, &asset, &dir).unwrap();
+        let staged = stage(&http, &asset, &dir, GENEROUS).unwrap();
 
         assert_eq!(std::fs::read(&staged.path).unwrap(), body);
         assert_eq!(staged.digest, asset.digest);
@@ -206,7 +227,7 @@ mod tests {
         corrupted[0] ^= 0xff;
         let http = FakeHttp::new(200, &corrupted);
 
-        let error = stage(&http, &asset, &dir).unwrap_err();
+        let error = stage(&http, &asset, &dir, GENEROUS).unwrap_err();
         assert!(matches!(error, UpdateError::DigestMismatch { .. }));
         assert!(!dir.join("s3drive.exe").exists());
         assert!(!dir.join("s3drive.exe.part").exists());
@@ -220,7 +241,7 @@ mod tests {
         let asset = spec(sha256_of(&body), 64);
         let http = FakeHttp::new(200, &body);
 
-        let error = stage(&http, &asset, &dir).unwrap_err();
+        let error = stage(&http, &asset, &dir, GENEROUS).unwrap_err();
         assert!(matches!(error, UpdateError::TooLarge { limit: 64, .. }));
         assert!(!dir.join("s3drive.exe.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -233,9 +254,62 @@ mod tests {
         let asset = spec(sha256_of(&body), body.len() as u64);
         let http = FakeHttp::new(404, &body);
 
-        let error = stage(&http, &asset, &dir).unwrap_err();
+        let error = stage(&http, &asset, &dir, GENEROUS).unwrap_err();
         assert!(matches!(error, UpdateError::HttpStatus { status: 404, .. }));
         assert!(!dir.join("s3drive.exe").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends one byte per read, slowly, and never reaches the end on its own
+    /// within any test deadline.
+    struct Trickle {
+        remaining: usize,
+        pause: Duration,
+    }
+
+    impl std::io::Read for Trickle {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 || buffer.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.pause);
+            self.remaining -= 1;
+            buffer[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_body_that_trickles_is_stopped_by_the_deadline() {
+        let dir = temp_dir("trickle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let asset = spec(sha256_of(b"whatever"), 1_000_000);
+        let trickle = Trickle {
+            remaining: 1_000_000,
+            pause: Duration::from_millis(20),
+        };
+        let mut response = crate::http::HttpResponse::new(200, trickle);
+        let part = dir.join("s3drive.exe.part");
+        let started = std::time::Instant::now();
+
+        let error =
+            write_and_hash(&mut response, &part, &asset, Duration::from_millis(100)).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                UpdateError::DownloadTimeout {
+                    timeout_ms: 100,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stopped on the deadline, not on the size: {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -245,7 +319,7 @@ mod tests {
         let body = b"x".to_vec();
         let asset = spec(sha256_of(&body), 1);
         let http = FakeHttp::new(200, &body);
-        stage(&http, &asset, &dir).unwrap();
+        stage(&http, &asset, &dir, GENEROUS).unwrap();
         let seen = http.seen.lock().unwrap();
         assert!(
             seen[0].headers.iter().any(|(name, _)| name == "User-Agent"),

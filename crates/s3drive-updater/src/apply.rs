@@ -46,6 +46,7 @@ pub(crate) fn run(
         updater.http.as_ref(),
         &plan.asset,
         &updater.config.staging(),
+        updater.config.download_budget(plan.asset.size),
     )?;
     if let Err(error) = updater.service.stop() {
         discard(&staged.path);
