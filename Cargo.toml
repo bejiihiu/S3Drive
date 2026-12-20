@@ -10,6 +10,7 @@ members = [
     "crates/s3drive-provider-s3",
     "crates/s3drive-metadata",
     "crates/s3drive-cache",
+    "crates/s3drive-consistency",
     "crates/s3drive-fs",
 ]
 
