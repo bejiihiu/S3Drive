@@ -5,6 +5,11 @@
 //!
 //! - [`plan`] is the whole configuration the wizard collects, validated in one
 //!   place and turned into the TOML document the service already reads.
+//! - [`unattended`] reads the same plan out of a file, for imaging and fleet
+//!   work where nobody is sitting in front of the screen.
+//! - [`secret`] keeps the S3 keys out of the TOML document: DPAPI-encrypted,
+//!   in a separate file, with an ACL nobody but SYSTEM/Administrators (plus
+//!   the user in logon-task mode) can read.
 //! - [`manifest`] records what setup actually put on the machine, so repair and
 //!   uninstall do not have to guess.
 //! - [`layout`] is where every artifact lives, and [`fsutil`] is how they are
@@ -17,12 +22,15 @@ pub mod layout;
 pub mod manifest;
 pub mod plan;
 pub mod report;
+pub mod secret;
+pub mod unattended;
 
 pub use error::InstallerError;
 pub use layout::Layout;
 pub use manifest::Manifest;
 pub use plan::{AutostartMode, Credentials, InstallPlan, TelemetryLevel};
 pub use report::{Line, Report, State};
+pub use unattended::Unattended;
 
 /// Version the manifest records, so repair can tell a stale install apart.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

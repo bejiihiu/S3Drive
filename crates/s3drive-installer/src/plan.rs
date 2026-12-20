@@ -511,6 +511,17 @@ pub fn parse_cache_mode(value: &str) -> Result<CacheMode, InstallerError> {
     }
 }
 
+/// Who starts the mount after a reboot.
+pub fn parse_autostart(value: &str) -> Result<AutostartMode, InstallerError> {
+    AutostartMode::parse(value)
+        .ok_or_else(|| InstallerError::invalid("autostart", "pick service or logon-task"))
+}
+
+pub fn parse_telemetry(value: &str) -> Result<TelemetryLevel, InstallerError> {
+    TelemetryLevel::parse(value)
+        .ok_or_else(|| InstallerError::invalid("telemetry", "pick off, error, warn, info or debug"))
+}
+
 pub const fn namespace_name(mode: NamespaceMode) -> &'static str {
     match mode {
         NamespaceMode::Native => "native",
