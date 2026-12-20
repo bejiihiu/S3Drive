@@ -23,7 +23,9 @@ pub mod session;
 pub mod runner;
 
 pub use autostart::{Autostart, MOUNT_TASK_ARGS, MOUNT_TASK_NAME};
-pub use control::{CommandOutput, CommandRunner, ServiceManager, ServiceStart, ServiceStatus};
+pub use control::{
+    CommandOutput, CommandRunner, Installation, ServiceManager, ServiceStart, ServiceStatus,
+};
 pub use error::ServiceError;
 pub use session::{RunMode, require_interactive};
 
