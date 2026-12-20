@@ -9,6 +9,8 @@
 //! - **the commit path** (`commit` module): staged bytes -> multipart upload
 //!   under the base revision's write condition -> one sqlite transaction that
 //!   lands the journal and the entry together;
+//! - **recovery** ([`FileEngine::recover`]): whatever a crash left open in
+//!   the journal gets finished, resumed or rolled back -- never guessed.
 //!
 //! ## durability model
 //!
@@ -68,6 +70,7 @@ pub mod fetcher;
 pub mod handle;
 mod io;
 pub mod metadata;
+pub mod recovery;
 mod staging;
 
 pub use engine::{DEFAULT_PART_SIZE, EngineConfig, FileEngine, MIN_PART_SIZE};
@@ -75,3 +78,4 @@ pub use error::{FsError, Result};
 pub use fetcher::{StoreBlockFetcher, block_fetcher};
 pub use handle::{Access, FileHandle};
 pub use metadata::{MetadataStore, SharedIndex, shared_index};
+pub use recovery::{RecoveryFailure, RecoveryReport};
