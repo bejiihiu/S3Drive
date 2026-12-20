@@ -101,9 +101,6 @@ pub enum UpdateError {
     #[error("replacing {path} failed with Windows error {code}")]
     Replace { path: PathBuf, code: u32 },
 
-    #[error("replacing {path} failed: {message}")]
-    ReplaceFailed { path: PathBuf, message: String },
-
     #[error("the new binary failed its health check: {detail}")]
     Unhealthy { detail: String },
 
