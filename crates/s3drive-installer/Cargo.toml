@@ -13,6 +13,10 @@ workspace = true
 name = "s3drive_installer"
 path = "src/lib.rs"
 
+[[bin]]
+name = "installer"
+path = "src/main.rs"
+
 [dependencies]
 clap = { workspace = true }
 s3drive-config = { path = "../s3drive-config" }
