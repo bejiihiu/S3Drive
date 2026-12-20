@@ -325,7 +325,7 @@ impl Semantics {
     }
 
     /// Turn a resolved entry into the handle WinFsp keeps.
-    fn context_for(
+    pub(crate) fn context_for(
         &self,
         entry: &EntryRecord,
         path: &FsPath,
