@@ -126,7 +126,7 @@ fn check_service(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
                 DISPLAY_NAME,
                 ServiceStart::Auto,
             )
-            .and_then(|()| service.start())
+            .and_then(|_| service.start())
     } else {
         service.start()
     };
