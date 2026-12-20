@@ -2093,10 +2093,17 @@ dependencies = [
  "clap",
  "s3drive-cache",
  "s3drive-config",
+ "s3drive-fs",
+ "s3drive-metadata",
+ "s3drive-namespace",
+ "s3drive-provider-s3",
  "s3drive-service",
+ "s3drive-storage",
  "s3drive-telemetry",
+ "s3drive-winfsp",
  "thiserror",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod doctor;
+pub mod engine;
 pub mod error;
 pub mod mount;
 pub mod paths;

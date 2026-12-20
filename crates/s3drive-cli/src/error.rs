@@ -30,6 +30,15 @@ pub enum CliError {
     #[error("cache error: {0}")]
     Cache(#[from] s3drive_cache::CacheError),
 
+    #[error("metadata index error: {0}")]
+    Metadata(#[from] s3drive_metadata::MetadataError),
+
+    #[error("file engine error: {0}")]
+    Engine(#[from] s3drive_fs::FsError),
+
+    #[error("object store error: {0}")]
+    Store(#[from] s3drive_storage::StorageError),
+
     #[error("service error: {0}")]
     Service(#[from] s3drive_service::ServiceError),
 
