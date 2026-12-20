@@ -3,10 +3,12 @@
 //! L1 is an in-memory moka cache (byte-weighed, keyed by
 //! `(file_id, revision, block_index)` so a stale revision can never be served
 //! as current). L2 is a per-block on-disk store with BLAKE3 integrity,
-//! atomic `tmp`+`rename` writes, hash-verify-on-read, and a hard byte budget
-//! with LRU eviction that never touches dirty or pinned blocks. The
-//! bookkeeping of the L2 files -- registration, leases, crash recovery --
-//! is `cachegirl`'s job; see the `disk` module for the exact split.
+//! atomic `tmp`+`rename` writes, hash-verify-on-read, and a byte budget that
+//! is hard for clean blocks and best effort under protection: LRU eviction
+//! runs on insert and stops at dirty or pinned blocks, so protected data can
+//! hold the total over budget. The bookkeeping of the L2 files --
+//! registration, leases, crash recovery -- is `cachegirl`'s job; see the
+//! `disk` module for the exact split.
 //!
 //! Read path: L1 (verified, revision-checked) -> L2 (hash-verified,
 //! promoted into L1) -> single-flight network fetch. Concurrent requests for

@@ -22,17 +22,18 @@
 //!   recovery with a fixed instance id, and the blocking-pool offload of
 //!   the filesystem calls (`AsyncNamespace`).
 //! - **this crate keeps** the BLAKE3 sidecars and the read-path verify,
-//!   the atomic tmp+rename write, and the LRU eviction with a hard byte
-//!   budget, because that is a cache-shaped policy: cachegirl's cleanup is
+//!   the atomic tmp+rename write, and the LRU eviction with a byte budget
+//!   that is hard for clean blocks and best effort under protection,
+//!   because that is a cache-shaped policy: cachegirl's cleanup is
 //!   TTL/priority driven and runs when the application asks for it.
 //!
 //! What is deliberately *not* delegated:
 //!
 //! - **The byte quota.** cachegirl's quota is checked at creation against
 //!   the requested size, and the file create path passes no size hint, so
-//!   `NamespaceQuota` cannot refuse an oversized block. The hard budget
-//!   stays ours: insert-driven eviction, exact byte total, dirty and
-//!   pinned never touched.
+//!   `NamespaceQuota` cannot refuse an oversized block. The budget stays
+//!   ours: insert-driven eviction, exact byte total, hard for clean blocks
+//!   and best effort under protection -- dirty and pinned are never touched.
 //! - **Cleanup passes.** We never call `cleanup_expired`; nothing here runs
 //!   on a timer. Eviction on insert is the only reclaimer.
 //! - **The index.** A plain `HashMap` under an `RwLock`, rebuilt by

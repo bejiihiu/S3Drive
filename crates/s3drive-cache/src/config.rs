@@ -46,10 +46,10 @@ pub struct CacheConfig {
     /// L1 (RAM) capacity in bytes. The effective moka capacity is 80% of
     /// this (see [`CacheConfig::effective_l1_capacity`]).
     pub l1_capacity_bytes: u64,
-    /// L2 (disk) capacity in bytes. Hard budget: clean blocks are evicted
-    /// on insert until the tracked size fits again; dirty/pinned blocks are
-    /// never evicted, so protected data can hold the total over budget --
-    /// protection wins over the budget, loudly, by design.
+    /// L2 (disk) capacity in bytes. Hard for clean blocks, best effort under
+    /// protection: inserts evict clean blocks until the tracked size fits
+    /// again, while dirty and pinned blocks are never evicted -- protected
+    /// data can hold the total over budget, loudly, by design.
     pub l2_capacity_bytes: u64,
     pub mode: CacheMode,
     /// Neighbour blocks fetched after each network fetch in aggressive mode.
