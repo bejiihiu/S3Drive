@@ -1,0 +1,17 @@
+[package]
+name = "s3drive-metadata"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Persistent SQLite (WAL) metadata store: namespace index mirror, transaction journal, and staging registry"
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

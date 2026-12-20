@@ -8,6 +8,7 @@ members = [
     "crates/s3drive-telemetry",
     "crates/s3drive-namespace",
     "crates/s3drive-provider-s3",
+    "crates/s3drive-metadata",
 ]
 
 [workspace.package]
