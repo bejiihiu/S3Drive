@@ -2,6 +2,7 @@
 //! object store that only knows about multipart uploads.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -130,6 +131,8 @@ pub struct FakeStore {
     aborted: Mutex<Vec<(String, String)>>,
     /// When set, every abort reports the upload as already gone.
     abort_missing: Mutex<bool>,
+    /// Objects the bucket serves: key -> etag.
+    objects: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeStore {
@@ -143,6 +146,12 @@ impl FakeStore {
             upload_id: s3drive_core::UploadId::new(upload_id).expect("valid upload id"),
             initiated: initiated.map(str::to_owned),
         });
+    }
+
+    /// The upload landed: the bucket now serves `key` under `etag`.
+    pub fn land(&self, key: &str, etag: &str) {
+        self.lock(&self.objects)
+            .insert(key.to_owned(), etag.to_owned());
     }
 
     pub fn aborted(&self) -> Vec<(String, String)> {
@@ -182,7 +191,6 @@ impl ObjectStore for FakeStore {
     }
 
     unsupported_op!(get_range, GetRangeRequest, GetRangeOutcome);
-    unsupported_op!(head, HeadRequest, ObjectMetadata);
     unsupported_op!(put, PutRequest, PutOutcome);
     unsupported_op!(list_page, ListRequest, ListPageOutcome);
     unsupported_op!(delete, DeleteRequest, ());
@@ -199,6 +207,24 @@ impl ObjectStore for FakeStore {
         CompleteMultipartOutcome
     );
     unsupported_op!(list_parts, ListPartsRequest, ListPartsOutcome);
+
+    fn head<'a>(
+        &'a self,
+        request: HeadRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
+        Box::pin(async move {
+            let etag = self.lock(&self.objects).get(request.key.as_str()).cloned();
+            let Some(etag) = etag else {
+                return Err(StorageError::NotFound { key: request.key });
+            };
+            let revision = s3drive_core::Revision {
+                etag: Some(s3drive_core::Etag::new(etag).expect("valid etag")),
+                version_id: None,
+            };
+            Ok(ObjectMetadata::new(request.key, 0, revision))
+        })
+    }
 
     fn list_uploads<'a>(
         &'a self,

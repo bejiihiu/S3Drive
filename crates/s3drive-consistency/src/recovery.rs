@@ -11,7 +11,11 @@
 //!   abandoned.
 //! - `staged` / `uploading` — local bytes may still owe the bucket. dirty
 //!   bytes are resumed (and pinned, so eviction cannot eat them before the
-//!   caller retries), everything else is discarded.
+//!   caller retries), everything else is discarded. `uploading` first gets the
+//!   bucket asked: an object that no longer matches the operation's base
+//!   revision means the upload may have landed, and dropping the local copy
+//!   then would hide a landed write, so a discarding policy is refused there
+//!   instead of applied.
 //! - `uploading` also gets the bucket half: abandoned multipart uploads for
 //!   that key past the grace are aborted; fresh or undated ones are left.
 //! - `committed` — the bucket has the bytes, only the local cleanup died.
@@ -24,9 +28,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use s3drive_core::ObjectKey;
 use s3drive_metadata::{JournalOperation, JournalState, JournalStore, MetadataDb, StagingStore};
 use s3drive_namespace::EntryId;
-use s3drive_storage::{AbortMultipartRequest, ListUploadsRequest, ObjectStore, StorageError};
+use s3drive_storage::{
+    AbortMultipartRequest, HeadRequest, ListUploadsRequest, ObjectStore, StorageError,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -43,6 +50,13 @@ pub enum StagedPolicy {
     /// Give up on the write: the staged bytes are deleted and the journal
     /// operation abandoned. For callers that would rather lose the edit
     /// than resurrect it after a reboot.
+    ///
+    /// Only sound where the bytes never left the machine. Recovery refuses it
+    /// for an `uploading` operation whose object may have landed (the base
+    /// revision no longer matches the bucket) — there the local copy is the
+    /// last thing that knows about the write, and
+    /// [`ConsistencyError::DiscardForbidden`](crate::ConsistencyError::DiscardForbidden)
+    /// sends the caller back with [`StagedPolicy::Resume`].
     Discard,
 }
 
@@ -237,6 +251,18 @@ impl RecoveryManager {
                     actions.push(action);
                 }
                 JournalState::Uploading => {
+                    if self.policy.staged == StagedPolicy::Discard
+                        && self.upload_may_have_landed(store, &op, cancel).await?
+                    {
+                        // the local copy may be the only thing that still
+                        // knows about a landed write. refusing is the one
+                        // answer that cannot make the bucket and the index
+                        // disagree.
+                        return Err(ConsistencyError::DiscardForbidden {
+                            id: op.id,
+                            state: op.state,
+                        });
+                    }
                     if let Some(store) = store {
                         self.settle_remote_uploads(store, &op, now, cancel, &mut actions)
                             .await?;
@@ -259,6 +285,39 @@ impl RecoveryManager {
             }
         }
         Ok(RecoveryReport { actions })
+    }
+
+    /// Whether the bucket may already hold this operation's upload. the base
+    /// revision is the only thing that can tell us: an object that still
+    /// matches it did not move, so nothing of ours landed. an object that moved
+    /// took our bytes with it (or somebody else's -- either way, guessing
+    /// "abandoned" is wrong). without a store we cannot tell at all, and
+    /// "cannot tell" counts as yes.
+    async fn upload_may_have_landed(
+        &self,
+        store: Option<&dyn ObjectStore>,
+        op: &JournalOperation,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let Some(store) = store else {
+            return Ok(true);
+        };
+        let key = ObjectKey::new(op.object_key.clone())?;
+        let base = op.base_revision.etag.as_deref().map(etag_text);
+        match store.head(HeadRequest::new(key), cancel.clone()).await {
+            Ok(metadata) => {
+                let current = metadata
+                    .revision
+                    .etag
+                    .as_ref()
+                    .map(|etag| etag_text(etag.as_str()));
+                Ok(base != current)
+            }
+            // a first upload has no base to have moved from, so a missing
+            // object means "nothing landed"; otherwise it was deleted under us
+            Err(StorageError::NotFound { .. }) => Ok(base.is_some()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Local half: what happens to the bytes on this disk.
@@ -454,6 +513,12 @@ impl RecoveryManager {
 
 async fn exists(path: &Path) -> bool {
     tokio::fs::metadata(path).await.is_ok()
+}
+
+/// Provider etags arrive quoted; the index keeps them bare. compare the bare
+/// form so a journal's base revision and a head answer can meet.
+fn etag_text(raw: &str) -> &str {
+    raw.trim().trim_matches('"')
 }
 
 /// Delete a file, reporting whether it was there. A missing file is not a
