@@ -11,6 +11,7 @@ members = [
     "crates/s3drive-metadata",
     "crates/s3drive-cache",
     "crates/s3drive-service",
+    "crates/s3drive-cli",
 ]
 
 [workspace.package]

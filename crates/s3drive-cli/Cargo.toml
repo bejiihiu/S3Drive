@@ -1,0 +1,26 @@
+[package]
+name = "s3drive-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "s3drive command line: config, cache, status, doctor, service and mount surfaces"
+
+[lints]
+workspace = true
+
+[lib]
+name = "s3drive_cli"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { workspace = true }
+s3drive-cache = { path = "../s3drive-cache" }
+s3drive-config = { path = "../s3drive-config" }
+s3drive-service = { path = "../s3drive-service" }
+s3drive-telemetry = { path = "../s3drive-telemetry" }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
