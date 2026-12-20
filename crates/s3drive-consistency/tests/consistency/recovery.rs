@@ -607,3 +607,107 @@ async fn pass_without_a_store_still_settles_local_state() {
     );
     assert!(fx.exists(&path));
 }
+
+/// `Discard` is a "lose the edit" policy, and it is only sound where the edit
+/// never left the machine. an `uploading` operation may already sit in the
+/// bucket (the complete landed, the response did not), and dropping the local
+/// copy then hides a landed write from the index forever.
+#[tokio::test]
+async fn discard_never_settles_an_uploading_operation() {
+    let mut fx = Fixture::new("discard-uploading");
+    let now = fx.now;
+    let (entry, path) = fx.staged("big.bin");
+    let op = fx
+        .db
+        .begin_journal(
+            entry,
+            JournalOpType::Put,
+            Revision::new(Some("base"), None),
+            Some(path.clone()),
+            stale(now),
+        )
+        .unwrap();
+    advance(&mut fx.db, op.id, JournalState::Staged, stale(now));
+    advance(&mut fx.db, op.id, JournalState::Uploading, stale(now));
+    // the bucket already serves these bytes: this is the crash window where
+    // the operation's outcome is unknown, not "abandoned"
+    let store = FakeStore::new();
+    store.land(&op.object_key, "landed");
+
+    let err = manager(StagedPolicy::Discard)
+        .recover(&mut fx.db, Some(&store), now, &token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            s3drive_consistency::ConsistencyError::DiscardForbidden { id, .. } if id == op.id
+        ),
+        "got {err:?}"
+    );
+
+    // nothing was thrown away and nothing was closed: a passing Resume sweep
+    // still has this operation to work with
+    assert!(fx.exists(&path), "the local bytes are still there");
+    assert!(
+        fx.db.get_staging(&path).unwrap().is_some_and(|f| f.dirty),
+        "the registry still says the bytes are owed"
+    );
+    let still = fx.db.get_journal(op.id).unwrap().unwrap();
+    assert_eq!(still.state, JournalState::Uploading);
+
+    let resumed = manager(StagedPolicy::Resume)
+        .recover(
+            &mut fx.db,
+            Some(&store),
+            now + Duration::from_secs(7200),
+            &token(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        resumed.actions(),
+        [RecoveryAction::ResumedUpload { .. }]
+    ));
+}
+
+/// The other side of the same check: an object that still sits at the base
+/// revision did not take our upload, so the policy that gives up on the edit
+/// is honest here.
+#[tokio::test]
+async fn discard_settles_an_upload_that_never_moved_the_object() {
+    let mut fx = Fixture::new("discard-unmoved");
+    let now = fx.now;
+    let (entry, path) = fx.staged("big.bin");
+    let op = fx
+        .db
+        .begin_journal(
+            entry,
+            JournalOpType::Put,
+            Revision::new(Some("base"), None),
+            Some(path.clone()),
+            stale(now),
+        )
+        .unwrap();
+    advance(&mut fx.db, op.id, JournalState::Staged, stale(now));
+    advance(&mut fx.db, op.id, JournalState::Uploading, stale(now));
+    let store = FakeStore::new();
+    store.land(&op.object_key, "base");
+
+    let report = manager(StagedPolicy::Discard)
+        .recover(&mut fx.db, Some(&store), now, &token())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.actions(),
+        &[RecoveryAction::DiscardedStaged {
+            op: op.id,
+            entry,
+            staging_path: Some(path.clone()),
+            bytes_removed: true,
+        }]
+    );
+    assert!(!fx.exists(&path));
+    assert!(fx.db.list_pending_journal().unwrap().is_empty());
+}

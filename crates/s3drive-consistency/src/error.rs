@@ -23,6 +23,10 @@ pub enum ConsistencyError {
     /// The object store failed.
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// A core value type rejected its input (an object key a journal row
+    /// carried, say).
+    #[error(transparent)]
+    Core(#[from] s3drive_core::CoreError),
     /// Preserving the local revision before a conflict decision failed.
     #[error("could not preserve local file {path:?}: {source}")]
     Preserve {
@@ -88,6 +92,20 @@ pub enum ConsistencyError {
     #[error("journal operation {id} is in state {state}; recovery has no action for it")]
     UnexpectedState {
         /// The operation id.
+        id: uuid::Uuid,
+        /// Its state.
+        state: s3drive_metadata::JournalState,
+    },
+    /// `StagedPolicy::Discard` was asked to settle an operation whose upload
+    /// may already be in the bucket. Dropping the local copy then would leave
+    /// the index and the bucket disagreeing with nobody to notice, so the
+    /// policy is refused instead of applied: run the pass with `Resume` and
+    /// let the normal commit path finish it.
+    #[error(
+        "discard is refused for journal operation {id} in state {state}: the upload may already have landed"
+    )]
+    DiscardForbidden {
+        /// The operation the policy was about to settle.
         id: uuid::Uuid,
         /// Its state.
         state: s3drive_metadata::JournalState,

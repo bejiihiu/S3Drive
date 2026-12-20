@@ -40,9 +40,9 @@ pub enum CliError {
     Message(String),
 
     #[error(
-        "the mount engine is not linked into this build yet (the filesystem crate has not \
-         landed in this workspace), so nothing was mounted for {mount:?}; \
-         configuration and the service shell are usable today"
+        "the mount engine is not linked into this build: there is no WinFsp adapter yet, \
+         so nothing was mounted for {mount:?}; configuration, cache and the service shell \
+         are usable today"
     )]
     EngineNotLinked { mount: String },
 }

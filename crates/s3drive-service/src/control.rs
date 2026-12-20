@@ -60,6 +60,9 @@ impl CommandRunner for SystemRunner {
 /// `sc.exe` exit code for "the service does not exist".
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
+/// `sc.exe` exit code for "a service with this name is already registered".
+const ERROR_SERVICE_EXISTS: i32 = 1073;
+
 /// State of the service as the SCM reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStatus {
@@ -111,6 +114,16 @@ impl ServiceStart {
             Self::Demand => "demand",
         }
     }
+}
+
+/// What [`ServiceManager::install`] found on the SCM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installation {
+    /// The SCM accepted a fresh registration.
+    Created,
+    /// The name was already registered; the stored binPath/start mode were
+    /// left exactly as they were.
+    AlreadyPresent,
 }
 
 /// Install/start/stop/query for one named service.
@@ -167,13 +180,24 @@ impl ServiceManager {
 
     /// Register `binary --service-arg` with the SCM. Refuses a path that is
     /// not there, so a typo cannot install a service that can never start.
+    ///
+    /// Idempotent: a name the SCM already knows reports
+    /// [`Installation::AlreadyPresent`] and leaves the stored registration
+    /// alone. That registration keeps the binPath and start mode it was created
+    /// with, which is why the caller is told which of the two happened instead
+    /// of reading "installed" twice.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::MissingBinary`], or [`ServiceError::Command`] when the
+    /// SCM refused for a reason of its own.
     pub fn install(
         &self,
         binary: &Path,
         service_args: &str,
         display_name: &str,
         start: ServiceStart,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Installation, ServiceError> {
         if !binary.is_file() {
             return Err(ServiceError::MissingBinary {
                 path: binary.to_path_buf(),
@@ -190,7 +214,15 @@ impl ServiceManager {
             format!("DisplayName= \"{display_name}\""),
         ];
         let output = self.sc("create", &args)?;
-        Self::expect_success(output, &format!("sc.exe create {}", self.name))
+        if output.exit_code == Some(ERROR_SERVICE_EXISTS) {
+            tracing::info!(
+                service = %self.name,
+                "the SCM already has this service; its registration was left untouched"
+            );
+            return Ok(Installation::AlreadyPresent);
+        }
+        Self::expect_success(output, &format!("sc.exe create {}", self.name))?;
+        Ok(Installation::Created)
     }
 
     /// Remove the service registration. Not installed counts as success: the
@@ -268,15 +300,29 @@ mod tests {
 
     struct FakeSc {
         calls: Mutex<Vec<(String, Vec<String>)>>,
-        reply: CommandOutput,
+        replies: Mutex<Vec<CommandOutput>>,
     }
 
     impl FakeSc {
         fn new(reply: CommandOutput) -> Arc<Self> {
+            Self::sequence(vec![reply])
+        }
+
+        fn sequence(replies: Vec<CommandOutput>) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
-                reply,
+                replies: Mutex::new(replies),
             })
+        }
+
+        /// The next scripted answer; the last one repeats.
+        fn next_reply(&self) -> CommandOutput {
+            let mut replies = self.replies.lock().unwrap();
+            if replies.len() > 1 {
+                replies.remove(0)
+            } else {
+                replies.first().cloned().expect("scripted reply")
+            }
         }
     }
 
@@ -286,7 +332,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((program.to_owned(), raw_args.to_vec()));
-            Ok(self.reply.clone())
+            Ok(self.next_reply())
         }
     }
 
@@ -359,9 +405,10 @@ mod tests {
         let fake = FakeSc::new(ok_reply("SUCCESS"));
         let manager = ServiceManager::new("S3Drive", Arc::clone(&fake) as Arc<dyn CommandRunner>);
         let exe = std::env::current_exe().unwrap();
-        manager
+        let outcome = manager
             .install(&exe, "service run", "S3Drive", ServiceStart::Auto)
             .unwrap();
+        assert_eq!(outcome, Installation::Created);
         let calls = fake.calls.lock().unwrap();
         let args = &calls[0].1;
         assert_eq!(args[0], "create");
@@ -370,6 +417,33 @@ mod tests {
         assert!(args[2].ends_with("\" service run\""));
         assert_eq!(args[3], "start= auto");
         assert_eq!(args[4], "DisplayName= \"S3Drive\"");
+    }
+
+    #[test]
+    fn a_second_install_reports_the_registration_instead_of_failing() {
+        let exists = CommandOutput {
+            success: false,
+            exit_code: Some(ERROR_SERVICE_EXISTS),
+            stdout: String::new(),
+            stderr: "[SC] CreateService FAILED 1073:".to_owned(),
+        };
+        let fake = FakeSc::sequence(vec![ok_reply("SUCCESS"), exists]);
+        let manager = ServiceManager::new("S3Drive", Arc::clone(&fake) as Arc<dyn CommandRunner>);
+        let exe = std::env::current_exe().unwrap();
+
+        let first = manager
+            .install(&exe, "service run", "S3Drive", ServiceStart::Auto)
+            .unwrap();
+        let second = manager
+            .install(&exe, "service run", "S3Drive", ServiceStart::Auto)
+            .unwrap();
+        assert_eq!(first, Installation::Created);
+        assert_eq!(
+            second,
+            Installation::AlreadyPresent,
+            "installing twice is the state the caller asked for, not an error"
+        );
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
     }
 
     #[test]

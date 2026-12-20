@@ -111,7 +111,14 @@ fn split_zone(rest: &str) -> Option<(&str, Zone)> {
 /// Days since 1970-01-01 for a proleptic Gregorian date. The common
 /// days-from-civil trick, shifted so the year starts in march (which makes
 /// the leap day the last day of the year and kills the special case).
+///
+/// `none` for a date that does not exist: month 13, day 0, or 31 february.
+/// the arithmetic below would happily produce a number for those, and a
+/// timestamp invented out of a typo is worse than an upload with no age.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400; // [0, 399]
@@ -120,6 +127,20 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// Days in a proleptic Gregorian month. the leap rule is the whole point here:
+/// 2100 is not a leap year and 2000 is.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        // the caller already rejected this month; a 0 here keeps the day
+        // check honest instead of letting an impossible date through
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +191,23 @@ mod tests {
         ] {
             assert!(parse_rfc3339(bad).is_none(), "{bad:?} should not parse");
         }
+    }
+
+    #[test]
+    fn rejects_a_date_that_does_not_exist() {
+        for bad in [
+            "2024-02-31T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-00-10T00:00:00Z",
+            "2024-01-00T00:00:00Z",
+        ] {
+            assert!(parse_rfc3339(bad).is_none(), "{bad:?} should not parse");
+        }
+        // the leap days that do exist stay
+        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339("2024-01-31T00:00:00Z").is_some());
     }
 
     #[test]

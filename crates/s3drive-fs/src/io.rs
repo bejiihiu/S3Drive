@@ -16,6 +16,13 @@ use crate::engine::{Inner, OpenState};
 use crate::error::{FsError, Result};
 use crate::staging::Staging;
 
+/// Offsets and lengths travel as `u64` and get indexed as `usize`. a value
+/// that does not fit is an error, not a zero-length slice: a silent `0` here
+/// reads the wrong bytes out of an otherwise valid block.
+fn slice_index(value: u64, what: &'static str) -> Result<usize> {
+    usize::try_from(value).map_err(|_| FsError::InvalidConfig(format!("{what} does not fit usize")))
+}
+
 impl Inner {
     /// The staging file for `entry`, created (and registered) on first use.
     ///
@@ -101,8 +108,11 @@ impl Inner {
                         .await?
                 }
             };
-            let lo = usize::try_from(offset.saturating_sub(block_start)).unwrap_or(0);
-            let hi = usize::try_from(end.min(block_start + block_len) - block_start).unwrap_or(0);
+            let lo = slice_index(offset.saturating_sub(block_start), "offset")?;
+            let hi = slice_index(
+                end.min(block_start + block_len) - block_start,
+                "block range",
+            )?;
             if hi > lo {
                 let have = block.len().min(hi);
                 if have > lo {

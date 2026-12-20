@@ -1,11 +1,12 @@
 //! `s3drive mount` / `s3drive unmount`.
 //!
-//! The filesystem crate has not landed in this workspace yet, so both verbs
-//! end in [`CliError::EngineNotLinked`] and exit code 3 -- deliberately not
-//! exit 1, so a wrapper script can tell "not supported in this build" apart
-//! from "the mount broke". Everything up to that point is real: the document
-//! is parsed, the mount name is resolved and the session guard runs, so the
-//! arguments are checked exactly as they will be once the engine exists.
+//! Nothing in this build drives the engine to a volume: the WinFsp adapter is
+//! not linked in yet, so both verbs end in [`CliError::EngineNotLinked`] and
+//! exit code 3 -- deliberately not exit 1, so a wrapper script can tell "not
+//! available in this build" apart from "the mount broke". Everything up to that
+//! point is real: the document is parsed, the mount name is resolved and the
+//! session guard runs, so the arguments are checked exactly as they will be
+//! once the adapter is there.
 
 use std::path::Path;
 
@@ -16,19 +17,40 @@ use crate::error::CliError;
 
 /// Mount one configured mount, every one of them, or the only one there is.
 pub fn mount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
+    mount_in(config_path, name, all, RunMode::detect())
+}
+
+/// Unmount. Same resolution and the same typed error: a volume this build
+/// cannot have mounted is not one it can take down. The session guard is the
+/// same one mount runs, and for the same reason: a drive letter lives in a
+/// user's session, so a request from session 0 has to fail loudly.
+pub fn unmount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
+    unmount_in(config_path, name, all, RunMode::detect())
+}
+
+fn mount_in(
+    config_path: &Path,
+    name: Option<&str>,
+    all: bool,
+    mode: RunMode,
+) -> Result<String, CliError> {
     let config = config::load(config_path)?;
     let targets = resolve_targets(&config, config_path, name, all)?;
-    require_interactive(RunMode::detect())?;
+    require_interactive(mode)?;
     Err(CliError::EngineNotLinked {
         mount: targets.join(", "),
     })
 }
 
-/// Unmount. Same resolution and the same typed error: an engine that was
-/// never linked cannot have mounted anything to take down.
-pub fn unmount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
+fn unmount_in(
+    config_path: &Path,
+    name: Option<&str>,
+    all: bool,
+    mode: RunMode,
+) -> Result<String, CliError> {
     let config = config::load(config_path)?;
     let targets = resolve_targets(&config, config_path, name, all)?;
+    require_interactive(mode)?;
     Err(CliError::EngineNotLinked {
         mount: targets.join(", "),
     })
@@ -181,6 +203,27 @@ drive_letter = "S:"
         let path = temp_config("unmount", ONE_MOUNT);
         let error = unmount(&path, Some("production"), false).unwrap_err();
         assert_eq!(error.exit_code(), 3);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A drive letter belongs to a user's session, and the SCM starts services
+    /// in session 0. Both verbs have to say so instead of pretending.
+    #[test]
+    fn both_verbs_refuse_a_service_session() {
+        let path = temp_config("session", ONE_MOUNT);
+        for error in [
+            mount_in(&path, None, false, RunMode::Service).unwrap_err(),
+            unmount_in(&path, None, false, RunMode::Service).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, CliError::Service(_)),
+                "expected the session guard, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("interactive"),
+                "the message says what is wrong: {error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

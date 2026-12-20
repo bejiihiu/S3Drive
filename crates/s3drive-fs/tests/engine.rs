@@ -497,6 +497,92 @@ async fn cancelling_a_marking_gives_the_name_back() {
 }
 
 #[tokio::test]
+async fn flushing_without_a_handle_leaves_no_local_state_behind() {
+    let h = Harness::new().await;
+    let file = h.create_file("fl.txt").await;
+    {
+        let writer = h.engine.open("fl.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"pending").await.unwrap();
+        // the upload never answers, so the bytes stay staged and the journal
+        // stays open -- the same shape a crash leaves
+        h.store.set_fault(CompleteFault::FailBeforeApply);
+        assert!(writer.flush().await.is_err());
+    }
+
+    let (index, store, dir) = h.restart();
+    store.set_fault(CompleteFault::None);
+    let h = Harness::over(index, store, dir).await;
+    assert_eq!(h.engine.local_state_count().await, 0);
+
+    // nobody holds a handle, so every one of these has to adopt the staging,
+    // commit it and let go again
+    for _ in 0..3 {
+        h.engine.flush_entry(file.id).await.unwrap();
+    }
+
+    assert_eq!(
+        h.engine.local_state_count().await,
+        0,
+        "a flush without a handle must not leave an entry in the open map"
+    );
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"pending"));
+    assert!(
+        !h.dir
+            .join("staging")
+            .join(format!("{}.stage", file.id))
+            .exists(),
+        "the committed staging copy is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_marked_entry_accepts_no_new_handle_until_the_marking_is_gone() {
+    let h = Harness::new().await;
+    let file = h.create_file("np.txt").await;
+    {
+        let writer = h.engine.open("np.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"data").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let holder = h.engine.open("np.txt", Access::Read).await.unwrap();
+    h.engine.mark_delete(file.id).await.unwrap();
+
+    // both doors refuse: by path, and by the record the adapter carries
+    let by_path = h
+        .engine
+        .open("np.txt", Access::Read)
+        .await
+        .err()
+        .expect("a marked entry takes no new handle");
+    assert!(
+        matches!(by_path, FsError::DeletePending { id } if id == file.id),
+        "{by_path:?}"
+    );
+    let by_id = h
+        .engine
+        .open_entry(file.clone(), Access::Read)
+        .await
+        .err()
+        .expect("a marked entry takes no new handle");
+    assert!(
+        matches!(by_id, FsError::DeletePending { id } if id == file.id),
+        "{by_id:?}"
+    );
+
+    // the handle that already had the file keeps working, as windows wants
+    assert_eq!(
+        holder.read_at(0, 4).await.unwrap(),
+        Bytes::from_static(b"data")
+    );
+
+    // taking the marking back gives the name back
+    h.engine.cancel_delete(file.id).await.unwrap();
+    let handle = h.engine.open("np.txt", Access::Read).await.unwrap();
+    handle.close().await.unwrap();
+    holder.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_a_finished_delete_is_an_error() {
     let h = Harness::new().await;
     let file = h.create_file("z.txt").await;

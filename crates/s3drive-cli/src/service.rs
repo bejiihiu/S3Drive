@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use s3drive_service::{Autostart, MOUNT_TASK_ARGS, ServiceManager, ServiceStart, ServiceStatus};
+use s3drive_service::{
+    Autostart, Installation, MOUNT_TASK_ARGS, ServiceManager, ServiceStart, ServiceStatus,
+};
 
 use crate::error::CliError;
 
@@ -21,12 +23,21 @@ pub fn install(
     start: ServiceStart,
     with_autostart: bool,
 ) -> Result<String, CliError> {
-    service.install(binary, SERVICE_ARGS, s3drive_service::DISPLAY_NAME, start)?;
-    let mut out = format!(
-        "installed service {} pointing at {}\n",
-        service.name(),
-        binary.display()
-    );
+    let installation =
+        service.install(binary, SERVICE_ARGS, s3drive_service::DISPLAY_NAME, start)?;
+    let mut out = match installation {
+        Installation::Created => format!(
+            "installed service {} pointing at {}\n",
+            service.name(),
+            binary.display()
+        ),
+        Installation::AlreadyPresent => format!(
+            "service {} was already installed; its registration still points at \
+             whatever it was created with (this binary is {})\n",
+            service.name(),
+            binary.display()
+        ),
+    };
     if with_autostart {
         autostart.enable(binary, MOUNT_TASK_ARGS)?;
         out.push_str(&format!(
@@ -223,6 +234,31 @@ mod tests {
         let calls = task.calls.lock().unwrap();
         assert_eq!(calls[0].0, "schtasks.exe");
         assert_eq!(calls[0].1[0], "/Create");
+    }
+
+    #[test]
+    fn a_repeated_install_says_the_registration_stayed_as_it_was() {
+        let exists = CommandOutput {
+            success: false,
+            exit_code: Some(1073),
+            stdout: String::new(),
+            stderr: "[SC] CreateService FAILED 1073:".to_owned(),
+        };
+        let fake = Fake::new(exists);
+        let binary = std::env::current_exe().unwrap();
+        let text = install(
+            &manager(&fake),
+            &autostart(&Fake::new(ok(""))),
+            &binary,
+            ServiceStart::Auto,
+            false,
+        )
+        .unwrap();
+        assert!(text.contains("already installed"), "{text}");
+        assert!(
+            !text.starts_with("installed service"),
+            "a no-op install must not claim it registered anything: {text}"
+        );
     }
 
     #[test]

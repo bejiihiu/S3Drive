@@ -73,6 +73,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         FsError::InvalidConfig(_) | FsError::Unsupported(_) => STATUS_NOT_SUPPORTED,
         FsError::NotAFile { .. } => STATUS_FILE_IS_A_DIRECTORY,
         FsError::NotADirectory { .. } => STATUS_NOT_A_DIRECTORY,
+        // the name is on its way out: windows refuses a new handle with this
+        // status and keeps the handles that already have the file
+        FsError::DeletePending { .. } => STATUS_DELETE_PENDING,
         FsError::HandleClosed => STATUS_INVALID_HANDLE,
         FsError::NotWritable { .. } => STATUS_ACCESS_DENIED,
         FsError::WriteOverflow { .. } => STATUS_INVALID_PARAMETER,
@@ -209,6 +212,7 @@ fn metadata_status(error: &MetadataError) -> NTSTATUS {
         MetadataError::Sqlite(_)
         | MetadataError::Json(_)
         | MetadataError::SchemaTooNew { .. }
+        | MetadataError::SchemaTooOld { .. }
         | MetadataError::ModeMismatch { .. }
         | MetadataError::CorruptRow { .. } => STATUS_IO_DEVICE_ERROR,
         // these are our own invariants, not the caller's doing

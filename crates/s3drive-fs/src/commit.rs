@@ -42,6 +42,29 @@ struct StagedUpload {
 }
 
 impl Inner {
+    /// Commit whatever the entry has staged for a caller that holds no handle.
+    /// the entry is registered for the duration of the commit and dropped
+    /// again, because nothing will ever close a handle that was never opened.
+    ///
+    /// # Errors
+    ///
+    /// as [`Inner::commit_locked`]: a conflict, a metadata failure, a storage
+    /// failure. a delete-pending entry commits nothing and is returned as is.
+    pub(crate) async fn flush_entry(&self, id: EntryId) -> Result<EntryRecord> {
+        let entry = self.entry(id).await?;
+        if entry.kind != EntryKind::File || entry.is_delete_pending() {
+            return Ok(entry);
+        }
+        let open = self.open_entry(id).await?;
+        let committed = {
+            let mut state = open.state.lock().await;
+            self.commit_locked(&entry, &mut state).await
+        };
+        // no handle was ever created, so no close will do this for us
+        self.forget_entry(id).await;
+        committed
+    }
+
     /// Commit whatever the entry has staged. a pristine staging (nothing
     /// dirty, same size) commits nothing -- there is no new revision.
     ///

@@ -10,7 +10,11 @@
 //!   under the base revision's write condition -> one sqlite transaction that
 //!   lands the journal and the entry together;
 //! - **recovery** ([`FileEngine::recover`]): whatever a crash left open in
-//!   the journal gets finished, resumed or rolled back -- never guessed.
+//!   the journal gets finished, resumed or rolled back -- never guessed. on a
+//!   mount, `s3drive_consistency::RecoveryManager` is the entry point and this
+//!   scan is the offline one; the two settle an operation the bucket already
+//!   accepted identically (release the staging copy, close the journal, leave
+//!   the entry's revision alone).
 //!
 //! ## durability model
 //!

@@ -30,10 +30,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Enter the SCM dispatcher. The body has nothing to mount yet -- the engine
-/// crate has not landed -- so it waits for the stop signal and reports a clean
-/// shutdown. The SCM still sees a service that starts, answers Interrogate and
-/// stops, which is what `service install/start/stop` exercises.
+/// Enter the SCM dispatcher. Nothing mounts yet -- the WinFsp adapter is not
+/// linked into this build -- so the body waits for the stop signal and reports
+/// a clean shutdown. The SCM still sees a service that starts, answers
+/// Interrogate and stops, which is what `service install/start/stop` exercises.
 #[cfg(windows)]
 fn run_as_service() -> ExitCode {
     let outcome = s3drive_service::run_service(s3drive_service::SERVICE_NAME, |shutdown| {

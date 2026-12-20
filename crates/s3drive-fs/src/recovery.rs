@@ -18,6 +18,11 @@
 //! remote object and the index keep agreeing, and the lost bytes were bytes
 //! nobody was told were durable.
 //!
+//! a `committed` operation needs neither: `commit_file` landed the entry's new
+//! revision in the same transaction, so only the staging release and the last
+//! journal step are left. recovery finishes those and leaves the entry exactly
+//! as the commit wrote it.
+//!
 //! deletes run before puts (a delete decides the entry's fate), and the scan
 //! ends by purging delete-pending entries whose journal is already finished,
 //! which is the crash-after-cleanup case.
@@ -58,6 +63,9 @@ pub struct RecoveryReport {
     pub deferred: Vec<EntryId>,
     /// Delete-pending entries purged because their journal was already done.
     pub purged: Vec<EntryId>,
+    /// Operations the bucket had already accepted: only the local cleanup was
+    /// missing, so there was nothing to resume and nothing to roll back.
+    pub cleaned: Vec<EntryId>,
     /// Operations that failed for another reason.
     pub failed: Vec<RecoveryFailure>,
 }
@@ -71,6 +79,7 @@ impl RecoveryReport {
             && self.conflicts.is_empty()
             && self.deferred.is_empty()
             && self.purged.is_empty()
+            && self.cleaned.is_empty()
             && self.failed.is_empty()
     }
 }
@@ -120,6 +129,7 @@ impl Inner {
             match self.recover_put(operation).await {
                 Ok(Recovered::Resumed) => report.resumed.push(operation.entry_id),
                 Ok(Recovered::RolledBack) => report.rolled_back.push(operation.entry_id),
+                Ok(Recovered::Cleaned) => report.cleaned.push(operation.entry_id),
                 Ok(Recovered::Deferred) => report.deferred.push(operation.entry_id),
                 Ok(Recovered::Nothing) => {}
                 Err(FsError::Conflict { entry, .. }) => report.conflicts.push(entry),
@@ -150,6 +160,14 @@ impl Inner {
     }
 
     async fn recover_delete(&self, operation: &JournalOperation) -> Result<()> {
+        if operation.state == JournalState::Committed {
+            // the bucket already let the object go: only the index entry and
+            // the journal row outlived it, and walking the row back to
+            // `uploading` is not a transition the journal allows.
+            self.advance_journal(operation.id, JournalState::Cleaned)
+                .await?;
+            return self.purge_deleted(operation.entry_id).await;
+        }
         self.run_delete(
             operation.id,
             operation.entry_id,
@@ -159,6 +177,15 @@ impl Inner {
     }
 
     async fn recover_put(&self, operation: &JournalOperation) -> Result<Recovered> {
+        if operation.state == JournalState::Committed {
+            // commit_file landed the entry's size and revision before the
+            // crash, so the bucket owns the bytes: release the local copy and
+            // close the operation. nothing here is a decision to guess at.
+            self.cleanup_local(operation.entry_id).await;
+            self.advance_journal(operation.id, JournalState::Cleaned)
+                .await?;
+            return Ok(Recovered::Cleaned);
+        }
         let Some(entry) = self.entry_opt(operation.entry_id).await? else {
             self.cleanup_local(operation.entry_id).await;
             return Ok(Recovered::Nothing);
@@ -382,6 +409,8 @@ enum Recovered {
     Resumed,
     /// Journal closed with the entry unchanged.
     RolledBack,
+    /// Already committed: the local cleanup was all that was left.
+    Cleaned,
     /// Left for the delete path.
     Deferred,
     /// Nothing to do (entry gone).
