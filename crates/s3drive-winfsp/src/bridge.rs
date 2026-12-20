@@ -35,11 +35,13 @@ use std::time::{Duration, Instant};
 
 use s3drive_fs::FsError;
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
+use windows::Win32::Foundation::{NTSTATUS, STATUS_IO_TIMEOUT};
 
 use crate::admission::{Admission, BridgeConfig, Class};
 use crate::context::Io;
+use crate::ntstatus::{AdapterError, fsp, status_for, status_for_adapter};
 
 /// Releases one parked caller when the bridge goes down.
 type Waiter = (u64, Box<dyn Fn() + Send>);
@@ -71,6 +73,30 @@ pub enum BridgeError {
     /// The engine answered with a failure.
     #[error(transparent)]
     Engine(#[from] FsError),
+}
+
+impl BridgeError {
+    /// The status an application sees.
+    pub(crate) fn status(&self) -> NTSTATUS {
+        match self {
+            Self::Deadline { operation } => {
+                status_for_adapter(&AdapterError::Deadline { operation })
+            }
+            // a full queue is "come back later", and the deadline is what the
+            // caller was already waiting on
+            Self::Saturated { .. } => STATUS_IO_TIMEOUT,
+            Self::ShuttingDown => status_for_adapter(&AdapterError::ShuttingDown),
+            Self::RuntimeUnavailable => status_for_adapter(&AdapterError::Unsupported {
+                what: "the adapter runtime is unavailable",
+            }),
+            Self::Engine(error) => status_for(error),
+        }
+    }
+
+    /// The same status, as the error the winfsp traits expect.
+    pub(crate) fn fsp(&self) -> winfsp::FspError {
+        fsp(self.status())
+    }
 }
 
 /// One request waiting for a permit, with the deadline its caller gave it.
@@ -219,6 +245,23 @@ impl Bridge {
         };
         self.waiters().retain(|(id, _)| *id != waiter);
         outcome
+    }
+
+    /// Take an admission permit on the async path.
+    ///
+    /// the async vtable already runs on the runtime, so it does not hop; it
+    /// still has to earn a permit before touching the store, and a caller that
+    /// waits past its deadline gets a timeout instead of a longer wait.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::Deadline`] when the gate stays closed for the whole
+    /// budget, [`BridgeError::ShuttingDown`] when the volume is going away.
+    pub(crate) async fn admit(&self, limit: Duration) -> Result<OwnedSemaphorePermit, BridgeError> {
+        if self.shutdown.is_cancelled() {
+            return Err(BridgeError::ShuttingDown);
+        }
+        self.admission.acquire(limit).await
     }
 
     /// Hand a task to the runtime and forget about it.

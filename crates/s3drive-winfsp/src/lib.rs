@@ -27,9 +27,9 @@
 //! struct.
 //!
 //! `names`, `dir`, `fileinfo`, `security`, `disposition` and `rename` own the
-//! synchronous semantics; `bridge`, `io` and `admission` own the dispatcher-to-
-//! runtime path. `mount` owns the host lifecycle; `volume` and `ntstatus` own
-//! the values and the status table.
+//! synchronous semantics; `bridge`, `content`, `io` and `admission` own the
+//! dispatcher-to-runtime path. `mount` owns the host lifecycle; `volume` and
+//! `ntstatus` own the values and the status table.
 //!
 //! ## two rules the callbacks live under
 //!
@@ -53,6 +53,8 @@ pub mod mount;
 pub mod admission;
 #[cfg(feature = "winfsp-host")]
 pub mod bridge;
+#[cfg(feature = "winfsp-host")]
+pub mod content;
 #[cfg(feature = "winfsp-host")]
 pub mod dir;
 #[cfg(feature = "winfsp-host")]

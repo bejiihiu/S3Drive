@@ -28,6 +28,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::bridge::BridgeError;
+
 /// Admission limit a mount gets before the global configuration reaches the
 /// adapter. it mirrors `global.max_concurrent_requests`, the number the config
 /// layer defaults to, so an unwired mount behaves like a defaulted one.
@@ -140,6 +142,29 @@ impl Admission {
             biased;
             () = shutdown.cancelled() => None,
             permit = Arc::clone(&self.permits).acquire_owned() => permit.ok(),
+        }
+    }
+
+    /// Take a permit, or give up when `limit` runs out first.
+    ///
+    /// this is the async path's gate: it already runs on the runtime, so it
+    /// cannot park, and a caller that waits past its deadline gets a timeout
+    /// instead of a longer wait.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::Deadline`] when the gate stayed closed for the whole
+    /// budget, [`BridgeError::ShuttingDown`] when the semaphore is closed.
+    pub(crate) async fn acquire(
+        &self,
+        limit: Duration,
+    ) -> Result<OwnedSemaphorePermit, BridgeError> {
+        match tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(BridgeError::ShuttingDown),
+            Err(_) => Err(BridgeError::Deadline {
+                operation: "admission",
+            }),
         }
     }
 }

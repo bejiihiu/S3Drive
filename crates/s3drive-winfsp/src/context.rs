@@ -41,15 +41,20 @@ use crate::state::AdapterState;
 /// attached at open time, and a per-handle token `cleanup`/`close` trips.
 ///
 /// it must be `Sync`: with the default `FineGuard` strategy WinFsp calls any
-/// method on any thread through a shared reference. the engine handle is the
-/// single owner of the staging state, which is why it lives here and nowhere
-/// else — dropping it without closing would leave staged bytes uncommitted, so
-/// the release has to reach the engine exactly once.
+/// method on any thread through a shared reference.
+///
+/// the handle sits behind an `Arc` because the two paths need it differently:
+/// the async vtable borrows it for the length of a call, while the synchronous
+/// callbacks hand the work to the runtime and therefore need to own what they
+/// hand over. the context still holds one logical owner, so the release reaches
+/// the engine exactly once -- `close` unwraps the `Arc` and calls the engine,
+/// and only a handle that a read still holds fails to unwrap, which the close
+/// path reports rather than hides.
 pub struct FileContext {
     pub(crate) entry: EntryId,
     /// `None` for handles that never touch file content: the root, plain
     /// directory opens, and anything opened metadata-only.
-    pub(crate) handle: Option<FileHandle>,
+    pub(crate) handle: Option<Arc<FileHandle>>,
     pub(crate) access: Access,
     /// The `FILE_DELETE_ON_CLOSE` flag arrives at open time, not as a
     /// `set_delete` call, so it is recorded here and converted to a delete at
@@ -70,7 +75,7 @@ impl FileContext {
     ) -> Self {
         Self {
             entry,
-            handle,
+            handle: handle.map(Arc::new),
             access,
             delete_on_close,
             cancel,
@@ -86,7 +91,14 @@ impl FileContext {
     /// The engine handle, when this open owns one.
     #[must_use]
     pub fn handle(&self) -> Option<&FileHandle> {
-        self.handle.as_ref()
+        self.handle.as_deref()
+    }
+
+    /// The engine handle, shareable: the hop to the runtime has to own the work
+    /// it hands over.
+    #[must_use]
+    pub(crate) fn handle_arc(&self) -> Option<Arc<FileHandle>> {
+        self.handle.clone()
     }
 
     /// The access mode the handle was opened with.
