@@ -19,9 +19,11 @@ fn writer_db(_tag: &str) -> (MetadataDb, std::path::PathBuf) {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-wal-{}-{}.db",
+        "s3drive-metadata-test-wal-{}-{}-{}.db",
         std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         nanos
     ));
     let db = MetadataDb::open_with_options(

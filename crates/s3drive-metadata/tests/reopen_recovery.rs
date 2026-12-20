@@ -23,9 +23,11 @@ fn temp_db(tag: &str) -> PathBuf {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-reopen-{tag}-{}-{nanos}.db",
-        std::process::id()
+        "s3drive-metadata-test-reopen-{tag}-{}-{}-{nanos}.db",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
 }
 

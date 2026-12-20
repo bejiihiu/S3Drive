@@ -58,9 +58,11 @@ fn child_shapes_idx(idx: &InMemoryIndex, parent: EntryId) -> Vec<Shape> {
 }
 
 fn open_both(mode: NamespaceMode) -> (MetadataDb, InMemoryIndex, std::path::PathBuf) {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-parity-{}-{}.db",
+        "s3drive-metadata-test-parity-{}-{}-{}.db",
         std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
