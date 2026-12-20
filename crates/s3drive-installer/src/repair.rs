@@ -118,27 +118,26 @@ fn check_service(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
         );
         return Ok(());
     }
-    if status == ServiceStatus::NotInstalled {
-        service.install(
-            &ctx.layout.binary(),
-            crate::install::SERVICE_ARGS,
-            DISPLAY_NAME,
-            ServiceStart::Auto,
-        )?;
-        service.start()?;
-        report.push(
+    let outcome = if status == ServiceStatus::NotInstalled {
+        service
+            .install(
+                &ctx.layout.binary(),
+                crate::install::SERVICE_ARGS,
+                DISPLAY_NAME,
+                ServiceStart::Auto,
+            )
+            .and_then(|()| service.start())
+    } else {
+        service.start()
+    };
+    match outcome {
+        Ok(()) => report.push(
             State::Repaired,
             "service",
-            format!("{} was missing, registered and started", service.name()),
-        );
-        return Ok(());
+            format!("{} was {status}, registered and started", service.name()),
+        ),
+        Err(error) => report.push(State::Failed, "service", error.to_string()),
     }
-    service.start()?;
-    report.push(
-        State::Repaired,
-        "service",
-        format!("{} was {status}, started", service.name()),
-    );
     Ok(())
 }
 
@@ -152,16 +151,23 @@ fn check_logon_task(ctx: &Context, report: &mut Report) -> Result<(), InstallerE
         );
         return Ok(());
     }
-    autostart
-        .enable(&ctx.layout.binary(), MOUNT_TASK_ARGS)
-        .map_err(|source| InstallerError::LogonTask {
-            detail: source.to_string(),
-        })?;
-    report.push(
-        State::Repaired,
-        "logon task",
-        format!("{} was missing, created again", autostart.task_name()),
-    );
+    match autostart.enable(&ctx.layout.binary(), MOUNT_TASK_ARGS) {
+        Ok(()) => report.push(
+            State::Repaired,
+            "logon task",
+            format!("{} was missing, created again", autostart.task_name()),
+        ),
+        Err(error) => {
+            let detail = match error {
+                s3drive_service::ServiceError::Command { .. } => InstallerError::LogonTask {
+                    detail: error.to_string(),
+                }
+                .to_string(),
+                other => other.to_string(),
+            };
+            report.push(State::Failed, "logon task", detail);
+        }
+    }
     Ok(())
 }
 
@@ -263,6 +269,23 @@ mod tests {
         let report = repair(&ctx).unwrap();
         assert!(!report.all_ok());
         assert_eq!(report.state_of("credentials"), Some(State::Failed));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_repair_that_cannot_restore_the_task_reports_it() {
+        let (layout, source, _host) = installed("repair-refused", AutostartMode::LogonTask);
+        let refusing = Arc::new(FakeHost::new().refusing_tasks());
+        let ctx = context(&layout, &source, &refusing, false);
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("logon task"), Some(State::Failed));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "logon task")
+            .unwrap();
+        assert!(line.detail.contains("administrator"), "{}", line.detail);
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

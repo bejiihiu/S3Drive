@@ -95,16 +95,19 @@ pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, Instal
             ctx.layout.credentials().display()
         ),
     );
-    match plan.autostart {
-        AutostartMode::Service => start_service(ctx, &mut report)?,
-        AutostartMode::LogonTask => start_logon_task(ctx, &mut report)?,
-    }
+    // the manifest goes down before the autostart step: an autostart that the
+    // machine refuses (no elevation) leaves a state repair can finish, instead
+    // of an install nobody can recognise.
     Manifest::for_plan(plan, &ctx.layout).save(&ctx.layout.manifest())?;
     report.push(
         State::Done,
         "manifest",
         ctx.layout.manifest().display().to_string(),
     );
+    match plan.autostart {
+        AutostartMode::Service => start_service(ctx, &mut report)?,
+        AutostartMode::LogonTask => start_logon_task(ctx, &mut report)?,
+    }
     Ok(report)
 }
 
