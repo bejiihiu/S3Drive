@@ -1,0 +1,116 @@
+//! The apply cycle: stage, stop, swap, start, prove, roll back.
+//!
+//! Order is the point. Elevation is checked before a byte is downloaded, the
+//! staged file is discarded on every failure path, and a rollback attempts
+//! every step even after an earlier one failed -- a machine with a broken
+//! binary and a stopped service is the worst outcome available.
+
+use std::path::Path;
+
+use semver::Version;
+
+use crate::config;
+use crate::{ApplyReport, ServiceControl, UpdateError, UpdatePlan, Updater};
+
+/// Run the full cycle for `plan`. With `dry_run` nothing is touched.
+pub(crate) fn run(
+    updater: &Updater,
+    plan: &UpdatePlan,
+    dry_run: bool,
+) -> Result<ApplyReport, UpdateError> {
+    let from = config::installed_version(&updater.config.manifest)?;
+    let report = ApplyReport {
+        from,
+        to: plan.version.clone(),
+        binary: updater.config.binary.clone(),
+        backup: updater.config.backup(),
+        dry_run,
+    };
+    if dry_run {
+        return Ok(report);
+    }
+
+    // elevation first: downloading a file we may not be allowed to put in
+    // place would only waste the user's bandwidth
+    updater.service.require_elevation()?;
+
+    let staged = crate::download::stage(
+        updater.http.as_ref(),
+        &plan.asset,
+        &updater.config.staging(),
+    )?;
+    if let Err(error) = updater.service.stop() {
+        discard(&staged.path);
+        return Err(error);
+    }
+
+    if let Err(error) =
+        updater
+            .replacer
+            .replace(&updater.config.binary, &staged.path, &report.backup)
+    {
+        discard(&staged.path);
+        restart_quietly(updater.service.as_ref(), "the replacement failed");
+        return Err(error);
+    }
+
+    if let Err(error) = updater.service.start() {
+        return Err(roll_back(
+            updater,
+            &plan.version,
+            &report.backup,
+            format!("the new binary did not start: {error}"),
+        ));
+    }
+
+    if let Err(error) = updater.health.check(&updater.config.binary, &plan.version) {
+        return Err(roll_back(
+            updater,
+            &plan.version,
+            &report.backup,
+            error.to_string(),
+        ));
+    }
+
+    Ok(report)
+}
+
+/// Stop, put the backup back, start again. Every step is attempted even when
+/// an earlier one failed.
+fn roll_back(updater: &Updater, version: &Version, backup: &Path, detail: String) -> UpdateError {
+    let stopped = updater.service.stop();
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "the service did not stop for the rollback");
+    }
+    let restored = updater.replacer.restore(&updater.config.binary, backup);
+    let started = updater.service.start();
+
+    match (restored, started) {
+        (Ok(()), Ok(())) => UpdateError::RolledBack {
+            version: version.to_string(),
+            detail,
+        },
+        (Err(restore), _) => UpdateError::RollbackFailed {
+            detail: format!("{detail}; restoring the previous binary failed: {restore}"),
+        },
+        (Ok(()), Err(start)) => UpdateError::RollbackFailed {
+            detail: format!(
+                "{detail}; the previous binary is back but the service did not start: {start}"
+            ),
+        },
+    }
+}
+
+fn discard(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %error, "could not remove the staged file");
+    }
+}
+
+fn restart_quietly(service: &dyn ServiceControl, context: &str) {
+    if let Err(error) = service.start() {
+        tracing::error!(%error, context, "the service did not come back up");
+    }
+}

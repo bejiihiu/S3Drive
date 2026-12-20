@@ -7,10 +7,13 @@
 
 use std::path::{Path, PathBuf};
 
-use semver::Version;
 use serde::Deserialize;
 
 use crate::error::UpdateError;
+
+// the manifest reader lives in its own module now; callers keep pointing at
+// `config::installed_version` and never learn it moved
+pub use crate::manifest::installed_version;
 
 pub const DEFAULT_OWNER: &str = "bejiihiu";
 pub const DEFAULT_REPO: &str = "S3Drive";
@@ -111,34 +114,6 @@ fn data_dir() -> PathBuf {
     root.join(DATA_DIR_NAME)
 }
 
-/// The version the installer recorded.
-///
-/// The manifest is TOML and this crate deliberately carries no TOML parser, so
-/// exactly one `version = "…"` line is read. Anything unexpected stops the
-/// check instead of guessing: a wrong "current version" would either hide an
-/// update or apply one twice.
-pub fn installed_version(manifest: &Path) -> Result<Version, UpdateError> {
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|source| UpdateError::io("could not read", manifest, source))?;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "version" {
-            continue;
-        }
-        let raw = value.trim().trim_matches('"');
-        return Version::parse(raw).map_err(|_| UpdateError::Manifest {
-            path: manifest.to_path_buf(),
-            message: format!("version {raw:?} is not a semantic version"),
-        });
-    }
-    Err(UpdateError::Manifest {
-        path: manifest.to_path_buf(),
-        message: "no version line; was this machine installed by the installer?".to_owned(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -212,39 +187,6 @@ mod tests {
         std::fs::write(&path, r#"{"bnary":"C:/typo.exe"}"#).unwrap();
         let error = UpdaterConfig::load(&path).unwrap_err();
         assert!(matches!(error, UpdateError::Config { .. }));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_installed_version_comes_from_the_manifest() {
-        let dir = temp_dir("manifest");
-        let path = dir.join(MANIFEST_FILE_NAME);
-        std::fs::write(
-            &path,
-            "version = \"1.2.3\"\nautostart = \"service\"\nbinary = \"C:/x\"\n",
-        )
-        .unwrap();
-        assert_eq!(installed_version(&path).unwrap(), Version::new(1, 2, 3));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_manifest_without_a_version_stops_the_check() {
-        let dir = temp_dir("manifest-missing");
-        let path = dir.join(MANIFEST_FILE_NAME);
-        std::fs::write(&path, "autostart = \"service\"\n").unwrap();
-        let error = installed_version(&path).unwrap_err();
-        assert!(matches!(error, UpdateError::Manifest { .. }));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_manifest_version_that_is_not_a_version_stops_the_check() {
-        let dir = temp_dir("manifest-bad");
-        let path = dir.join(MANIFEST_FILE_NAME);
-        std::fs::write(&path, "version = \"nightly\"\n").unwrap();
-        let error = installed_version(&path).unwrap_err();
-        assert!(matches!(error, UpdateError::Manifest { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
