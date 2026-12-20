@@ -13,14 +13,14 @@ nothing here is shaped for them.
 | `s3drive-core` | Validated value types: `ObjectKey`, `FileId`, `Revision`/`Etag`, byte ranges, conditional reads/writes, checksums, multipart part types, object metadata and listing outcomes | `serde`, `thiserror`, `uuid` |
 | `s3drive-utils` | The two utilities more than one crate needs: human byte-size parsing and the single centralized retry policy (exponential backoff, equal jitter, cap, cancellation-aware) | `tokio`, `tokio-util`, `rand`, `thiserror` |
 | `s3drive-storage` | The `ObjectStore` trait and its request/outcome types: ranged get, conditional put, head, list page, delete, copy, and the multipart lifecycle (create / upload-part / complete / abort / list-parts). Every call carries a `CancellationToken`; byte-range, `if_match`/`if_none_match` and expected-checksum verification are expressed in the request types. No provider SDK types appear here | `s3drive-core`, `bytes`, `tokio-util`, `thiserror` |
-| `s3drive-config` | TOML configuration: `[global]`, `[cache]`, `[mounts.<name>]` with `multipart` and `retry` sub-sections, validation, and `S3DRIVE_*` environment overrides. Secrets are never in the file by design | `s3drive-utils`, `serde`, `toml`, `thiserror` |
+| `s3drive-config` | TOML configuration: `[global]`, `[cache]`, `[mounts.<name>]` with `deadlines`, `multipart` and `retry` sub-sections, validation, and `S3DRIVE_*` environment overrides. Secrets are never in the file by design | `s3drive-utils`, `serde`, `toml`, `thiserror` |
 | `s3drive-telemetry` | One-shot `tracing` initialization at process start: synchronous `fmt` subscriber with an `EnvFilter` directive and optional JSON lines. The `non_blocking` writer is deliberately not used (background thread + unbounded queue versus zero idle cost) | `tracing-subscriber`, `thiserror` |
 
 Dependency direction is strictly one-way, innermost first:
-`core` <- `storage`, `utils` <- `config`, `telemetry` standalone. Nothing
-depends on a provider SDK. When the S3 adapter lands it will be the only
-crate that does, and it will implement `s3drive-storage::ObjectStore`
-against `s3drive-core` types.
+`core` <- `storage`, `utils` <- `config`, `telemetry` standalone.
+`s3drive-provider-s3` is the only crate that depends on a provider SDK;
+it implements `s3drive-storage::ObjectStore` against `s3drive-core`
+types.
 
 Conventions enforced across the workspace:
 
@@ -48,24 +48,25 @@ Conventions enforced across the workspace:
   part of a declared contract (`s3drive-core`, `s3drive-storage`), never as a
   side effect of an implementation detail.
 
-## Future crates (planned, not yet created)
+## Later crates (built, described elsewhere)
 
-These crates do not exist yet and are not stubbed. The list is the planned
-shape so dependency direction stays obvious when they arrive:
+The tables above cover the first waves. The remaining crates exist in
+this workspace now; each has its own design document or a `README`
+level description in the code:
 
-| Crate (planned) | Responsibility |
+| Crate | Responsibility |
 | --- | --- |
-| `s3drive-provider-s3` | The only crate allowed to depend on `aws-sdk-s3`; implements `ObjectStore`, classifies provider error codes (412/409 arrive untyped and must be mapped by code), disables SDK-internal retries, probes endpoint capabilities |
-| `s3drive-metadata` | SQLite (WAL) local index via `rusqlite`, ordered migrations gated by `PRAGMA user_version`; content is never stored as BLOBs |
-| `s3drive-journal` | Persistent transaction journal for staged writes (operation id, key, base revision, state machine) and crash recovery |
-| `s3drive-namespace` | Windows path <-> object key mapping, native and managed modes, empty directories, case rules |
+| `s3drive-namespace` | Windows path <-> object key mapping, native and managed modes, empty directories, case rules; the in-memory index |
+| `s3drive-provider-s3` | The only crate allowed to depend on `aws-sdk-s3`; implements `ObjectStore`, classifies provider error codes, disables SDK-internal retries, probes endpoint capabilities |
+| `s3drive-metadata` | SQLite (WAL) local index via `rusqlite`, ordered migrations gated by `PRAGMA user_version`; also holds the persistent transaction journal for staged writes and crash recovery |
 | `s3drive-cache` | L1 in-memory cache (byte-weighed, capped by config) and L2 disk cache backed by the metadata index; dirty staged data is never evicted |
-| `s3drive-io` | Read/write engine: ranged reads with coalescing, staging-file writes, multipart controller with a bounded byte budget |
-| `s3drive-consistency` | Revision checks, conflict surfacing (staging is kept, remote is never silently overwritten) |
-| `s3drive-filesystem` | Filesystem model independent of any mount mechanism; must build and test without WinFsp |
-| `s3drive-winfsp` | WinFsp adapter bridging dispatcher callbacks to `s3drive-filesystem`; the only crate depending on the `winfsp` bindings |
-| `s3drive-service` | Windows service lifecycle on top of the filesystem host; SCM stop events map onto the root `CancellationToken` |
-| `s3drive-cli` | Command surface (`mount`, `status`, `doctor`, cache inspect/clear, ...) shared by the binary's subcommands |
+| `s3drive-consistency` | Revision checks, conflict surfacing, crash recovery over the journal, orphan sweeps |
+| `s3drive-fs` | The file engine: Windows file semantics over namespace, cache and store; staging, conditional commits, delete-pending, rename |
+| `s3drive-winfsp` | WinFsp adapter bridging dispatcher callbacks to `s3drive-fs`; the only crate depending on the `winfsp` bindings, and the home of the live-mount compatibility tests |
+| `s3drive-service` | Windows service lifecycle, the logon autostart task and the interactive-session guard for mount commands |
+| `s3drive-cli` | The `s3drive` binary: config, cache, status, doctor, service and mount/unmount commands |
+| `s3drive-installer` | The installer: wizard, unattended install, repair, uninstall; its own `installer` binary |
+| `s3drive-updater` | Self-update from GitHub Releases: check, verify, download, swap, rollback; its own `updater` binary |
 
 ## Binary layout: one multi-call executable
 
@@ -103,8 +104,10 @@ packaging/
   windows/            # installer assets, service registration scripts
 ```
 
-No binary crates exist yet; `apps/` appears together with the first real
-binary wave so there is never an empty placeholder package to maintain.
+Today the binary lives in `crates/s3drive-cli` (`[[bin]] name =
+"s3drive"`), with the installer and updater as separate binaries next to
+it; an `apps/` move, if it happens, is a mechanical relocation and not a
+design decision this document depends on.
 
 ## Configuration shape
 
@@ -127,9 +130,22 @@ region = "auto"
 bucket = "my-projects"
 prefix = "workspace"
 drive_letter = "S:"
+volume_size = "1TiB"
 namespace = "managed"
 consistency = "optimistic"
 cache_mode = "standard"
+# WinFsp dispatcher threads for this volume: each synchronous callback
+# parks its thread for the length of a store call, so this is the
+# concurrency the volume can actually serve (1..=64, default 8).
+dispatcher_threads = 8
+
+# Per-class ceilings for one adapter operation, in milliseconds. Each
+# value must sit in 1_000..=3_600_000 and the classes must not shrink
+# from metadata to io to commit. Defaults: 30_000 / 120_000 / 300_000.
+[mounts.production.deadlines]
+metadata_ms = 30000
+io_ms = 120000
+commit_ms = 300000
 
 [mounts.production.multipart]
 part_size = "32MiB"
@@ -140,6 +156,18 @@ max_attempts = 5
 initial_backoff_ms = 250
 max_backoff_ms = 30000
 ```
+
+A deadline that expires fails the adapter operation with
+`STATUS_IO_TIMEOUT`, so the classes mean something: `metadata_ms`
+covers lookups and listings (a couple of index calls), `io_ms` one read
+or write of file content, `commit_ms` the operations that talk to the
+object store — commits and deletes. Equal values are allowed; a longer
+class followed by a shorter one is rejected as a typo.
+
+`global.max_concurrent_requests` caps simultaneous provider requests
+across the whole process (default 64, at least 1); the per-mount
+`dispatcher_threads` and these deadlines reach the adapter through the
+same configuration.
 
 Layering: built-in defaults, then the TOML file, then `S3DRIVE_*`
 environment overrides, then CLI flags at the application layer. Credentials
