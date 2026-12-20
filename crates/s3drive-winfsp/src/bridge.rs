@@ -387,19 +387,44 @@ mod tests {
 
     use super::*;
 
-    /// A runtime the test drives by hand: `current_thread` has no scheduler of
-    /// its own, so one parked thread `block_on`s a sleep and that is enough to
-    /// run the loop and every task it spawns.
-    fn current_thread() -> Runtime {
-        tokio::runtime::Builder::new_current_thread()
+    /// A real runtime with two workers: the tests that care about ordering get a
+    /// scheduler that runs on its own, and nothing depends on a parked thread
+    /// being scheduled in time.
+    fn bridge(admission_limit: usize, queue_capacity: usize) -> Bridge {
+        Bridge::start(BridgeConfig {
+            admission_limit,
+            queue_capacity,
+            worker_threads: 2,
+        })
+        .unwrap()
+    }
+
+    /// A runtime with no scheduler of its own and nobody to drive it: the bridge
+    /// must come back at the deadline instead of hanging, and must refuse past
+    /// its queue capacity instead of growing.
+    ///
+    /// the runtime is leaked on purpose: it never runs, and dropping it would
+    /// drop the receive loop with it, which is not the case under test.
+    fn undriven(admission_limit: usize, queue_capacity: usize) -> Bridge {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
+            .unwrap();
+        let bridge = Bridge::attach(
+            runtime.handle().clone(),
+            BridgeConfig {
+                admission_limit,
+                queue_capacity,
+                worker_threads: 1,
+            },
+        );
+        std::mem::forget(runtime);
+        bridge
     }
 
     /// Bounded wait on an observable flag, no `sleep`-then-assert.
     fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if ready() {
                 return;
@@ -411,62 +436,52 @@ mod tests {
 
     #[test]
     fn a_request_comes_back_with_its_answer_from_the_runtime() {
-        let runtime = current_thread();
-        let bridge = Bridge::attach(runtime.handle().clone(), BridgeConfig::default());
+        let bridge = bridge(4, 4);
         let caller = thread::current().id();
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                runtime.block_on(async { tokio::time::sleep(Duration::from_secs(1)).await })
-            });
-            let value = bridge
-                .submit_within("answer", Duration::from_secs(5), async move {
-                    // the hop really happened: this is not the caller's thread
-                    assert_ne!(thread::current().id(), caller);
-                    Ok(41 + 1)
-                })
-                .unwrap();
-            assert_eq!(value, 42);
-        });
+        let value = bridge
+            .submit_within("answer", Duration::from_secs(10), async move {
+                // the hop really happened: this is not the caller's thread
+                assert_ne!(thread::current().id(), caller);
+                Ok(41 + 1)
+            })
+            .unwrap();
+        assert_eq!(value, 42);
     }
 
     #[test]
     fn an_expired_deadline_returns_and_the_work_still_finishes() {
-        let runtime = current_thread();
-        let bridge = Bridge::attach(runtime.handle().clone(), BridgeConfig::default());
+        let bridge = bridge(4, 4);
+        let began = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
-        let ran = Arc::clone(&finished);
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                runtime.block_on(async { tokio::time::sleep(Duration::from_secs(2)).await })
-            });
-            let started = Instant::now();
-            let outcome = bridge.submit_within("slow", Duration::from_millis(20), async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                ran.store(true, Ordering::SeqCst);
-                Ok(())
-            });
-            assert!(matches!(outcome, Err(BridgeError::Deadline { .. })));
-            assert!(
-                started.elapsed() < Duration::from_millis(140),
-                "the caller waited for the work instead of for its deadline"
-            );
-            // the work is never cut in half; its reply goes nowhere
-            wait_until("the abandoned task to finish", || {
-                finished.load(Ordering::SeqCst)
-            });
+        let (started_flag, done_flag) = (Arc::clone(&began), Arc::clone(&finished));
+        let started = Instant::now();
+        let outcome = bridge.submit_within("slow", Duration::from_millis(200), async move {
+            started_flag.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            done_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(outcome, Err(BridgeError::Deadline { .. })));
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "the caller waited for the work instead of for its deadline"
+        );
+        assert!(
+            began.load(Ordering::SeqCst),
+            "the work never started, so this proves nothing"
+        );
+        // the work is never cut in half; its reply goes nowhere
+        wait_until("the abandoned task to finish", || {
+            finished.load(Ordering::SeqCst)
         });
     }
 
     #[test]
     fn shutdown_releases_a_caller_that_is_still_waiting() {
-        let runtime = current_thread();
-        let bridge = Bridge::attach(runtime.handle().clone(), BridgeConfig::default());
+        let bridge = bridge(4, 4);
         let running = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&running);
         thread::scope(|scope| {
-            scope.spawn(|| {
-                runtime.block_on(async { tokio::time::sleep(Duration::from_secs(1)).await })
-            });
             let waiter = scope.spawn(|| {
                 bridge.submit_within("long", Duration::from_secs(30), async move {
                     flag.store(true, Ordering::SeqCst);
@@ -482,58 +497,78 @@ mod tests {
             let outcome = waiter.join().unwrap();
             assert!(matches!(outcome, Err(BridgeError::ShuttingDown)));
             assert!(
-                started.elapsed() < Duration::from_secs(1),
+                started.elapsed() < Duration::from_secs(2),
                 "shutdown did not release the parked caller"
             );
-            // and nothing new sneaks in behind it
-            assert!(matches!(
-                bridge.submit_within("after", Duration::from_secs(1), async { Ok(()) }),
-                Err(BridgeError::ShuttingDown)
-            ));
         });
+        // and nothing new sneaks in behind it
+        assert!(matches!(
+            bridge.submit_within("after", Duration::from_secs(1), async { Ok(()) }),
+            Err(BridgeError::ShuttingDown)
+        ));
     }
 
     #[test]
     fn a_bridge_nobody_drives_answers_at_the_deadline_instead_of_hanging() {
-        let runtime = current_thread();
-        let bridge = Bridge::attach(runtime.handle().clone(), BridgeConfig::default());
-        // no pump at all: the loop never runs, and the deadline is the only
-        // thing between the caller and a hung thread
+        let bridge = undriven(4, 4);
+        let started = Instant::now();
         let outcome =
-            bridge.submit_within("nobody-home", Duration::from_millis(10), async { Ok(1) });
+            bridge.submit_within("nobody-home", Duration::from_millis(50), async { Ok(1) });
         assert!(matches!(outcome, Err(BridgeError::Deadline { .. })));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_flood_is_refused_instead_of_queued() {
+        // nobody drains this bridge, so whatever the channel takes stays taken:
+        // one slot means one caller waits and the rest are told no
+        let bridge = undriven(1, 1);
+        let outcomes: Vec<BridgeError> = thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        bridge.submit_within("flood", Duration::from_millis(50), async { Ok(()) })
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap().unwrap_err())
+                .collect()
+        });
+        let refused = outcomes
+            .iter()
+            .filter(|error| matches!(error, BridgeError::Saturated { .. }))
+            .count();
+        assert_eq!(
+            refused, 7,
+            "the queue took more than its capacity, so backpressure became memory growth"
+        );
     }
 
     #[test]
     fn a_job_that_waited_past_its_deadline_never_reaches_the_store() {
-        let runtime = current_thread();
-        let bridge = Bridge::attach(
-            runtime.handle().clone(),
-            BridgeConfig::default().with_admission_limit(1),
-        );
+        let bridge = bridge(1, 4);
         let touched = Arc::new(AtomicUsize::new(0));
+        let holder = Arc::clone(&touched);
         thread::scope(|scope| {
-            scope.spawn(|| {
-                runtime.block_on(async { tokio::time::sleep(Duration::from_secs(1)).await })
-            });
-            let holder = Arc::clone(&touched);
             // take the only permit and sit on it
             let first = scope.spawn(|| {
-                bridge.submit_within("holder", Duration::from_secs(5), async move {
+                bridge.submit_within("holder", Duration::from_secs(10), async move {
                     holder.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
                     Ok(())
                 })
             });
             wait_until("the holder to run", || touched.load(Ordering::SeqCst) == 1);
             let started = Instant::now();
             let late_flag = Arc::clone(&touched);
-            let late = bridge.submit_within("late", Duration::from_millis(10), async move {
+            let late = bridge.submit_within("late", Duration::from_millis(50), async move {
                 late_flag.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             });
             assert!(matches!(late, Err(BridgeError::Deadline { .. })));
-            assert!(started.elapsed() < Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_millis(400));
             assert!(first.join().unwrap().is_ok());
             // the late request was dropped in the queue, it never ran
             assert_eq!(touched.load(Ordering::SeqCst), 1);

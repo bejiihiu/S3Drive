@@ -173,7 +173,79 @@ impl Admission {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::time::Instant;
+
+    use windows::Win32::Foundation::STATUS_IO_TIMEOUT;
+
     use super::*;
+
+    #[test]
+    fn backpressure_reaches_the_application_as_a_timeout_not_as_a_longer_wait() {
+        assert_eq!(
+            BridgeError::Saturated { operation: "read" }.status(),
+            STATUS_IO_TIMEOUT
+        );
+        assert_eq!(
+            BridgeError::Deadline { operation: "read" }.status(),
+            STATUS_IO_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn one_permit_serialises_the_second_and_times_the_third_out() {
+        let admission = Admission::new(1);
+        let held = admission.acquire(Duration::from_secs(1)).await.unwrap();
+
+        // the second caller waits: with the only permit taken it cannot get in
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                admission.acquire(Duration::from_secs(5))
+            )
+            .await
+            .is_err(),
+            "a second caller got in while the only permit was held"
+        );
+
+        // and a caller whose budget is shorter than the wait is told so
+        let started = Instant::now();
+        let third = admission.acquire(Duration::from_millis(10)).await;
+        assert!(matches!(third, Err(BridgeError::Deadline { .. })));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // once the first lets go, the gate opens again
+        drop(held);
+        let second = admission.acquire(Duration::from_millis(100)).await;
+        assert!(second.is_ok(), "the gate did not reopen after a release");
+    }
+
+    #[tokio::test]
+    async fn a_permit_is_released_when_its_holder_is_dropped() {
+        let admission = Admission::new(1);
+        for _ in 0..4 {
+            let permit = admission.acquire(Duration::from_millis(50)).await;
+            assert!(permit.is_ok());
+            drop(permit);
+        }
+        assert_eq!(admission.limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_loop_gate_gives_up_when_the_volume_goes_away() {
+        let admission = Admission::new(1);
+        let shutdown = CancellationToken::new();
+        let held = admission.acquire(Duration::from_secs(1)).await.unwrap();
+        let cancelled = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancelled.cancel();
+        });
+        assert!(
+            admission.hold(&shutdown).await.is_none(),
+            "a shut-down volume still handed out a permit"
+        );
+        drop(held);
+    }
 
     #[test]
     fn deadlines_are_per_class_and_the_commit_floor_is_the_longest() {
