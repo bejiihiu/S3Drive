@@ -49,9 +49,8 @@ pub enum CliError {
     Message(String),
 
     #[error(
-        "the mount engine is not linked into this build: there is no WinFsp adapter yet, \
-         so nothing was mounted for {mount:?}; configuration, cache and the service shell \
-         are usable today"
+        "the mount engine is not linked into this build: there is no WinFsp host, \
+         so nothing was mounted for {mount:?}; rebuild with `--features winfsp-host`"
     )]
     EngineNotLinked { mount: String },
 }
