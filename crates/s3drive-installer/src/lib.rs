@@ -16,6 +16,7 @@
 //!   written without ever leaving a half file behind.
 //! - [`report`] is what a scenario hands back: one line per step.
 
+pub mod console;
 pub mod error;
 pub mod fsutil;
 pub mod install;
@@ -29,10 +30,12 @@ pub mod report;
 pub mod secret;
 pub mod unattended;
 pub mod uninstall;
+pub mod wizard;
 
 #[cfg(test)]
 mod testkit;
 
+pub use console::{CmdTerminal, Terminal, Theme};
 pub use error::InstallerError;
 pub use install::{Context, SERVICE_ARGS};
 pub use layout::Layout;
@@ -43,6 +46,7 @@ pub use repair::repair;
 pub use report::{Line, Report, State};
 pub use unattended::Unattended;
 pub use uninstall::{UninstallOptions, uninstall};
+pub use wizard::{Scenario, Wizard};
 
 /// Version the manifest records, so repair can tell a stale install apart.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -210,3 +210,58 @@ pub fn context(
         source_binary: source.to_path_buf(),
     }
 }
+
+/// A terminal that plays back a script instead of asking a person. Every screen
+/// is kept, so a test can assert on what was actually shown.
+pub struct Scripted {
+    interactive: bool,
+    lines: std::collections::VecDeque<String>,
+    keys: std::collections::VecDeque<crate::console::Key>,
+    screens: Vec<String>,
+    /// How many answers were read with echo off, i.e. the S3 secret.
+    pub secret_reads: usize,
+}
+
+impl Scripted {
+    pub fn new(interactive: bool, lines: &[&str], keys: &[crate::console::Key]) -> Self {
+        Self {
+            interactive,
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+            keys: keys.iter().copied().collect(),
+            screens: Vec::new(),
+            secret_reads: 0,
+        }
+    }
+
+    /// Everything drawn, in order, so a test can look for a phrase.
+    pub fn drawn_text(&self) -> String {
+        self.screens.join("\n")
+    }
+}
+
+impl crate::console::Terminal for Scripted {
+    fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn draw(&mut self, text: &str) -> Result<(), crate::InstallerError> {
+        self.screens.push(text.to_owned());
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, crate::InstallerError> {
+        Ok(self.lines.pop_front())
+    }
+
+    fn read_secret_line(&mut self) -> Result<Option<String>, crate::InstallerError> {
+        self.secret_reads += 1;
+        Ok(self.lines.pop_front())
+    }
+
+    fn read_key(&mut self) -> Result<crate::console::Key, crate::InstallerError> {
+        Ok(self
+            .keys
+            .pop_front()
+            .unwrap_or(crate::console::Key::Interrupt))
+    }
+}

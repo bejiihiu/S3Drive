@@ -281,6 +281,38 @@ impl InstallPlan {
         })
     }
 
+    /// Rebuild a plan from a document already on the machine, so reconfigure
+    /// starts from what is installed instead of from defaults. `None` when the
+    /// document holds no mount to prefill from.
+    pub fn from_config(config: &Config, mount_name: Option<&str>) -> Option<Self> {
+        let (name, mount) = match mount_name {
+            Some(name) => (name.to_owned(), config.mounts.get(name)?),
+            None => {
+                let (name, mount) = config.mounts.iter().next()?;
+                (name.clone(), mount)
+            }
+        };
+        Some(Self {
+            mount_name: name,
+            endpoint: mount.endpoint.clone(),
+            region: mount.region.clone(),
+            bucket: mount.bucket.clone(),
+            prefix: mount.prefix.clone(),
+            drive_letter: mount.normalized_drive_letter(),
+            namespace: mount.namespace,
+            cache_dir: config.cache.directory.clone(),
+            cache_size: config.cache.max_size,
+            cache_mode: mount.cache_mode,
+            part_size: mount.multipart.part_size,
+            part_concurrency: mount.multipart.max_concurrency,
+            retry_attempts: mount.retry.max_attempts,
+            // the caller refines the autostart from the install manifest
+            autostart: AutostartMode::Service,
+            telemetry: TelemetryLevel::parse(&config.global.log_level)
+                .unwrap_or(TelemetryLevel::Info),
+        })
+    }
+
     /// What the confirmation screen shows. Everything here is safe to print:
     /// no secret, and the access key is masked by the caller.
     pub fn summary(&self, credentials: &Credentials) -> Vec<(String, String)> {
