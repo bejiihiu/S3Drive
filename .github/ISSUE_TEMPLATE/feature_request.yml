@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest an idea or improvement for S3Drive.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a request, check the
+        [roadmap](https://github.com/bejiihiu/S3Drive#roadmap) and the
+        [architecture docs](https://github.com/bejiihiu/S3Drive/tree/main/docs) —
+        the idea may already be planned, or deliberately out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to achieve, and what stands in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen. Rough ideas are fine.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, tools or workarounds you have tried or considered.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This is not already on the roadmap or covered by an existing issue.
+          required: true
+        - label: This fits S3Drive's scope — one bucket mounted as a Windows drive.
+          required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else — links, screenshots, related issues.

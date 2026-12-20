@@ -1,0 +1,76 @@
+name: Bug report
+description: Report something that does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in the
+        details below — the more precise the reproduction, the faster
+        the fix.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, starting from a fresh state if possible.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: |
+        Log lines or error messages. S3Drive logs through `tracing`; set
+        `S3DRIVE_LOG_LEVEL=debug` for more detail. Redact bucket names,
+        endpoints and credentials before pasting.
+      render: shell
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part of S3Drive?
+      options:
+        - Mount / filesystem (WinFsp adapter)
+        - S3 storage provider
+        - Cache
+        - Metadata / index
+        - Namespace (paths, names, case)
+        - Consistency / conflict handling
+        - CLI / installer / service
+        - Configuration
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: S3Drive version
+      description: Output of the version command, or the release/commit you are running.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2, Windows Server 2022
+    validations:
+      required: true
+  - type: input
+    id: winfsp
+    attributes:
+      label: WinFsp version
+      description: As shown in Programs and Features or `winfsp-x64.dll` properties.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Which S3 provider you use (AWS, R2, MinIO, B2, other) and anything else relevant.
