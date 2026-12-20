@@ -28,7 +28,6 @@ pub enum UpdateError {
 
     #[error("the request to {url} failed: {message}")]
     Transport { url: String, message: String },
-
     #[error("the response from {url} is larger than {limit} bytes; refusing to read it")]
     ResponseTooLarge { url: String, limit: usize },
 
@@ -72,7 +71,7 @@ pub enum UpdateError {
         actual: String,
     },
 
-    #[error("could not {action} {path}: {source}")]
+    #[error("{action} {path}")]
     Io {
         action: String,
         path: PathBuf,
