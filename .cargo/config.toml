@@ -1,0 +1,13 @@
+# One build directory for every checkout on this machine: the main tree and
+# all worktrees. Keeps disk usage bounded and stops each worktree from
+# recompiling the world into its own target/.
+[build]
+target-dir = "C:/s3drive-target"
+
+# Debug info is the bulk of a dev target directory and nothing here needs it
+# for debugging at the source level; tests and panics read fine without it.
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
