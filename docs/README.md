@@ -53,6 +53,8 @@ user-facing guides.
   [installer-preview.html](installer-preview.html).
 - [Auto-update](updater.md) - how a release is checked, verified and
   swapped in, the digest policy, elevation and rollback.
+- [Releasing](release.md) - cutting a tag, what the workflow builds,
+  the assets and their digests, and what to do when a run fails.
 - [CLI reference](cli.md) — the command surface, flags and exit codes,
   with implementation status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,

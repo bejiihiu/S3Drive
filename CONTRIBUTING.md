@@ -88,6 +88,15 @@ edits.
 - If the PR changes design decisions, update the relevant document in
   `docs/` in the same PR.
 
+## Releasing
+
+A release is a tag, not a branch. Bump `[workspace.package] version` in the
+root `Cargo.toml`, move the `[Unreleased]` section of `CHANGELOG.md` into the
+new version, commit, then tag `vX.Y.Z` and push the tag. The release workflow
+builds the executables and publishes them with a digest each; the steps, the
+assets and the recovery path for a failed run are in
+[docs/release.md](docs/release.md).
+
 ## Reporting bugs and security issues
 
 Bugs go through the bug report issue template. Security issues go
