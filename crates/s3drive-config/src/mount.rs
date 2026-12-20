@@ -13,6 +13,9 @@ use crate::error::ConfigError;
 pub const MIN_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 /// Largest multipart part size any provider accepts.
 pub const MAX_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Smallest volume size a mount may claim. Below this a virtual volume is
+/// useless enough that the number is almost certainly a typo.
+pub const MIN_VOLUME_SIZE_BYTES: u64 = 1024 * 1024;
 
 /// How bucket keys map onto the Windows namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +175,12 @@ fn default_drive_letter() -> String {
     "S:".to_owned()
 }
 
+fn default_volume_size() -> ByteSize {
+    // a claim, not a measurement: the adapter reports this to Windows and
+    // never asks the bucket how big it is.
+    ByteSize::from_bytes(1024 * 1024 * 1024 * 1024)
+}
+
 /// One mounted bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountConfig {
@@ -186,6 +195,10 @@ pub struct MountConfig {
     pub prefix: String,
     #[serde(default = "default_drive_letter")]
     pub drive_letter: String,
+    /// Size the mounted volume reports to the OS. The bucket is never asked,
+    /// so this is a documented claim about capacity, not a measurement.
+    #[serde(default = "default_volume_size")]
+    pub volume_size: ByteSize,
     #[serde(default)]
     pub namespace: NamespaceMode,
     #[serde(default)]
@@ -242,6 +255,15 @@ impl MountConfig {
             .map_err(|message| ConfigError::invalid(field("prefix"), message))?;
         validate_drive_letter(&self.drive_letter)
             .map_err(|message| ConfigError::invalid(field("drive_letter"), message))?;
+        if self.volume_size.as_bytes() < MIN_VOLUME_SIZE_BYTES {
+            return Err(ConfigError::invalid(
+                field("volume_size"),
+                format!(
+                    "volume size {} bytes is below the {MIN_VOLUME_SIZE_BYTES}-byte minimum",
+                    self.volume_size.as_bytes()
+                ),
+            ));
+        }
         self.multipart.validate(&field("multipart"))?;
         self.retry.validate(&field("retry"))?;
         Ok(())
@@ -280,12 +302,36 @@ mod tests {
             bucket: "my-projects".to_owned(),
             prefix: "workspace".to_owned(),
             drive_letter: "S:".to_owned(),
+            volume_size: default_volume_size(),
             namespace: NamespaceMode::Managed,
             consistency: ConsistencyMode::Optimistic,
             cache_mode: CacheMode::Standard,
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
         }
+    }
+
+    #[test]
+    fn volume_size_defaults_to_one_tib_and_parses_human_sizes() {
+        let mount: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nvolume_size = \"500GiB\"\n",
+        )
+        .unwrap();
+        assert_eq!(mount.volume_size.as_bytes(), 500 * 1024 * 1024 * 1024);
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert_eq!(bare.volume_size.as_bytes(), 1024 * 1024 * 1024 * 1024);
+        assert_eq!(default_volume_size().as_bytes(), 1024 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tiny_volume_size_is_rejected() {
+        let mut mount = valid_mount();
+        mount.volume_size = ByteSize::from_bytes(MIN_VOLUME_SIZE_BYTES - 1);
+        let error = mount.validate("m").unwrap_err();
+        assert!(error.to_string().contains("volume_size"), "{error}");
+        mount.volume_size = ByteSize::from_bytes(MIN_VOLUME_SIZE_BYTES);
+        assert!(mount.validate("m").is_ok());
     }
 
     #[test]

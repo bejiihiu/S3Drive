@@ -14,6 +14,7 @@ members = [
     "crates/s3drive-fs",
     "crates/s3drive-service",
     "crates/s3drive-cli",
+    "crates/s3drive-winfsp",
 ]
 
 [workspace.package]

@@ -1,0 +1,34 @@
+[package]
+name = "s3drive-winfsp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "WinFsp adapter for S3Drive: mount host, volume parameters and NTSTATUS mapping"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The real host: pulls the winfsp bindings in, so it needs a Windows target and
+# libclang for bindgen at build time. Everything that does not touch WinFsp
+# (the NTSTATUS table, the volume values) builds and tests without it.
+winfsp-host = ["dep:winfsp"]
+
+[dependencies]
+s3drive-cache = { path = "../s3drive-cache" }
+s3drive-config = { path = "../s3drive-config" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-fs = { path = "../s3drive-fs" }
+s3drive-metadata = { path = "../s3drive-metadata" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-storage = { path = "../s3drive-storage" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+winfsp = { workspace = true, optional = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
