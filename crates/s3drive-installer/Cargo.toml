@@ -1,0 +1,31 @@
+[package]
+name = "s3drive-installer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "S3Drive setup: interactive cmd wizard, unattended install, repair and removal"
+
+[lints]
+workspace = true
+
+[lib]
+name = "s3drive_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "installer"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+s3drive-config = { path = "../s3drive-config" }
+s3drive-service = { path = "../s3drive-service" }
+s3drive-utils = { path = "../s3drive-utils" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+anyhow = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }

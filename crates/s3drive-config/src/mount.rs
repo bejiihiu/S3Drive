@@ -175,7 +175,11 @@ fn default_drive_letter() -> String {
     "S:".to_owned()
 }
 
-fn default_volume_size() -> ByteSize {
+/// Size a mount reports to the OS when the document does not say otherwise.
+///
+/// Public because the installer writes whole documents and must fill the field
+/// with the same claim this layer would default to.
+pub fn default_volume_size() -> ByteSize {
     // a claim, not a measurement: the adapter reports this to Windows and
     // never asks the bucket how big it is.
     ByteSize::from_bytes(1024 * 1024 * 1024 * 1024)

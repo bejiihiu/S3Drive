@@ -47,6 +47,11 @@ impl Autostart {
 
     /// Arguments handed to `schtasks.exe` to (re)create the logon task.
     /// Kept pure so the quoting can be asserted without touching the scheduler.
+    ///
+    /// `/TR` needs the whole command line as *one* argv entry, with the quotes
+    /// around the binary escaped: `schtasks` splits its own command line, and a
+    /// bare `"binary" args` arrives as three separate arguments, which it
+    /// rejects with "invalid argument -- 'mount'".
     pub fn create_args(task: &str, binary: &Path, args: &str) -> Vec<String> {
         vec![
             "/Create".to_owned(),
@@ -56,7 +61,7 @@ impl Autostart {
             "/TN".to_owned(),
             task.to_owned(),
             "/TR".to_owned(),
-            format!("\"{}\" {args}", binary.display()),
+            format!("\"\\\"{}\\\" {args}\"", binary.display()),
             "/RL".to_owned(),
             "HIGHEST".to_owned(),
         ]
@@ -169,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn create_args_quote_the_binary_and_request_highest() {
+    fn create_args_quote_the_whole_command_line() {
         let args = Autostart::create_args(
             MOUNT_TASK_NAME,
             Path::new("C:/Program Files/S3Drive/s3drive.exe"),
@@ -179,9 +184,11 @@ mod tests {
         assert_eq!(args[1], "/F");
         assert!(args.contains(&"ONLOGON".to_owned()));
         let trigger = args.iter().position(|a| a == "/TR").unwrap();
+        // one argv entry, inner quotes escaped: schtasks splits its own command
+        // line and a bare "binary" args would arrive as three arguments
         assert_eq!(
             args[trigger + 1],
-            "\"C:/Program Files/S3Drive/s3drive.exe\" mount --all"
+            "\"\\\"C:/Program Files/S3Drive/s3drive.exe\\\" mount --all\""
         );
         let level = args.iter().position(|a| a == "/RL").unwrap();
         assert_eq!(args[level + 1], "HIGHEST");

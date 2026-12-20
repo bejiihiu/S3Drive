@@ -1,0 +1,194 @@
+//! Reconfigure: change the plan on a machine that is already installed.
+//!
+//! Same writes as install minus the binary copy (the installed binary is the
+//! thing we are running), plus what install never has to do: switch the
+//! autostart mode. Going service -> logon-task means the service registration
+//! has to go, and the other way round means the logon task has to go, or the
+//! machine ends up mounting the same bucket twice.
+
+use s3drive_service::ServiceStatus;
+
+use crate::error::InstallerError;
+use crate::install::{Context, InstallRequest, start_logon_task, start_service, write_config};
+use crate::manifest::Manifest;
+use crate::plan::AutostartMode;
+use crate::report::{Report, State};
+use crate::secret::{self, Scope};
+
+pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, InstallerError> {
+    if !ctx.layout.config().is_file() && !ctx.layout.manifest().is_file() {
+        return Err(InstallerError::NotInstalled {
+            path: ctx.layout.data_dir().to_path_buf(),
+        });
+    }
+    let plan = &request.plan;
+    plan.validate()?;
+    if plan.autostart == AutostartMode::Service && !ctx.is_admin {
+        return Err(InstallerError::AdminRequired);
+    }
+
+    ctx.layout.create_dirs()?;
+    let mut report = Report::default();
+    report.push(
+        State::Skipped,
+        "binary",
+        format!("kept at {}", ctx.layout.binary().display()),
+    );
+    write_config(ctx, plan, &mut report)?;
+    secret::write(
+        &ctx.layout,
+        &request.credentials,
+        Scope::for_autostart(plan.autostart),
+        ctx.runner.as_ref(),
+    )?;
+    report.push(
+        State::Done,
+        "credentials",
+        format!(
+            "encrypted with DPAPI at {}",
+            ctx.layout.credentials().display()
+        ),
+    );
+    match plan.autostart {
+        AutostartMode::Service => {
+            let removed = ctx.autostart().disable()?;
+            if removed {
+                report.push(
+                    State::Done,
+                    "logon task",
+                    "removed; the service takes over the mount",
+                );
+            }
+            start_service(ctx, &mut report)?;
+        }
+        AutostartMode::LogonTask => {
+            remove_service_if_present(ctx, &mut report)?;
+            start_logon_task(ctx, &mut report)?;
+        }
+    }
+    Manifest::for_plan(plan, &ctx.layout).save(&ctx.layout.manifest())?;
+    report.push(
+        State::Done,
+        "manifest",
+        ctx.layout.manifest().display().to_string(),
+    );
+    Ok(report)
+}
+
+/// Drop the SCM registration when there is one. A standard user cannot do this,
+/// so an install that only ever used the logon task is the clean path; when a
+/// service is really there, say what is missing instead of half-finishing.
+fn remove_service_if_present(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    let service = ctx.service();
+    match service.status()? {
+        ServiceStatus::NotInstalled => {
+            report.push(State::Skipped, "service", "not registered");
+            Ok(())
+        }
+        status if !ctx.is_admin => {
+            report.push(
+                State::Failed,
+                "service",
+                format!(
+                    "{status}; removing it needs an elevated console -- rerun as administrator"
+                ),
+            );
+            Ok(())
+        }
+        status => {
+            if status.is_running() {
+                service.stop()?;
+            }
+            service.uninstall()?;
+            report.push(
+                State::Done,
+                "service",
+                "stopped and unregistered; the logon task takes over the mount",
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::install::install;
+    use crate::plan::Credentials;
+    use crate::testkit::{FakeHost, context, sample_plan, temp_layout};
+    use std::sync::Arc;
+
+    fn request(autostart: AutostartMode) -> InstallRequest {
+        InstallRequest {
+            plan: sample_plan(autostart),
+            credentials: Credentials::new("AKIAEXAMPLE", "secret-value"),
+            replace_existing: true,
+        }
+    }
+
+    #[test]
+    fn reconfiguring_an_installed_machine_rewrites_the_config() {
+        let (layout, source) = temp_layout("reconfigure");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+
+        let mut request = request(AutostartMode::LogonTask);
+        request.plan.bucket = "other-bucket".to_owned();
+        request.plan.drive_letter = "T:".to_owned();
+        let report = reconfigure(&ctx, &request).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert_eq!(config.mounts["default"].bucket, "other-bucket");
+        assert_eq!(config.mounts["default"].drive_letter, "T:");
+        // the binary is not copied again -- it is what we are running
+        assert_eq!(report.state_of("binary"), Some(State::Skipped));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn switching_to_logon_task_removes_the_service_registration() {
+        let (layout, source) = temp_layout("reconfigure-to-task");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::Service)).unwrap();
+        assert!(*host.installed.lock().unwrap());
+
+        let report = reconfigure(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!*host.installed.lock().unwrap());
+        assert!(!*host.running.lock().unwrap());
+        assert!(*host.task_present.lock().unwrap());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn switching_to_service_removes_the_logon_task() {
+        let (layout, source) = temp_layout("reconfigure-to-service");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(*host.task_present.lock().unwrap());
+
+        let report = reconfigure(&ctx, &request(AutostartMode::Service)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!*host.task_present.lock().unwrap());
+        assert!(*host.installed.lock().unwrap());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn reconfiguring_a_machine_that_was_never_installed_is_refused() {
+        let (layout, source) = temp_layout("reconfigure-absent");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let error = reconfigure(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
+        assert!(
+            matches!(error, InstallerError::NotInstalled { .. }),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+}

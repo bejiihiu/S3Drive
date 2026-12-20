@@ -41,6 +41,9 @@ user-facing guides.
 
 - [Getting started](getting-started.md) — prerequisites, first run and
   building from source.
+- [Installer](installer.md) — the setup program: scenarios, questions,
+  where everything lands, the unattended file format, repair and
+  uninstall.
 - [CLI reference](cli.md) — the command surface, flags and exit codes,
   with implementation status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,

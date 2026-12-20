@@ -1,0 +1,1106 @@
+//! The interactive wizard: a full-screen cmd UI over the four scenarios.
+//!
+//! Drawing is plain ANSI (clear, colour, a reversed bar for the current choice),
+//! input is the console's own line editing for text and key events for menus, so
+//! the arrow keys work and a pasted path with spaces in it does not. Nothing
+//! here talks to Windows directly -- [`Terminal`] is the seam, which is how the
+//! whole flow is exercised from tests without a console.
+//!
+//! Non-interactive sessions (redirected stdin, or `--yes`) get the same questions
+//! as plain numbered lines instead of screens: scripts and support calls still
+//! work, and the answers go through the same validation.
+
+use std::path::PathBuf;
+
+use crate::console::{Key, Terminal, Theme};
+use crate::error::InstallerError;
+use crate::install::{Context, InstallRequest, install};
+use crate::manifest::Manifest;
+use crate::plan::{
+    AutostartMode, Credentials, InstallPlan, TelemetryLevel, cache_mode_name, format_bytes,
+    namespace_name, parse_autostart, parse_bucket, parse_cache_dir, parse_cache_mode, parse_count,
+    parse_drive_letter, parse_endpoint, parse_namespace, parse_prefix, parse_region, parse_size,
+    parse_telemetry,
+};
+use crate::reconfigure::reconfigure;
+use crate::repair::repair;
+use crate::report::Report;
+use crate::secret;
+use crate::unattended;
+use crate::uninstall::{UninstallOptions, uninstall};
+
+/// What the program was asked to do, or what the menu picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    Install,
+    Reconfigure,
+    Repair,
+    Uninstall,
+    /// Install from a file, nobody at the keyboard.
+    Unattended,
+    Quit,
+}
+
+impl Scenario {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Install => "Install S3Drive",
+            Self::Reconfigure => "Change the configuration",
+            Self::Repair => "Repair the installation",
+            Self::Uninstall => "Uninstall S3Drive",
+            Self::Unattended => "Install from an unattended file",
+            Self::Quit => "Quit",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Install => "set up a bucket, a drive letter and autostart",
+            Self::Reconfigure => "new endpoint, bucket, letter, cache or autostart mode",
+            Self::Repair => "check what is installed and restore what went missing",
+            Self::Uninstall => "stop the mount and take the autostart away",
+            Self::Unattended => "read every answer from a TOML file",
+            Self::Quit => "leave without touching anything",
+        }
+    }
+
+    /// The menu order. `Quit` sits last so a stray Enter does nothing.
+    const MENU: [Self; 6] = [
+        Self::Install,
+        Self::Reconfigure,
+        Self::Repair,
+        Self::Uninstall,
+        Self::Unattended,
+        Self::Quit,
+    ];
+}
+
+/// One text answer or choice on the way to a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Endpoint,
+    Region,
+    Bucket,
+    Prefix,
+    DriveLetter,
+    Namespace,
+    CacheDir,
+    CacheSize,
+    CacheMode,
+    PartSize,
+    Concurrency,
+    Retries,
+    Autostart,
+    Telemetry,
+}
+
+impl Field {
+    const ALL: [Self; 14] = [
+        Self::Endpoint,
+        Self::Region,
+        Self::Bucket,
+        Self::Prefix,
+        Self::DriveLetter,
+        Self::Namespace,
+        Self::CacheDir,
+        Self::CacheSize,
+        Self::CacheMode,
+        Self::PartSize,
+        Self::Concurrency,
+        Self::Retries,
+        Self::Autostart,
+        Self::Telemetry,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Endpoint => "Endpoint",
+            Self::Region => "Region",
+            Self::Bucket => "Bucket",
+            Self::Prefix => "Prefix",
+            Self::DriveLetter => "Drive letter",
+            Self::Namespace => "Namespace",
+            Self::CacheDir => "Cache folder",
+            Self::CacheSize => "Cache size",
+            Self::CacheMode => "Cache mode",
+            Self::PartSize => "Part size",
+            Self::Concurrency => "Uploads at once",
+            Self::Retries => "Retry attempts",
+            Self::Autostart => "Autostart",
+            Self::Telemetry => "Telemetry",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Endpoint => {
+                "https://account.r2.cloudflarestorage.com -- for R2, from the bucket page"
+            }
+            Self::Region => "auto for R2, a region name for AWS, anything the provider calls it",
+            Self::Bucket => "the bucket name as the provider shows it",
+            Self::Prefix => "key prefix inside the bucket; empty means the bucket root",
+            Self::DriveLetter => "one letter; setup checks it is free before installing",
+            Self::Namespace => {
+                "managed keeps S3Drive metadata in the bucket, native shows keys as they are"
+            }
+            Self::CacheDir => "a full path on a local disk with room for the cache",
+            Self::CacheSize => "for example 10GiB or 50GB",
+            Self::CacheMode => "how much of the bucket stays on disk",
+            Self::PartSize => "multipart part size, 5MiB to 5GiB",
+            Self::Concurrency => "parallel uploads; 8 is a good default",
+            Self::Retries => "tries per request before the operation fails",
+            Self::Autostart => "who mounts the drive after a reboot",
+            Self::Telemetry => "how much goes into the log",
+        }
+    }
+
+    fn value(self, plan: &InstallPlan) -> String {
+        match self {
+            Self::Endpoint => plan.endpoint.clone(),
+            Self::Region => plan.region.clone(),
+            Self::Bucket => plan.bucket.clone(),
+            Self::Prefix => {
+                if plan.prefix.is_empty() {
+                    "(bucket root)".to_owned()
+                } else {
+                    plan.prefix.clone()
+                }
+            }
+            Self::DriveLetter => plan.drive_letter.clone(),
+            Self::Namespace => namespace_name(plan.namespace).to_owned(),
+            Self::CacheDir => plan.cache_dir.display().to_string(),
+            Self::CacheSize => format_bytes(plan.cache_size.as_bytes()),
+            Self::CacheMode => cache_mode_name(plan.cache_mode).to_owned(),
+            Self::PartSize => format_bytes(plan.part_size.as_bytes()),
+            Self::Concurrency => plan.part_concurrency.to_string(),
+            Self::Retries => plan.retry_attempts.to_string(),
+            Self::Autostart => plan.autostart.to_string(),
+            Self::Telemetry => plan.telemetry.to_string(),
+        }
+    }
+
+    /// Choices for the four pick-one fields, `None` for free text.
+    fn choices(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Namespace => Some(&["native", "managed"]),
+            Self::CacheMode => Some(&["minimal", "standard", "aggressive", "offline"]),
+            Self::Autostart => Some(&[
+                "service (system-wide, needs an administrator)",
+                "logon task (per user, no elevation)",
+            ]),
+            Self::Telemetry => Some(&["off", "error", "warn", "info", "debug"]),
+            _ => None,
+        }
+    }
+
+    /// Index of the current value in [`Field::choices`].
+    fn current(self, plan: &InstallPlan) -> usize {
+        match self {
+            Self::Namespace => match plan.namespace {
+                s3drive_config::NamespaceMode::Native => 0,
+                s3drive_config::NamespaceMode::Managed => 1,
+            },
+            Self::CacheMode => match plan.cache_mode {
+                s3drive_config::CacheMode::Minimal => 0,
+                s3drive_config::CacheMode::Standard => 1,
+                s3drive_config::CacheMode::Aggressive => 2,
+                s3drive_config::CacheMode::Offline => 3,
+            },
+            Self::Autostart => match plan.autostart {
+                AutostartMode::Service => 0,
+                AutostartMode::LogonTask => 1,
+            },
+            Self::Telemetry => match plan.telemetry {
+                TelemetryLevel::Off => 0,
+                TelemetryLevel::Error => 1,
+                TelemetryLevel::Warn => 2,
+                TelemetryLevel::Info => 3,
+                TelemetryLevel::Debug => 4,
+            },
+            _ => 0,
+        }
+    }
+
+    fn choose(self, plan: &mut InstallPlan, index: usize) {
+        match self {
+            Self::Namespace => {
+                plan.namespace = if index == 0 {
+                    s3drive_config::NamespaceMode::Native
+                } else {
+                    s3drive_config::NamespaceMode::Managed
+                };
+            }
+            Self::CacheMode => {
+                plan.cache_mode = [
+                    s3drive_config::CacheMode::Minimal,
+                    s3drive_config::CacheMode::Standard,
+                    s3drive_config::CacheMode::Aggressive,
+                    s3drive_config::CacheMode::Offline,
+                ][index.min(3)];
+            }
+            Self::Autostart => {
+                plan.autostart = if index == 0 {
+                    AutostartMode::Service
+                } else {
+                    AutostartMode::LogonTask
+                };
+            }
+            Self::Telemetry => {
+                plan.telemetry = TelemetryLevel::ALL[index.min(TelemetryLevel::ALL.len() - 1)];
+            }
+            _ => {}
+        }
+    }
+
+    /// Parse one typed answer into the plan. Kept per field so the message names
+    /// the thing the user just typed.
+    fn set(self, plan: &mut InstallPlan, input: &str) -> Result<(), InstallerError> {
+        match self {
+            Self::Endpoint => plan.endpoint = parse_endpoint(input)?,
+            Self::Region => plan.region = parse_region(input)?,
+            Self::Bucket => plan.bucket = parse_bucket(input)?,
+            Self::Prefix => plan.prefix = parse_prefix(input)?,
+            Self::DriveLetter => plan.drive_letter = parse_drive_letter(input)?,
+            Self::Namespace => plan.namespace = parse_namespace(input)?,
+            Self::CacheDir => plan.cache_dir = parse_cache_dir(input)?,
+            Self::CacheSize => plan.cache_size = parse_size(input)?,
+            Self::CacheMode => plan.cache_mode = parse_cache_mode(input)?,
+            Self::PartSize => plan.part_size = parse_size(input)?,
+            Self::Concurrency => {
+                plan.part_concurrency = parse_count(input, "uploads at once", 64)?;
+            }
+            Self::Retries => plan.retry_attempts = parse_count(input, "retry attempts", 20)?,
+            Self::Autostart => plan.autostart = parse_autostart(input)?,
+            Self::Telemetry => plan.telemetry = parse_telemetry(input)?,
+        }
+        Ok(())
+    }
+}
+
+/// The wizard itself. Holds the terminal and the machine context; the caller
+/// owns the exit code.
+pub struct Wizard<'a> {
+    terminal: &'a mut dyn Terminal,
+    ctx: &'a Context,
+    theme: Theme,
+    assume_yes: bool,
+}
+
+impl<'a> Wizard<'a> {
+    pub fn new(terminal: &'a mut dyn Terminal, ctx: &'a Context, assume_yes: bool) -> Self {
+        let theme = Theme::from_env(terminal.interactive());
+        Self {
+            terminal,
+            ctx,
+            theme,
+            assume_yes,
+        }
+    }
+
+    /// Ask for a scenario when `start` is `None`, then run it. Returns the
+    /// report of the work done; a quit returns an empty one.
+    pub fn run(&mut self, start: Option<Scenario>) -> Result<Report, InstallerError> {
+        let scenario = match start {
+            Some(scenario) => scenario,
+            None => match self.main_menu()? {
+                Some(scenario) => scenario,
+                None => return Ok(Report::default()),
+            },
+        };
+        match scenario {
+            Scenario::Install => self.install_scenario(None, false),
+            Scenario::Reconfigure => self.reconfigure_scenario(),
+            Scenario::Repair => self.repair_scenario(),
+            Scenario::Uninstall => self.uninstall_scenario(),
+            Scenario::Unattended => {
+                let Some(path) = self.ask_unattended_path()? else {
+                    return Ok(Report::default());
+                };
+                self.install_scenario(Some(path), true)
+            }
+            Scenario::Quit => Ok(Report::default()),
+        }
+    }
+
+    /// The `--unattended` path: the file names everything, nobody is asked.
+    pub fn run_unattended(&mut self, path: PathBuf) -> Result<Report, InstallerError> {
+        self.install_scenario(Some(path), true)
+    }
+
+    fn main_menu(&mut self) -> Result<Option<Scenario>, InstallerError> {
+        let options: Vec<String> = Scenario::MENU
+            .iter()
+            .map(|scenario| format!("{} -- {}", scenario.label(), scenario.detail()))
+            .collect();
+        let pick = self.menu(
+            "What should setup do?",
+            &[],
+            &options,
+            Scenario::MENU.len() - 1,
+            &["arrow keys or the number, then Enter"],
+        )?;
+        Ok(pick.map(|index| Scenario::MENU[index]))
+    }
+
+    // -- scenarios ---------------------------------------------------------
+
+    fn install_scenario(
+        &mut self,
+        unattended_path: Option<PathBuf>,
+        from_file: bool,
+    ) -> Result<Report, InstallerError> {
+        let (plan, credentials) = match unattended_path {
+            Some(path) => {
+                let parsed = unattended::load(&path, &self.ctx.layout.default_cache_dir())?;
+                (parsed.plan, parsed.credentials)
+            }
+            None => {
+                let base = self.starting_plan();
+                let Some(plan) = self.ask_plan(base, "Install")? else {
+                    return Ok(self.cancelled());
+                };
+                let Some(credentials) = self.ask_credentials(None)? else {
+                    return Ok(self.cancelled());
+                };
+                (plan, credentials)
+            }
+        };
+        if from_file {
+            self.terminal.draw(&frame(
+                &self.theme,
+                "Unattended install",
+                &["Everything came from the file; nothing is asked.".to_owned()],
+                &[],
+            ))?;
+        }
+        if !self.confirm(&plan, &credentials)? {
+            return Ok(self.cancelled());
+        }
+        let request = InstallRequest {
+            plan,
+            credentials,
+            // the summary above is the confirmation, and the configuration is
+            // what the user just reviewed
+            replace_existing: true,
+        };
+        let report = install(self.ctx, &request)?;
+        self.show_report("Installed", &report)?;
+        Ok(report)
+    }
+
+    fn reconfigure_scenario(&mut self) -> Result<Report, InstallerError> {
+        let config_path = self.ctx.layout.config();
+        let existing = s3drive_config::Config::load(&config_path).map_err(|_| {
+            InstallerError::NotInstalled {
+                path: self.ctx.layout.data_dir().to_path_buf(),
+            }
+        })?;
+        let Some(mut base) = InstallPlan::from_config(&existing, None) else {
+            return Err(InstallerError::invalid(
+                "configuration",
+                "the installed config has no mount to change; run install instead",
+            ));
+        };
+        if let Ok(manifest) = Manifest::load(&self.ctx.layout.manifest()) {
+            base.autostart = manifest.autostart_mode();
+        }
+        let stored = secret::read(&self.ctx.layout).ok();
+        let Some(plan) = self.ask_plan(base, "Change the configuration")? else {
+            return Ok(self.cancelled());
+        };
+        let Some(credentials) = self.ask_credentials(stored.as_ref())? else {
+            return Ok(self.cancelled());
+        };
+        if !self.confirm(&plan, &credentials)? {
+            return Ok(self.cancelled());
+        }
+        let request = InstallRequest {
+            plan,
+            credentials,
+            replace_existing: true,
+        };
+        let report = reconfigure(self.ctx, &request)?;
+        self.show_report("Configuration changed", &report)?;
+        Ok(report)
+    }
+
+    fn repair_scenario(&mut self) -> Result<Report, InstallerError> {
+        let report = repair(self.ctx)?;
+        self.show_report("Repair", &report)?;
+        Ok(report)
+    }
+
+    fn uninstall_scenario(&mut self) -> Result<Report, InstallerError> {
+        let keep_config = self.yes_no("Keep the configuration file?", false)?;
+        let keep_cache = self.yes_no("Keep the cached blocks on disk?", true)?;
+        let body = vec![
+            format!(
+                "Configuration: {}",
+                if keep_config { "kept" } else { "removed" }
+            ),
+            format!("Cache: {}", if keep_cache { "kept" } else { "removed" }),
+            "Service and logon task: removed".to_owned(),
+            "Stored keys: removed".to_owned(),
+        ];
+        if !self.confirm_action("Uninstall", &body)? {
+            return Ok(self.cancelled());
+        }
+        let options = UninstallOptions {
+            keep_config,
+            keep_cache,
+        };
+        let report = uninstall(self.ctx, &options)?;
+        self.show_report("Uninstalled", &report)?;
+        Ok(report)
+    }
+
+    fn ask_unattended_path(&mut self) -> Result<Option<PathBuf>, InstallerError> {
+        let Some(answer) = self.ask_line(
+            "Unattended install",
+            &[],
+            "Path to the unattended file",
+            "",
+            &["the file names the bucket and points at a credentials file"],
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        if answer.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(answer)))
+    }
+
+    // -- questions ---------------------------------------------------------
+
+    fn starting_plan(&self) -> InstallPlan {
+        let autostart = if self.ctx.is_admin {
+            AutostartMode::Service
+        } else {
+            AutostartMode::LogonTask
+        };
+        let mut plan = InstallPlan::blank(self.ctx.layout.default_cache_dir(), autostart);
+        if let Some(existing) = s3drive_config::Config::load(&self.ctx.layout.config())
+            .ok()
+            .and_then(|config| InstallPlan::from_config(&config, None))
+        {
+            plan = existing;
+            plan.autostart = autostart;
+        }
+        plan
+    }
+
+    fn ask_plan(
+        &mut self,
+        mut plan: InstallPlan,
+        title: &str,
+    ) -> Result<Option<InstallPlan>, InstallerError> {
+        let mut index = 0;
+        let mut error: Option<String> = None;
+        while index < Field::ALL.len() {
+            let field = Field::ALL[index];
+            let body = self.field_lines(&plan, index);
+            let header = format!("{title}  {}/{}", index + 1, Field::ALL.len());
+            let hint = format!("{}: {}", field.label(), field.hint());
+            let mut hints: Vec<String> = vec![hint];
+            if let Some(error) = &error {
+                hints.insert(0, self.theme.error(error));
+            }
+            let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+            match field.choices() {
+                Some(choices) => {
+                    let options: Vec<String> =
+                        choices.iter().map(|choice| (*choice).to_owned()).collect();
+                    let pick =
+                        self.menu(&header, &body, &options, field.current(&plan), &hint_refs)?;
+                    let Some(pick) = pick else {
+                        return Ok(None);
+                    };
+                    field.choose(&mut plan, pick);
+                    // the service cannot be registered from an unelevated
+                    // console: say it here, where the choice is, instead of
+                    // failing at the end of the wizard
+                    if field == Field::Autostart
+                        && plan.autostart == AutostartMode::Service
+                        && !self.ctx.is_admin
+                    {
+                        error = Some(
+                            "this console is not elevated, so the service cannot be registered; \
+                             pick the logon task, or close this and run setup as administrator"
+                                .to_owned(),
+                        );
+                        continue;
+                    }
+                }
+                None => {
+                    let Some(answer) = self.ask_line(
+                        &header,
+                        &body,
+                        field.label(),
+                        &field.value(&plan),
+                        &hint_refs,
+                        false,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    match field.set(&mut plan, &answer) {
+                        Ok(()) => error = None,
+                        Err(failure) => {
+                            error = Some(failure.to_string());
+                            continue;
+                        }
+                    }
+                }
+            }
+            index += 1;
+        }
+        plan.validate()?;
+        Ok(Some(plan))
+    }
+
+    fn field_lines(&self, plan: &InstallPlan, active: usize) -> Vec<String> {
+        Field::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let label = format!("{:<16}", field.label());
+                let row = format!("{label} {}", field.value(plan));
+                if index == active {
+                    self.theme.selected(&format!("> {row}"))
+                } else {
+                    format!("  {row}")
+                }
+            })
+            .collect()
+    }
+
+    fn ask_credentials(
+        &mut self,
+        existing: Option<&Credentials>,
+    ) -> Result<Option<Credentials>, InstallerError> {
+        let body = vec![
+            "The keys are stored encrypted next to the config, never inside it.".to_owned(),
+            format!("Stored at: {}", self.ctx.layout.credentials().display()),
+        ];
+        let access_hints = ["the access key id from the provider's token page"];
+        let Some(access) = self.ask_line(
+            "S3 credentials",
+            &body,
+            "Access key",
+            existing.map(Credentials::access_key).unwrap_or(""),
+            &access_hints,
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        let secret_hints = [
+            "the secret is not echoed while you type it",
+            "Enter keeps the stored secret",
+        ];
+        let Some(secret) = self.ask_line(
+            "S3 credentials",
+            &body,
+            "Secret key",
+            "",
+            &secret_hints,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        let secret = match (secret.is_empty(), existing) {
+            (true, Some(existing)) => existing.secret_key().to_owned(),
+            (_, _) => secret,
+        };
+        let credentials = Credentials::new(access, secret);
+        match credentials.validate() {
+            Ok(()) => Ok(Some(credentials)),
+            Err(failure) => {
+                self.terminal.draw(&frame(
+                    &self.theme,
+                    "S3 credentials",
+                    &[self.theme.error(&failure.to_string())],
+                    &["pick the credentials again"],
+                ))?;
+                self.ask_credentials(existing)
+            }
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        plan: &InstallPlan,
+        credentials: &Credentials,
+    ) -> Result<bool, InstallerError> {
+        let body: Vec<String> = plan
+            .summary(credentials)
+            .into_iter()
+            .map(|(name, value)| format!("{name:<14} {value}"))
+            .collect();
+        self.confirm_action("Ready to go", &body)
+    }
+
+    fn confirm_action(&mut self, title: &str, body: &[String]) -> Result<bool, InstallerError> {
+        if self.assume_yes {
+            self.terminal.draw(&frame(
+                &self.theme,
+                title,
+                body,
+                &["--yes: proceeding without asking"],
+            ))?;
+            return Ok(true);
+        }
+        let options = ["No, go back".to_owned(), "Yes, do it".to_owned()];
+        let pick = self.menu(title, body, &options, 0, &["the detailed summary is above"])?;
+        Ok(pick == Some(1))
+    }
+
+    fn yes_no(&mut self, question: &str, default_yes: bool) -> Result<bool, InstallerError> {
+        let options = ["No".to_owned(), "Yes".to_owned()];
+        let current = usize::from(default_yes);
+        if self.assume_yes {
+            return Ok(default_yes);
+        }
+        Ok(self.menu(question, &[], &options, current, &[])? == Some(1))
+    }
+
+    // -- drawing -----------------------------------------------------------
+
+    /// A list of choices with a bar on the current one. Returns `None` when the
+    /// user backs out (Escape, `q`, end of input).
+    fn menu(
+        &mut self,
+        title: &str,
+        body: &[String],
+        options: &[String],
+        current: usize,
+        hints: &[&str],
+    ) -> Result<Option<usize>, InstallerError> {
+        let mut selected = current.min(options.len().saturating_sub(1));
+        let mut notice: Option<String> = None;
+        loop {
+            let mut lines = body.to_vec();
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            for (index, option) in options.iter().enumerate() {
+                let row = format!("{}. {option}", index + 1);
+                if index == selected {
+                    lines.push(self.theme.selected(&format!("> {row}")));
+                } else {
+                    lines.push(format!("  {row}"));
+                }
+            }
+            if let Some(notice) = &notice {
+                lines.push(String::new());
+                lines.push(self.theme.error(notice));
+            }
+            let extra = if self.terminal.interactive() {
+                ["up/down moves, Enter picks, q quits"]
+            } else {
+                ["type the number and press Enter; Enter keeps the default"]
+            };
+            let mut hint_refs: Vec<&str> = hints.to_vec();
+            hint_refs.extend(extra);
+            self.terminal
+                .draw(&frame(&self.theme, title, &lines, &hint_refs))?;
+
+            if !self.terminal.interactive() {
+                let Some(answer) = self.terminal.read_line()? else {
+                    return Ok(None);
+                };
+                let answer = answer.trim();
+                if answer.is_empty() {
+                    return Ok(Some(selected));
+                }
+                if answer.eq_ignore_ascii_case("q") {
+                    return Ok(None);
+                }
+                return match answer.parse::<usize>() {
+                    Ok(number) if (1..=options.len()).contains(&number) => Ok(Some(number - 1)),
+                    _ => {
+                        notice = Some(format!("{answer:?} is not one of the choices"));
+                        continue;
+                    }
+                };
+            }
+
+            match self.terminal.read_key()? {
+                Key::Up => selected = selected.checked_sub(1).unwrap_or(options.len() - 1),
+                Key::Down => selected = (selected + 1) % options.len(),
+                Key::Enter => return Ok(Some(selected)),
+                Key::Escape | Key::Interrupt => return Ok(None),
+                Key::Digit(digit) => {
+                    let index = usize::from(digit);
+                    if (1..=options.len()).contains(&index) {
+                        return Ok(Some(index - 1));
+                    }
+                    notice = Some(format!("there is no choice {digit}"));
+                }
+                Key::Other => {}
+            }
+        }
+    }
+
+    /// One text question. Empty input keeps what is on screen; `q` cancels.
+    fn ask_line(
+        &mut self,
+        title: &str,
+        body: &[String],
+        label: &str,
+        current: &str,
+        hints: &[&str],
+        secret: bool,
+    ) -> Result<Option<String>, InstallerError> {
+        let mut notice: Option<String> = None;
+        loop {
+            let mut lines = body.to_vec();
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            if !current.trim().is_empty() {
+                let shown = if secret { "(stored)" } else { current };
+                lines.push(format!("{label}: {}", self.theme.strong(shown)));
+            }
+            if let Some(notice) = &notice {
+                lines.push(self.theme.error(notice));
+            }
+            let mut hint_refs: Vec<&str> = hints.to_vec();
+            hint_refs.push(if current.trim().is_empty() {
+                "type the value, or q to go back"
+            } else {
+                "Enter keeps the value shown, or q to go back"
+            });
+            self.terminal
+                .draw(&frame(&self.theme, title, &lines, &hint_refs))?;
+
+            let answer = if secret {
+                self.terminal.read_secret_line()?
+            } else {
+                self.terminal.read_line()?
+            };
+            let Some(answer) = answer else {
+                return Ok(None);
+            };
+            let answer = answer.trim().to_owned();
+            if answer.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            if answer.is_empty() {
+                if current.trim().is_empty() {
+                    notice = Some(format!("{label} cannot be empty"));
+                    continue;
+                }
+                return Ok(Some(current.to_owned()));
+            }
+            return Ok(Some(answer));
+        }
+    }
+
+    fn show_report(&mut self, title: &str, report: &Report) -> Result<(), InstallerError> {
+        let mut lines = Vec::new();
+        for line in report.lines() {
+            let mark = match line.state {
+                crate::State::Done => self.theme.ok("ok  "),
+                crate::State::Repaired => self.theme.warn("fix "),
+                crate::State::Skipped => self.theme.dim("skip"),
+                crate::State::Failed => self.theme.error("FAIL"),
+            };
+            lines.push(format!("{mark} {:<12} {}", line.name, line.detail));
+        }
+        let hints = if report.all_ok() {
+            vec!["press Enter to close"]
+        } else {
+            vec![
+                "some steps failed; the details above are what the service reports",
+                "press Enter to close",
+            ]
+        };
+        self.terminal
+            .draw(&frame(&self.theme, title, &lines, &hints))?;
+        if self.terminal.interactive() {
+            let _ = self.terminal.read_key()?;
+        }
+        Ok(())
+    }
+
+    fn cancelled(&mut self) -> Report {
+        let _ = self.terminal.draw(&frame(
+            &self.theme,
+            "Cancelled",
+            &["Nothing was changed.".to_owned()],
+            &[],
+        ));
+        Report::default()
+    }
+}
+
+/// A plain frame: title bar, body lines, dim hints. No box drawing, because a
+/// cmd window at 80 columns is already a box.
+fn frame(theme: &Theme, title: &str, body: &[String], hints: &[&str]) -> String {
+    let mut out = String::new();
+    out.push_str(&theme.title(&format!("S3Drive Setup {}", crate::VERSION)));
+    out.push_str("\n\n");
+    if !title.is_empty() {
+        out.push_str(&theme.strong(title));
+        out.push_str("\n\n");
+    }
+    for line in body {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !hints.is_empty() {
+        out.push('\n');
+        for hint in hints {
+            out.push_str("  ");
+            out.push_str(&theme.dim(hint));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::console::Key;
+    use crate::testkit::{FakeHost, Scripted, context, temp_layout};
+    use std::sync::Arc;
+
+    fn write_lines(interactive: bool, lines: &[&str]) -> Scripted {
+        Scripted::new(interactive, lines, &[])
+    }
+
+    // the fourteen answers, in the order the wizard asks them
+    const ANSWERS: [&str; 14] = [
+        "https://account.r2.cloudflarestorage.com", // endpoint
+        "auto",                                     // region
+        "my-bucket",                                // bucket
+        "workspace",                                // prefix
+        "s",                                        // drive letter -> S:
+        "1",         // namespace: managed (choice 1 is native, 2 managed)
+        "C:\\cache", // cache folder -- overridden below for the temp root
+        "10GiB",     // cache size
+        "2",         // cache mode: standard
+        "32MiB",     // part size
+        "8",         // uploads at once
+        "5",         // retries
+        "2",         // autostart: logon task
+        "4",         // telemetry: info
+    ];
+
+    #[test]
+    fn the_linear_wizard_asks_every_field_and_installs() {
+        let (layout, source) = temp_layout("wizard-linear");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache = layout.default_cache_dir();
+        let cache_text = cache.display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE"); // access key
+        answers.push("secret-value"); // secret
+        let mut terminal = write_lines(false, &answers);
+
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        // --yes: no confirm question, so the two credential lines are the tail
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(layout.config().is_file());
+        assert!(layout.binary().is_file());
+        assert!(*host.task_present.lock().unwrap());
+
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        let mount = &config.mounts["default"];
+        assert_eq!(mount.bucket, "my-bucket");
+        assert_eq!(mount.prefix, "workspace");
+        assert_eq!(mount.drive_letter, "S:");
+        assert_eq!(config.global.log_level, "info");
+        assert_eq!(config.cache.max_size.as_bytes(), 10 * 1024 * 1024 * 1024);
+        let stored = secret::read(&layout).unwrap();
+        assert_eq!(stored.access_key(), "AKIAEXAMPLE");
+        assert!(!terminal.drawn_text().contains("secret-value"));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_bad_answer_re_asks_the_same_field_only() {
+        let (layout, source) = temp_layout("wizard-retry");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = Vec::new();
+        answers.push("s3.example.com"); // bad endpoint, refused
+        answers.extend(ANSWERS.iter().copied());
+        answers[7] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let text = terminal.drawn_text();
+        assert!(text.contains("must start with https://"), "{text}");
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert_eq!(
+            config.mounts["default"].endpoint,
+            "https://account.r2.cloudflarestorage.com"
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_main_menu_uses_the_arrow_keys() {
+        let (layout, source) = temp_layout("wizard-keys");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        // start on Quit: up, up, down, down brings the bar back to Quit
+        let keys = [Key::Up, Key::Up, Key::Down, Key::Down, Key::Enter];
+        let mut terminal = Scripted::new(true, &[], &keys);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(None).unwrap();
+        assert!(report.lines().is_empty());
+        let text = terminal.drawn_text();
+        assert!(text.contains("What should setup do?"), "{text}");
+        assert!(text.contains("> 6. Quit"), "{text}");
+        assert!(host.calls().is_empty());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_main_menu_can_pick_by_number() {
+        let (layout, source) = temp_layout("wizard-number");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        // 4 = uninstall; keep config: No (1); keep cache: Yes (2); confirm: Yes (2)
+        let mut terminal = write_lines(false, &["4", "1", "2", "2"]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(None).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(terminal.drawn_text().contains("Uninstalled"));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn saying_no_at_the_summary_installs_nothing() {
+        let (layout, source) = temp_layout("wizard-cancel");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        answers.push("1"); // No, go back
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.lines().is_empty());
+        assert!(terminal.drawn_text().contains("Nothing was changed"));
+        assert!(!layout.config().exists());
+        assert!(host.calls().is_empty());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn repair_and_reconfigure_run_from_the_menu() {
+        let (layout, source) = temp_layout("wizard-repair");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        // install through the library, then repair through the wizard
+        let request = InstallRequest {
+            plan: crate::testkit::sample_plan(AutostartMode::LogonTask),
+            credentials: crate::testkit::credentials(),
+            replace_existing: true,
+        };
+        install(&ctx, &request).unwrap();
+        std::fs::remove_file(layout.binary()).unwrap();
+
+        let mut terminal = write_lines(false, &["3"]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(None).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("binary"), Some(crate::State::Repaired));
+        assert!(layout.binary().is_file());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_unattended_scenario_reads_its_answers_from_a_file() {
+        let (layout, source) = temp_layout("wizard-unattended");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let keys = layout.data_dir().join("keys.toml");
+        std::fs::write(&keys, "access_key = \"from-file\"\nsecret_key = \"s\"\n").unwrap();
+        let file = layout.data_dir().join("unattended.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"logon-task\"\n\n\
+                 [cache]\ndirectory = '{}'\n\n[credentials]\nfile = \"keys.toml\"\n",
+                layout.default_cache_dir().display()
+            ),
+        )
+        .unwrap();
+
+        let file_text = file.display().to_string();
+        let mut terminal = write_lines(false, &[&file_text]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Unattended)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let stored = secret::read(&layout).unwrap();
+        assert_eq!(stored.access_key(), "from-file");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn service_mode_without_elevation_is_offered_the_logon_task_instead() {
+        let (layout, source) = temp_layout("wizard-no-admin");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        // the autostart answer (#13) says service first, then logon task
+        answers[12] = "1";
+        answers.insert(13, "2");
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let text = terminal.drawn_text();
+        assert!(text.contains("not elevated"), "{text}");
+        // the refused choice was not written into the config
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert!(config.mounts.contains_key("default"));
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_secret_is_asked_without_echo() {
+        let (layout, source) = temp_layout("wizard-secret");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = Vec::new();
+        answers.extend(ANSWERS.iter().copied());
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = Scripted::new(false, &answers, &[]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        wizard.run(Some(Scenario::Install)).unwrap();
+        assert_eq!(terminal.secret_reads, 1);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+}

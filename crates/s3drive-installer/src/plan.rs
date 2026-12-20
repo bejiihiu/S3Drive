@@ -1,0 +1,722 @@
+//! The install plan: every answer the wizard collects, in one value.
+//!
+//! This module is pure -- no file system, no registry, no console. It validates
+//! the plan field by field (so the wizard can point at the exact answer that is
+//! wrong and re-ask), then renders it as the TOML document the service already
+//! reads. The document goes through [`s3drive_config::Config::validate`] as a
+//! backstop, so a plan that is accepted here is a document the service accepts.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use s3drive_config::mount::{MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES};
+use s3drive_config::root::{CacheConfig, GlobalConfig};
+use s3drive_config::{
+    ByteSize, CacheMode, Config, MountConfig, MultipartConfig, NamespaceMode, RetryConfig,
+};
+
+use crate::error::InstallerError;
+
+/// Name the wizard gives the single mount it creates.
+pub const DEFAULT_MOUNT_NAME: &str = "default";
+
+/// Who brings the mount back after a reboot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartMode {
+    /// SCM service, system-wide, starts at boot; needs an elevated install.
+    Service,
+    /// Task Scheduler entry with a logon trigger, per user, no elevation.
+    LogonTask,
+}
+
+impl AutostartMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::LogonTask => "logon-task",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "service" => Some(Self::Service),
+            "logon-task" | "logon" | "task" => Some(Self::LogonTask),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AutostartMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How much the product is allowed to write into the event log. `off` is a
+/// valid tracing filter, so silence needs no special case downstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl TelemetryLevel {
+    pub const ALL: [Self; 5] = [Self::Off, Self::Error, Self::Warn, Self::Info, Self::Debug];
+
+    pub const fn as_filter(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TelemetryLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_filter())
+    }
+}
+
+/// The S3 keys. They never reach the TOML document and never reach a log line:
+/// the `Debug` impl is redacted on purpose.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    access_key: String,
+    secret_key: String,
+}
+
+impl Credentials {
+    pub fn new(access_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
+        Self {
+            access_key: access_key.into(),
+            secret_key: secret_key.into(),
+        }
+    }
+
+    pub fn access_key(&self) -> &str {
+        &self.access_key
+    }
+
+    pub fn secret_key(&self) -> &str {
+        &self.secret_key
+    }
+
+    /// Access key with everything after the first four characters hidden:
+    /// enough to tell two keys apart on screen, not enough to use one.
+    pub fn masked_access_key(&self) -> String {
+        let visible: String = self.access_key.chars().take(4).collect();
+        format!("{visible}\u{2026}")
+    }
+
+    pub fn validate(&self) -> Result<(), InstallerError> {
+        validate_credential_value("access key", &self.access_key)?;
+        validate_credential_value("secret key", &self.secret_key)?;
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("access_key", &self.masked_access_key())
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
+}
+
+fn validate_credential_value(what: &'static str, value: &str) -> Result<(), InstallerError> {
+    if value.trim().is_empty() {
+        return Err(InstallerError::invalid(what, "must not be empty"));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InstallerError::invalid(
+            what,
+            "must not contain spaces or control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Everything the installer needs to know. Secrets are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPlan {
+    pub mount_name: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub drive_letter: String,
+    pub namespace: NamespaceMode,
+    pub cache_dir: PathBuf,
+    pub cache_size: ByteSize,
+    pub cache_mode: CacheMode,
+    pub part_size: ByteSize,
+    pub part_concurrency: u32,
+    pub retry_attempts: u32,
+    pub autostart: AutostartMode,
+    pub telemetry: TelemetryLevel,
+}
+
+impl InstallPlan {
+    /// Starting point for the wizard: everything that has a safe default filled
+    /// in, the two answers only the user knows (endpoint, bucket) empty.
+    pub fn blank(cache_dir: PathBuf, autostart: AutostartMode) -> Self {
+        Self {
+            mount_name: DEFAULT_MOUNT_NAME.to_owned(),
+            endpoint: String::new(),
+            region: "auto".to_owned(),
+            bucket: String::new(),
+            prefix: String::new(),
+            drive_letter: "S:".to_owned(),
+            namespace: NamespaceMode::Managed,
+            cache_dir,
+            cache_size: ByteSize::from_bytes(10 * 1024 * 1024 * 1024),
+            cache_mode: CacheMode::Standard,
+            part_size: ByteSize::from_bytes(32 * 1024 * 1024),
+            part_concurrency: 8,
+            retry_attempts: 5,
+            autostart,
+            telemetry: TelemetryLevel::Info,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), InstallerError> {
+        parse_mount_name(&self.mount_name)?;
+        parse_endpoint(&self.endpoint)?;
+        parse_region(&self.region)?;
+        parse_bucket(&self.bucket)?;
+        parse_prefix(&self.prefix)?;
+        parse_drive_letter(&self.drive_letter)?;
+        if self.cache_dir.as_os_str().is_empty() {
+            return Err(InstallerError::invalid("cache folder", "must not be empty"));
+        }
+        if !self.cache_dir.is_absolute() {
+            return Err(InstallerError::invalid(
+                "cache folder",
+                "must be a full path such as C:\\ProgramData\\S3Drive\\cache",
+            ));
+        }
+        if self.cache_size.as_bytes() == 0 {
+            return Err(InstallerError::invalid("cache size", "must not be zero"));
+        }
+        let part = self.part_size.as_bytes();
+        if !(MIN_PART_SIZE_BYTES..=MAX_PART_SIZE_BYTES).contains(&part) {
+            return Err(InstallerError::invalid(
+                "part size",
+                format!(
+                    "must be between {} and {}",
+                    format_bytes(MIN_PART_SIZE_BYTES),
+                    format_bytes(MAX_PART_SIZE_BYTES)
+                ),
+            ));
+        }
+        if self.part_concurrency == 0 {
+            return Err(InstallerError::invalid(
+                "concurrent uploads",
+                "must be at least 1",
+            ));
+        }
+        if self.retry_attempts == 0 {
+            return Err(InstallerError::invalid(
+                "retry attempts",
+                "must be at least 1",
+            ));
+        }
+        // the document is the real contract; the checks above only exist to
+        // name the field in the user's own words.
+        self.to_config()?.validate()?;
+        Ok(())
+    }
+
+    /// The TOML document, in the shape the service and the CLI already read.
+    pub fn to_config(&self) -> Result<Config, InstallerError> {
+        let mount = MountConfig {
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            drive_letter: self.drive_letter.clone(),
+            volume_size: s3drive_config::mount::default_volume_size(),
+            namespace: self.namespace,
+            consistency: s3drive_config::ConsistencyMode::default(),
+            cache_mode: self.cache_mode,
+            multipart: MultipartConfig {
+                part_size: self.part_size,
+                max_concurrency: self.part_concurrency,
+            },
+            retry: RetryConfig {
+                max_attempts: self.retry_attempts,
+                ..RetryConfig::default()
+            },
+        };
+        let mut mounts = std::collections::BTreeMap::new();
+        mounts.insert(self.mount_name.clone(), mount);
+        Ok(Config {
+            global: GlobalConfig {
+                log_level: self.telemetry.as_filter().to_owned(),
+                ..GlobalConfig::default()
+            },
+            cache: CacheConfig {
+                directory: self.cache_dir.clone(),
+                max_size: self.cache_size,
+                ..CacheConfig::default()
+            },
+            mounts,
+        })
+    }
+
+    /// Rebuild a plan from a document already on the machine, so reconfigure
+    /// starts from what is installed instead of from defaults. `None` when the
+    /// document holds no mount to prefill from.
+    pub fn from_config(config: &Config, mount_name: Option<&str>) -> Option<Self> {
+        let (name, mount) = match mount_name {
+            Some(name) => (name.to_owned(), config.mounts.get(name)?),
+            None => {
+                let (name, mount) = config.mounts.iter().next()?;
+                (name.clone(), mount)
+            }
+        };
+        Some(Self {
+            mount_name: name,
+            endpoint: mount.endpoint.clone(),
+            region: mount.region.clone(),
+            bucket: mount.bucket.clone(),
+            prefix: mount.prefix.clone(),
+            drive_letter: mount.normalized_drive_letter(),
+            namespace: mount.namespace,
+            cache_dir: config.cache.directory.clone(),
+            cache_size: config.cache.max_size,
+            cache_mode: mount.cache_mode,
+            part_size: mount.multipart.part_size,
+            part_concurrency: mount.multipart.max_concurrency,
+            retry_attempts: mount.retry.max_attempts,
+            // the caller refines the autostart from the install manifest
+            autostart: AutostartMode::Service,
+            telemetry: TelemetryLevel::parse(&config.global.log_level)
+                .unwrap_or(TelemetryLevel::Info),
+        })
+    }
+
+    /// What the confirmation screen shows. Everything here is safe to print:
+    /// no secret, and the access key is masked by the caller.
+    pub fn summary(&self, credentials: &Credentials) -> Vec<(String, String)> {
+        vec![
+            ("Endpoint".to_owned(), self.endpoint.clone()),
+            ("Region".to_owned(), self.region.clone()),
+            ("Bucket".to_owned(), self.bucket.clone()),
+            (
+                "Prefix".to_owned(),
+                if self.prefix.is_empty() {
+                    "(bucket root)".to_owned()
+                } else {
+                    self.prefix.clone()
+                },
+            ),
+            ("Drive letter".to_owned(), self.drive_letter.clone()),
+            ("Mount name".to_owned(), self.mount_name.clone()),
+            (
+                "Namespace".to_owned(),
+                namespace_name(self.namespace).to_owned(),
+            ),
+            (
+                "Cache".to_owned(),
+                format!(
+                    "{} ({} max, {})",
+                    self.cache_dir.display(),
+                    format_bytes(self.cache_size.as_bytes()),
+                    cache_mode_name(self.cache_mode)
+                ),
+            ),
+            (
+                "Uploads".to_owned(),
+                format!(
+                    "{} parts, {} at a time",
+                    format_bytes(self.part_size.as_bytes()),
+                    self.part_concurrency
+                ),
+            ),
+            ("Retries".to_owned(), self.retry_attempts.to_string()),
+            ("Autostart".to_owned(), self.autostart.to_string()),
+            ("Telemetry".to_owned(), self.telemetry.to_string()),
+            ("Access key".to_owned(), credentials.masked_access_key()),
+        ]
+    }
+}
+
+/// Mount name rule, same as the config document's: alphanumerics plus `-_.`.
+pub fn parse_mount_name(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(InstallerError::invalid(
+            "mount name",
+            "use letters, digits, '-' '_' '.' only",
+        ))
+    }
+}
+
+pub fn parse_endpoint(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(InstallerError::invalid(
+            "endpoint",
+            "must start with https:// or http://",
+        ));
+    }
+    if trimmed.ends_with('/') || trimmed.chars().any(char::is_whitespace) {
+        return Err(InstallerError::invalid(
+            "endpoint",
+            "must not end with '/' or contain spaces",
+        ));
+    }
+    if trimmed.len() <= "https://".len() {
+        return Err(InstallerError::invalid(
+            "endpoint",
+            "is empty after the scheme",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn parse_region(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(InstallerError::invalid(
+            "region",
+            "must not be empty; use auto for providers without regions",
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(InstallerError::invalid("region", "must not contain spaces"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn parse_bucket(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(InstallerError::invalid("bucket", "must not be empty"));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_whitespace) {
+        return Err(InstallerError::invalid(
+            "bucket",
+            "must be a plain bucket name, without '/' or spaces",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Prefix may be empty (bucket root), otherwise a relative key path.
+pub fn parse_prefix(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim().trim_start_matches('/');
+    if trimmed.contains('\0') {
+        return Err(InstallerError::invalid("prefix", "must not contain NUL"));
+    }
+    if trimmed.split('/').any(|segment| segment == "..") {
+        return Err(InstallerError::invalid(
+            "prefix",
+            "must not contain '..' segments",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// `S`, `s:`, `s` -- all end up as `S:`.
+pub fn parse_drive_letter(value: &str) -> Result<String, InstallerError> {
+    let trimmed = value.trim();
+    let letter = trimmed.trim_end_matches(':');
+    let mut chars = letter.chars();
+    let (Some(letter), None) = (chars.next(), chars.next()) else {
+        return Err(InstallerError::invalid(
+            "drive letter",
+            "must be one letter from A to Z",
+        ));
+    };
+    if !letter.is_ascii_alphabetic() {
+        return Err(InstallerError::invalid(
+            "drive letter",
+            "must be one letter from A to Z",
+        ));
+    }
+    Ok(format!("{}:", letter.to_ascii_uppercase()))
+}
+
+pub fn parse_cache_dir(value: &str) -> Result<PathBuf, InstallerError> {
+    let trimmed = value.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(InstallerError::invalid("cache folder", "must not be empty"));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(InstallerError::invalid(
+            "cache folder",
+            "must be a full path such as C:\\ProgramData\\S3Drive\\cache",
+        ));
+    }
+    Ok(path)
+}
+
+/// Byte size from what a person types: `"10GiB"`, `"10 GB"`, `"1024MiB"`.
+/// Spaces inside the value are dropped so `10 GB` is not a trap.
+pub fn parse_size(value: &str) -> Result<ByteSize, InstallerError> {
+    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    s3drive_utils::parse_byte_size(&compact)
+        .map(ByteSize::from_bytes)
+        .map_err(|source| InstallerError::invalid("size", source.to_string()))
+}
+
+/// Count with a floor and a ceiling, so a typo cannot ask for 4 billion parts.
+pub fn parse_count(value: &str, field: &'static str, max: u32) -> Result<u32, InstallerError> {
+    let parsed: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| InstallerError::invalid(field, "must be a whole number"))?;
+    if parsed == 0 {
+        return Err(InstallerError::invalid(field, "must be at least 1"));
+    }
+    if parsed > max {
+        return Err(InstallerError::invalid(
+            field,
+            format!("must not be more than {max}"),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// `10737418240` -> `"10 GiB"`, for screens a person reads.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("GiB", 1024 * 1024 * 1024),
+        ("MiB", 1024 * 1024),
+        ("KiB", 1024),
+        ("B", 1),
+    ];
+    for (unit, scale) in UNITS {
+        if bytes >= scale && bytes.is_multiple_of(scale) {
+            return format!("{} {unit}", bytes / scale);
+        }
+    }
+    format!("{bytes} B")
+}
+
+/// Lower-case name of a cache mode, for screens and the unattended file.
+pub const fn cache_mode_name(mode: CacheMode) -> &'static str {
+    match mode {
+        CacheMode::Minimal => "minimal",
+        CacheMode::Standard => "standard",
+        CacheMode::Aggressive => "aggressive",
+        CacheMode::Offline => "offline",
+    }
+}
+
+pub fn parse_cache_mode(value: &str) -> Result<CacheMode, InstallerError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Ok(CacheMode::Minimal),
+        "standard" => Ok(CacheMode::Standard),
+        "aggressive" => Ok(CacheMode::Aggressive),
+        "offline" => Ok(CacheMode::Offline),
+        _ => Err(InstallerError::invalid(
+            "cache mode",
+            "pick minimal, standard, aggressive or offline",
+        )),
+    }
+}
+
+/// Who starts the mount after a reboot.
+pub fn parse_autostart(value: &str) -> Result<AutostartMode, InstallerError> {
+    AutostartMode::parse(value)
+        .ok_or_else(|| InstallerError::invalid("autostart", "pick service or logon-task"))
+}
+
+pub fn parse_telemetry(value: &str) -> Result<TelemetryLevel, InstallerError> {
+    TelemetryLevel::parse(value)
+        .ok_or_else(|| InstallerError::invalid("telemetry", "pick off, error, warn, info or debug"))
+}
+
+pub const fn namespace_name(mode: NamespaceMode) -> &'static str {
+    match mode {
+        NamespaceMode::Native => "native",
+        NamespaceMode::Managed => "managed",
+    }
+}
+
+pub fn parse_namespace(value: &str) -> Result<NamespaceMode, InstallerError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "native" => Ok(NamespaceMode::Native),
+        "managed" => Ok(NamespaceMode::Managed),
+        _ => Err(InstallerError::invalid(
+            "namespace mode",
+            "pick native or managed",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn plan() -> InstallPlan {
+        InstallPlan {
+            mount_name: DEFAULT_MOUNT_NAME.to_owned(),
+            endpoint: "https://account.r2.cloudflarestorage.com".to_owned(),
+            region: "auto".to_owned(),
+            bucket: "my-bucket".to_owned(),
+            prefix: "workspace".to_owned(),
+            drive_letter: "S:".to_owned(),
+            namespace: NamespaceMode::Managed,
+            cache_dir: PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            cache_size: ByteSize::from_bytes(100 * 1024 * 1024 * 1024),
+            cache_mode: CacheMode::Standard,
+            part_size: ByteSize::from_bytes(32 * 1024 * 1024),
+            part_concurrency: 8,
+            retry_attempts: 5,
+            autostart: AutostartMode::Service,
+            telemetry: TelemetryLevel::Info,
+        }
+    }
+
+    #[test]
+    fn a_complete_plan_becomes_a_document_the_config_layer_accepts() {
+        let plan = plan();
+        plan.validate().unwrap();
+        let config = plan.to_config().unwrap();
+        let text = config.to_toml_string().unwrap();
+        let reparsed = Config::from_toml_str(&text).unwrap();
+        assert_eq!(reparsed, config);
+        assert_eq!(reparsed.global.log_level, "info");
+        let mount = &reparsed.mounts[DEFAULT_MOUNT_NAME];
+        assert_eq!(mount.endpoint, plan.endpoint);
+        assert_eq!(mount.bucket, "my-bucket");
+        assert_eq!(mount.drive_letter, "S:");
+        assert_eq!(mount.multipart.part_size.as_bytes(), 32 * 1024 * 1024);
+        assert_eq!(mount.retry.max_attempts, 5);
+        assert_eq!(reparsed.cache.max_size.as_bytes(), 100 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn telemetry_levels_map_to_filter_directives() {
+        for (level, filter) in [
+            (TelemetryLevel::Off, "off"),
+            (TelemetryLevel::Error, "error"),
+            (TelemetryLevel::Warn, "warn"),
+            (TelemetryLevel::Info, "info"),
+            (TelemetryLevel::Debug, "debug"),
+        ] {
+            assert_eq!(level.as_filter(), filter);
+            assert_eq!(TelemetryLevel::parse(filter), Some(level));
+            let mut plan = plan();
+            plan.telemetry = level;
+            assert!(plan.validate().is_ok(), "{level}");
+        }
+        assert_eq!(TelemetryLevel::parse("loud"), None);
+    }
+
+    #[test]
+    fn each_bad_field_is_named() {
+        let mut bad = plan();
+        bad.endpoint = "s3.example.com".to_owned();
+        assert_eq!(field_of(&bad), Some("endpoint"));
+
+        let mut bad = plan();
+        bad.bucket = "has/slash".to_owned();
+        assert_eq!(field_of(&bad), Some("bucket"));
+
+        let mut bad = plan();
+        bad.drive_letter = "SS".to_owned();
+        assert_eq!(field_of(&bad), Some("drive letter"));
+
+        let mut bad = plan();
+        bad.cache_dir = PathBuf::from("cache");
+        assert_eq!(field_of(&bad), Some("cache folder"));
+
+        let mut bad = plan();
+        bad.part_size = ByteSize::from_bytes(1024);
+        assert_eq!(field_of(&bad), Some("part size"));
+
+        let mut bad = plan();
+        bad.retry_attempts = 0;
+        assert_eq!(field_of(&bad), Some("retry attempts"));
+
+        let mut bad = plan();
+        bad.prefix = "a/../../b".to_owned();
+        assert_eq!(field_of(&bad), Some("prefix"));
+    }
+
+    fn field_of(plan: &InstallPlan) -> Option<&'static str> {
+        match plan.validate() {
+            Err(InstallerError::InvalidField { field, .. }) => Some(field),
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drive_letters_and_sizes_are_normalized() {
+        assert_eq!(parse_drive_letter("s").unwrap(), "S:");
+        assert_eq!(parse_drive_letter("d:").unwrap(), "D:");
+        assert!(parse_drive_letter("1:").is_err());
+        assert!(parse_drive_letter("").is_err());
+        assert_eq!(parse_size("32MiB").unwrap().as_bytes(), 32 * 1024 * 1024);
+        assert_eq!(parse_size(" 10 GB ").unwrap().as_bytes(), 10_000_000_000);
+        assert!(parse_size("lots").is_err());
+        assert_eq!(parse_count("8", "concurrent uploads", 64).unwrap(), 8);
+        assert!(parse_count("0", "concurrent uploads", 64).is_err());
+        assert!(parse_count("65", "concurrent uploads", 64).is_err());
+    }
+
+    #[test]
+    fn summary_hides_the_secret() {
+        let credentials = Credentials::new("AKIAEXAMPLEKEY", "shhh-do-not-print");
+        let text = format!("{:?}", credentials);
+        assert!(!text.contains("shhh"), "{text}");
+        assert!(!text.contains("AKIAEXAMPLEKEY"), "{text}");
+        let summary = plan().summary(&credentials);
+        let flat: String = summary
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\n"))
+            .collect();
+        assert!(flat.contains("Access key: AKIA"), "{flat}");
+        assert!(!flat.contains("shhh"), "{flat}");
+        assert!(flat.contains("S:"), "{flat}");
+        assert!(flat.contains("100 GiB"), "{flat}");
+    }
+
+    #[test]
+    fn credentials_reject_whitespace_and_emptiness() {
+        assert!(Credentials::new("key", "secret").validate().is_ok());
+        assert!(Credentials::new("", "secret").validate().is_err());
+        assert!(Credentials::new("key", "sec ret").validate().is_err());
+        assert!(Credentials::new("key\n", "secret").validate().is_err());
+    }
+
+    #[test]
+    fn bytes_are_printed_in_whole_units() {
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1 GiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5 MiB");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1536 B");
+    }
+}

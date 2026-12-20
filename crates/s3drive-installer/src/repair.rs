@@ -1,0 +1,304 @@
+//! Repair: check what setup left behind, and put back what went missing.
+//!
+//! Repair never rewrites the configuration or the keys: those are a person's
+//! answers, and guessing them would be worse than reporting them. It restores
+//! the mechanical parts -- the binary, the service, the logon task -- and says
+//! plainly when the answer is "run reconfigure".
+
+use s3drive_service::{DISPLAY_NAME, MOUNT_TASK_ARGS, ServiceStart, ServiceStatus};
+
+use crate::error::InstallerError;
+use crate::fsutil;
+use crate::install::Context;
+use crate::manifest::Manifest;
+use crate::plan::AutostartMode;
+use crate::report::{Report, State};
+use crate::secret;
+
+pub fn repair(ctx: &Context) -> Result<Report, InstallerError> {
+    let manifest_path = ctx.layout.manifest();
+    if !manifest_path.is_file() {
+        return Err(InstallerError::NotInstalled {
+            path: ctx.layout.data_dir().to_path_buf(),
+        });
+    }
+    let manifest = Manifest::load(&manifest_path)?;
+    let mut report = Report::default();
+
+    check_binary(ctx, &mut report)?;
+    check_config(ctx, &mut report)?;
+    check_credentials(ctx, &mut report)?;
+    match manifest.autostart_mode() {
+        AutostartMode::Service => check_service(ctx, &mut report)?,
+        AutostartMode::LogonTask => check_logon_task(ctx, &mut report)?,
+    }
+    if manifest.version != crate::VERSION {
+        report.push(
+            State::Skipped,
+            "version",
+            format!(
+                "installed by {0}, this installer is {1}; run install to update",
+                manifest.version,
+                crate::VERSION
+            ),
+        );
+    }
+    Ok(report)
+}
+
+fn check_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    let target = ctx.layout.binary();
+    if target.is_file() {
+        report.push(State::Done, "binary", target.display().to_string());
+        return Ok(());
+    }
+    match fsutil::copy_atomic(&ctx.source_binary, &target) {
+        Ok(_) => {
+            report.push(
+                State::Repaired,
+                "binary",
+                format!("was missing, restored at {}", target.display()),
+            );
+            Ok(())
+        }
+        Err(error) => {
+            report.push(State::Failed, "binary", error.to_string());
+            Ok(())
+        }
+    }
+}
+
+fn check_config(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    let path = ctx.layout.config();
+    match s3drive_config::Config::load(&path) {
+        Ok(config) => {
+            report.push(
+                State::Done,
+                "config",
+                format!("{} ({} mounts)", path.display(), config.mounts.len()),
+            );
+            Ok(())
+        }
+        Err(error) => {
+            report.push(
+                State::Failed,
+                "config",
+                format!("{error}; run `installer reconfigure` to write it again"),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn check_credentials(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    match secret::read(&ctx.layout) {
+        Ok(_) => {
+            report.push(State::Done, "credentials", "decrypt with this account");
+            Ok(())
+        }
+        Err(error) => {
+            report.push(
+                State::Failed,
+                "credentials",
+                format!("{error}; run `installer reconfigure` to store the keys again"),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn check_service(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    let service = ctx.service();
+    let status = service.status()?;
+    if status == ServiceStatus::Running {
+        report.push(
+            State::Done,
+            "service",
+            format!("{} is running", service.name()),
+        );
+        return Ok(());
+    }
+    let outcome = if status == ServiceStatus::NotInstalled {
+        service
+            .install(
+                &ctx.layout.binary(),
+                crate::install::SERVICE_ARGS,
+                DISPLAY_NAME,
+                ServiceStart::Auto,
+            )
+            .and_then(|()| service.start())
+    } else {
+        service.start()
+    };
+    match outcome {
+        Ok(()) => report.push(
+            State::Repaired,
+            "service",
+            format!("{} was {status}, registered and started", service.name()),
+        ),
+        Err(error) => report.push(State::Failed, "service", error.to_string()),
+    }
+    Ok(())
+}
+
+fn check_logon_task(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    let autostart = ctx.autostart();
+    if autostart.is_enabled()? {
+        report.push(
+            State::Done,
+            "logon task",
+            format!("{} is in the scheduler", autostart.task_name()),
+        );
+        return Ok(());
+    }
+    match autostart.enable(&ctx.layout.binary(), MOUNT_TASK_ARGS) {
+        Ok(()) => report.push(
+            State::Repaired,
+            "logon task",
+            format!("{} was missing, created again", autostart.task_name()),
+        ),
+        Err(error) => {
+            let detail = match error {
+                s3drive_service::ServiceError::Command { .. } => InstallerError::LogonTask {
+                    detail: error.to_string(),
+                }
+                .to_string(),
+                other => other.to_string(),
+            };
+            report.push(State::Failed, "logon task", detail);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::install::{InstallRequest, install};
+    use crate::plan::Credentials;
+    use crate::testkit::{FakeHost, context, sample_plan, temp_layout};
+    use std::sync::Arc;
+
+    fn installed(
+        name: &str,
+        autostart: AutostartMode,
+    ) -> (crate::Layout, std::path::PathBuf, Arc<FakeHost>) {
+        let (layout, source) = temp_layout(name);
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let request = InstallRequest {
+            plan: sample_plan(autostart),
+            credentials: Credentials::new("AKIAEXAMPLE", "secret-value"),
+            replace_existing: true,
+        };
+        install(&ctx, &request).unwrap();
+        (layout, source, host)
+    }
+
+    #[test]
+    fn a_healthy_install_repairs_nothing() {
+        let (layout, source, host) = installed("repair-healthy", AutostartMode::Service);
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        for name in ["binary", "config", "credentials", "service"] {
+            assert_eq!(report.state_of(name), Some(State::Done), "{}", name);
+        }
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_deleted_binary_is_restored_from_the_installer() {
+        let (layout, source, host) = installed("repair-binary", AutostartMode::LogonTask);
+        std::fs::remove_file(layout.binary()).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("binary"), Some(State::Repaired));
+        assert!(layout.binary().is_file());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_stopped_service_is_started_again() {
+        let (layout, source, host) = installed("repair-service", AutostartMode::Service);
+        *host.running.lock().unwrap() = false;
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("service"), Some(State::Repaired));
+        assert!(*host.running.lock().unwrap());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_missing_logon_task_is_put_back() {
+        let (layout, source, host) = installed("repair-task", AutostartMode::LogonTask);
+        *host.task_present.lock().unwrap() = false;
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("logon task"), Some(State::Repaired));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_broken_config_is_reported_not_guessed() {
+        let (layout, source, host) = installed("repair-config", AutostartMode::LogonTask);
+        std::fs::write(layout.config(), "not = [toml").unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("config"), Some(State::Failed));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "config")
+            .unwrap();
+        assert!(line.detail.contains("reconfigure"), "{}", line.detail);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn missing_credentials_are_reported_not_guessed() {
+        let (layout, source, host) = installed("repair-creds", AutostartMode::LogonTask);
+        std::fs::remove_file(layout.credentials()).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("credentials"), Some(State::Failed));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_repair_that_cannot_restore_the_task_reports_it() {
+        let (layout, source, _host) = installed("repair-refused", AutostartMode::LogonTask);
+        let refusing = Arc::new(FakeHost::new().refusing_tasks());
+        let ctx = context(&layout, &source, &refusing, false);
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("logon task"), Some(State::Failed));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "logon task")
+            .unwrap();
+        assert!(line.detail.contains("administrator"), "{}", line.detail);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn repairing_a_machine_without_a_manifest_is_refused() {
+        let (layout, source) = temp_layout("repair-absent");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let error = repair(&ctx).unwrap_err();
+        assert!(
+            matches!(error, InstallerError::NotInstalled { .. }),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+}

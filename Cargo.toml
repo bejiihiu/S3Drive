@@ -15,6 +15,7 @@ members = [
     "crates/s3drive-service",
     "crates/s3drive-cli",
     "crates/s3drive-winfsp",
+    "crates/s3drive-installer",
 ]
 
 [workspace.package]
@@ -42,7 +43,15 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 aws-sdk-s3 = "1.166.0"
 winfsp = "0.13.3+winfsp-2.1"
-windows = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Security_Cryptography_DataProtection", "Win32_Security_Credentials"] }
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Security_Cryptography_DataProtection",
+    "Win32_Security_Credentials",
+    "Win32_System_Console",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
 windows-service = "0.8.1"
 keyring = "4.2.0"
 
