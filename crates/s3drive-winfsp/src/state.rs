@@ -12,7 +12,84 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use s3drive_config::MountConfig;
 use s3drive_fs::FileEngine;
 
+use crate::limits::{DEFAULT_MAX_CONCURRENT_REQUESTS, Deadlines};
 use crate::volume::VolumeSettings;
+
+#[cfg(feature = "winfsp-host")]
+use crate::admission::BridgeConfig;
+
+/// The ceilings one mounted volume runs under, read from the configuration
+/// document once so every layer below agrees on them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterLimits {
+    max_concurrent_requests: usize,
+    dispatcher_threads: u32,
+    deadlines: Deadlines,
+}
+
+impl AdapterLimits {
+    /// The limits a mount gets from the document: the global concurrency cap,
+    /// this mount's dispatcher thread count and its per-class deadlines.
+    #[must_use]
+    pub fn from_config(global: &s3drive_config::root::GlobalConfig, mount: &MountConfig) -> Self {
+        Self {
+            max_concurrent_requests: usize::try_from(global.max_concurrent_requests)
+                .unwrap_or(usize::MAX),
+            dispatcher_threads: mount.dispatcher_threads,
+            deadlines: Deadlines::from_config(&mount.deadlines),
+        }
+    }
+
+    /// The limits the configuration layer would default to, for callers that
+    /// have a [`MountConfig`] and no document around it.
+    #[must_use]
+    pub fn defaults_for(mount: &MountConfig) -> Self {
+        Self {
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            dispatcher_threads: mount.dispatcher_threads,
+            deadlines: Deadlines::from_config(&mount.deadlines),
+        }
+    }
+
+    /// How many operations may be inside the store together.
+    #[must_use]
+    pub fn max_concurrent_requests(&self) -> usize {
+        self.max_concurrent_requests
+    }
+
+    /// How many dispatcher threads the host starts.
+    #[must_use]
+    pub fn dispatcher_threads(&self) -> u32 {
+        self.dispatcher_threads
+    }
+
+    /// The per-class operation budgets.
+    #[must_use]
+    pub fn deadlines(&self) -> Deadlines {
+        self.deadlines
+    }
+
+    /// The bridge built from these limits. its queue holds one waiting request
+    /// per admitted one, which is what keeps a burst a status instead of memory
+    /// growth.
+    #[cfg(feature = "winfsp-host")]
+    #[must_use]
+    pub(crate) fn bridge_config(&self) -> BridgeConfig {
+        BridgeConfig::default()
+            .with_admission_limit(self.max_concurrent_requests)
+            .with_deadlines(self.deadlines)
+    }
+}
+
+impl Default for AdapterLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
+            deadlines: Deadlines::default(),
+        }
+    }
+}
 
 /// 100 ns ticks between the FILETIME epoch (1601-01-01) and the unix epoch.
 pub const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
@@ -57,6 +134,7 @@ pub struct AdapterState {
     config: MountConfig,
     volume: VolumeSettings,
     engine: Arc<FileEngine>,
+    limits: AdapterLimits,
     /// The hop to the adapter's runtime. built on first use, because the state
     /// is handed out before the host exists and callbacks are the first thing
     /// that need somewhere to run.
@@ -65,7 +143,8 @@ pub struct AdapterState {
 }
 
 impl AdapterState {
-    /// Build the shared state from a validated mount configuration.
+    /// Build the shared state from a validated mount configuration, sized by
+    /// the defaults the configuration layer would apply.
     ///
     /// `root_created` is the root entry's creation time: the volume date
     /// Windows shows is a real value, not a magic constant.
@@ -76,6 +155,26 @@ impl AdapterState {
         engine: Arc<FileEngine>,
         root_created: SystemTime,
     ) -> Self {
+        Self::with_limits(
+            config,
+            mount_name,
+            engine,
+            root_created,
+            AdapterLimits::default(),
+        )
+    }
+
+    /// [`AdapterState::new`] with the limits this mount was configured with.
+    /// the mount lifecycle passes [`AdapterLimits::from_config`]; nothing else
+    /// builds a bridge with an invented budget.
+    #[must_use]
+    pub fn with_limits(
+        config: MountConfig,
+        mount_name: impl Into<String>,
+        engine: Arc<FileEngine>,
+        root_created: SystemTime,
+        limits: AdapterLimits,
+    ) -> Self {
         let mount_name = mount_name.into();
         let volume = VolumeSettings::from_mount(&config, &mount_name, root_created);
         Self {
@@ -83,9 +182,16 @@ impl AdapterState {
             config,
             volume,
             engine,
+            limits,
             #[cfg(feature = "winfsp-host")]
             bridge: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The limits this mount was built with.
+    #[must_use]
+    pub fn limits(&self) -> AdapterLimits {
+        self.limits
     }
 
     /// Name of the mount in the configuration, `[mounts.<name>]`.
@@ -123,8 +229,8 @@ impl AdapterState {
     #[must_use]
     pub(crate) fn bridge(&self) -> Option<Arc<crate::bridge::Bridge>> {
         self.bridge
-            .get_or_init(|| {
-                match crate::bridge::Bridge::start(crate::admission::BridgeConfig::default()) {
+            .get_or_init(
+                || match crate::bridge::Bridge::start(self.limits.bridge_config()) {
                     Ok(bridge) => Some(Arc::new(bridge)),
                     Err(error) => {
                         tracing::error!(
@@ -134,9 +240,23 @@ impl AdapterState {
                         );
                         None
                     }
-                }
-            })
+                },
+            )
             .clone()
+    }
+
+    /// Trip the bridge for good: parked callers are released, the queue is
+    /// closed, and anything that arrives afterwards is refused instead of
+    /// waiting on a volume that is going away.
+    ///
+    /// the volume lifecycle calls this from `dispatcher_stopped` and from
+    /// unmount. a bridge that was never built has nothing to shut down, and
+    /// building one just to close it would start a runtime for nothing.
+    #[cfg(feature = "winfsp-host")]
+    pub fn shutdown(&self) {
+        if let Some(Some(bridge)) = self.bridge.get() {
+            bridge.shutdown();
+        }
     }
 
     /// Attach a bridge somebody else owns and drives.

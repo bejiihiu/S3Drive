@@ -30,7 +30,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use s3drive_fs::FsError;
@@ -39,7 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{NTSTATUS, STATUS_IO_TIMEOUT};
 
-use crate::admission::{Admission, BridgeConfig, Class};
+use crate::admission::{Admission, BridgeConfig, Class, Deadlines};
 use crate::context::Io;
 use crate::ntstatus::{AdapterError, fsp, status_for, status_for_adapter};
 
@@ -105,6 +105,79 @@ struct Job {
     work: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
+/// Counts the work the bridge has actually admitted, so a shutdown can wait
+/// for it instead of hoping.
+///
+/// a condvar rather than a poll loop: waiting for the volume to go quiet must
+/// cost nothing while it waits, and the last guard to drop wakes the waiter.
+#[derive(Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl InFlight {
+    fn enter(self: &Arc<Self>) -> InFlightGuard {
+        *self.lock() += 1;
+        InFlightGuard {
+            in_flight: Arc::clone(self),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        self.count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until nothing the bridge admitted is still running, or until the
+    /// budget runs out. `true` means the volume is quiet.
+    fn wait_idle(&self, budget: Duration) -> bool {
+        let deadline = Instant::now().checked_add(budget);
+        let mut count = self.lock();
+        loop {
+            if *count == 0 {
+                return true;
+            }
+            let Some(deadline) = deadline else {
+                return false;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = self
+                .idle
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = guard;
+            if timeout.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+    }
+
+    fn leave(&self) {
+        let mut count = self.lock();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.idle.notify_all();
+        }
+    }
+}
+
+/// RAII guard for one admitted request: dropping it (finished, cancelled or
+/// panicked) is what tells a waiting shutdown that the work is over.
+struct InFlightGuard {
+    in_flight: Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.leave();
+    }
+}
+
 /// The dispatcher-to-runtime hop of one mounted volume.
 ///
 /// hand out `Arc`s of it, never clones: the struct owns the runtime it built,
@@ -114,6 +187,8 @@ pub struct Bridge {
     handle: Handle,
     queue: mpsc::Sender<Job>,
     admission: Arc<Admission>,
+    deadlines: Deadlines,
+    in_flight: Arc<InFlight>,
     shutdown: CancellationToken,
     /// Callers parked on a reply, so shutdown can release them instead of
     /// letting each one sit until its own deadline.
@@ -144,15 +219,25 @@ impl Bridge {
         let admission = Arc::new(Admission::new(config.admission_limit));
         let (queue, incoming) = mpsc::channel(config.queue_capacity.max(1));
         let shutdown = CancellationToken::new();
+        let in_flight = Arc::new(InFlight::default());
         let loop_handle = handle.clone();
         let loop_admission = Arc::clone(&admission);
         let loop_shutdown = shutdown.clone();
-        handle.spawn(drain(incoming, loop_admission, loop_shutdown, loop_handle));
+        let loop_in_flight = Arc::clone(&in_flight);
+        handle.spawn(drain(
+            incoming,
+            loop_admission,
+            loop_in_flight,
+            loop_shutdown,
+            loop_handle,
+        ));
         Self {
             runtime: None,
             handle,
             queue,
             admission,
+            deadlines: config.deadlines,
+            in_flight,
             shutdown,
             waiters: Mutex::new(Vec::new()),
             next_waiter: AtomicU64::new(1),
@@ -163,6 +248,24 @@ impl Bridge {
     #[must_use]
     pub fn admission_limit(&self) -> usize {
         self.admission.limit()
+    }
+
+    /// The per-class budgets this bridge was built with.
+    #[must_use]
+    pub fn deadlines(&self) -> Deadlines {
+        self.deadlines
+    }
+
+    /// Wait until nothing the bridge admitted is still running.
+    ///
+    /// the unmount path is the caller: once the dispatcher is gone and the
+    /// queue is closed, the work that was already admitted keeps running, and
+    /// dropping the host underneath it is not an option. `false` means the
+    /// budget ran out and something is still in the store -- the caller reports
+    /// that rather than waiting forever.
+    #[must_use]
+    pub fn wait_idle(&self, budget: Duration) -> bool {
+        self.in_flight.wait_idle(budget)
     }
 
     /// Run `future` on the runtime and park this thread until it answers.
@@ -187,7 +290,7 @@ impl Bridge {
         T: Send + 'static,
         F: Future<Output = Result<T, FsError>> + Send + 'static,
     {
-        self.submit_within(operation, class.deadline(), work)
+        self.submit_within(operation, self.deadlines.for_class(class), work)
     }
 
     /// [`Bridge::submit`] with an explicit budget. the tests need a deadline
@@ -328,6 +431,7 @@ impl Io {
 async fn drain(
     mut incoming: mpsc::Receiver<Job>,
     admission: Arc<Admission>,
+    in_flight: Arc<InFlight>,
     shutdown: CancellationToken,
     handle: Handle,
 ) {
@@ -352,8 +456,10 @@ async fn drain(
             drop(permit);
             continue;
         }
+        let guard = in_flight.enter();
         handle.spawn(async move {
             let _permit = permit;
+            let _guard = guard;
             job.work.await;
         });
     }
@@ -395,6 +501,7 @@ mod tests {
             admission_limit,
             queue_capacity,
             worker_threads: 2,
+            ..BridgeConfig::default()
         })
         .unwrap()
     }
@@ -416,6 +523,7 @@ mod tests {
                 admission_limit,
                 queue_capacity,
                 worker_threads: 1,
+                ..BridgeConfig::default()
             },
         );
         std::mem::forget(runtime);
@@ -573,5 +681,68 @@ mod tests {
             // the late request was dropped in the queue, it never ran
             assert_eq!(touched.load(Ordering::SeqCst), 1);
         });
+    }
+
+    #[test]
+    fn wait_idle_returns_once_the_admitted_work_is_done() {
+        let bridge = bridge(2, 2);
+        let running = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&running);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = bridge.submit_within("slow", Duration::from_secs(10), async move {
+                    flag.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    Ok(())
+                });
+            });
+            wait_until("the work to start", || running.load(Ordering::SeqCst));
+            assert!(
+                bridge.wait_idle(Duration::from_secs(5)),
+                "an idle volume never reported itself idle"
+            );
+        });
+    }
+
+    #[test]
+    fn wait_idle_gives_up_at_its_budget_instead_of_waiting_forever() {
+        let bridge = bridge(2, 2);
+        let running = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&running);
+        thread::scope(|scope| {
+            // the caller's own deadline expires first, so this thread walks
+            // away while the work keeps running in the store
+            scope.spawn(|| {
+                let _ = bridge.submit_within("immortal", Duration::from_millis(50), async move {
+                    flag.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(())
+                });
+            });
+            wait_until("the work to start", || running.load(Ordering::SeqCst));
+            let started = Instant::now();
+            assert!(!bridge.wait_idle(Duration::from_millis(50)));
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "wait_idle sat on the budget instead of returning"
+            );
+            // and the volume does go quiet afterwards, nobody is stuck
+            assert!(bridge.wait_idle(Duration::from_secs(5)));
+        });
+    }
+
+    #[test]
+    fn budgets_come_from_the_configuration_the_bridge_was_built_with() {
+        let bridge = Bridge::start(BridgeConfig::default().with_deadlines(Deadlines {
+            metadata: Duration::from_secs(5),
+            io: Duration::from_secs(6),
+            commit: Duration::from_secs(7),
+        }))
+        .unwrap();
+        assert_eq!(bridge.deadlines().metadata, Duration::from_secs(5));
+        assert_eq!(
+            bridge.deadlines().for_class(Class::Commit),
+            Duration::from_secs(7)
+        );
     }
 }

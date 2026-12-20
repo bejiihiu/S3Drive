@@ -29,42 +29,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::bridge::BridgeError;
-
-/// Admission limit a mount gets before the global configuration reaches the
-/// adapter. it mirrors `global.max_concurrent_requests`, the number the config
-/// layer defaults to, so an unwired mount behaves like a defaulted one.
-pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
+pub use crate::limits::{Class, DEFAULT_MAX_CONCURRENT_REQUESTS, Deadlines};
 
 /// Fixed worker count when the caller does not pick one.
 const DEFAULT_WORKERS: usize = 4;
-
-/// How a request class budgets its wait.
-///
-/// one budget cannot serve both a metadata read and a multipart commit: the
-/// short one keeps a stuck index call from parking a dispatcher thread for
-/// minutes, the long one covers a legitimate upload on a slow link.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    /// Lookup, listing, file info: a couple of index calls at most.
-    Metadata,
-    /// One read or write of file content.
-    Io,
-    /// Commit or delete: the class that talks to the object store, and the one
-    /// whose floor has to cover a multipart upload.
-    Commit,
-}
-
-impl Class {
-    /// The deadline the adapter allows one operation of this class.
-    #[must_use]
-    pub fn deadline(self) -> Duration {
-        match self {
-            Self::Metadata => Duration::from_secs(30),
-            Self::Io => Duration::from_secs(120),
-            Self::Commit => Duration::from_secs(300),
-        }
-    }
-}
 
 /// How the bridge and its admission gate are built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +46,8 @@ pub struct BridgeConfig {
     /// Tokio worker threads. fixed and explicit, never "as many as there are
     /// cores right now".
     pub worker_threads: usize,
+    /// Per-class operation budgets.
+    pub deadlines: Deadlines,
 }
 
 impl Default for BridgeConfig {
@@ -88,6 +58,7 @@ impl Default for BridgeConfig {
             admission_limit: DEFAULT_MAX_CONCURRENT_REQUESTS,
             queue_capacity: DEFAULT_MAX_CONCURRENT_REQUESTS,
             worker_threads: workers,
+            deadlines: Deadlines::default(),
         }
     }
 }
@@ -106,6 +77,13 @@ impl BridgeConfig {
     #[must_use]
     pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
         self.queue_capacity = capacity.max(1);
+        self
+    }
+
+    /// Replace the per-class budgets.
+    #[must_use]
+    pub fn with_deadlines(mut self, deadlines: Deadlines) -> Self {
+        self.deadlines = deadlines;
         self
     }
 }
@@ -254,7 +232,6 @@ mod tests {
         // a multipart commit on a slow link has to fit inside the commit floor
         assert!(Class::Commit.deadline() >= Duration::from_secs(60));
     }
-
     #[test]
     fn the_queue_never_grows_past_the_admission_limit() {
         let config = BridgeConfig::default().with_admission_limit(3);

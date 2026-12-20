@@ -40,6 +40,7 @@
 
 #![warn(missing_docs)]
 
+pub mod limits;
 pub mod ntstatus;
 pub mod state;
 pub mod volume;
