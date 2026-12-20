@@ -1,10 +1,11 @@
 # Getting started
 
-This page describes how to set S3Drive up and where the project stands
-today. The short version: the storage core and the CLI are real, the
-WinFsp adapter that would actually mount a drive is still being
-completed (see the [roadmap](../README.md#roadmap)), so you can build,
-configure and check the environment — but not mount yet.
+This page describes how to set S3Drive up and what you can do with it
+today. The short version: the storage core, the CLI and the mount path
+are real. A build compiled with the `winfsp-host` feature mounts a
+configured bucket as a drive letter; without that feature everything
+except mounting works (see the [roadmap](../README.md#roadmap) for
+where the remaining pieces stand).
 
 ## Prerequisites
 
@@ -37,6 +38,30 @@ Build from source (below), then:
    `s3drive cache clear --yes` removes clean blocks and never touches
    dirty or pinned data.
 
+## Mounting a drive
+
+With WinFsp 2.2 installed and a build that includes the
+`winfsp-host` feature:
+
+```
+cargo build -p s3drive-cli --features winfsp-host
+s3drive mount production
+```
+
+`mount` runs in the foreground: it opens the engine, brings the volume
+up on the configured drive letter and tells you so. While it runs you
+will see the bucket's files through the drive letter in Explorer and in
+any program — new files are staged locally and committed to the bucket
+conditionally, existing objects read back through the cache. Take the
+drive down with `s3drive unmount production` from a second terminal
+(or Ctrl+C in the mounting one); the letter goes away and the mount
+drains whatever was still in flight. The full behaviour, exit codes
+and failure modes are in the [CLI reference](cli.md#mounting-a-drive).
+
+Without the `winfsp-host` feature the same command exits with code 3
+and a hint to rebuild — nothing is broken, that build simply has no
+mount host in it.
+
 The interactive installer wizard (`s3drive install`) does not exist
 yet — until then, the configuration file is written by hand.
 
@@ -47,12 +72,13 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The MSRV is pinned in `rust-toolchain.toml`. Note that the WinFsp
-adapter requires the MSVC target with Visual Studio Build Tools and
-LLVM/libclang for bindgen; the adapter crate builds and tests without
-the WinFsp bindings by default (the `winfsp-host` feature pulls them
-in). The exact tooling recipe that has been proven to build the bridge
-is in the [WinFsp spike document](research/winfsp-spike.md).
+The MSRV is pinned in `rust-toolchain.toml`. Building the mount path
+requires the MSVC target with Visual Studio Build Tools and
+LLVM/libclang for bindgen; the workspace builds and tests without the
+WinFsp bindings by default (the `winfsp-host` feature on
+`s3drive-cli` and `s3drive-winfsp` pulls them in). The exact tooling
+recipe that has been proven to build the bridge is in the
+[WinFsp spike document](research/winfsp-spike.md).
 
 ## Where to go next
 

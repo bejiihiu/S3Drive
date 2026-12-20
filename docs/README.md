@@ -54,7 +54,8 @@ user-facing guides.
 - [Auto-update](updater.md) - how a release is checked, verified and
   swapped in, the digest policy, elevation and rollback.
 - [CLI reference](cli.md) — the command surface, flags and exit codes,
-  with implementation status per command.
+  with implementation status per command and the mount/unmount
+  behaviour in a `winfsp-host` build.
 - [FAQ](faq.md) — common questions about namespaces, caching,
   consistency and provider support.
 

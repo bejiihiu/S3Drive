@@ -51,13 +51,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   autostart for interactive mounts; session-0 mount requests are
   refused, not faked.
 - CLI (`s3drive-cli`): `config validate/show`, `cache inspect/clear`,
-  `status`, `doctor`, full `service` surface, and `mount`/`unmount`
-  that validate everything and report a distinct "engine not linked"
-  exit code until the adapter completes.
+  `status`, `doctor`, the full `service` surface, and `mount`/`unmount`
+  that in a `winfsp-host` build run a real volume (see below) and in a
+  plain build report the distinct "engine not linked" exit code.
 - WinFsp adapter (`s3drive-winfsp`): the crate skeleton — the
   exhaustive NTSTATUS mapping, volume parameters derived from
   configuration, the callback-forwarding context and the bridge shape;
   callback semantics are being filled in.
+- Mount lifecycle (`s3drive-winfsp`, `s3drive-cli`): a configured
+  bucket mounts as a drive letter in a foreground `s3drive mount`
+  process when the CLI is built with the `winfsp-host` feature;
+  `s3drive unmount` reaches it across processes through a
+  session-local named event and waits for the letter to disappear;
+  Ctrl+C takes the same clean path down. Without the feature the
+  commands keep the distinct "engine not linked" exit code (3).
+- Mount configuration (`s3drive-config`): per-mount
+  `dispatcher_threads` (default 8, 1..=64) and a `deadlines` section
+  (`metadata_ms`/`io_ms`/`commit_ms`, defaults 30000/120000/300000,
+  bounded to 1 s..1 h, non-decreasing across classes); the process-wide
+  `global.max_concurrent_requests` caps provider requests.
+- Live mount tests (`s3drive-winfsp`): a compatibility harness that
+  runs against a real WinFsp volume, environment-gated so plain test
+  runs skip it; a CI job exercises it on a WinFsp runner.
+- Self-updater (`s3drive-updater`): a crate and an `updater` binary
+  that check GitHub Releases, verify a downloaded artifact, swap the
+  installed binary in place with a staging directory next to it and
+  roll back on failure.
+- Installer (`s3drive-installer`): wizard, unattended install, repair,
+  reconfigure and uninstall as a separate `installer` binary, with the
+  collected plan validated against the configuration layer.
 - Documentation: workspace, namespace and WinFsp adapter architecture,
   WinFsp API research and a working WinFsp↔Tokio bridge spike, S3
   provider research plus a provider capability matrix, crate selection,
@@ -68,9 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
-- The CLI is real for configuration, cache, status, doctor and service
-  commands; mounting a drive through WinFsp is not yet functional —
-  `mount`/`unmount` validate everything and then report a dedicated
-  "engine not linked" exit code. See the README roadmap for what works
-  and what is being built.
+- Mounting works in a `winfsp-host` build: one configured mount per
+  foreground process, unmount signalled across processes, deadlines
+  and dispatcher threads from the configuration. A build without the
+  feature reports the "engine not linked" exit code with a hint to
+  rebuild.
+- The installer and updater exist as separate binaries; neither is
+  wired into the `s3drive` command surface yet, and no release has
+  been published.
 - The project is licensed under AGPL-3.0-only.
