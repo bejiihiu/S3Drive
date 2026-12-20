@@ -4,10 +4,11 @@
 
 Not yet as a drive. The storage core is built and tested — the S3
 provider, the SQLite metadata index, the two-layer cache and the
-namespace layer — and the WinFsp↔Tokio bridge is proven by a working
-spike. The filesystem engine and the WinFsp adapter that would
-actually mount a drive are the current work. See the
-[roadmap](../README.md#roadmap).
+namespace layer — together with the file engine (staging, conditional
+commits, crash recovery), the consistency layer and a CLI whose
+config, cache, status, doctor and service commands work. The WinFsp
+adapter is in skeleton form; completing its callback semantics is the
+current work. See the [roadmap](../README.md#roadmap).
 
 ## Which S3 providers are supported?
 
