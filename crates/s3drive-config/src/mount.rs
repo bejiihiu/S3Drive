@@ -165,6 +165,94 @@ impl RetryConfig {
     }
 }
 
+fn default_metadata_deadline_ms() -> u64 {
+    30_000
+}
+
+fn default_io_deadline_ms() -> u64 {
+    120_000
+}
+
+fn default_commit_deadline_ms() -> u64 {
+    300_000
+}
+
+/// Shortest deadline that still covers an index call on a cold machine.
+pub const MIN_DEADLINE_MS: u64 = 1_000;
+/// Longest deadline: past this an operation is a hang with extra steps.
+pub const MAX_DEADLINE_MS: u64 = 3_600_000;
+
+/// How long one adapter operation of each class may take before the callback
+/// gives up and the application sees `STATUS_IO_TIMEOUT`.
+///
+/// Three classes because one number cannot serve both a metadata lookup and a
+/// multipart commit: the short one keeps a stuck index call from parking a
+/// dispatcher thread for minutes, the long one covers a legitimate upload on a
+/// slow link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineConfig {
+    /// Lookup, listing, file info: a couple of index calls at most.
+    #[serde(default = "default_metadata_deadline_ms")]
+    pub metadata_ms: u64,
+    /// One read or write of file content.
+    #[serde(default = "default_io_deadline_ms")]
+    pub io_ms: u64,
+    /// Commit or delete: the class that talks to the object store.
+    #[serde(default = "default_commit_deadline_ms")]
+    pub commit_ms: u64,
+}
+
+impl Default for DeadlineConfig {
+    fn default() -> Self {
+        Self {
+            metadata_ms: default_metadata_deadline_ms(),
+            io_ms: default_io_deadline_ms(),
+            commit_ms: default_commit_deadline_ms(),
+        }
+    }
+}
+
+impl DeadlineConfig {
+    pub fn validate(&self, field_prefix: &str) -> Result<(), ConfigError> {
+        for (name, value) in [
+            ("metadata_ms", self.metadata_ms),
+            ("io_ms", self.io_ms),
+            ("commit_ms", self.commit_ms),
+        ] {
+            if !(MIN_DEADLINE_MS..=MAX_DEADLINE_MS).contains(&value) {
+                return Err(ConfigError::invalid(
+                    format!("{field_prefix}.{name}"),
+                    format!("{value}ms is outside {MIN_DEADLINE_MS}..={MAX_DEADLINE_MS}ms"),
+                ));
+            }
+        }
+        if self.metadata_ms > self.io_ms || self.io_ms > self.commit_ms {
+            return Err(ConfigError::invalid(
+                field_prefix,
+                format!(
+                    "deadlines must not shrink from metadata to io to commit \
+                     ({} / {} / {} ms)",
+                    self.metadata_ms, self.io_ms, self.commit_ms
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_dispatcher_threads() -> u32 {
+    DEFAULT_DISPATCHER_THREADS
+}
+
+/// Dispatcher threads a mount gets when the document does not say otherwise:
+/// one per in-flight synchronous callback, and a synchronous callback parks for
+/// the length of a store call. Eight keeps a handful of concurrent openers
+/// moving without an unexplained thread count in idle.
+pub const DEFAULT_DISPATCHER_THREADS: u32 = 8;
+
+/// Most dispatcher threads a mount may ask WinFsp for.
+pub const MAX_DISPATCHER_THREADS: u32 = 64;
+
 fn default_region() -> String {
     // "auto" is what S3-compatible providers that do not model regions use;
     // a missing region in an AWS config is caught by the provider layer.
@@ -209,6 +297,15 @@ pub struct MountConfig {
     pub consistency: ConsistencyMode,
     #[serde(default)]
     pub cache_mode: CacheMode,
+    /// How many WinFsp dispatcher threads the mount starts. Explicit, never
+    /// the crate default: a synchronous callback parks its dispatcher thread
+    /// for the length of a store call, so this number is the concurrency the
+    /// volume can actually serve.
+    #[serde(default = "default_dispatcher_threads")]
+    pub dispatcher_threads: u32,
+    /// Per-class ceilings for one adapter operation.
+    #[serde(default)]
+    pub deadlines: DeadlineConfig,
     #[serde(default)]
     pub multipart: MultipartConfig,
     #[serde(default)]
@@ -270,6 +367,16 @@ impl MountConfig {
         }
         self.multipart.validate(&field("multipart"))?;
         self.retry.validate(&field("retry"))?;
+        self.deadlines.validate(&field("deadlines"))?;
+        if !(1..=MAX_DISPATCHER_THREADS).contains(&self.dispatcher_threads) {
+            return Err(ConfigError::invalid(
+                field("dispatcher_threads"),
+                format!(
+                    "{} is outside 1..={MAX_DISPATCHER_THREADS}",
+                    self.dispatcher_threads
+                ),
+            ));
+        }
         Ok(())
     }
 }
@@ -310,6 +417,8 @@ mod tests {
             namespace: NamespaceMode::Managed,
             consistency: ConsistencyMode::Optimistic,
             cache_mode: CacheMode::Standard,
+            dispatcher_threads: default_dispatcher_threads(),
+            deadlines: DeadlineConfig::default(),
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
         }
@@ -391,5 +500,57 @@ mod tests {
         let policy = retry.to_policy();
         assert_eq!(policy.max_attempts, 5);
         assert_eq!(policy.initial_backoff, Duration::from_millis(250));
+        let deadlines = DeadlineConfig::default();
+        assert_eq!(deadlines.metadata_ms, 30_000);
+        assert_eq!(deadlines.io_ms, 120_000);
+        assert_eq!(deadlines.commit_ms, 300_000);
+        assert_eq!(default_dispatcher_threads(), 8);
+    }
+
+    #[test]
+    fn deadlines_parse_from_their_own_table_and_default_when_absent() {
+        let mount: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             [deadlines]\nmetadata_ms = 5000\nio_ms = 60000\ncommit_ms = 600000\n",
+        )
+        .unwrap();
+        assert_eq!(mount.deadlines.metadata_ms, 5_000);
+        assert!(mount.validate("m").is_ok());
+
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert_eq!(bare.deadlines, DeadlineConfig::default());
+        assert_eq!(bare.dispatcher_threads, 8);
+    }
+
+    #[test]
+    fn deadlines_outside_the_floor_or_out_of_order_are_rejected() {
+        let mut mount = valid_mount();
+        mount.deadlines.commit_ms = MIN_DEADLINE_MS - 1;
+        assert!(mount.validate("m").is_err());
+        mount = valid_mount();
+        mount.deadlines.commit_ms = MAX_DEADLINE_MS + 1;
+        assert!(mount.validate("m").is_err());
+        // a commit budget shorter than a metadata budget is a typo that would
+        // time out exactly the operation that needs the longest leash
+        mount = valid_mount();
+        mount.deadlines.commit_ms = mount.deadlines.metadata_ms - 1;
+        assert!(mount.validate("m").is_err());
+        // equal is fine: nothing says the classes must differ
+        mount = valid_mount();
+        mount.deadlines.io_ms = mount.deadlines.metadata_ms;
+        mount.deadlines.commit_ms = mount.deadlines.metadata_ms;
+        assert!(mount.validate("m").is_ok());
+    }
+
+    #[test]
+    fn the_dispatcher_thread_count_is_bounded() {
+        let mut mount = valid_mount();
+        mount.dispatcher_threads = 0;
+        assert!(mount.validate("m").is_err());
+        mount.dispatcher_threads = MAX_DISPATCHER_THREADS + 1;
+        assert!(mount.validate("m").is_err());
+        mount.dispatcher_threads = 1;
+        assert!(mount.validate("m").is_ok());
     }
 }

@@ -257,6 +257,8 @@ impl InstallPlan {
             namespace: self.namespace,
             consistency: s3drive_config::ConsistencyMode::default(),
             cache_mode: self.cache_mode,
+            dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
+            deadlines: s3drive_config::DeadlineConfig::default(),
             multipart: MultipartConfig {
                 part_size: self.part_size,
                 max_concurrency: self.part_concurrency,
