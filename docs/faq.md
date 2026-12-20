@@ -1,0 +1,95 @@
+# FAQ
+
+## Does it work today?
+
+Not yet as a drive. The storage core is built and tested — the S3
+provider, the SQLite metadata index, the two-layer cache and the
+namespace layer — and the WinFsp↔Tokio bridge is proven by a working
+spike. The filesystem engine and the WinFsp adapter that would
+actually mount a drive are the current work. See the
+[roadmap](../README.md#roadmap).
+
+## Which S3 providers are supported?
+
+The provider adapter is written against `aws-sdk-s3` and targets any
+S3-compatible endpoint: AWS S3, Cloudflare R2, MinIO, Backblaze B2 and
+custom deployments. Support is not uniform, and the project is honest
+about it:
+
+- **AWS S3**: conditional writes (`If-Match`/`If-None-Match`) are
+  documented and atomic — the basis of S3Drive's optimistic
+  concurrency.
+- **Cloudflare R2**: conditional writes are documented and atomic;
+  create-only conditions must be sent on the multipart *complete*
+  call, which the adapter accounts for.
+- **MinIO** and **Backblaze B2**: conditional-write semantics are not
+  documented in their official pages, so optimistic concurrency cannot
+  be promised there until probed against a live endpoint.
+
+The details, with sources, are in the
+[S3 provider research](research/s3-provider.md). A conformance probe
+per endpoint profile precedes any claim of support.
+
+## What is the difference between native and managed mode?
+
+Both are namespace modes for mapping bucket keys to Windows paths
+(see [namespace core](architecture/namespace.md)):
+
+- **Native mode** maps paths to keys 1:1 under a configurable prefix.
+  The bucket stays fully transparent to other S3 tools. The trade-off:
+  directories are pure prefixes, so renaming a directory rewrites the
+  keys of the whole subtree and is not atomic — the same limitation
+  every S3 client has.
+- **Managed mode** keeps an authoritative index in the bucket under a
+  reserved service prefix; file data is addressed by entry id, not by
+  path. Renames become cheap index operations, and empty directories
+  work. The trade-off: the bucket is dedicated to S3Drive and opaque
+  to other tools.
+
+## What happens when two clients write the same file?
+
+On providers with conditional writes, the second commit fails with a
+precondition error: the local staging copy is kept and the conflict is
+surfaced to the caller instead of silently overwriting the newer
+remote version. On providers where conditional writes are unproven,
+the adapter runs in a stricter mode (detect-and-fail-after or
+exclusive-writer) rather than pretending the guarantee exists.
+
+## How does caching work?
+
+Two layers, described in the
+[architecture docs](architecture/workspace.md):
+
+- **L1** is an in-memory cache, byte-weighed and capped by
+  configuration.
+- **L2** is a disk cache backed by the SQLite index, with integrity
+  verification on read.
+
+Dirty staged data — writes not yet committed to S3 — is pinned and
+never evicted. The persistent transaction journal (planned crate) is
+what makes staged writes recoverable after a crash.
+
+## Where do credentials live?
+
+Never in the configuration file. Session processes read them from the
+OS credential store; the service account uses DPAPI-sealed blobs. The
+configuration file carries endpoints, buckets, cache and retry
+settings only.
+
+## How can a filesystem sit on a flat key store?
+
+S3 has no directories, no empty directories, no atomic rename, and it
+happily stores keys Windows rejects (`CON.txt`, trailing dots). The
+namespace layer validates names against Windows rules and never
+silently renames, truncates or "fixes" anything — an unusable name is
+a typed error naming the offending input. The design is documented in
+[namespace core](architecture/namespace.md).
+
+## What does it cost to run idle?
+
+The resource budget is part of the design, not an afterthought: one
+retry budget per operation, a bounded concurrency semaphore, one
+shared HTTP client per endpoint, and background scans that are
+debounced and pause between pages instead of continuously polling the
+bucket. The measurable requirements are written down in the
+[S3 provider research](research/s3-provider.md#8-resource-budget-binding-requirements-for-the-adapter).
