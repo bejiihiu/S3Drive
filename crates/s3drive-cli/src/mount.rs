@@ -1,11 +1,12 @@
 //! `s3drive mount` / `s3drive unmount`.
 //!
-//! The filesystem crate has not landed in this workspace yet, so both verbs
-//! end in [`CliError::EngineNotLinked`] and exit code 3 -- deliberately not
-//! exit 1, so a wrapper script can tell "not supported in this build" apart
-//! from "the mount broke". Everything up to that point is real: the document
-//! is parsed, the mount name is resolved and the session guard runs, so the
-//! arguments are checked exactly as they will be once the engine exists.
+//! Nothing in this build drives the engine to a volume: the WinFsp adapter is
+//! not linked in yet, so both verbs end in [`CliError::EngineNotLinked`] and
+//! exit code 3 -- deliberately not exit 1, so a wrapper script can tell "not
+//! available in this build" apart from "the mount broke". Everything up to that
+//! point is real: the document is parsed, the mount name is resolved and the
+//! session guard runs, so the arguments are checked exactly as they will be
+//! once the adapter is there.
 
 use std::path::Path;
 
@@ -24,8 +25,8 @@ pub fn mount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String
     })
 }
 
-/// Unmount. Same resolution and the same typed error: an engine that was
-/// never linked cannot have mounted anything to take down.
+/// Unmount. Same resolution and the same typed error: a volume this build
+/// cannot have mounted is not one it can take down.
 pub fn unmount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
     let config = config::load(config_path)?;
     let targets = resolve_targets(&config, config_path, name, all)?;

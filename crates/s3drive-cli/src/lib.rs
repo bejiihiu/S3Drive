@@ -95,12 +95,6 @@ fn run_doctor(config_path: &Path) -> Result<(), CliError> {
 }
 
 fn run_service(command: ServiceCommand) -> Result<(), CliError> {
-    if matches!(command, ServiceCommand::Run) {
-        return Err(CliError::message(
-            "`service run` is the SCM entry point; start the service with \
-             `s3drive service start`",
-        ));
-    }
     let (manager, autostart) = service::system();
     let text = match command {
         ServiceCommand::Install {
@@ -127,7 +121,14 @@ fn run_service(command: ServiceCommand) -> Result<(), CliError> {
         ServiceCommand::Autostart(AutostartCommand::Status) => {
             service::autostart_status(&autostart)?
         }
-        ServiceCommand::Run => unreachable!("guarded above"),
+        // `main` sends this straight to the service dispatcher, so reaching
+        // here means somebody ran the verb by hand
+        ServiceCommand::Run => {
+            return Err(CliError::message(
+                "`service run` is the SCM entry point; start the service with \
+                 `s3drive service start`",
+            ));
+        }
     };
     print!("{text}");
     Ok(())
@@ -183,5 +184,25 @@ fn service_manager() -> Result<ServiceManager, CliError> {
         Err(CliError::message(
             "service control is only available on Windows",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// `main` routes this verb to the dispatcher; a caller who reaches it
+    /// through the CLI gets a sentence, not a panic.
+    #[test]
+    fn the_service_run_verb_is_refused_with_a_message() {
+        let cli = Cli {
+            config: None,
+            command: Cmd::Service(ServiceCommand::Run),
+        };
+        let error = run(cli).unwrap_err();
+        assert!(error.to_string().contains("service start"), "{error}");
+        assert_eq!(error.exit_code(), EXIT_FAILURE);
     }
 }
