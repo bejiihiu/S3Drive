@@ -1,3 +1,5 @@
 [toolchain]
-channel = "1.100.0-x86_64-pc-windows-gnu"
+# Plain version, no host tuple: a tuple in the channel name makes rustup reject
+# the file on any other host (the CI runner installs this exact version).
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]

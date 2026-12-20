@@ -28,12 +28,15 @@ jobs:
 
       - name: Install stable toolchain
         if: matrix.toolchain == 'stable'
-        run: rustup toolchain install stable --profile minimal --no-self-update
-             rustup override unset
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          # rust-toolchain.toml pins the MSRV; an override is the only way to
+          # actually run the stable job on stable.
+          rustup override set stable
 
       - name: Set active toolchain
         if: matrix.toolchain == 'stable'
-        run: rustup default stable
+        run: rustup show active-toolchain
 
       - name: Install LLVM (libclang for bindgen)
         run: choco install llvm -y --no-progress
