@@ -130,6 +130,15 @@ impl From<&CacheError> for FlightFailure {
 
 type FlightPayload = Result<Bytes, FlightFailure>;
 
+/// Who the caller of a single-flight fetch turned out to be.
+enum FlightRole {
+    /// First caller for the key: owns the map entry and talks to the
+    /// fetcher, then publishes the outcome.
+    Leader(watch::Sender<Option<FlightPayload>>),
+    /// Somebody is already fetching this key: wait for their outcome.
+    Follower(watch::Receiver<Option<FlightPayload>>),
+}
+
 /// The cache. Share it as `Arc<CacheEngine>` across filesystem handles.
 pub struct CacheEngine {
     config: CacheConfig,
@@ -300,20 +309,30 @@ impl CacheEngine {
     /// outcome. Store happens in the leader before publishing, so a caller
     /// arriving after the flight was removed hits L1/L2 instead of
     /// refetching.
+    ///
+    /// The membership decision and the wait are deliberately separate: the
+    /// `inflight` guard is dropped before anybody awaits, otherwise a
+    /// follower would sit on the map lock for the whole network fetch and
+    /// every miss on every *other* key would queue behind it.
     async fn fetch_single_flight(
         &self,
         key: &BlockKey,
         token: &CancellationToken,
     ) -> Result<Bytes, CacheError> {
-        let (tx, _rx) = {
+        let role = {
             let mut map = self.inflight.lock().await;
-            if let Some(existing) = map.get(key) {
-                let rx = existing.subscribe();
-                return self.await_flight(rx, token).await;
+            match map.get(key) {
+                Some(existing) => FlightRole::Follower(existing.subscribe()),
+                None => {
+                    let (tx, _rx) = watch::channel::<Option<FlightPayload>>(None);
+                    map.insert(key.clone(), tx.clone());
+                    FlightRole::Leader(tx)
+                }
             }
-            let (tx, _rx) = watch::channel::<Option<FlightPayload>>(None);
-            map.insert(key.clone(), tx.clone());
-            (tx, _rx)
+        };
+        let tx = match role {
+            FlightRole::Follower(rx) => return self.await_flight(rx, token).await,
+            FlightRole::Leader(tx) => tx,
         };
         let result = self.fetch_and_store(key, token, true).await;
         let payload: FlightPayload = match &result {
@@ -627,5 +646,140 @@ impl CacheEngine {
             self.disk.entry_count(),
             self.config.mode,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use s3drive_core::{Etag, FileId, Revision};
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::fetcher::BoxFuture;
+
+    fn rev(value: &str) -> Revision {
+        Revision::from_etag(Etag::new(value).unwrap())
+    }
+
+    fn file(seed: u8) -> FileId {
+        FileId::from_uuid(uuid::Uuid::from_bytes([seed; 16]))
+    }
+
+    /// Fetches immediately for every file except `slow`, whose first call
+    /// parks until `release` fires -- a stand-in for one block's network
+    /// round trip with a handshake instead of a sleep.
+    struct GatedFetcher {
+        slow: FileId,
+        started: Notify,
+        release: Notify,
+        calls: AtomicUsize,
+        block_size: u64,
+    }
+
+    impl BlockFetcher for GatedFetcher {
+        fn fetch_block<'a>(
+            &'a self,
+            request: &'a FetchRequest,
+            _token: CancellationToken,
+        ) -> BoxFuture<'a, Result<Bytes, BlockFetchError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if request.file_id() == self.slow {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Bytes::from(vec![0x5a; self.block_size as usize]))
+            })
+        }
+    }
+
+    async fn open_engine(block_size: u64, fetcher: Arc<GatedFetcher>) -> (CacheEngine, PathBuf) {
+        let root = std::env::temp_dir().join(format!("s3drive-engine-test-{}", FileId::new_v7()));
+        let config = CacheConfig::new(
+            block_size,
+            8 * block_size,
+            8 * block_size,
+            CacheMode::Standard,
+        )
+        .unwrap();
+        let engine = CacheEngine::open(&root, config, fetcher).await.unwrap();
+        (engine, root)
+    }
+
+    /// The single-flight map must not be held while a follower waits: a miss
+    /// on an unrelated key is not supposed to queue behind somebody else's
+    /// network fetch.
+    ///
+    /// Ordering is explicit, no sleeps: the test takes the map lock first, so
+    /// the follower and then the unrelated caller queue in that exact order
+    /// behind it (tokio's mutex is FIFO). Once the lock is released the
+    /// follower is served first -- and whatever it does next decides whether
+    /// the unrelated key can proceed while the slow flight is still open.
+    #[tokio::test]
+    async fn a_waiting_follower_does_not_block_an_unrelated_key() {
+        let block_size = 16;
+        let slow_file = file(1);
+        let fetcher = Arc::new(GatedFetcher {
+            slow: slow_file,
+            started: Notify::new(),
+            release: Notify::new(),
+            calls: AtomicUsize::new(0),
+            block_size,
+        });
+        let (engine, root) = open_engine(block_size, Arc::clone(&fetcher)).await;
+        let engine = Arc::new(engine);
+        let token = CancellationToken::new();
+
+        let slow_key = BlockKey::new(slow_file, rev("\"v1\""), 0);
+        let other_key = BlockKey::new(file(2), rev("\"v1\""), 0);
+
+        // leader: parks inside the fetcher, holding no cache lock
+        let leader = {
+            let engine = Arc::clone(&engine);
+            let key = slow_key.clone();
+            let token = token.clone();
+            tokio::spawn(async move { engine.get_block(&key, &token).await })
+        };
+        fetcher.started.notified().await;
+
+        // queue the followers in a known order behind the lock we hold
+        let held = engine.inflight.lock().await;
+        let follower = {
+            let engine = Arc::clone(&engine);
+            let key = slow_key.clone();
+            let token = token.clone();
+            tokio::spawn(async move { engine.get_block(&key, &token).await })
+        };
+        tokio::task::yield_now().await;
+        let other = {
+            let engine = Arc::clone(&engine);
+            let key = other_key.clone();
+            let token = token.clone();
+            tokio::spawn(async move { engine.get_block(&key, &token).await })
+        };
+        tokio::task::yield_now().await;
+        drop(held);
+
+        let other_block = tokio::time::timeout(Duration::from_secs(5), other)
+            .await
+            .expect("a miss on another key must not wait for the slow flight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_block.source, BlockSource::Network);
+
+        // the slow flight still has to finish and serve its follower
+        fetcher.release.notify_one();
+        assert_eq!(leader.await.unwrap().unwrap().source, BlockSource::Network);
+        assert_eq!(
+            follower.await.unwrap().unwrap().source,
+            BlockSource::Network
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }
