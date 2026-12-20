@@ -27,6 +27,7 @@
 //! other crates' problems and intentionally absent here.
 
 #![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod case;
 pub mod error;

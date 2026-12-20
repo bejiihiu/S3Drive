@@ -1,6 +1,8 @@
 //! Contract tests for s3drive-namespace: validation, case policies,
 //! native/managed mapping, and the full index lifecycle.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::time::{Duration, SystemTime};
 
 use s3drive_namespace::{

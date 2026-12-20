@@ -23,6 +23,8 @@
 //! All failures are [`CacheError`]; integrity failures are always treated as
 //! a miss, never as data.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod config;
 pub mod disk;
 pub mod engine;

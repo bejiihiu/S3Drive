@@ -9,3 +9,6 @@ description = "Namespace core for S3Drive: Windows-safe path validation, native/
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+[lints]
+workspace = true
