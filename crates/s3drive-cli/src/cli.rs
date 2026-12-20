@@ -34,6 +34,79 @@ pub enum Command {
     Status,
     /// Pre-flight: config, drive letters, endpoints.
     Doctor,
+    /// Install, remove and drive the Windows service.
+    #[command(subcommand)]
+    Service(ServiceCommand),
+    /// Mount a configured bucket as a drive letter.
+    Mount {
+        /// Mount name from the configuration; optional when only one exists.
+        name: Option<String>,
+        /// Every configured mount.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Take a mounted drive down again.
+    Unmount {
+        /// Mount name from the configuration; optional when only one exists.
+        name: Option<String>,
+        /// Every configured mount.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Register the background service with the SCM.
+    Install {
+        /// Binary to register; defaults to this executable.
+        #[arg(long, value_name = "PATH")]
+        binary: Option<PathBuf>,
+        /// Whether the SCM starts it at boot or only on demand.
+        #[arg(long, value_enum, default_value_t = StartMode::Auto)]
+        start: StartMode,
+        /// Also install the logon task that mounts drives for the user.
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Remove the service and the logon task.
+    Uninstall,
+    /// Ask the SCM to start the service.
+    Start,
+    /// Ask the SCM to stop the service.
+    Stop,
+    /// Print the state the SCM reports.
+    Status,
+    /// Turn the logon autostart task on or off.
+    #[command(subcommand)]
+    Autostart(AutostartCommand),
+    /// SCM entry point: the service control manager starts the binary with
+    /// these arguments, nobody types them.
+    #[command(hide = true)]
+    Run,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AutostartCommand {
+    /// Create or update the logon task.
+    Enable {
+        /// Binary the task launches; defaults to this executable.
+        #[arg(long, value_name = "PATH")]
+        binary: Option<PathBuf>,
+    },
+    /// Remove the logon task.
+    Disable,
+    /// Say whether the logon task exists.
+    Status,
+}
+
+/// Start mode as the command line spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum StartMode {
+    /// Start with Windows.
+    Auto,
+    /// Installed, started by hand.
+    Demand,
 }
 
 #[derive(Debug, Subcommand)]

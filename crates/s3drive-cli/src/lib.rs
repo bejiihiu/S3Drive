@@ -11,16 +11,20 @@ pub mod cli;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub mod mount;
 pub mod paths;
+pub mod service;
 pub mod status;
 
-pub use cli::{CacheCommand, Cli, Command, ConfigCommand};
+pub use cli::{
+    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ServiceCommand, StartMode,
+};
 pub use error::{CliError, EXIT_ENGINE_NOT_LINKED, EXIT_FAILURE};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use s3drive_service::ServiceManager;
+use s3drive_service::{ServiceManager, ServiceStart};
 
 use cli::Command as Cmd;
 
@@ -36,6 +40,9 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status => run_status(&config_path),
         Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Service(command) => run_service(command),
+        Cmd::Mount { name, all } => run_mount(name.as_deref(), all, &config_path),
+        Cmd::Unmount { name, all } => run_unmount(name.as_deref(), all, &config_path),
     }
 }
 
@@ -59,22 +66,6 @@ fn run_cache(command: CacheCommand, config_path: &Path) -> Result<(), CliError> 
         }
     }
     Ok(())
-}
-
-/// Where the cache actually lives for this invocation. An explicit `--dir`
-/// skips the config file on purpose: a broken document must not stop an
-/// operator from looking at (or trimming) a cache they named themselves.
-fn cache_root(dir: Option<&Path>, config_path: &Path) -> Result<PathBuf, CliError> {
-    let from_config = if dir.is_some() {
-        None
-    } else {
-        match config::load(config_path) {
-            Ok(config) => Some(config.cache.directory),
-            Err(CliError::ConfigMissing { .. }) => None,
-            Err(error) => return Err(error),
-        }
-    };
-    Ok(cache::resolve_root(dir, from_config.as_deref()))
 }
 
 fn run_status(config_path: &Path) -> Result<(), CliError> {
@@ -101,6 +92,85 @@ fn run_doctor(config_path: &Path) -> Result<(), CliError> {
             report.failures()
         )))
     }
+}
+
+fn run_service(command: ServiceCommand) -> Result<(), CliError> {
+    if matches!(command, ServiceCommand::Run) {
+        return Err(CliError::message(
+            "`service run` is the SCM entry point; start the service with \
+             `s3drive service start`",
+        ));
+    }
+    let (manager, autostart) = service::system();
+    let text = match command {
+        ServiceCommand::Install {
+            binary,
+            start,
+            autostart: with_task,
+        } => service::install(
+            &manager,
+            &autostart,
+            &binary_or_current(binary)?,
+            to_service_start(start),
+            with_task,
+        )?,
+        ServiceCommand::Uninstall => service::uninstall(&manager, &autostart)?,
+        ServiceCommand::Start => service::start(&manager)?,
+        ServiceCommand::Stop => service::stop(&manager)?,
+        ServiceCommand::Status => service::status(&manager)?,
+        ServiceCommand::Autostart(AutostartCommand::Enable { binary }) => {
+            service::autostart_enable(&autostart, &binary_or_current(binary)?)?
+        }
+        ServiceCommand::Autostart(AutostartCommand::Disable) => {
+            service::autostart_disable(&autostart)?
+        }
+        ServiceCommand::Autostart(AutostartCommand::Status) => {
+            service::autostart_status(&autostart)?
+        }
+        ServiceCommand::Run => unreachable!("guarded above"),
+    };
+    print!("{text}");
+    Ok(())
+}
+
+fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<(), CliError> {
+    print!("{}", mount::mount(config_path, name, all)?);
+    Ok(())
+}
+
+fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<(), CliError> {
+    print!("{}", mount::unmount(config_path, name, all)?);
+    Ok(())
+}
+
+fn to_service_start(mode: StartMode) -> ServiceStart {
+    match mode {
+        StartMode::Auto => ServiceStart::Auto,
+        StartMode::Demand => ServiceStart::Demand,
+    }
+}
+
+fn binary_or_current(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    match explicit {
+        Some(path) => Ok(path),
+        None => std::env::current_exe().map_err(CliError::from),
+    }
+}
+
+/// Where the cache actually lives for this invocation. An explicit `--dir`
+/// skips the config file on purpose: a broken document must not stop an
+/// operator from looking at (or trimming) a cache they named themselves.
+fn cache_root(dir: Option<&Path>, config_path: &Path) -> Result<PathBuf, CliError> {
+    let from_config = if dir.is_some() {
+        None
+    } else {
+        match config::load(config_path) {
+            Ok(config) => Some(config.cache.directory),
+            Err(CliError::ConfigMissing { .. }) => None,
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(cache::resolve_root(dir, from_config.as_deref()))
 }
 
 fn service_manager() -> Result<ServiceManager, CliError> {
