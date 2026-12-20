@@ -6,9 +6,10 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use s3drive_fs::{Access, DeleteOutcome, FsError};
+use s3drive_fs::{Access, DeleteOutcome, FsError, SetTimes};
 use s3drive_metadata::MetadataError;
 use s3drive_namespace::IndexError;
 use support::{CompleteFault, FakeStore, Harness};
@@ -297,6 +298,56 @@ async fn empty_directory_delete_is_index_only() {
     h.engine.create_dir("", "sub").await.unwrap();
     h.engine.remove("sub").await.unwrap();
     assert!(h.engine.lookup("", "sub").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn set_times_lands_in_the_index() {
+    let h = Harness::new().await;
+    let file = h.create_file("times.txt").await;
+    let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let (created, accessed, modified) = (at(1_000_000), at(2_000_000), at(3_000_000));
+
+    h.engine
+        .set_times(
+            file.id,
+            SetTimes {
+                created: Some(created),
+                accessed: Some(accessed),
+                modified: Some(modified),
+            },
+        )
+        .await
+        .unwrap();
+
+    let read = h.engine.getattr("times.txt").await.unwrap();
+    assert_eq!(read.created_at, created);
+    assert_eq!(read.accessed_at, accessed);
+    assert_eq!(read.modified_at, modified);
+
+    // a partial change leaves the other two exactly as they were
+    let touched = at(4_000_000);
+    h.engine
+        .set_times(file.id, SetTimes::modified(touched))
+        .await
+        .unwrap();
+    let read = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(read.modified_at, touched);
+    assert_eq!(read.created_at, created);
+    assert_eq!(read.accessed_at, accessed);
+    assert_eq!(read.size, 0, "a timestamp is not content");
+    assert!(read.revision.etag.is_none(), "and not a revision either");
+
+    // directories carry times too
+    let dir = h.engine.create_dir("", "d").await.unwrap();
+    h.engine
+        .set_times(dir.id, SetTimes::modified(touched))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.engine.getattr("d").await.unwrap().modified_at,
+        touched,
+        "a directory timestamp is settable"
+    );
 }
 
 #[tokio::test]

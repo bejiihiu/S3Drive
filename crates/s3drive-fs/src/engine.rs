@@ -92,6 +92,30 @@ impl EngineConfig {
     }
 }
 
+/// Which timestamps a caller wants written. every field is optional: `None`
+/// leaves that timestamp as it is, so `SetTimes::default()` is a no-op and a
+/// caller only says what actually changed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetTimes {
+    /// Creation time.
+    pub created: Option<SystemTime>,
+    /// Last access time.
+    pub accessed: Option<SystemTime>,
+    /// Last write time (also what the adapter reports as change time).
+    pub modified: Option<SystemTime>,
+}
+
+impl SetTimes {
+    /// A change that touches one timestamp.
+    #[must_use]
+    pub fn modified(at: SystemTime) -> Self {
+        Self {
+            modified: Some(at),
+            ..Self::default()
+        }
+    }
+}
+
 /// Pending local state for one entry, shared by every handle on it.
 pub(crate) struct OpenEntry {
     pub(crate) id: EntryId,
@@ -372,6 +396,19 @@ impl FileEngine {
     /// no return.
     pub async fn cancel_delete(&self, id: EntryId) -> Result<EntryRecord> {
         self.inner.cancel_delete(id).await
+    }
+
+    /// Write the entry's timestamps (windows `set_basic_info`). the index is
+    /// the only place times live: nothing is sent to the bucket, and the
+    /// revision does not move, because a timestamp is not file content.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for an unknown id, [`FsError::Metadata`] for a
+    /// value outside the storable range.
+    pub async fn set_times(&self, id: EntryId, times: SetTimes) -> Result<EntryRecord> {
+        let mut index = self.inner.index.lock().await;
+        Ok(index.set_times(id, times.created, times.accessed, times.modified)?)
     }
 
     /// Force a commit of whatever the entry has staged, without closing a
