@@ -169,7 +169,7 @@ pub(crate) fn index_number(id: EntryId) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::time::{Duration, UNIX_EPOCH};
@@ -303,5 +303,195 @@ mod tests {
         )));
         assert_ne!(distinct, before);
         assert_eq!(index_number(EntryId::root()), 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // a volume for the tests that need a real engine
+    // ---------------------------------------------------------------------
+
+    use s3drive_cache::{CacheConfig, CacheEngine};
+    use s3drive_config::{ByteSize, ConsistencyMode, MountConfig, MultipartConfig, RetryConfig};
+    use s3drive_fs::{Access, EngineConfig, FileEngine, block_fetcher, shared_index};
+    use s3drive_metadata::MetadataDb;
+    use s3drive_namespace::{ManagedConfig, NamespaceMode};
+    use s3drive_storage::{
+        AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
+        CompleteMultipartRequest, CopyOutcome, CopyRequest, CreateMultipartOutcome,
+        CreateMultipartRequest, DeleteRequest, GetRangeOutcome, GetRangeRequest, HeadRequest,
+        ListPageOutcome, ListPartsOutcome, ListPartsRequest, ListRequest, ListUploadsOutcome,
+        ListUploadsRequest, ObjectStore, PutOutcome, PutRequest, StorageError, UploadPartOutcome,
+        UploadPartRequest,
+    };
+    use tokio::runtime::Handle;
+    use tokio_util::sync::CancellationToken;
+    use winfsp::U16CString;
+
+    use crate::context::Semantics;
+    use crate::names::{self, FsPath};
+    use crate::state::AdapterState;
+
+    /// Block size the test cache stores in: small, so a truncate of a few bytes
+    /// still spans a block.
+    const BLOCK: u64 = 64;
+
+    /// A bucket that refuses every operation.
+    ///
+    /// the metadata paths these tests drive (resolve, create, list, mark,
+    /// rename, times) never reach the store. the first one that does is a
+    /// live-mount test, and this store makes that a loud failure instead of a
+    /// silent zero.
+    struct NoBucket {
+        caps: Capabilities,
+    }
+
+    fn refuse<T>() -> BoxFuture<'static, Result<T, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::InvalidRequest(
+                "bucket not used in this test".to_owned(),
+            ))
+        })
+    }
+
+    /// The object-store methods no test in this crate calls. one line each, so
+    /// the shape of the trait stays visible.
+    macro_rules! unreachable_store {
+        ($($name:ident($request:ty) -> $outcome:ty),* $(,)?) => {
+            $(
+                fn $name<'a>(
+                    &'a self,
+                    _request: $request,
+                    _cancel: CancellationToken,
+                ) -> BoxFuture<'a, Result<$outcome, StorageError>> {
+                    refuse()
+                }
+            )*
+        };
+    }
+
+    impl ObjectStore for NoBucket {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+
+        unreachable_store!(
+            get_range(GetRangeRequest) -> GetRangeOutcome,
+            put(PutRequest) -> PutOutcome,
+            head(HeadRequest) -> s3drive_core::ObjectMetadata,
+            list_page(ListRequest) -> ListPageOutcome,
+            delete(DeleteRequest) -> (),
+            copy(CopyRequest) -> CopyOutcome,
+            create_multipart(CreateMultipartRequest) -> CreateMultipartOutcome,
+            upload_part(UploadPartRequest) -> UploadPartOutcome,
+            complete_multipart(CompleteMultipartRequest) -> CompleteMultipartOutcome,
+            abort_multipart(AbortMultipartRequest) -> (),
+            list_parts(ListPartsRequest) -> ListPartsOutcome,
+            list_uploads(ListUploadsRequest) -> ListUploadsOutcome,
+        );
+    }
+
+    /// One mounted volume without a driver: a real engine over an in-memory
+    /// index, a real cache on a temporary directory, and a bucket that refuses.
+    ///
+    /// every semantics module's tests use this one harness, so a change to the
+    /// way the host wires the engine shows up in one place.
+    pub(crate) struct Volume {
+        pub(crate) semantics: Semantics,
+        pub(crate) engine: FileEngine,
+    }
+
+    impl Volume {
+        /// A managed mount over a fresh index, wired the way the host wires it.
+        pub(crate) async fn new() -> Self {
+            Self::in_mode(NamespaceMode::Managed(ManagedConfig::default())).await
+        }
+
+        /// A mount in `mode` (the native-mode cases: same engine, other key
+        /// rules).
+        pub(crate) async fn in_mode(mode: NamespaceMode) -> Self {
+            let dir = std::env::temp_dir().join(format!("s3drive-winfsp-{}", uuid::Uuid::now_v7()));
+            let db =
+                MetadataDb::open_in_memory(mode.clone(), std::time::SystemTime::now()).unwrap();
+            let index = shared_index(db);
+            let store = Arc::new(NoBucket {
+                caps: Capabilities::default(),
+            });
+            let fetcher = block_fetcher(index.clone(), store.clone());
+            let config =
+                CacheConfig::new(BLOCK, 1 << 20, 1 << 20, s3drive_cache::CacheMode::Standard)
+                    .unwrap();
+            let cache = Arc::new(
+                CacheEngine::open(&dir.join("cache"), config, fetcher)
+                    .await
+                    .unwrap(),
+            );
+            let engine = FileEngine::with_shared_index(
+                index,
+                store,
+                cache,
+                EngineConfig::new(dir.join("staging")),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let state = AdapterState::new(
+                mount_config(&mode),
+                "test",
+                Arc::new(engine.clone()),
+                UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            )
+            .with_runtime(Handle::current());
+            Self {
+                semantics: Semantics {
+                    state: Arc::new(state),
+                },
+                engine,
+            }
+        }
+
+        /// Resolve a name the way a callback would.
+        pub(crate) fn path(&self, name: &str) -> FsPath {
+            let wide = U16CString::from_str(name).unwrap();
+            names::parse(wide.as_ucstr()).unwrap()
+        }
+
+        /// Create `name` in the root and hand back its record.
+        pub(crate) async fn create_file(&self, name: &str) -> EntryRecord {
+            self.engine.create_file("", name).await.unwrap()
+        }
+
+        /// Stage `bytes` at offset 0 through a real handle, so a size assertion
+        /// checks the pending-staged overlay and not just the committed size.
+        pub(crate) async fn stage(&self, id: EntryId, bytes: &[u8]) {
+            let entry = self.engine.getattr_by_id(id).await.unwrap();
+            let handle = self
+                .engine
+                .open_entry(entry, Access::ReadWrite)
+                .await
+                .unwrap();
+            handle.write_at(0, bytes).await.unwrap();
+            // dropping without close keeps the staged bytes and commits nothing:
+            // exactly what the size overlay is supposed to see
+            drop(handle);
+        }
+    }
+
+    fn mount_config(mode: &NamespaceMode) -> MountConfig {
+        let namespace = match mode {
+            NamespaceMode::Managed(_) => s3drive_config::NamespaceMode::Managed,
+            NamespaceMode::Native(_) => s3drive_config::NamespaceMode::Native,
+        };
+        MountConfig {
+            endpoint: "https://s3.example.com".to_owned(),
+            region: "auto".to_owned(),
+            bucket: "bucket".to_owned(),
+            prefix: "prefix/".to_owned(),
+            drive_letter: "S:".to_owned(),
+            volume_size: ByteSize::from_bytes(1024 * 1024 * 1024),
+            namespace,
+            consistency: ConsistencyMode::Optimistic,
+            cache_mode: s3drive_config::CacheMode::Standard,
+            multipart: MultipartConfig::default(),
+            retry: RetryConfig::default(),
+        }
     }
 }

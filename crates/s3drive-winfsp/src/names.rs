@@ -101,20 +101,6 @@ pub(crate) fn marker_name(name: &U16CStr) -> winfsp::Result<String> {
     name.to_string().map_err(|_| invalid_name())
 }
 
-/// One segment of a path that is already known to be good: no leading or
-/// trailing separator games, just the name.
-///
-/// # Errors
-///
-/// `STATUS_OBJECT_NAME_INVALID` for a buffer that is not valid UTF-16 or a name
-/// the namespace refuses.
-pub(crate) fn segment(name: &U16CStr) -> winfsp::Result<String> {
-    let raw = name.to_string().map_err(|_| invalid_name())?;
-    s3drive_namespace::validate_segment(&raw)
-        .map(str::to_owned)
-        .map_err(validation)
-}
-
 /// Everything an unusable name looks like to an application.
 fn invalid_name() -> winfsp::FspError {
     tracing::debug!("name is not valid utf-16");
@@ -252,19 +238,6 @@ mod tests {
         assert_eq!(
             marker_name(name("weird \" name").as_ucstr()).unwrap(),
             "weird \" name"
-        );
-    }
-
-    #[test]
-    fn a_single_segment_is_validated_on_its_own() {
-        assert_eq!(segment(name("main.rs").as_ucstr()).unwrap(), "main.rs");
-        assert_eq!(
-            segment(name("..").as_ucstr()).unwrap_err().to_ntstatus(),
-            STATUS_OBJECT_NAME_INVALID.0
-        );
-        assert_eq!(
-            segment(name("a/b").as_ucstr()).unwrap_err().to_ntstatus(),
-            STATUS_OBJECT_NAME_INVALID.0
         );
     }
 }
