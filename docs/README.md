@@ -34,8 +34,11 @@ user-facing guides.
 - [Provider capability matrix](research/provider-matrix.md) —
   documented capabilities per provider (AWS, R2, B2, MinIO, Wasabi)
   with sources; what is not documented is treated as unsupported.
-- [Crate selection](research/crates.md) — the dependency set with
+- [Crate selection](research/crates.md) - the dependency set with
   versions, MSRV and resource profile.
+- [Auto-update research](research/auto-update.md) - the candidates for
+  updating from GitHub Releases, the decision to keep a thin own module,
+  and what remained unverified when it was written.
 
 ## Guides
 
@@ -44,10 +47,12 @@ user-facing guides.
 - [Installer](installer.md) — the setup program: scenarios, questions,
   where everything lands, the unattended file format, repair and
   uninstall.
-- [Installer screen preview](installer-preview.md) — every wizard
+- [Installer screen preview](installer-preview.md) - every wizard
   screen, frame by frame, as the console draws it; the same frames with
   the console colours are in
   [installer-preview.html](installer-preview.html).
+- [Auto-update](updater.md) - how a release is checked, verified and
+  swapped in, the digest policy, elevation and rollback.
 - [CLI reference](cli.md) — the command surface, flags and exit codes,
   with implementation status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,
