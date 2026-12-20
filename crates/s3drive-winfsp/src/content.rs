@@ -55,6 +55,46 @@ pub trait Content: Send + Sync {
     fn size(&self) -> impl Future<Output = Result<u64, FsError>> + Send;
 }
 
+/// A handle the adapter can let go of.
+///
+/// separate from [`Content`] because the release is one-shot and consuming: the
+/// staged bytes belong to the handle, not to the entry, and the engine's close
+/// is where they are committed and a pending delete is finished.
+pub(crate) trait Close: Send + 'static {
+    /// Commit what is staged, finish a pending delete, and let the handle go.
+    fn close(self) -> impl Future<Output = Result<(), FsError>> + Send;
+}
+
+impl Close for FileHandle {
+    async fn close(self) -> Result<(), FsError> {
+        FileHandle::close(self).await
+    }
+}
+
+/// What happened when the adapter let go of a handle.
+#[derive(Debug)]
+pub(crate) enum Release {
+    /// The context held the only reference, so the handle closed: the engine
+    /// committed what was staged and finished a pending delete.
+    Closed(Result<(), FsError>),
+    /// An operation still held a reference. nothing was closed here, and the
+    /// staged bytes are the engine's recovery problem, which it says out loud.
+    Shared,
+}
+
+/// Release a handle the adapter is done with.
+///
+/// the context holds one owner in the normal case, and this is where that owner
+/// reaches the engine exactly once. a read that outlived its handle keeps a
+/// reference, and then the close cannot happen: reporting that is the point,
+/// because silently dropping it would leave staged bytes nobody knows about.
+pub(crate) async fn release<H: Close>(handle: Arc<H>) -> Release {
+    match Arc::into_inner(handle) {
+        Some(handle) => Release::Closed(handle.close().await),
+        None => Release::Shared,
+    }
+}
+
 /// Read at most `buffer.len()` bytes at `offset`.
 ///
 /// the clamp is not paranoia about the engine: `Content` is a trait, and a
@@ -404,5 +444,50 @@ mod tests {
         let content = FakeContent::holding(b"abc");
         content.flush().await.unwrap();
         assert_eq!(content.flushes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A handle that only counts its release, so the rule can be tested without
+    /// an engine behind it.
+    struct FakeHandle {
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl Close for FakeHandle {
+        async fn close(self) -> Result<(), FsError> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_reference_closes_the_handle_exactly_once() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let handle = Arc::new(FakeHandle {
+            closes: Arc::clone(&closes),
+        });
+        let outcome = release(handle).await;
+        assert!(matches!(outcome, Release::Closed(Ok(()))));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_handle_an_operation_still_holds_is_reported_instead_of_closed() {
+        let closes = Arc::new(AtomicUsize::new(0));
+        let handle = Arc::new(FakeHandle {
+            closes: Arc::clone(&closes),
+        });
+        // a read that outlived its handle keeps the same reference
+        let in_flight = Arc::clone(&handle);
+        let outcome = release(Arc::clone(&handle)).await;
+        assert!(matches!(outcome, Release::Shared));
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "the handle was closed while an operation still held it"
+        );
+        drop(in_flight);
+        // and the release it could not do then still happens once it can
+        assert!(matches!(release(handle).await, Release::Closed(Ok(()))));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 }

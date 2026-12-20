@@ -37,8 +37,10 @@ use winfsp::filesystem::{DirMarker, FileInfo};
 
 use crate::admission::Class;
 use crate::bridge::{Bridge, BridgeError};
-use crate::content::{HandleContent, read_into, read_owned, write_from, write_owned};
-use crate::context::{FileContext, Io};
+use crate::content::{
+    Content, HandleContent, Release, read_into, read_owned, release, write_from, write_owned,
+};
+use crate::context::{FileContext, Io, Semantics};
 use crate::ntstatus::{fsp, fsp_from_fs};
 use crate::volume::allocation_size;
 
@@ -158,12 +160,36 @@ impl Io {
     }
 
     /// Commit what is staged. `context` is `None` for a volume-wide flush.
+    ///
+    /// this is the last chance to report a failure, and the engine's conflict
+    /// (the object moved under us) has to reach the application as its own
+    /// status: a user who can retry needs to see "conflict", not "io error".
     pub(crate) fn flush(
         &self,
-        _context: Option<&FileContext>,
-        _file_info: &mut FileInfo,
+        context: Option<&FileContext>,
+        file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        Err(self.refuse("flush"))
+        let Some(context) = context else {
+            // a volume-wide flush has no per-file commit to make: every write
+            // already synced its own staging, and the engine keeps no
+            // mount-wide list of dirty entries to walk. saying so beats
+            // pretending to have committed something.
+            tracing::debug!(
+                mount = %self.state.mount_name(),
+                "volume-wide flush: nothing of ours to commit"
+            );
+            return Ok(());
+        };
+        let content = self.content(context)?;
+        let bridge = self.bridge()?;
+        let size = bridge
+            .submit("flush", Class::Commit, async move {
+                content.flush().await?;
+                content.size().await
+            })
+            .map_err(|error| error.fsp())?;
+        apply_size(file_info, size);
+        Ok(())
     }
 
     /// The last close commits staged bytes and finishes a pending delete. this
@@ -171,22 +197,73 @@ impl Io {
     /// runtime; dropping the handle here instead would leave those bytes
     /// uncommitted and log exactly that.
     pub(crate) fn close(&self, context: FileContext) {
-        tracing::debug!(
-            entry = %context.entry_id(),
-            "close before the io stream landed; the handle is released unclosed"
-        );
+        let FileContext {
+            entry,
+            handle,
+            cancel,
+            ..
+        } = context;
+        // a read still selecting on this handle has to stop: the trait has no
+        // hook for cancelling a pending IRP, so the handle's own token is what
+        // gets it out. writes ignore the token on purpose.
+        cancel.cancel();
+        let Some(handle) = handle else {
+            tracing::debug!(entry = %entry, "close of a handle that never owned content");
+            return;
+        };
+        let Some(bridge) = self.state.bridge() else {
+            tracing::error!(
+                entry = %entry,
+                "close without an adapter runtime; the handle is released unclosed"
+            );
+            return;
+        };
+        bridge.spawn(async move {
+            match release(handle).await {
+                Release::Closed(Ok(())) => {
+                    tracing::debug!(entry = %entry, "closed and committed");
+                }
+                Release::Closed(Err(error)) => tracing::error!(
+                    entry = %entry,
+                    %error,
+                    "close did not commit; staged bytes and the journal stay for recovery"
+                ),
+                Release::Shared => tracing::warn!(
+                    entry = %entry,
+                    "close arrived while an operation still held the handle"
+                ),
+            }
+        });
     }
 
     /// The async listing: same buffer contract as the synchronous one, and the
     /// body belongs to the semantics stream.
     pub(crate) async fn read_directory_async(
         &self,
-        _context: &FileContext,
-        _pattern: Option<&U16CStr>,
-        _marker: DirMarker<'_>,
-        _buffer: &mut [u8],
+        context: &FileContext,
+        pattern: Option<&U16CStr>,
+        marker: DirMarker<'_>,
+        buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        Err(self.refuse("read_directory_async"))
+        // the listing body is synchronous and hops through the bridge itself,
+        // so running it here would park a runtime worker waiting for work that
+        // needs one. block_in_place moves it off the worker and this future
+        // waits for the answer.
+        tokio::task::block_in_place(|| {
+            self.semantics()
+                .read_directory(context, pattern, marker, buffer)
+        })
+    }
+}
+
+impl Io {
+    /// The semantics owner, rebuilt for a body that has to reach the listing
+    /// code: the trait forward for `read_directory_async` lives here, and the
+    /// listing itself belongs to the namespace stream.
+    fn semantics(&self) -> Semantics {
+        Semantics {
+            state: Arc::clone(&self.state),
+        }
     }
 }
 
@@ -248,6 +325,40 @@ mod tests {
         assert_eq!(
             error.to_ntstatus(),
             windows::Win32::Foundation::STATUS_IO_TIMEOUT.0
+        );
+    }
+
+    /// A flush is the one place an application can still be told the object
+    /// moved under it, so the conflict has to survive the hop as its own status
+    /// and not collapse into "io error".
+    #[test]
+    fn a_commit_conflict_on_flush_reaches_the_application_as_a_conflict() {
+        use s3drive_namespace::{EntryId, Revision};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::attach(
+            runtime.handle().clone(),
+            crate::admission::BridgeConfig::default(),
+        );
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                runtime
+                    .block_on(async { tokio::time::sleep(std::time::Duration::from_secs(1)).await })
+            });
+            let outcome = bridge.submit_within("flush", std::time::Duration::from_secs(5), async {
+                Err::<(), FsError>(FsError::Conflict {
+                    entry: EntryId::root(),
+                    base: Revision::none(),
+                })
+            });
+            outcome.unwrap_err()
+        });
+        assert_eq!(
+            error.status(),
+            windows::Win32::Foundation::STATUS_FILE_LOCK_CONFLICT
         );
     }
 }

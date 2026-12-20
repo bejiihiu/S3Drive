@@ -182,18 +182,6 @@ impl Semantics {
     }
 }
 
-impl Io {
-    /// Refuse a call; see [`Semantics::refuse`].
-    pub(crate) fn refuse(&self, what: &'static str) -> winfsp::FspError {
-        tracing::debug!(
-            mount = %self.state.mount_name(),
-            callback = what,
-            "adapter does not implement this call yet"
-        );
-        unsupported(what)
-    }
-}
-
 impl MountState {
     pub(crate) fn state(&self) -> &AdapterState {
         &self.state
