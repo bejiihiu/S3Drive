@@ -181,18 +181,15 @@ impl Field {
     }
 
     /// Choices for the four pick-one fields, `None` for free text.
-    fn choices(self) -> Option<[&'static str; 5]> {
+    fn choices(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Namespace => Some(["native", "managed", "", "", ""]),
-            Self::CacheMode => Some(["minimal", "standard", "aggressive", "offline", ""]),
-            Self::Autostart => Some([
+            Self::Namespace => Some(&["native", "managed"]),
+            Self::CacheMode => Some(&["minimal", "standard", "aggressive", "offline"]),
+            Self::Autostart => Some(&[
                 "service (system-wide, needs an administrator)",
                 "logon task (per user, no elevation)",
-                "",
-                "",
-                "",
             ]),
-            Self::Telemetry => Some(["off", "error", "warn", "info", "debug"]),
+            Self::Telemetry => Some(&["off", "error", "warn", "info", "debug"]),
             _ => None,
         }
     }
@@ -514,11 +511,8 @@ impl<'a> Wizard<'a> {
             let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
             match field.choices() {
                 Some(choices) => {
-                    let options: Vec<String> = choices
-                        .iter()
-                        .filter(|choice| !choice.is_empty())
-                        .map(|choice| (*choice).to_owned())
-                        .collect();
+                    let options: Vec<String> =
+                        choices.iter().map(|choice| (*choice).to_owned()).collect();
                     let pick =
                         self.menu(&header, &body, &options, field.current(&plan), &hint_refs)?;
                     let Some(pick) = pick else {

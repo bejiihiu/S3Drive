@@ -332,7 +332,7 @@ impl InstallPlan {
             ("Mount name".to_owned(), self.mount_name.clone()),
             (
                 "Namespace".to_owned(),
-                format!("{:?}", self.namespace).to_ascii_lowercase(),
+                namespace_name(self.namespace).to_owned(),
             ),
             (
                 "Cache".to_owned(),
