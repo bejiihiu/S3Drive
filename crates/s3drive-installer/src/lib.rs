@@ -1,0 +1,28 @@
+//! S3Drive setup.
+//!
+//! One program that takes a machine from "nothing installed" to "a mounted
+//! bucket that comes back after a reboot", and back down again. The pieces:
+//!
+//! - [`plan`] is the whole configuration the wizard collects, validated in one
+//!   place and turned into the TOML document the service already reads.
+//! - [`manifest`] records what setup actually put on the machine, so repair and
+//!   uninstall do not have to guess.
+//! - [`layout`] is where every artifact lives, and [`fsutil`] is how they are
+//!   written without ever leaving a half file behind.
+//! - [`report`] is what a scenario hands back: one line per step.
+
+pub mod error;
+pub mod fsutil;
+pub mod layout;
+pub mod manifest;
+pub mod plan;
+pub mod report;
+
+pub use error::InstallerError;
+pub use layout::Layout;
+pub use manifest::Manifest;
+pub use plan::{AutostartMode, Credentials, InstallPlan, TelemetryLevel};
+pub use report::{Line, Report, State};
+
+/// Version the manifest records, so repair can tell a stale install apart.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
