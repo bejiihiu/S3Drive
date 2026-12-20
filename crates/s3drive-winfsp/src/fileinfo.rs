@@ -693,6 +693,8 @@ pub(crate) mod tests {
             namespace,
             consistency: ConsistencyMode::Optimistic,
             cache_mode: s3drive_config::CacheMode::Standard,
+            dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
+            deadlines: s3drive_config::DeadlineConfig::default(),
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
         }

@@ -28,6 +28,7 @@ fn bridge() -> Bridge {
         admission_limit: 2,
         queue_capacity: 2,
         worker_threads: 2,
+        ..BridgeConfig::default()
     })
     .expect("the adapter runtime starts")
 }
@@ -89,6 +90,7 @@ fn the_admission_limit_is_the_one_the_configuration_asked_for() {
             admission_limit: 1,
             queue_capacity: 1,
             worker_threads: 1,
+            ..BridgeConfig::default()
         })
         .expect("the adapter runtime starts")
         .admission_limit(),

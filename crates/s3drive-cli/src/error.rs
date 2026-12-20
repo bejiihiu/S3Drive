@@ -30,6 +30,15 @@ pub enum CliError {
     #[error("cache error: {0}")]
     Cache(#[from] s3drive_cache::CacheError),
 
+    #[error("metadata index error: {0}")]
+    Metadata(#[from] s3drive_metadata::MetadataError),
+
+    #[error("file engine error: {0}")]
+    Engine(#[from] s3drive_fs::FsError),
+
+    #[error("object store error: {0}")]
+    Store(#[from] s3drive_storage::StorageError),
+
     #[error("service error: {0}")]
     Service(#[from] s3drive_service::ServiceError),
 
@@ -40,9 +49,8 @@ pub enum CliError {
     Message(String),
 
     #[error(
-        "the mount engine is not linked into this build: there is no WinFsp adapter yet, \
-         so nothing was mounted for {mount:?}; configuration, cache and the service shell \
-         are usable today"
+        "the mount engine is not linked into this build: there is no WinFsp host, \
+         so nothing was mounted for {mount:?}; rebuild with `--features winfsp-host`"
     )]
     EngineNotLinked { mount: String },
 }

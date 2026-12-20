@@ -62,3 +62,73 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace
+
+  # A live mount: the adapter driving a real volume on a real drive letter.
+  # Separate from the job above on purpose -- it installs a kernel driver, so it
+  # is slower and it is the only job that needs the WinFsp runtime at all. The
+  # default `test` job still builds and tests the workspace without the
+  # `winfsp-host` feature, which is what a machine without the driver gets.
+  winfsp-live:
+    name: Live mount (WinFsp 2.2)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup is preinstalled on the runner; pin the msvc target explicitly
+      # because the crate's delay-load path only really works there.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # vcvars: gives the msvc linker (link.exe) and INCLUDE/LIB paths.
+      # without INCLUDE, bindgen cannot parse <windows.h> for winfsp-sys.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      # llvm: bindgen in winfsp-sys shells into libclang, and the choco package
+      # ships libclang.dll with the matching builtin headers in one tree.
+      - name: Install LLVM (libclang for bindgen)
+        run: choco install llvm -y --no-progress
+
+      - name: Add libclang to PATH and LIBCLANG_PATH
+        run: |
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # WinFsp 2.2 runtime, pinned to the build the research proved a 2.1-built
+      # crate mounts on. The default (bundled) feature set links against the
+      # import library that ships with the crate, so the MSI is here to give the
+      # tests a driver, not a dependency.
+      - name: Install WinFsp 2.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/$msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          $dll = "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
+          if (-not (Test-Path $dll)) { throw "WinFsp did not install ($dll is missing)" }
+          (Get-Item $dll).VersionInfo.FileVersion
+          # a process started by the test runner loads the dll by name
+          "C:\Program Files (x86)\WinFsp\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: windows-cargo-winfsp-live-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-cargo-winfsp-live-
+
+      - name: Check the host feature with warnings denied
+        run: cargo clippy -p s3drive-winfsp -p s3drive-cli --all-targets --features winfsp-host -- -D warnings
+
+      # --test-threads=1: a drive letter is a process-global resource, and two
+      # mounts fighting over one letter would fail for a reason that is not the
+      # adapter's.
+      - name: Live mount tests
+        env:
+          S3DRIVE_LIVE_MOUNT: "1"
+        run: cargo test -p s3drive-winfsp --features winfsp-host --test compatibility -- --test-threads=1

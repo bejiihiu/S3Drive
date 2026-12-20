@@ -10,11 +10,13 @@ pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod doctor;
+pub mod engine;
 pub mod error;
 pub mod mount;
 pub mod paths;
 pub mod service;
 pub mod status;
+pub mod stop;
 
 pub use cli::{
     AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ServiceCommand, StartMode,

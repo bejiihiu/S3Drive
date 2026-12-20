@@ -15,6 +15,7 @@ pub mod root;
 pub use byte_size::ByteSize;
 pub use error::ConfigError;
 pub use mount::{
-    CacheMode, ConsistencyMode, MountConfig, MultipartConfig, NamespaceMode, RetryConfig,
+    CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,
+    RetryConfig,
 };
 pub use root::Config;
