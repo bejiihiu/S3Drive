@@ -20,8 +20,9 @@
 //! `set_basic_info` all need before they do anything.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use s3drive_fs::{Access, DeleteOutcome, FsError};
+use s3drive_fs::{Access, DeleteOutcome, FsError, SetTimes};
 use s3drive_namespace::{EntryId, EntryState, IndexError};
 use windows::Win32::Foundation::STATUS_ACCESS_DENIED;
 use windows::Win32::Storage::FileSystem::{
@@ -32,8 +33,31 @@ use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::FileInfo;
 
 use crate::context::{FileContext, Semantics};
-use crate::ntstatus::fsp;
-use crate::state::STORE_DEADLINE;
+use crate::fileinfo::file_info_of;
+use crate::ntstatus::{self, fsp};
+use crate::state::{METADATA_DEADLINE, STORE_DEADLINE, system_time_from_filetime};
+
+/// One timestamp from a FILETIME field, where Windows spells "leave it alone" as
+/// zero (and a few callers as `-1`). a real FILETIME is never either.
+fn timestamp(ticks: u64) -> Option<SystemTime> {
+    match ticks {
+        0 | u64::MAX => None,
+        ticks => Some(system_time_from_filetime(ticks)),
+    }
+}
+
+/// The timestamps one `set_basic_info` asks to change.
+///
+/// change time has no storage of its own: this adapter reports the entry's
+/// `modified_at` as both, so a request that only names change time lands on
+/// `modified_at` instead of being dropped on the floor.
+pub(crate) fn times_from(creation: u64, access: u64, write: u64, change: u64) -> SetTimes {
+    SetTimes {
+        created: timestamp(creation),
+        accessed: timestamp(access),
+        modified: timestamp(write).or(timestamp(change)),
+    }
+}
 
 impl Semantics {
     /// Attributes and timestamps. a silent no-op would be a lie, so an
@@ -42,27 +66,60 @@ impl Semantics {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_basic_info(
         &self,
-        _context: &FileContext,
-        _file_attributes: u32,
-        _creation_time: u64,
-        _last_access_time: u64,
-        _last_write_time: u64,
-        _last_change_time: u64,
-        _file_info: &mut FileInfo,
+        context: &FileContext,
+        file_attributes: u32,
+        creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        last_change_time: u64,
+        file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        Err(self.refuse("set_basic_info"))
+        self.attribute_change(file_attributes)?;
+        let times = times_from(
+            creation_time,
+            last_access_time,
+            last_write_time,
+            last_change_time,
+        );
+        let id = context.entry_id();
+        let entry =
+            if times.created.is_none() && times.accessed.is_none() && times.modified.is_none() {
+                // nothing asked to change: report what is there, do not move it
+                self.entry(id)?
+            } else {
+                let engine = Arc::clone(self.state.engine());
+                self.call("set_times", METADATA_DEADLINE, async move {
+                    engine.set_times(id, times).await
+                })?
+            };
+        *file_info = file_info_of(&entry, self.read_only());
+        Ok(())
     }
 
     /// Truncate or extend. compilers, databases and log rotation all depend on
     /// this one actually working.
+    ///
+    /// `set_allocation_size` asks to reserve space, not to change content: the
+    /// allocation this adapter reports is derived from the size, so there is
+    /// nothing to store and nothing to lie about — the size stays where it is.
     pub(crate) fn set_file_size(
         &self,
-        _context: &FileContext,
-        _new_size: u64,
-        _set_allocation_size: bool,
-        _file_info: &mut FileInfo,
+        context: &FileContext,
+        new_size: u64,
+        set_allocation_size: bool,
+        file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        Err(self.refuse("set_file_size"))
+        if context.handle().is_none() {
+            return Err(ntstatus::fsp_from_fs(&FsError::NotAFile {
+                id: context.entry_id(),
+            }));
+        }
+        if !set_allocation_size {
+            self.truncate_entry(context.entry_id(), new_size)?;
+        }
+        let entry = self.entry(context.entry_id())?;
+        *file_info = file_info_of(&entry, self.read_only());
+        Ok(())
     }
 
     /// Mark for deletion. never delete here: that is cleanup's job.
@@ -247,6 +304,129 @@ mod tests {
     use winfsp::constants::FspCleanupFlags;
 
     use crate::fileinfo::tests::Volume;
+
+    use super::*;
+
+    #[test]
+    fn a_timestamp_field_of_zero_or_minus_one_means_leave_it() {
+        let at = |seconds: u64| {
+            crate::state::filetime_from_system_time(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+            )
+        };
+        let none = times_from(0, 0, 0, 0);
+        assert!(none.created.is_none());
+        assert!(none.accessed.is_none());
+        assert!(none.modified.is_none());
+
+        let untouched = times_from(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        assert!(untouched.created.is_none());
+        assert!(untouched.modified.is_none());
+
+        let write = times_from(0, 0, at(1_700_000_000), 0);
+        let expected = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(write.modified, Some(expected));
+        assert!(write.created.is_none());
+
+        // change time is stored as the entry's modified time
+        let change_only = times_from(0, 0, 0, at(1_700_000_000));
+        assert_eq!(change_only.modified, Some(expected));
+        // and a write time wins when both are given
+        let both = times_from(0, 0, at(1_600_000_000), at(1_700_000_000));
+        assert_eq!(
+            both.modified,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn set_file_size_truncates_and_extends_what_was_staged() {
+        let volume = Volume::new().await;
+        let file = volume.create_file("a.txt").await;
+        volume.stage(file.id, b"0123456789").await;
+        let context = volume
+            .semantics
+            .context_for(&file, &volume.path("\\a.txt"), 0, Access::ReadWrite)
+            .unwrap();
+        let mut info = winfsp::filesystem::FileInfo::default();
+
+        volume
+            .semantics
+            .set_file_size(&context, 4, false, &mut info)
+            .expect("truncate");
+        assert_eq!(info.file_size, 4);
+
+        volume
+            .semantics
+            .set_file_size(&context, 16, false, &mut info)
+            .expect("extend");
+        assert_eq!(info.file_size, 16);
+        assert_eq!(volume.semantics.entry(file.id).unwrap().size, 16);
+
+        // an allocation-only request reserves nothing we can store: the size
+        // stays where it was
+        volume
+            .semantics
+            .set_file_size(&context, 4096, true, &mut info)
+            .expect("allocation hint");
+        assert_eq!(info.file_size, 16);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn set_file_size_on_a_directory_is_refused() {
+        let volume = Volume::new().await;
+        volume.engine.create_dir("", "docs").await.unwrap();
+        let docs = volume.semantics.entry_at("docs").unwrap();
+        let context = volume
+            .semantics
+            .context_for(
+                &docs,
+                &volume.path("\\docs"),
+                crate::dir::FILE_DIRECTORY_FILE,
+                Access::Read,
+            )
+            .unwrap();
+        let mut info = winfsp::filesystem::FileInfo::default();
+        let error = volume
+            .semantics
+            .set_file_size(&context, 0, false, &mut info)
+            .expect_err("a directory has no size");
+        assert_eq!(
+            error.to_ntstatus(),
+            windows::Win32::Foundation::STATUS_FILE_IS_A_DIRECTORY.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn set_basic_info_writes_the_time_it_was_given() {
+        let volume = Volume::new().await;
+        let file = volume.create_file("a.txt").await;
+        let context = volume
+            .semantics
+            .context_for(&file, &volume.path("\\a.txt"), 0, Access::ReadWrite)
+            .unwrap();
+        let mut info = winfsp::filesystem::FileInfo::default();
+
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+        let ticks = crate::state::filetime_from_system_time(when);
+        volume
+            .semantics
+            .set_basic_info(&context, 0, 0, 0, ticks, 0, &mut info)
+            .expect("set the write time");
+
+        let stored = volume.semantics.entry(file.id).unwrap();
+        assert_eq!(stored.modified_at, when);
+        // change time is reported from the same field
+        assert_eq!(info.last_write_time, ticks);
+        assert_eq!(info.change_time, ticks);
+
+        // an attribute word we cannot store is refused rather than dropped
+        let error = volume
+            .semantics
+            .set_basic_info(&context, FILE_ATTRIBUTE_READONLY.0, 0, 0, 0, 0, &mut info)
+            .expect_err("read-only is the mount's business");
+        assert_eq!(error.to_ntstatus(), STATUS_ACCESS_DENIED.0);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn attribute_words_we_do_not_store_are_refused() {
