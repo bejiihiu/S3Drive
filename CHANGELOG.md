@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   centralized retry policy (exponential backoff, equal jitter, cap,
   cancellation-aware).
 - Configuration (`s3drive-config`): TOML configuration with global,
-  cache and per-mount sections (multipart, retry), validation and
-  `S3DRIVE_*` environment overrides; credentials are never stored in
-  the file.
+  cache and per-mount sections (multipart, retry, volume size),
+  validation and `S3DRIVE_*` environment overrides; credentials are
+  never stored in the file.
 - Telemetry (`s3drive-telemetry`): one-shot `tracing` initialization
   with `EnvFilter` and optional JSON output.
 - Namespace core (`s3drive-namespace`): Windows-safe path validation
@@ -38,26 +38,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Block cache (`s3drive-cache`): byte-bounded in-memory L1 and a
   BLAKE3-verified disk L2, with dirty/pinned protection — staged data
   is never evicted.
-- Consistency layer (`s3drive-consistency`): conflict handling, orphan
-  cleanup and recovery for the write path.
-- Filesystem engine (`s3drive-fs`): staging-based write engine and the
-  filesystem model, independent of any mount mechanism.
-- Windows service shell (`s3drive-service`): service lifecycle
-  scaffolding on top of the filesystem host.
-- CLI shell (`s3drive-cli`): command surface shared by the binary,
-  including cache inspection commands.
-- Documentation: workspace and namespace architecture, WinFsp API
-  research and a working WinFsp↔Tokio bridge spike, S3 provider
-  research (conditional writes, multipart limits, provider
-  differences), crate selection, user guides (getting started, CLI
-  reference, FAQ).
+- Consistency layer (`s3drive-consistency`): crash recovery over the
+  journal, revision-conflict resolution (the local copy is saved before
+  any keep/discard decision) and orphan sweeps for staging and
+  interrupted multipart uploads.
+- File engine (`s3drive-fs`): Windows file semantics over the
+  namespace index, block cache and object store — open handles with
+  shared staging, conditional commits with journal + entry landed in
+  one transaction, delete-pending, indexed rename and recovery.
+- Windows service shell (`s3drive-service`): SCM control through
+  `sc.exe`, the service runner with a stop token, and the logon-task
+  autostart for interactive mounts; session-0 mount requests are
+  refused, not faked.
+- CLI (`s3drive-cli`): `config validate/show`, `cache inspect/clear`,
+  `status`, `doctor`, full `service` surface, and `mount`/`unmount`
+  that validate everything and report a distinct "engine not linked"
+  exit code until the adapter completes.
+- WinFsp adapter (`s3drive-winfsp`): the crate skeleton — the
+  exhaustive NTSTATUS mapping, volume parameters derived from
+  configuration, the callback-forwarding context and the bridge shape;
+  callback semantics are being filled in.
+- Documentation: workspace, namespace and WinFsp adapter architecture,
+  WinFsp API research and a working WinFsp↔Tokio bridge spike, S3
+  provider research plus a provider capability matrix, crate selection,
+  a core audit, and user guides (getting started, CLI reference, FAQ).
 - Project files: AGPL-3.0 license, README, issue and pull request
   templates, contribution guide, code of conduct, security policy,
   changelog and CI workflow.
 
 ### Notes
 
-- The filesystem engine and CLI shells are scaffolding in progress;
-  mounting a drive through WinFsp is not yet functional. See the
-  README roadmap for what works and what is being built.
+- The CLI is real for configuration, cache, status, doctor and service
+  commands; mounting a drive through WinFsp is not yet functional —
+  `mount`/`unmount` validate everything and then report a dedicated
+  "engine not linked" exit code. See the README roadmap for what works
+  and what is being built.
 - The project is licensed under AGPL-3.0-only.
