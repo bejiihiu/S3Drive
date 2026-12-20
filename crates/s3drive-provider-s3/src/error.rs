@@ -8,18 +8,19 @@
 //! `code()` (plus a few status-shaped codes some providers use), with typed
 //! variants covered because their `code()` reports the variant name.
 
-use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use s3drive_core::ObjectKey;
 use s3drive_storage::StorageError;
 
 /// Synthetic codes for failures that never reached the provider (transport,
-/// timeout, broken stream). They are deliberately not provider spellings:
-/// nobody downstream should mistake them for wire codes.
+/// timeout, broken stream, unusable credentials). They are deliberately not
+/// provider spellings: nobody downstream should mistake them for wire codes.
 pub(crate) const CODE_SDK_TIMEOUT: &str = "SdkTimeout";
 pub(crate) const CODE_SDK_DISPATCH: &str = "SdkDispatchFailure";
 pub(crate) const CODE_SDK_RESPONSE: &str = "SdkResponseError";
 pub(crate) const CODE_SDK_STREAM: &str = "SdkStreamError";
+pub(crate) const CODE_SDK_CREDENTIALS: &str = "SdkCredentialsNotLoaded";
 
 /// Classify one provider error code (+ message) into our error taxonomy.
 /// Pure function of the strings, so the verbatim-fixture unit tests below
@@ -71,10 +72,34 @@ where
             Some(CODE_SDK_TIMEOUT.to_owned()),
             "s3 request timed out before a response arrived",
         ),
-        SdkError::DispatchFailure(_) => StorageError::provider(
-            Some(CODE_SDK_DISPATCH.to_owned()),
-            "s3 request could not be dispatched (connection/DNS/TLS failure)",
-        ),
+        SdkError::DispatchFailure(err) => {
+            // the connector error carries the only detail there is: a DNS
+            // or TLS failure, a refused connection, or the credential chain
+            // refusing to hand out a signable identity. the connector's own
+            // Display is just the kind ("other"), so the source chain is
+            // where the actionable line lives.
+            let Some(connector) = err.as_connector_error() else {
+                return StorageError::provider(
+                    Some(CODE_SDK_DISPATCH.to_owned()),
+                    "s3 request could not be dispatched (connection/DNS/TLS failure)",
+                );
+            };
+            // "no credentials" wrapped in a dispatch failure is not a
+            // transport problem: retrying it just repeats the same empty
+            // chain, so it gets its own code and the retry loop skips it.
+            let code = if is_credentials_failure(connector) {
+                CODE_SDK_CREDENTIALS
+            } else {
+                CODE_SDK_DISPATCH
+            };
+            StorageError::provider(
+                Some(code.to_owned()),
+                format!(
+                    "s3 request could not be dispatched: {}",
+                    describe_causes(connector)
+                ),
+            )
+        }
         SdkError::ResponseError(_) => StorageError::provider(
             Some(CODE_SDK_RESPONSE.to_owned()),
             "s3 response was not a well-formed protocol response",
@@ -83,13 +108,50 @@ where
     }
 }
 
+/// One-line rendering of a connector failure: the connector's own message
+/// followed by its causes, which is where the actionable line lives
+/// ("no providers in chain provided credentials", "connection refused").
+fn describe_causes(error: &ConnectorError) -> String {
+    let mut rendered = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !rendered.contains(&text) {
+            rendered.push_str(": ");
+            rendered.push_str(&text);
+        }
+        source = cause.source();
+    }
+    rendered
+}
+
+/// Whether the cause chain under a dispatch failure is the credential
+/// provider refusing. Typed on purpose: the SDK wraps `CredentialsError`
+/// inside an opaque connector error, and a message match would break the
+/// day the SDK rewords it.
+fn is_credentials_failure(error: &ConnectorError) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<aws_credential_types::provider::error::CredentialsError>()
+            .is_some()
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 /// Whether the adapter's internal retry loop may retry this error.
 ///
 /// Trait-level `is_retryable` first (412/not-found/checksum/... stay
 /// terminal), then our synthetic transport codes: a dispatch failure means
-/// the request probably never landed, so one bounded retry is honest. The
-/// trait cannot know about those codes; they stay adapter-local (a future
-/// trait-level `Transient` variant could absorb them, not needed today).
+/// the request probably never landed, so one bounded retry is honest. An
+/// empty credential chain is the exception -- retrying cannot conjure
+/// credentials and only delays the honest failure. The trait cannot know
+/// about those codes; they stay adapter-local (a future trait-level
+/// `Transient` variant could absorb them, not needed today).
 pub(crate) fn should_retry(error: &StorageError, retry_conflict: bool) -> bool {
     if matches!(error, StorageError::ConditionalConflict) && !retry_conflict {
         return false;
@@ -195,5 +257,17 @@ mod tests {
     fn codeless_errors_stay_codeless() {
         let err = classify_code(None, "mystery", Some(&key()), None);
         assert!(matches!(err, StorageError::Provider { code: None, .. }));
+    }
+
+    #[test]
+    fn credential_failure_is_terminal() {
+        // an empty chain is not a transport blip: retrying repeats the same
+        // resolution and delays the honest failure.
+        let err = StorageError::provider(
+            Some(CODE_SDK_CREDENTIALS.to_owned()),
+            "s3 request could not be dispatched: no providers in chain provided credentials",
+        );
+        assert!(!should_retry(&err, true));
+        assert!(!err.is_retryable());
     }
 }

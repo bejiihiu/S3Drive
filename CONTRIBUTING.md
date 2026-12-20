@@ -61,7 +61,9 @@ Run the same three commands locally before pushing.
   bounded. The reasoning is in the
   [workspace architecture](docs/architecture/workspace.md).
 - One retry budget per logical operation, owned centrally; never let
-  an SDK's internal retries stack on top.
+  an SDK's internal retries stack on top, and never add a second loop
+  above it (a cache fetch is single-shot -- the store it calls owns the
+  budget).
 - Documentation comments on public items of library crates.
 
 ## Commit style

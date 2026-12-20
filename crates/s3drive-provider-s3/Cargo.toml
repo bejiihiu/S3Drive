@@ -10,6 +10,7 @@ description = "ObjectStore adapter over aws-sdk-s3: one mounted bucket, conditio
 workspace = true
 
 [dependencies]
+aws-config = { workspace = true }
 aws-credential-types = "1.4.0"
 aws-sdk-s3 = { workspace = true }
 aws-smithy-runtime-api = "1"

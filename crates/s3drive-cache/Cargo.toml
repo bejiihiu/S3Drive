@@ -15,7 +15,6 @@ bytes = { workspace = true }
 cachegirl = { version = "1.0.1", features = ["tokio"] }
 moka = { workspace = true }
 s3drive-core = { path = "../s3drive-core" }
-s3drive-utils = { path = "../s3drive-utils" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util = { workspace = true }

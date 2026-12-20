@@ -67,8 +67,10 @@
 //!   is materialised -- that bound comes from the caller's range, and an
 //!   open-ended range from 0 is the whole object by definition of the
 //!   request.) The response is cross-checked against the request
-//!   (`Content-Range` start/span, byte count): a provider that ignores
-//!   `Range` gets refused instead of returning wrong bytes as the slice.
+//!   (`Content-Range` start/span, byte count) in the `response` module: a
+//!   provider that ignores `Range`, claims an inverted span or one past the
+//!   object it reports gets a typed refusal instead of wrong bytes or an
+//!   arithmetic panic.
 //! - Checksums are sent verbatim (provider encoding, i.e. base64 for S3
 //!   native algorithms) on put/upload-part/complete for every algorithm
 //!   the SDK builders expose. Requested checksums are *not* gated on the
@@ -110,10 +112,12 @@
 //!
 //! [`RetryPolicy`]: s3drive_utils::RetryPolicy
 
-pub mod config;
-pub mod convert;
-pub mod error;
-pub mod store;
+mod config;
+mod convert;
+mod credentials;
+mod error;
+mod response;
+mod store;
 
 pub use config::S3StoreConfig;
 pub use store::S3Store;

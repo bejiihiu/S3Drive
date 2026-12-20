@@ -3,15 +3,28 @@
 //! L1 is an in-memory moka cache (byte-weighed, keyed by
 //! `(file_id, revision, block_index)` so a stale revision can never be served
 //! as current). L2 is a per-block on-disk store with BLAKE3 integrity,
-//! atomic `tmp`+`rename` writes, hash-verify-on-read, and a hard byte budget
-//! with LRU eviction that never touches dirty or pinned blocks. The
-//! bookkeeping of the L2 files -- registration, leases, crash recovery --
-//! is `cachegirl`'s job; see the `disk` module for the exact split.
+//! atomic `tmp`+`rename` writes, hash-verify-on-read, and a byte budget that
+//! is hard for clean blocks and best effort under protection: LRU eviction
+//! runs on insert and stops at dirty or pinned blocks, so protected data can
+//! hold the total over budget. The bookkeeping of the L2 files --
+//! registration, leases, crash recovery -- is `cachegirl`'s job; see the
+//! `disk` module for the exact split.
 //!
 //! Read path: L1 (verified, revision-checked) -> L2 (hash-verified,
 //! promoted into L1) -> single-flight network fetch. Concurrent requests for
 //! the same block coalesce onto one leader fetch; followers wait on a watch
 //! channel and get the same bytes or the same failure.
+//!
+//! # One retry budget, and it is not ours
+//!
+//! The fetcher is single-shot: one miss is one `fetch_block` call, with no
+//! internal loop and no policy knob in [`CacheConfig`]. Retrying belongs to
+//! the store underneath, which owns `s3drive_utils::retry` and the endpoint
+//! knowledge that decides what is retryable. A second budget here would
+//! multiply the store's attempts instead of replacing them, which is the
+//! exact failure mode the centralized policy exists to prevent.
+//! [`BlockFetchError`] keeps the transient/permanent classification intact,
+//! so the layer that does own the budget can act on it.
 //!
 //! Write-through of read data depends on [`CacheMode`]: `Minimal` keeps
 //! fetched blocks in RAM only, `Standard` persists them to disk too,
@@ -112,6 +125,59 @@ mod tests {
         let fetcher_arc = Arc::clone(&fetcher);
         let engine = CacheEngine::open(&root, config, fetcher_arc).await.unwrap();
         (engine, fetcher)
+    }
+
+    /// Always transient, never succeeds: the point is how many times the
+    /// cache calls it for one miss.
+    struct TransientFetcher {
+        calls: AtomicUsize,
+    }
+
+    impl BlockFetcher for TransientFetcher {
+        fn fetch_block<'a>(
+            &'a self,
+            _request: &'a FetchRequest,
+            _token: CancellationToken,
+        ) -> BoxFuture<'a, Result<Bytes, BlockFetchError>> {
+            let calls = &self.calls;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(BlockFetchError::Transient("provider wobbled".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_one_fetch_attempt() {
+        // one retry budget per logical operation, and it belongs to the
+        // store below the fetcher. a second loop here multiplies attempts
+        // (store budget x cache budget) instead of replacing them, so one
+        // miss must reach the fetcher exactly once and hand the typed
+        // transient error back up.
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-retry-{}", FileId::new_v7()));
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let fetcher = Arc::new(TransientFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = CacheEngine::open(&root, config, fetcher.clone())
+            .await
+            .unwrap();
+
+        let err = engine
+            .get_block(&test_key(0), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CacheError::Fetch(BlockFetchError::Transient(_))),
+            "the typed failure must survive the cache: {err:?}"
+        );
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            1,
+            "one miss is one fetcher call -- the store owns the retry budget"
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
@@ -229,6 +295,54 @@ mod tests {
             !engine.disk.contains(&clean),
             "clean block should be evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cache_of_only_protected_blocks_stays_over_budget() {
+        // the byte budget is hard for clean blocks and best effort under
+        // protection: with nothing evictable, the total simply stays over
+        // the limit instead of touching staged data.
+        let block_size = 16;
+        let capacity = 16; // room for exactly one block
+        let (engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
+
+        for i in 0..2u64 {
+            let key = BlockKey::new(test_file(), rev("\"v1\""), i);
+            engine
+                .put_block(&key, Bytes::from(vec![i as u8; block_size as usize]), true)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            engine.evict_now().await.unwrap(),
+            0,
+            "dirty blocks are not eviction candidates, so there is nothing to do"
+        );
+        assert_eq!(engine.disk.entry_count(), 2);
+        assert_eq!(
+            engine.disk.total_bytes(),
+            capacity * 2,
+            "protected data is allowed to hold the cache over budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_now_without_candidates_is_a_no_op() {
+        let block_size = 16;
+        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+
+        // empty cache: nothing to evict and no error about it
+        assert_eq!(engine.evict_now().await.unwrap(), 0);
+
+        // one clean block well under budget: same answer
+        let key = test_key(0);
+        engine
+            .put_block(&key, Bytes::from(vec![1u8; block_size as usize]), false)
+            .await
+            .unwrap();
+        assert_eq!(engine.evict_now().await.unwrap(), 0);
+        assert_eq!(engine.disk.entry_count(), 1);
     }
 
     #[tokio::test]

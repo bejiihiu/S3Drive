@@ -37,6 +37,7 @@ use crate::convert::{
 use crate::error::CODE_SDK_STREAM;
 use crate::error::classify_sdk;
 use crate::error::should_retry;
+use crate::response::{check_range_response, parse_content_range};
 
 /// Attach a core checksum to a fluent builder, verbatim. All three builders
 /// we use (put/upload-part/complete) expose the same `checksum_*` method
@@ -319,75 +320,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Parsed `Content-Range: bytes <start>-<end>/<total-or-*>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContentRange {
-    start: u64,
-    end: u64,
-    total: Option<u64>,
-}
-
-fn parse_content_range(raw: &str) -> Option<ContentRange> {
-    let rest = raw.trim().strip_prefix("bytes ")?;
-    let (span, total) = rest.split_once('/')?;
-    let (start, end) = span.split_once('-')?;
-    Some(ContentRange {
-        start: start.parse().ok()?,
-        end: end.parse().ok()?,
-        total: if total == "*" {
-            None
-        } else {
-            Some(total.parse().ok()?)
-        },
-    })
-}
-
-/// Cross-check a ranged response against what was asked for. A provider
-/// that silently ignores `Range` and ships the whole object must not pass
-/// as "here is your slice" -- that is wrong data with no error attached.
-/// Returns the total object size when the provider reported one.
-fn check_range_response(
-    requested_start: u64,
-    requested_len: Option<u64>,
-    data_len: u64,
-    content_range: Option<ContentRange>,
-) -> Result<Option<u64>, StorageError> {
-    if let Some(cr) = content_range {
-        if cr.start != requested_start {
-            return Err(StorageError::provider(
-                Some("RangeHeaderMismatch".to_owned()),
-                format!(
-                    "provider returned a range starting at {} but {} was requested",
-                    cr.start, requested_start
-                ),
-            ));
-        }
-        // providers may clamp to EOF, but the bytes for the span they claim
-        // to have sent must actually be here.
-        let span_len = cr.end - cr.start + 1;
-        if data_len != span_len {
-            return Err(StorageError::provider(
-                Some("RangeHeaderMismatch".to_owned()),
-                format!(
-                    "provider content-range claims {span_len} bytes but the body carried {data_len}"
-                ),
-            ));
-        }
-        return Ok(cr.total);
-    }
-    if let Some(want) = requested_len
-        && data_len > want
-    {
-        return Err(StorageError::provider(
-            Some("RangeHeaderMismatch".to_owned()),
-            format!(
-                "provider returned {data_len} bytes for a {want}-byte range (Range header ignored?)"
-            ),
-        ));
-    }
-    Ok(None)
-}
-
 /// Conditions are only ever *sent* when the endpoint profile confirms
 /// conditional writes. `Unknown`/`Unavailable` means the provider may
 /// ignore the headers, and a write that looks conditional but is not loses
@@ -503,8 +435,10 @@ impl ObjectStore for S3Store {
                                 resp.e_tag.as_deref(),
                                 resp.version_id.as_deref(),
                             )?;
-                            let content_range =
-                                resp.content_range.as_deref().and_then(parse_content_range);
+                            let content_range = match resp.content_range.as_deref() {
+                                Some(raw) => Some(parse_content_range(raw)?),
+                                None => None,
+                            };
 
                             // The wire body is streamed chunk by chunk into a buffer
                             // sized by the *requested range* (the Range header above
@@ -1449,35 +1383,6 @@ mod tests {
         .unwrap();
         assert!(S3Store::verify_checksum(&expected, b"hello world").is_ok());
         assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
-    }
-
-    #[test]
-    fn content_range_parses_and_checks() {
-        let cr = parse_content_range("bytes 100-199/1234").unwrap();
-        assert_eq!(
-            cr,
-            ContentRange {
-                start: 100,
-                end: 199,
-                total: Some(1234)
-            }
-        );
-        assert_eq!(parse_content_range("bytes 0-9/*").unwrap().total, None);
-        assert!(parse_content_range("nonsense").is_none());
-
-        // exact slice: fine, total surfaces
-        assert_eq!(
-            check_range_response(100, Some(100), 100, Some(cr)).unwrap(),
-            Some(1234)
-        );
-        // provider shipped a different span than claimed: refuse
-        assert!(check_range_response(100, Some(100), 50, Some(cr)).is_err());
-        // wrong start: refuse
-        assert!(check_range_response(0, Some(100), 100, Some(cr)).is_err());
-        // no content-range and more bytes than asked: Range was ignored
-        assert!(check_range_response(10, Some(5), 999, None).is_err());
-        // open-ended range without headers: nothing to check against
-        assert_eq!(check_range_response(10, None, 42, None).unwrap(), None);
     }
 
     #[test]
