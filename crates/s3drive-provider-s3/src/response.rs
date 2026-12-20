@@ -1,0 +1,223 @@
+//! What the provider claims about a ranged response, checked before those
+//! bytes reach the trait outcome.
+//!
+//! Provider headers are untrusted input. A provider that silently ignored
+//! `Range` and shipped the whole object must not pass as "here is your
+//! slice" -- that is wrong data with no error attached -- and a header that
+//! is inverted or wider than the object it describes must be a typed refusal
+//! rather than arithmetic that panics in debug and wraps in release.
+
+use s3drive_storage::StorageError;
+
+/// Parsed `Content-Range: bytes <start>-<end>/<total-or-*>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) total: Option<u64>,
+}
+
+/// One spelling for every "the provider's range claim is unusable" refusal,
+/// so a caller can tell a lying provider from a transport or auth failure.
+fn mismatch(message: impl Into<String>) -> StorageError {
+    StorageError::provider(Some("RangeHeaderMismatch".to_owned()), message)
+}
+
+/// Parse a provider `Content-Range` header.
+///
+/// A header that is present but cannot be read as a span is refused instead
+/// of being dropped: dropping it would fall back to the weaker byte-count
+/// check on a response the provider is already being creative about.
+pub(crate) fn parse_content_range(raw: &str) -> Result<ContentRange, StorageError> {
+    let malformed = || mismatch(format!("malformed content-range header {raw:?}"));
+    let rest = raw.trim().strip_prefix("bytes ").ok_or_else(malformed)?;
+    let (span, total) = rest.split_once('/').ok_or_else(malformed)?;
+    let (start, end) = span.split_once('-').ok_or_else(malformed)?;
+    let start: u64 = start.parse().map_err(|_| malformed())?;
+    let end: u64 = end.parse().map_err(|_| malformed())?;
+    if end < start {
+        return Err(mismatch(format!(
+            "provider content-range {start}-{end} ends before it starts"
+        )));
+    }
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse::<u64>().map_err(|_| malformed())?)
+    };
+    Ok(ContentRange { start, end, total })
+}
+
+/// Cross-check a ranged response against what was asked for. Returns the
+/// total object size when the provider reported one.
+///
+/// The span is recomputed with checked arithmetic on purpose: `end < start`
+/// would underflow a plain subtraction, and that panic (or, worse, the
+/// wrapped length in a release build) is exactly what untrusted input must
+/// never be able to reach.
+pub(crate) fn check_range_response(
+    requested_start: u64,
+    requested_len: Option<u64>,
+    data_len: u64,
+    content_range: Option<ContentRange>,
+) -> Result<Option<u64>, StorageError> {
+    if let Some(cr) = content_range {
+        if cr.start != requested_start {
+            return Err(mismatch(format!(
+                "provider returned a range starting at {} but {requested_start} was requested",
+                cr.start
+            )));
+        }
+        // providers may clamp to EOF, so a short span is legitimate; a span
+        // that cannot be a length at all, or one that runs past the object
+        // it claims to describe or past what was asked for, is not.
+        let span_len = cr
+            .end
+            .checked_sub(cr.start)
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(|| {
+                mismatch(format!(
+                    "provider content-range {}-{} is not a usable span",
+                    cr.start, cr.end
+                ))
+            })?;
+        if let Some(total) = cr.total
+            && cr.end >= total
+        {
+            return Err(mismatch(format!(
+                "provider content-range {}-{} ends past the {total}-byte object",
+                cr.start, cr.end
+            )));
+        }
+        if let Some(want) = requested_len {
+            let requested_end = requested_start
+                .checked_add(want)
+                .ok_or_else(|| mismatch("requested range overflows the offset space"))?;
+            if cr.end >= requested_end {
+                return Err(mismatch(format!(
+                    "provider content-range {}-{} runs past the requested range (exclusive end {requested_end})",
+                    cr.start, cr.end
+                )));
+            }
+        }
+        if data_len != span_len {
+            return Err(mismatch(format!(
+                "provider content-range claims {span_len} bytes but the body carried {data_len}"
+            )));
+        }
+        return Ok(cr.total);
+    }
+    if let Some(want) = requested_len
+        && data_len > want
+    {
+        return Err(mismatch(format!(
+            "provider returned {data_len} bytes for a {want}-byte range (Range header ignored?)"
+        )));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn content_range_parses_and_checks() {
+        let cr = parse_content_range("bytes 100-199/1234").unwrap();
+        assert_eq!(
+            cr,
+            ContentRange {
+                start: 100,
+                end: 199,
+                total: Some(1234)
+            }
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*").unwrap().total, None);
+        assert!(parse_content_range("nonsense").is_err());
+        assert!(parse_content_range("bytes 100-99/1234").is_err());
+
+        // exact slice: fine, total surfaces
+        assert_eq!(
+            check_range_response(100, Some(100), 100, Some(cr)).unwrap(),
+            Some(1234)
+        );
+        // provider shipped a different span than claimed: refuse
+        assert!(check_range_response(100, Some(100), 50, Some(cr)).is_err());
+        // wrong start: refuse
+        assert!(check_range_response(0, Some(100), 100, Some(cr)).is_err());
+        // no content-range and more bytes than asked: Range was ignored
+        assert!(check_range_response(10, Some(5), 999, None).is_err());
+        // open-ended range without headers: nothing to check against
+        assert_eq!(check_range_response(10, None, 42, None).unwrap(), None);
+    }
+
+    #[test]
+    fn content_range_end_before_start_is_a_typed_error_not_an_underflow() {
+        // a provider-supplied header is untrusted input: `end < start` used
+        // to be subtracted before anything else, panicking in debug and
+        // wrapping the span length in release. it has to be a refusal.
+        let inverted = ContentRange {
+            start: 100,
+            end: 99,
+            total: Some(1234),
+        };
+        let err = check_range_response(100, Some(100), 0, Some(inverted))
+            .expect_err("an inverted span must be refused");
+        assert!(
+            matches!(err, StorageError::Provider { .. }),
+            "expected a provider error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn content_range_end_past_the_object_is_refused() {
+        // the provider says the object is 100 bytes and that it sent bytes
+        // 0-500 of it: the two claims cannot both hold.
+        let past_eof = ContentRange {
+            start: 0,
+            end: 500,
+            total: Some(100),
+        };
+        let err = check_range_response(0, Some(501), 501, Some(past_eof))
+            .expect_err("a span past the reported object size must be refused");
+        assert!(
+            matches!(err, StorageError::Provider { .. }),
+            "expected a provider error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn content_range_end_past_the_requested_range_is_refused() {
+        // asked for 100 bytes at offset 0, got a claim of 200: answering
+        // that as "here is your slice" would hand the caller bytes it never
+        // asked for.
+        let too_wide = ContentRange {
+            start: 0,
+            end: 199,
+            total: Some(1234),
+        };
+        let err = check_range_response(0, Some(100), 200, Some(too_wide))
+            .expect_err("a span wider than the request must be refused");
+        assert!(
+            matches!(err, StorageError::Provider { .. }),
+            "expected a provider error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn clamped_span_at_eof_still_passes() {
+        // 20 bytes asked at offset 90 of a 100-byte object: the provider
+        // clamps to 90-99, which is a legitimate short answer.
+        let clamped = ContentRange {
+            start: 90,
+            end: 99,
+            total: Some(100),
+        };
+        assert_eq!(
+            check_range_response(90, Some(20), 10, Some(clamped)).unwrap(),
+            Some(100)
+        );
+    }
+}
