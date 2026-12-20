@@ -33,6 +33,8 @@ pub mod uninstall;
 pub mod wizard;
 
 #[cfg(test)]
+mod preview;
+#[cfg(test)]
 mod testkit;
 
 pub use console::{CmdTerminal, Terminal, Theme};

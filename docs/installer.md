@@ -13,6 +13,11 @@ No arguments means the menu: install, change the configuration, repair,
 uninstall, install from a file, or quit. Every other mode is a subcommand or a
 flag for scripted use.
 
+The screens themselves — every question, the summary, the reports — are in
+[Installer screen preview](installer-preview.md), captured from the program's
+own render; the coloured version is
+[installer-preview.html](installer-preview.html).
+
 ## What setup does
 
 Installing puts four things on the machine and then one autostart entry:
@@ -33,7 +38,9 @@ portable test. Everything below uses `%ProgramData%\S3Drive`.
 ### Install
 
 Asks for every answer with a screen per question, shows the whole result one
-last time, and only then touches the machine.
+last time, and only then touches the machine. Between that confirmation and the
+report the screen says what setup is doing; the work itself is a single pass,
+so there is no per-step progress to show.
 
 - The binary is copied through a staging file and renamed into place, so an
   interrupted copy never leaves a half binary.

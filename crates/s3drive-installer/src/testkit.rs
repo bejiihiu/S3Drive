@@ -248,6 +248,11 @@ impl Scripted {
     pub fn drawn_text(&self) -> String {
         self.screens.join("\n")
     }
+
+    /// Every frame, one per screen: the preview in `docs/` is nothing but this.
+    pub fn screens(&self) -> &[String] {
+        &self.screens
+    }
 }
 
 impl crate::console::Terminal for Scripted {
