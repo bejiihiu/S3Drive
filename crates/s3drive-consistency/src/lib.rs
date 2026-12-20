@@ -46,6 +46,7 @@
 
 pub mod conflict;
 pub mod error;
+pub mod orphan;
 mod time;
 
 pub mod recovery;
@@ -55,4 +56,5 @@ pub use conflict::{
     RevisionRecord,
 };
 pub use error::{ConsistencyError, Result};
+pub use orphan::{Orphan, OrphanCollector, OrphanReport};
 pub use recovery::{RecoveryAction, RecoveryManager, RecoveryPolicy, RecoveryReport, StagedPolicy};

@@ -52,6 +52,28 @@ pub enum ConsistencyError {
         #[source]
         source: std::io::Error,
     },
+    /// Walking the staging root or removing a swept file failed for a reason
+    /// other than "already gone".
+    #[error("could not sweep staging root {path:?}: {source}")]
+    Sweep {
+        /// Directory or file that failed.
+        path: PathBuf,
+        /// Underlying io failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The provider handed back an identifier this crate cannot use. Not
+    /// something to guess around: an upload we cannot name is an upload we
+    /// cannot abort.
+    #[error("provider gave an unusable {what} {value:?}: {reason}")]
+    InvalidProviderValue {
+        /// Which identifier.
+        what: &'static str,
+        /// The value, verbatim.
+        value: String,
+        /// Why it was rejected.
+        reason: String,
+    },
     /// A stored conflict record cannot be interpreted.
     #[error("conflict record {path:?} is malformed: {reason}")]
     CorruptConflict {

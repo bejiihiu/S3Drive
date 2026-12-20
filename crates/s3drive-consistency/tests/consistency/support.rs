@@ -74,6 +74,9 @@ impl Fixture {
     /// Raw bytes in the fixture dir, no registry row.
     pub fn bytes(&self, name: &str) -> PathBuf {
         let path = self.dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create bytes dir");
+        }
         std::fs::write(&path, b"payload").expect("write staging bytes");
         path
     }
