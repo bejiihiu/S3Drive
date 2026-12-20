@@ -497,6 +497,53 @@ async fn cancelling_a_marking_gives_the_name_back() {
 }
 
 #[tokio::test]
+async fn a_marked_entry_accepts_no_new_handle_until_the_marking_is_gone() {
+    let h = Harness::new().await;
+    let file = h.create_file("np.txt").await;
+    {
+        let writer = h.engine.open("np.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"data").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let holder = h.engine.open("np.txt", Access::Read).await.unwrap();
+    h.engine.mark_delete(file.id).await.unwrap();
+
+    // both doors refuse: by path, and by the record the adapter carries
+    let by_path = h
+        .engine
+        .open("np.txt", Access::Read)
+        .await
+        .err()
+        .expect("a marked entry takes no new handle");
+    assert!(
+        matches!(by_path, FsError::DeletePending { id } if id == file.id),
+        "{by_path:?}"
+    );
+    let by_id = h
+        .engine
+        .open_entry(file.clone(), Access::Read)
+        .await
+        .err()
+        .expect("a marked entry takes no new handle");
+    assert!(
+        matches!(by_id, FsError::DeletePending { id } if id == file.id),
+        "{by_id:?}"
+    );
+
+    // the handle that already had the file keeps working, as windows wants
+    assert_eq!(
+        holder.read_at(0, 4).await.unwrap(),
+        Bytes::from_static(b"data")
+    );
+
+    // taking the marking back gives the name back
+    h.engine.cancel_delete(file.id).await.unwrap();
+    let handle = h.engine.open("np.txt", Access::Read).await.unwrap();
+    handle.close().await.unwrap();
+    holder.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_a_finished_delete_is_an_error() {
     let h = Harness::new().await;
     let file = h.create_file("z.txt").await;

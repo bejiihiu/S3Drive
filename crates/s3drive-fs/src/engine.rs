@@ -256,7 +256,8 @@ impl FileEngine {
     /// # Errors
     ///
     /// [`FsError::Index`] when the path does not resolve or names a
-    /// directory, io errors adopting a leftover staging file.
+    /// directory, [`FsError::DeletePending`] when the entry is marked for
+    /// deletion, io errors adopting a leftover staging file.
     pub async fn open(&self, path: &str, access: Access) -> Result<FileHandle> {
         let entry = self.inner.resolve(path).await?;
         self.open_entry(entry, access).await
@@ -266,7 +267,8 @@ impl FileEngine {
     ///
     /// # Errors
     ///
-    /// [`FsError::NotAFile`] for directories.
+    /// [`FsError::NotAFile`] for directories, [`FsError::DeletePending`] when
+    /// the entry is marked for deletion.
     pub async fn open_entry(&self, entry: EntryRecord, access: Access) -> Result<FileHandle> {
         if entry.kind != EntryKind::File {
             return Err(FsError::NotAFile { id: entry.id });
@@ -547,8 +549,15 @@ impl Inner {
     }
 
     /// Get or create the shared open state for an entry, adopting any
-    /// staging left behind by an earlier run.
+    /// staging left behind by an earlier run. a delete-pending entry is
+    /// refused here, which is the one door both `open` and the adapter's
+    /// entry-by-id open come through.
     pub(crate) async fn open_entry(&self, id: EntryId) -> Result<Arc<OpenEntry>> {
+        // the stored state, not the caller's record: a marking that landed
+        // after the caller resolved the path still has to keep it out.
+        if self.entry(id).await?.is_delete_pending() {
+            return Err(FsError::DeletePending { id });
+        }
         let mut map = self.entries.lock().await;
         if let Some(open) = map.get(&id) {
             return Ok(Arc::clone(open));

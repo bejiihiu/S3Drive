@@ -61,6 +61,13 @@ pub enum FsError {
         /// The offending entry id.
         id: EntryId,
     },
+    /// The entry is marked for deletion. the handles that already have it keep
+    /// working; a new one is refused until the marking is taken back.
+    #[error("entry {id} is pending deletion")]
+    DeletePending {
+        /// The entry that is going away.
+        id: EntryId,
+    },
     /// The handle was already closed.
     #[error("file handle is closed")]
     HandleClosed,
