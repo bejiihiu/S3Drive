@@ -73,6 +73,7 @@ pub mod metadata;
 pub mod recovery;
 mod staging;
 
+pub use delete::DeleteOutcome;
 pub use engine::{DEFAULT_PART_SIZE, EngineConfig, FileEngine, MIN_PART_SIZE};
 pub use error::{FsError, Result};
 pub use fetcher::{StoreBlockFetcher, block_fetcher};

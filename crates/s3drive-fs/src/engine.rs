@@ -28,6 +28,7 @@ use s3drive_storage::ObjectStore;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::delete::DeleteOutcome;
 use crate::error::{FsError, Result};
 use crate::handle::{Access, FileHandle};
 use crate::metadata::{SharedIndex, shared_index};
@@ -333,6 +334,44 @@ impl FileEngine {
     pub async fn remove(&self, path: &str) -> Result<()> {
         let entry = self.inner.resolve(path).await?;
         self.inner.delete_entry(entry).await
+    }
+
+    /// Mark an entry delete-pending (windows `set_delete`): the name stays
+    /// taken, the handles that already have it keep working, no new open is
+    /// accepted, and nothing is removed from the bucket yet.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a missing entry, the root, a non-empty
+    /// directory, or an entry that is already marked.
+    pub async fn mark_delete(&self, id: EntryId) -> Result<EntryRecord> {
+        let entry = self.inner.entry(id).await?;
+        self.inner.mark_delete(entry).await
+    }
+
+    /// Finish a marking from [`FileEngine::mark_delete`] (windows
+    /// `cleanup`). while a handle is still open the delete stays
+    /// [`DeleteOutcome::Deferred`] and the last close purges it; repeated
+    /// calls are idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the entry is not delete-pending,
+    /// [`FsError::Conflict`] when the object moved under the base revision.
+    pub async fn finish_defer(&self, id: EntryId) -> Result<DeleteOutcome> {
+        self.inner.finish_defer(id).await
+    }
+
+    /// Take a delete marking back: the entry is active and its name usable
+    /// again. refused once the delete reached the bucket.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the entry is not delete-pending,
+    /// [`FsError::Metadata`] when the delete operation is past the point of
+    /// no return.
+    pub async fn cancel_delete(&self, id: EntryId) -> Result<EntryRecord> {
+        self.inner.cancel_delete(id).await
     }
 
     /// Force a commit of whatever the entry has staged, without closing a

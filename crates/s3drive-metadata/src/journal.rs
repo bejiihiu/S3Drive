@@ -209,23 +209,18 @@ pub trait JournalStore {
         revision: Revision,
         now: SystemTime,
     ) -> Result<(EntryRecord, JournalOperation)>;
-    /// Give up on an operation whose remote work will never happen, from
-    /// any non-`cleaned` state, landing it in `cleaned`.
-    ///
-    /// This is the one deliberate bypass of the one-step rule, and it exists
-    /// because recovery has no other exit: a `pending` or `staged` operation
-    /// that the user (or a policy) decides not to upload cannot legally walk
-    /// the whole chain to `cleaned`, and leaving it non-`cleaned` means every
-    /// future recovery sweep resurrects it forever. Callers that still owe a
-    /// remote write must not call this; abandoning is for work being thrown
-    /// away, not for work being skipped this round.
+    /// Forget an operation that will never run. only a `pending` row may be
+    /// discarded: nothing has been staged and nothing was sent, so there is
+    /// no remote state to forget. a row that already reached `uploading`
+    /// owns bytes somewhere and stays.
     ///
     /// # Errors
     ///
-    /// [`MetadataError::JournalNotFound`],
-    /// [`MetadataError::InvalidTransition`] if the operation is already
-    /// `cleaned`.
-    fn abandon_journal(&mut self, id: Uuid, now: SystemTime) -> Result<JournalOperation>;
+    /// [`MetadataError::JournalNotFound`] for an unknown id, and
+    /// [`MetadataError::InvalidTransition`] (target `pending`) when the row
+    /// already left `pending`.
+    fn discard_journal(&mut self, id: Uuid) -> Result<()>;
+
     /// Every operation not yet `cleaned`, oldest first — the
     /// crash-recovery to-do list.
     ///
@@ -517,21 +512,20 @@ impl JournalStore for MetadataDb {
         Ok((entry, op))
     }
 
-    fn abandon_journal(&mut self, id: Uuid, now: SystemTime) -> Result<JournalOperation> {
+    fn discard_journal(&mut self, id: Uuid) -> Result<()> {
         let current = fetch_required_on(self.conn(), id)?;
-        if current.state == JournalState::Cleaned {
+        if current.state != JournalState::Pending {
             return Err(MetadataError::InvalidTransition {
                 id,
                 from: current.state,
-                to: JournalState::Cleaned,
+                to: JournalState::Pending,
             });
         }
         self.conn_mut().execute(
-            "UPDATE journal_operations SET state = 'cleaned', updated_at = ?2 \
-             WHERE id = ?1 AND state <> 'cleaned'",
-            params![id.to_string(), ts_to_i64(now)?],
+            "DELETE FROM journal_operations WHERE id = ?1 AND state = 'pending'",
+            params![id.to_string()],
         )?;
-        fetch_required_on(self.conn(), id)
+        Ok(())
     }
 
     fn list_pending_journal(&self) -> Result<Vec<JournalOperation>> {
@@ -633,40 +627,6 @@ mod tests {
             .create_file(root, name, 0, Revision::none(), now)
             .unwrap();
         rec.id
-    }
-
-    #[test]
-    fn abandon_lands_in_cleaned_from_any_live_state() {
-        let (mut db, path) = test_db("abandon");
-        let file_id = put_file(&mut db, "a.txt", ts(1));
-
-        // pending -> cleaned in one hop
-        let pending = db
-            .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
-            .unwrap();
-        let abandoned = db.abandon_journal(pending.id, ts(11)).unwrap();
-        assert_eq!(abandoned.state, JournalState::Cleaned);
-
-        // staged -> cleaned too (the discard-staged path)
-        let staged = db
-            .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(20))
-            .unwrap();
-        let _ = db
-            .transition_journal(staged.id, JournalState::Staged, ts(21))
-            .unwrap();
-        let abandoned = db.abandon_journal(staged.id, ts(22)).unwrap();
-        assert_eq!(abandoned.state, JournalState::Cleaned);
-
-        // abandoned ops drop out of the recovery to-do list
-        assert!(db.list_pending_journal().unwrap().is_empty());
-
-        // cleaning twice is a caller bug, not a silent no-op
-        let err = db.abandon_journal(pending.id, ts(30)).unwrap_err();
-        assert!(
-            matches!(err, MetadataError::InvalidTransition { .. }),
-            "got {err:?}"
-        );
-        cleanup(&path);
     }
 
     #[test]

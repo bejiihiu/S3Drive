@@ -8,7 +8,9 @@ mod support;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use s3drive_fs::{Access, FsError};
+use s3drive_fs::{Access, DeleteOutcome, FsError};
+use s3drive_metadata::MetadataError;
+use s3drive_namespace::IndexError;
 use support::{CompleteFault, FakeStore, Harness};
 
 #[tokio::test]
@@ -295,4 +297,118 @@ async fn empty_directory_delete_is_index_only() {
     h.engine.create_dir("", "sub").await.unwrap();
     h.engine.remove("sub").await.unwrap();
     assert!(h.engine.lookup("", "sub").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn marking_a_delete_waits_for_the_last_handle() {
+    let h = Harness::new().await;
+    let file = h.create_file("m.txt").await;
+    {
+        let writer = h.engine.open("m.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"bye").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let holder = h.engine.open("m.txt", Access::Read).await.unwrap();
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    let marked = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert!(marked.is_delete_pending(), "the marking is visible");
+    assert!(h.object(&file).is_some(), "nothing is gone yet");
+
+    // finishing now is a no-op while a handle still has the file open
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Deferred
+    );
+    assert!(h.object(&file).is_some());
+
+    // the last close purges, exactly like a plain remove does
+    holder.close().await.unwrap();
+    assert!(h.object(&file).is_none());
+    assert!(h.engine.lookup("", "m.txt").await.unwrap().is_none());
+
+    // and finishing again is idempotent, not an error
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Purged
+    );
+}
+
+#[tokio::test]
+async fn finishing_without_handles_purges_right_away() {
+    let h = Harness::new().await;
+    let file = h.create_file("f.txt").await;
+    {
+        let writer = h.engine.open("f.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"gone").await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    assert!(
+        h.object(&file).is_some(),
+        "the marking alone removes nothing"
+    );
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Purged
+    );
+    assert!(h.object(&file).is_none());
+    assert!(h.engine.lookup("", "f.txt").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancelling_a_marking_gives_the_name_back() {
+    let h = Harness::new().await;
+    let file = h.create_file("c.txt").await;
+    {
+        let writer = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"mine").await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    let back = h.engine.cancel_delete(file.id).await.unwrap();
+    assert!(!back.is_delete_pending(), "the entry is active again");
+    assert_eq!(
+        h.engine.lookup("", "c.txt").await.unwrap().unwrap().id,
+        file.id,
+        "the name resolves to the same entry"
+    );
+
+    // it is a normal file again: writable, and the old bytes are still there
+    let handle = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+    assert_eq!(
+        handle.read_at(0, 4).await.unwrap(),
+        Bytes::from_static(b"mine")
+    );
+    handle.write_at(0, b"still mine").await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"still mine"));
+
+    // the cancelled delete left nothing for recovery to finish
+    let report = h.engine.recover().await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(
+        h.object(&file).is_some(),
+        "recovery never deletes a live entry"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_finished_delete_is_an_error() {
+    let h = Harness::new().await;
+    let file = h.create_file("z.txt").await;
+    h.engine.mark_delete(file.id).await.unwrap();
+    h.engine.finish_defer(file.id).await.unwrap();
+
+    let error = h.engine.cancel_delete(file.id).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FsError::Index(IndexError::EntryNotFound { .. })
+                | FsError::Metadata(MetadataError::Index(IndexError::EntryNotFound { .. }))
+        ),
+        "a purged entry cannot be cancelled, got {error:?}"
+    );
 }

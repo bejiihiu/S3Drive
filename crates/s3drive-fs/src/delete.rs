@@ -15,18 +15,33 @@
 //!
 //! the last close of a delete-pending entry runs step 3, and so does
 //! recovery for anything a crash left behind.
+//!
+//! cancelling a marking (`set_disposition(false)`) has to drop the journal
+//! row *before* it unfreezes the entry. the other order would let a crash
+//! land between the two, and recovery would then finish a delete the caller
+//! took back — which is the one direction this file must never go.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use s3drive_core::ObjectKey;
 use s3drive_metadata::{JournalOpType, JournalState};
-use s3drive_namespace::{EntryId, EntryKind, EntryRecord};
+use s3drive_namespace::{EntryId, EntryKind, EntryRecord, EntryState, IndexError};
 use s3drive_storage::DeleteRequest;
 use uuid::Uuid;
 
 use crate::engine::{Inner, OpenEntry};
-use crate::error::Result;
+use crate::error::{FsError, Result};
+
+/// What [`crate::FileEngine::finish_defer`] ended up doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object (when it had one) and the index entry are gone.
+    Purged,
+    /// The entry is delete-pending and a handle is still open; the last
+    /// close purges it, exactly like a finished `remove`.
+    Deferred,
+}
 
 impl Inner {
     /// Last-close work for one handle set: commit pending bytes, or finish a
@@ -47,46 +62,110 @@ impl Inner {
         Ok(())
     }
 
-    /// Delete a path: files go through the journal, directories are
-    /// index-only (an empty directory has no object of its own).
+    /// Delete a path: mark it, then finish. files go through the journal,
+    /// directories are index-only (an empty directory has no object of its
+    /// own), and an open handle defers the finish to the last close.
     ///
     /// # Errors
     ///
     /// [`FsError::Index`] for a missing entry, a non-empty directory or a
     /// second delete; [`FsError::Conflict`] when the object moved.
     pub(crate) async fn delete_entry(&self, entry: EntryRecord) -> Result<()> {
-        if entry.kind == EntryKind::Directory {
-            let mut index = self.index.lock().await;
-            let now = SystemTime::now();
-            index.delete(entry.id, now)?;
-            index.purge(entry.id)?;
-            return Ok(());
+        let id = entry.id;
+        self.mark_delete(entry).await?;
+        self.finish_defer(id).await?;
+        Ok(())
+    }
+
+    /// Phase one of a windows delete: journal the operation, then freeze the
+    /// entry. nothing is sent to the bucket here.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a missing entry, the root, a non-empty
+    /// directory, or an entry that is already delete-pending.
+    pub(crate) async fn mark_delete(&self, entry: EntryRecord) -> Result<EntryRecord> {
+        let mut index = self.index.lock().await;
+        let stored = index.get(entry.id)?;
+        if stored.state != EntryState::Active {
+            // said before the journal row is opened: a refused marking must
+            // not leave a delete operation behind for recovery to find.
+            return Err(FsError::Index(IndexError::InvalidState {
+                id: stored.id,
+                state: stored.state,
+                expected: "an active entry".to_owned(),
+            }));
         }
-        let operation = {
-            let mut index = self.index.lock().await;
-            let now = SystemTime::now();
-            let operation = index.begin_journal(
-                entry.id,
+        let now = SystemTime::now();
+        if stored.kind == EntryKind::File {
+            index.begin_journal(
+                stored.id,
                 JournalOpType::Delete,
-                entry.revision.clone(),
+                stored.revision.clone(),
                 None,
                 now,
             )?;
-            index.delete(entry.id, now)?;
-            operation
-        };
-        let open = {
-            let map = self.entries.lock().await;
-            map.get(&entry.id).cloned()
-        };
-        if let Some(open) = open
-            && open.handle_count() > 0
-        {
-            // the entry keeps serving open handles; the last close finishes.
-            return Ok(());
         }
-        self.run_delete(operation.id, entry.id, operation.base_revision)
-            .await
+        Ok(index.delete(stored.id, now)?)
+    }
+
+    /// Phase two: purge the entry and its object, unless a handle still has
+    /// it open — then the last close does it. idempotent: finishing a delete
+    /// that is already done reports [`DeleteOutcome::Purged`].
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for an entry that is not delete-pending,
+    /// [`FsError::Conflict`] when the object moved under the base revision.
+    pub(crate) async fn finish_defer(&self, entry: EntryId) -> Result<DeleteOutcome> {
+        let Some(record) = self.entry_opt(entry).await? else {
+            self.cleanup_local(entry).await;
+            return Ok(DeleteOutcome::Purged);
+        };
+        if !record.is_delete_pending() {
+            return Err(FsError::Index(IndexError::InvalidState {
+                id: entry,
+                state: record.state,
+                expected: "a delete-pending entry".to_owned(),
+            }));
+        }
+        if record.kind == EntryKind::Directory {
+            let mut index = self.index.lock().await;
+            index.purge(entry)?;
+            return Ok(DeleteOutcome::Purged);
+        }
+        let open_handles = {
+            let map = self.entries.lock().await;
+            map.get(&entry).map_or(0, |open| open.handle_count())
+        };
+        if open_handles > 0 {
+            return Ok(DeleteOutcome::Deferred);
+        }
+        self.finish_pending_delete(entry).await?;
+        Ok(DeleteOutcome::Purged)
+    }
+
+    /// Take a delete marking back: the entry is active again and its name is
+    /// usable. the journal row the marking opened is dropped first (see the
+    /// module docs for why that order is the safe one).
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the entry is not delete-pending,
+    /// [`FsError::Metadata`] when the delete operation already reached the
+    /// bucket and cannot be forgotten any more.
+    pub(crate) async fn cancel_delete(&self, entry: EntryId) -> Result<EntryRecord> {
+        let mut index = self.index.lock().await;
+        if let Some(operation) = index
+            .list_pending_journal()?
+            .into_iter()
+            .rfind(|operation| {
+                operation.entry_id == entry && operation.op_type == JournalOpType::Delete
+            })
+        {
+            index.discard_journal(operation.id)?;
+        }
+        Ok(index.cancel_delete(entry, SystemTime::now())?)
     }
 
     /// Finish a delete that was waiting for handles to close.
