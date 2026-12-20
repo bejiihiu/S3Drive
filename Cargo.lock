@@ -1819,8 +1819,6 @@ dependencies = [
  "s3drive-telemetry",
  "thiserror",
  "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

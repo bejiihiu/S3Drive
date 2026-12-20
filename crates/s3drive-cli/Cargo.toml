@@ -12,6 +12,10 @@ workspace = true
 name = "s3drive_cli"
 path = "src/lib.rs"
 
+[[bin]]
+name = "s3drive"
+path = "src/main.rs"
+
 [dependencies]
 clap = { workspace = true }
 s3drive-cache = { path = "../s3drive-cache" }
@@ -19,8 +23,6 @@ s3drive-config = { path = "../s3drive-config" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-telemetry = { path = "../s3drive-telemetry" }
 thiserror = { workspace = true }
-tokio-util = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
