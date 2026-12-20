@@ -73,9 +73,9 @@ impl BlockKey {
         )
     }
 
-    /// BLAKE3 hex of [`BlockKey::canonical`] -- the on-disk file stem. The
-    /// first two hex chars double as the shard directory, so a flat blocks
-    /// dir never grows to filesystem-hostile sizes.
+    /// BLAKE3 hex of [`BlockKey::canonical`] -- the on-disk file stem. It is
+    /// content-addressed, so it is stable across runs and two different keys
+    /// never share a stem.
     pub fn fingerprint(&self) -> String {
         blake3::hash(self.canonical().as_bytes())
             .to_hex()
