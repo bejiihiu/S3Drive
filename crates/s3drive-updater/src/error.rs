@@ -82,6 +82,18 @@ pub enum UpdateError {
     #[error("install manifest {path}: {message}")]
     Manifest { path: PathBuf, message: String },
 
+    #[error("update state {path}: {message}")]
+    State { path: PathBuf, message: String },
+
+    #[error("{version} is already installed; nothing to apply")]
+    AlreadyInstalled { version: String },
+
+    #[error(
+        "the update to {version} is on disk but could not be recorded: {detail}. The next check \
+         will offer it again; fix the state file or run `installer repair`"
+    )]
+    StateNotRecorded { version: String, detail: String },
+
     #[error("updater configuration {path}: {message}")]
     Config { path: PathBuf, message: String },
 

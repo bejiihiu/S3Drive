@@ -211,6 +211,7 @@ impl Harness {
         let config = UpdaterConfig {
             binary: dir.join("bin").join("s3drive.exe"),
             manifest,
+            state: dir.join("update-state.json"),
             ..UpdaterConfig::default()
         };
         Self { dir, config }
@@ -397,6 +398,86 @@ fn without_elevation_apply_stops_before_downloading() {
     assert!(service.calls().is_empty());
     assert!(replacer.calls().is_empty());
     assert!(!harness.staging().exists());
+}
+
+#[test]
+fn a_second_check_and_a_second_apply_do_nothing_after_a_successful_update() {
+    let harness = Harness::new("apply-twice", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![
+        (200, release_json().into_bytes()),
+        (200, BODY.to_vec()),
+        (200, release_json().into_bytes()),
+    ]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+    let plan = harness.plan();
+
+    let CheckOutcome::Available(first) = updater.check().unwrap() else {
+        panic!("the fixture offers 0.2.0 to an installed 0.1.0");
+    };
+    updater.apply(&first, false).unwrap();
+    assert_eq!(service.calls(), vec!["stop", "start"]);
+
+    // the manifest still says 0.1.0; the updater's own state says 0.2.0
+    assert_eq!(
+        updater.check().unwrap(),
+        CheckOutcome::UpToDate {
+            current: Version::parse(VERSION).unwrap()
+        }
+    );
+    assert_eq!(http.calls(), 3, "the second check only asks about releases");
+
+    let error = updater.apply(&plan, false).unwrap_err();
+    assert!(
+        matches!(error, UpdateError::AlreadyInstalled { .. }),
+        "{error}"
+    );
+    assert_eq!(http.calls(), 3, "nothing is downloaded again");
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start"],
+        "the service is not bounced for a release that is already installed"
+    );
+}
+
+#[test]
+fn apply_records_what_it_installed() {
+    let harness = Harness::new("recorded", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    updater.apply(&harness.plan(), false).unwrap();
+
+    let recorded = crate::state::read(&harness.config.state).unwrap().unwrap();
+    assert_eq!(recorded.installed_version, VERSION);
+    assert_eq!(recorded.source_release, format!("v{VERSION}"));
+    assert_eq!(recorded.digest, format!("sha256:{}", digest_hex(BODY)));
+}
+
+#[test]
+fn a_rolled_back_update_records_nothing() {
+    let harness = Harness::new("no-record", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::unhealthy()),
+    );
+
+    updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(
+        crate::state::read(&harness.config.state).unwrap().is_none(),
+        "a version that never passed its health check is not recorded"
+    );
 }
 
 #[test]

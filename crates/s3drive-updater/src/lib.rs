@@ -35,6 +35,7 @@ pub mod http;
 pub mod release;
 pub mod replace;
 pub mod service;
+pub mod state;
 
 mod apply;
 mod check;
@@ -48,6 +49,7 @@ pub use http::{HttpClient, UreqClient};
 pub use release::Release;
 pub use replace::FileReplacer;
 pub use service::{ServiceControl, ServiceState};
+pub use state::UpdateState;
 
 /// An update that passed every check and is ready to be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +122,10 @@ impl Updater {
 
     /// Ask GitHub, compare against the installed version, and pick the asset.
     ///
+    /// The current version comes from the updater's own state file, and from
+    /// the installer's manifest only when the updater has never applied
+    /// anything (see [`crate::state`]).
+    ///
     /// `UpToDate` is an answer, not an error. A rate limit, a 404 or a missing
     /// digest are errors: "could not tell" must never read as "nothing new".
     pub fn check(&self) -> Result<CheckOutcome, UpdateError> {
@@ -127,6 +133,10 @@ impl Updater {
     }
 
     /// Run the full cycle for `plan`. With `dry_run` nothing is touched.
+    ///
+    /// A plan that is not newer than what is installed is refused before any
+    /// side effect: applying the same release twice would download it again and
+    /// bounce the service for nothing.
     pub fn apply(&self, plan: &UpdatePlan, dry_run: bool) -> Result<ApplyReport, UpdateError> {
         apply::run(self, plan, dry_run)
     }

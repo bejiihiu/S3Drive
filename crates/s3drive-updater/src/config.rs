@@ -42,8 +42,15 @@ pub struct UpdaterConfig {
     pub asset: String,
     /// The installed binary that gets replaced.
     pub binary: PathBuf,
-    /// The install manifest the current version is read from.
+    /// The install manifest the installer wrote.
+    ///
+    /// Legacy fallback only: the current version is read from [`Self::state`],
+    /// and the manifest answers just for a machine the updater has never
+    /// touched. The updater does not rewrite it — the manifest is the
+    /// installer's file.
     pub manifest: PathBuf,
+    /// Where the updater records the version it last applied.
+    pub state: PathBuf,
     /// Where a download lands; defaults to `.staging` next to the binary.
     pub staging_dir: Option<PathBuf>,
     /// SCM service name that is stopped around the swap.
@@ -63,6 +70,7 @@ impl Default for UpdaterConfig {
             asset: DEFAULT_ASSET.to_owned(),
             binary: data_dir.join(BIN_DIR_NAME).join(BINARY_NAME),
             manifest: data_dir.join(MANIFEST_FILE_NAME),
+            state: data_dir.join(crate::state::STATE_FILE_NAME),
             staging_dir: None,
             service: DEFAULT_SERVICE.to_owned(),
             max_download_bytes: MAX_DOWNLOAD_BYTES,

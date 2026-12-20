@@ -9,16 +9,24 @@ use std::path::Path;
 
 use semver::Version;
 
-use crate::config;
 use crate::{ApplyReport, ServiceControl, UpdateError, UpdatePlan, Updater};
 
 /// Run the full cycle for `plan`. With `dry_run` nothing is touched.
+///
+/// A plan that is not newer than what is installed is refused before any side
+/// effect: applying the same release twice would download it again and bounce
+/// the service for nothing.
 pub(crate) fn run(
     updater: &Updater,
     plan: &UpdatePlan,
     dry_run: bool,
 ) -> Result<ApplyReport, UpdateError> {
-    let from = config::installed_version(&updater.config.manifest)?;
+    let from = crate::state::current_version(&updater.config)?;
+    if plan.version <= from {
+        return Err(UpdateError::AlreadyInstalled {
+            version: plan.version.to_string(),
+        });
+    }
     let report = ApplyReport {
         from,
         to: plan.version.clone(),
@@ -71,6 +79,19 @@ pub(crate) fn run(
             error.to_string(),
         ));
     }
+
+    // record last: the file must never name a build that did not pass its
+    // health check
+    crate::state::record(
+        &updater.config.state,
+        &plan.version,
+        &plan.tag,
+        plan.asset.digest,
+    )
+    .map_err(|error| UpdateError::StateNotRecorded {
+        version: plan.version.to_string(),
+        detail: error.to_string(),
+    })?;
 
     Ok(report)
 }

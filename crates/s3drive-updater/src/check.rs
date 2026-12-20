@@ -4,12 +4,15 @@
 //! release without a usable asset is an error, while `UpToDate` is a real
 //! answer that the caller can act on.
 
-use crate::config;
 use crate::{CheckOutcome, UpdateError, UpdatePlan, Updater};
 
 /// Ask GitHub, compare against the installed version, and pick the asset.
+///
+/// The current version is the one the updater last applied, read from its own
+/// state file; the installer's manifest answers only for a machine this crate
+/// has never touched.
 pub(crate) fn run(updater: &Updater) -> Result<CheckOutcome, UpdateError> {
-    let current = config::installed_version(&updater.config.manifest)?;
+    let current = crate::state::current_version(&updater.config)?;
     let release = crate::release::fetch_latest(
         updater.http.as_ref(),
         &updater.config.owner,
