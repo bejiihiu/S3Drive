@@ -1,0 +1,18 @@
+[package]
+name = "s3drive-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Windows service shell for S3Drive: SCM registration, graceful shutdown token, interactive-session guard and autostart"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = { workspace = true }
