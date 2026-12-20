@@ -57,6 +57,11 @@ pub struct AdapterState {
     config: MountConfig,
     volume: VolumeSettings,
     engine: Arc<FileEngine>,
+    /// The hop to the adapter's runtime. built on first use, because the state
+    /// is handed out before the host exists and callbacks are the first thing
+    /// that need somewhere to run.
+    #[cfg(feature = "winfsp-host")]
+    bridge: std::sync::OnceLock<Option<Arc<crate::bridge::Bridge>>>,
 }
 
 impl AdapterState {
@@ -78,6 +83,8 @@ impl AdapterState {
             config,
             volume,
             engine,
+            #[cfg(feature = "winfsp-host")]
+            bridge: std::sync::OnceLock::new(),
         }
     }
 
@@ -103,6 +110,33 @@ impl AdapterState {
     #[must_use]
     pub fn engine(&self) -> &Arc<FileEngine> {
         &self.engine
+    }
+
+    /// The bridge to the adapter's runtime, built on first use.
+    ///
+    /// one runtime per mount, built here rather than by each callback: the
+    /// synchronous callbacks park on it and the async ones are spawned onto it,
+    /// and two runtimes would mean two worker pools for one volume. `None` means
+    /// the runtime refused to start, which turns every io callback into a
+    /// refusal instead of a panic.
+    #[cfg(feature = "winfsp-host")]
+    #[must_use]
+    pub(crate) fn bridge(&self) -> Option<Arc<crate::bridge::Bridge>> {
+        self.bridge
+            .get_or_init(|| {
+                match crate::bridge::Bridge::start(crate::admission::BridgeConfig::default()) {
+                    Ok(bridge) => Some(Arc::new(bridge)),
+                    Err(error) => {
+                        tracing::error!(
+                            mount = %self.mount_name,
+                            %error,
+                            "adapter runtime failed to start; every io callback will refuse"
+                        );
+                        None
+                    }
+                }
+            })
+            .clone()
     }
 }
 
