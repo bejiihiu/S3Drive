@@ -11,10 +11,12 @@ S3 provider, the SQLite metadata index, the block cache and the
 Windows-safe namespace layer — together with a file engine (staging,
 conditional commits, crash recovery), a consistency layer and a CLI
 whose config, cache, status, doctor and service commands work. The
-WinFsp adapter exists in skeleton form; filling in the callback
-semantics is the current work, and `s3drive mount` reports a dedicated
-"engine not linked" status until it is done. Nothing mounts today; see
-the [roadmap](#roadmap) for the planned order.
+WinFsp adapter is complete enough to mount: a build with the
+`winfsp-host` feature mounts a configured bucket as a drive letter, and
+the mount lifecycle is exercised by live tests against a real volume.
+A self-updater crate ships alongside. The installer wizard is built as
+a separate binary but not yet wired into the main one, and no release
+has been published; see the [roadmap](#roadmap) for the exact state.
 
 ## Features (design targets)
 
@@ -22,8 +24,9 @@ The features below describe where the project is going. Items marked
 *landed* have working, tested crates in this repository; the rest are
 design goals from the architecture docs.
 
-- One bucket mounted as a Windows drive via WinFsp 2.2 *(adapter in
-  progress)*
+- One bucket mounted as a Windows drive via WinFsp 2.2, one mount per
+  foreground `s3drive mount` process *(landed; needs the `winfsp-host`
+  build feature and WinFsp 2.2 installed)*
 - Write path through local staging: files below the multipart threshold
   commit as one conditional `PutObject`, larger files as multipart
   uploads with a bounded byte budget and bounded concurrency *(landed)*
@@ -47,15 +50,19 @@ design goals from the architecture docs.
   are never silently renamed or truncated *(landed)*
 - A single multi-call `s3drive.exe`: CLI subcommands, the Windows
   service entry point and the installer wizard are one binary *(CLI
-  and service landed; installer planned)*
+  and service landed in one binary; the installer wizard is a separate
+  `installer` binary, not wired into `s3drive` yet)*
 - Config file (`TOML`), `S3DRIVE_*` environment overrides and CLI
   flags, layered in that order; credentials never live in the config
   file — they come from the OS credential store or DPAPI-sealed blobs
   *(landed)*
 - Quiet by design: one retry budget per operation, a bounded
   concurrency semaphore, debounced background scans instead of
-  continuous polling, one shared HTTP client per endpoint *(landed in
-  the core; enforced end-to-end once the adapter completes)*
+  continuous polling, one shared HTTP client per endpoint *(landed,
+  including the mount path)*
+- Self-update from GitHub Releases: check, verify, download, swap and
+  roll back, as a separate `updater` binary *(landed; first live
+  release run still ahead)*
 
 ## How it works
 
@@ -136,11 +143,13 @@ s3drive cache inspect     # what the disk cache holds right now
 s3drive service install   # register the Windows service
 ```
 
-These commands exist and are tested. The mount commands themselves —
-`s3drive mount`, `s3drive unmount` — parse and validate their
-arguments today but report "engine not linked" until the WinFsp
-adapter is complete; `s3drive install` (the interactive wizard) is
-still ahead. The exact flags are documented in
+These commands exist and are tested. The mount commands work too, in a
+build compiled with `--features winfsp-host` (and WinFsp 2.2
+installed): `s3drive mount` runs a volume in the foreground until
+`s3drive unmount` or Ctrl+C takes it down. Without the feature both
+commands exit with a distinct "engine not linked" code. The installer
+wizard exists as a separate `installer` binary, not yet as an
+`s3drive install` subcommand. The exact flags are documented in
 [docs/cli.md](docs/cli.md), and the configuration file format with an
 annotated example lives in
 [docs/architecture/workspace.md](docs/architecture/workspace.md#configuration-shape).
@@ -152,18 +161,21 @@ annotated example lives in
    the S3 provider adapter, the SQLite metadata index and journal,
    the two-layer cache, and the consistency layer (crash recovery,
    conflict resolution, orphan sweeps).
-2. **Filesystem engine and WinFsp adapter** (in progress): the file
-   engine with staging and conditional commits is built and tested; the
-   WinFsp adapter exists as a skeleton with the NTSTATUS mapping and
-   volume parameters done and the callback semantics being filled in.
-   The bridge design is validated by a working spike.
-3. **Application layer** (scaffolding): the CLI is real for config,
-   cache, status, doctor and service commands; `mount`/`unmount` parse
-   and validate everything and then report a distinct "engine not
-   linked" exit code until the adapter is complete. The Windows service
-   installs, starts and stops through the SCM.
-4. **Installer and distribution**: the interactive wizard, service
-   registration, self-update from GitHub Releases.
+2. **Filesystem engine and WinFsp adapter** (done, with the mount path
+   under live testing): the file engine with staging and conditional
+   commits, and the adapter that mounts a configured bucket on a drive
+   letter with real unmount semantics. The compatibility suite runs
+   against a real WinFsp volume; live coverage of the full CLI surface
+   with real credentials is the remaining gap.
+3. **Application layer** (mostly done): the CLI is real for config,
+   cache, status, doctor, service and mount/unmount. The Windows
+   service installs, starts and stops through the SCM; the logon-task
+   autostart is installed by `service install --autostart`.
+4. **Installer and distribution**: the wizard, unattended install,
+   repair and uninstall are built (the `installer` binary) and the
+   self-updater is built (the `updater` binary); what remains is
+   wiring the wizard into the main command surface, publishing the
+   first release and proving the update path on a real one.
 5. **Later**: chunk-based storage and multi-bucket federation are
    deliberately out of scope until the core ships.
 
