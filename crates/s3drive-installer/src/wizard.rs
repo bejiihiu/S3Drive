@@ -15,7 +15,6 @@ use std::path::PathBuf;
 use crate::console::{Key, Terminal, Theme};
 use crate::error::InstallerError;
 use crate::install::{Context, InstallRequest, install};
-use crate::layout::Layout;
 use crate::manifest::Manifest;
 use crate::plan::{
     AutostartMode, Credentials, InstallPlan, TelemetryLevel, cache_mode_name, format_bytes,
@@ -849,14 +848,6 @@ fn frame(theme: &Theme, title: &str, body: &[String], hints: &[&str]) -> String 
         }
     }
     out
-}
-
-/// A layout under an explicit root, for `--data-dir`.
-pub fn layout_at(root: Option<PathBuf>) -> Layout {
-    match root {
-        Some(root) => Layout::rooted(root),
-        None => Layout::machine(),
-    }
 }
 
 #[cfg(test)]
