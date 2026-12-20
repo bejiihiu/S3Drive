@@ -298,6 +298,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cache_of_only_protected_blocks_stays_over_budget() {
+        // the byte budget is hard for clean blocks and best effort under
+        // protection: with nothing evictable, the total simply stays over
+        // the limit instead of touching staged data.
+        let block_size = 16;
+        let capacity = 16; // room for exactly one block
+        let (engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
+
+        for i in 0..2u64 {
+            let key = BlockKey::new(test_file(), rev("\"v1\""), i);
+            engine
+                .put_block(&key, Bytes::from(vec![i as u8; block_size as usize]), true)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            engine.evict_now().await.unwrap(),
+            0,
+            "dirty blocks are not eviction candidates, so there is nothing to do"
+        );
+        assert_eq!(engine.disk.entry_count(), 2);
+        assert_eq!(
+            engine.disk.total_bytes(),
+            capacity * 2,
+            "protected data is allowed to hold the cache over budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_now_without_candidates_is_a_no_op() {
+        let block_size = 16;
+        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+
+        // empty cache: nothing to evict and no error about it
+        assert_eq!(engine.evict_now().await.unwrap(), 0);
+
+        // one clean block well under budget: same answer
+        let key = test_key(0);
+        engine
+            .put_block(&key, Bytes::from(vec![1u8; block_size as usize]), false)
+            .await
+            .unwrap();
+        assert_eq!(engine.evict_now().await.unwrap(), 0);
+        assert_eq!(engine.disk.entry_count(), 1);
+    }
+
+    #[tokio::test]
     async fn offline_mode_never_touches_network() {
         let block_size = 16;
         let (engine, fetcher) = open_engine(block_size, 64, CacheMode::Offline).await;
