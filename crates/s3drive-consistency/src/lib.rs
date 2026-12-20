@@ -45,5 +45,9 @@
 #![warn(missing_docs)]
 
 pub mod error;
+mod time;
+
+pub mod recovery;
 
 pub use error::{ConsistencyError, Result};
+pub use recovery::{RecoveryAction, RecoveryManager, RecoveryPolicy, RecoveryReport, StagedPolicy};

@@ -32,6 +32,17 @@ pub enum ConsistencyError {
         #[source]
         source: std::io::Error,
     },
+    /// Deleting released staging bytes failed. The journal row is left
+    /// non-`cleaned` (or the registry row kept) so the next pass retries
+    /// instead of assuming the file is gone.
+    #[error("could not remove staging file {path:?}: {source}")]
+    Cleanup {
+        /// File that could not be deleted.
+        path: PathBuf,
+        /// Underlying io failure.
+        #[source]
+        source: std::io::Error,
+    },
     /// The conflict area itself could not be created or written.
     #[error("conflict area {path:?} is unusable: {source}")]
     ConflictArea {
