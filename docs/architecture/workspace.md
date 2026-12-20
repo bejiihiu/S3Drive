@@ -36,6 +36,17 @@ Conventions enforced across the workspace:
   so attempts cannot multiply across layers.
 - Clippy runs with `-D warnings` (see `workspace.lints`); `unsafe_code` is
   warned in the workspace lints and therefore denied under that command.
+- No god files or god modules: a module past roughly 500-600 lines is split by
+  responsibility (types, I/O, policy, errors each get their own file), and a
+  crate that grows a second responsibility becomes two crates.
+- Each crate owns its internals. The public surface is the minimum neighbours
+  need — contract traits, boundary types, error enums. Everything else is
+  private or `pub(crate)`. Rewriting internals must not force a single edit in
+  any other crate; if it does, the boundary is drawn wrong, and the fix is the
+  boundary, not the neighbour.
+- Neighbour types do not leak: an API exposes foreign types only when they are
+  part of a declared contract (`s3drive-core`, `s3drive-storage`), never as a
+  side effect of an implementation detail.
 
 ## Future crates (planned, not yet created)
 
