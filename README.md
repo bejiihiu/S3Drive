@@ -6,47 +6,56 @@ written through a local staging area and committed to S3 as single
 conditional puts or multipart uploads, then read back with ranged
 requests through a two-layer cache.
 
-**Status: in development.** The storage core exists and is tested — the
+**Status: in development.** The storage core is built and tested — the
 S3 provider, the SQLite metadata index, the block cache and the
-Windows-safe namespace layer are all in the workspace — but the
-filesystem engine and the WinFsp adapter that would actually mount a
-drive are still being built. Nothing mounts today; the first usable
-build is expected when the adapter wave lands. See the
-[roadmap](#roadmap) for the planned order.
+Windows-safe namespace layer — together with a file engine (staging,
+conditional commits, crash recovery), a consistency layer and a CLI
+whose config, cache, status, doctor and service commands work. The
+WinFsp adapter exists in skeleton form; filling in the callback
+semantics is the current work, and `s3drive mount` reports a dedicated
+"engine not linked" status until it is done. Nothing mounts today; see
+the [roadmap](#roadmap) for the planned order.
 
 ## Features (design targets)
 
-The features below describe where the project is going, not what works
-today. Items marked *landed* have crates in this repository; the rest
-are design goals from the architecture docs.
+The features below describe where the project is going. Items marked
+*landed* have working, tested crates in this repository; the rest are
+design goals from the architecture docs.
 
 - One bucket mounted as a Windows drive via WinFsp 2.2 *(adapter in
   progress)*
 - Write path through local staging: files below the multipart threshold
-  commit as one `PutObject`, larger files as multipart uploads with a
-  bounded byte budget and bounded concurrency
+  commit as one conditional `PutObject`, larger files as multipart
+  uploads with a bounded byte budget and bounded concurrency *(landed)*
 - Optimistic concurrency: conditional writes (`If-Match` /
   `If-None-Match`) so one client never silently overwrites another
-  client's newer version — conflicts are surfaced, not hidden
-- Local index and cache on SQLite in WAL mode, with a persistent
-  journal for crash recovery *(journal crate planned)*
-- Two-layer cache: in-memory byte-weighed L1, disk-backed L2; dirty
-  staged data is never evicted
+  client's newer version — conflicts are surfaced, not hidden *(landed)*
+- Crash recovery: a persistent transaction journal and a recovery pass
+  that finishes, resumes or rolls back whatever a crash left open;
+  conflict copies are taken before any resolution decision *(landed)*
+- Local index and cache on SQLite in WAL mode with ordered migrations
+  *(landed)*
+- Two-layer cache: in-memory byte-weighed L1, disk-backed L2 with
+  BLAKE3 integrity verification; dirty staged data is never evicted
+  *(landed)*
 - Two namespace modes: **native** (1:1 key-to-path mapping for
   transparent compatibility with existing buckets and other S3 tools)
   and **managed** (index-authoritative layout that makes renames cheap
-  and empty directories possible)
+  and empty directories possible) *(landed)*
 - Windows-honest namespace: reserved device names, trailing dots and
   spaces, case rules and path limits are validated explicitly — names
-  are never silently renamed or truncated
+  are never silently renamed or truncated *(landed)*
 - A single multi-call `s3drive.exe`: CLI subcommands, the Windows
-  service entry point and the installer wizard are one binary
+  service entry point and the installer wizard are one binary *(CLI
+  and service landed; installer planned)*
 - Config file (`TOML`), `S3DRIVE_*` environment overrides and CLI
   flags, layered in that order; credentials never live in the config
   file — they come from the OS credential store or DPAPI-sealed blobs
+  *(landed)*
 - Quiet by design: one retry budget per operation, a bounded
   concurrency semaphore, debounced background scans instead of
-  continuous polling, one shared HTTP client per endpoint
+  continuous polling, one shared HTTP client per endpoint *(landed in
+  the core; enforced end-to-end once the adapter completes)*
 
 ## How it works
 
@@ -64,14 +73,17 @@ into object operations against one bucket:
   two-phase model, which maps directly onto WinFsp's
   `set_delete`/`cleanup` pair.
 
-Detailed design lives in the documentation:
+Detailed design lives in the documentation
+([full index](docs/README.md)):
 
 - [Workspace and crate layout](docs/architecture/workspace.md) — what
   each crate owns and the dependency direction
 - [Namespace model](docs/architecture/namespace.md) — path-to-key
   mapping, case policy, managed vs native mode
-- [WinFsp bridge research](docs/research/winfsp-spike.md) — how the
-  adapter bridges dispatcher callbacks to Tokio
+- [WinFsp adapter design](docs/architecture/winfsp-adapter.md) —
+  callbacks, NTSTATUS mapping, threads and cancellation
+- [WinFsp bridge spike](docs/research/winfsp-spike.md) — the live-mount
+  experiment that validated the bridge design
 - [S3 provider research](docs/research/s3-provider.md) — conditional
   writes, multipart limits and provider differences
 
@@ -117,29 +129,39 @@ for building from source.
 ## Quick start
 
 ```
-s3drive install     # interactive setup: bucket, drive letter, cache
-s3drive mount       # bring a configured mount online
-s3drive status      # what is mounted, what is pending
-s3drive doctor      # environment and connectivity checks
+s3drive config validate   # check the configuration document
+s3drive doctor            # pre-flight: config, drive letters, endpoints
+s3drive status            # config, service and cache on one screen
+s3drive cache inspect     # what the disk cache holds right now
+s3drive service install   # register the Windows service
 ```
 
-The CLI is part of the binary wave and does not exist yet — these
-commands are the planned surface. When they land,
-[docs/getting-started.md](docs/getting-started.md) and
-[docs/cli.md](docs/cli.md) will carry the real syntax and examples.
+These commands exist and are tested. The mount commands themselves —
+`s3drive mount`, `s3drive unmount` — parse and validate their
+arguments today but report "engine not linked" until the WinFsp
+adapter is complete; `s3drive install` (the interactive wizard) is
+still ahead. The exact flags are documented in
+[docs/cli.md](docs/cli.md), and the configuration file format with an
+annotated example lives in
+[docs/architecture/workspace.md](docs/architecture/workspace.md#configuration-shape).
 
 ## Roadmap
 
 1. **Core crates** (done): value types and contracts, the `ObjectStore`
    trait, retry policy, configuration, telemetry, the namespace index,
-   the S3 provider adapter, the SQLite metadata index and journal, and
-   the two-layer cache.
-2. **Filesystem engine and WinFsp adapter** (in progress): the
-   filesystem model, the read/write engine, the WinFsp bridge. The
-   bridge design is validated by a working spike; the adapter builds on
-   it.
-3. **Application layer**: the single multi-call binary, the CLI, the
-   Windows service lifecycle.
+   the S3 provider adapter, the SQLite metadata index and journal,
+   the two-layer cache, and the consistency layer (crash recovery,
+   conflict resolution, orphan sweeps).
+2. **Filesystem engine and WinFsp adapter** (in progress): the file
+   engine with staging and conditional commits is built and tested; the
+   WinFsp adapter exists as a skeleton with the NTSTATUS mapping and
+   volume parameters done and the callback semantics being filled in.
+   The bridge design is validated by a working spike.
+3. **Application layer** (scaffolding): the CLI is real for config,
+   cache, status, doctor and service commands; `mount`/`unmount` parse
+   and validate everything and then report a distinct "engine not
+   linked" exit code until the adapter is complete. The Windows service
+   installs, starts and stops through the SCM.
 4. **Installer and distribution**: the interactive wizard, service
    registration, self-update from GitHub Releases.
 5. **Later**: chunk-based storage and multi-bucket federation are
