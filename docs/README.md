@@ -38,6 +38,10 @@ user-facing guides.
 - [Installer](installer.md) — the setup program: scenarios, questions,
   where everything lands, the unattended file format, repair and
   uninstall.
+- [Installer screen preview](installer-preview.md) — every wizard
+  screen, frame by frame, as the console draws it; the same frames with
+  the console colours are in
+  [installer-preview.html](installer-preview.html).
 - [CLI reference](cli.md) — command surface, with implementation
   status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,
