@@ -173,14 +173,12 @@ fn run(options: Options) -> Result<u8> {
             };
             if dry_run {
                 println!(
-                    "dry run: would install {} ({}), {} bytes from {} into {} and keep the old \
-                     binary as {}",
+                    "dry run: would install {} ({}), {} bytes from {} into {}",
                     plan.version,
                     plan.tag,
                     plan.asset.size,
                     plan.asset.url,
-                    updater.config().binary.display(),
-                    updater.config().backup().display()
+                    updater.config().binary.display()
                 );
             } else {
                 println!(
@@ -193,10 +191,10 @@ fn run(options: Options) -> Result<u8> {
                 println!("dry run: nothing was changed");
             } else {
                 println!(
-                    "updated {} -> {}; the previous binary is kept as {}",
+                    "updated {} -> {}; {} is the new build",
                     report.from,
                     report.to,
-                    report.backup.display()
+                    report.binary.display()
                 );
             }
             Ok(EXIT_OK)

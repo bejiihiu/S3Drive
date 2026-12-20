@@ -6,7 +6,8 @@ release JSON. Decision below; the reasoning is the part that matters.
 ## Context
 
 - Release ships bare executables: `s3drive.exe` plus `installer.exe` next to it.
-- File replacement already belongs to the installer (`docs/installer.md`).
+- The installer installs and repairs; the swap of an installed binary belongs to
+  the updater (`docs/updater.md`).
 - Already in the tree: `hyper`, `rustls`, `aws-lc-rs`, `semver 1.0.28`,
   `sha2 0.11.3`, `serde_json`, `tokio`, `windows 0.101`, `windows-service 0.8.1`.
 - Idle cost budget: no periodic timers; a check runs on an explicit event.
@@ -48,26 +49,39 @@ Reasons, with numbers:
    `X-GitHub-Api-Version: 2026-03-10`. Optional bearer token from the
    environment, never from config. Skip `draft` and `prerelease`. Version from
    `tag_name` via `semver::Version`, compared as versions, not strings. The
-   current version comes from the installer manifest on disk, not from
-   `CARGO_PKG_VERSION`.
+   current version comes from the updater's own state file
+   (`%ProgramData%\S3Drive\update-state.json`) and, only on a machine the
+   updater has never applied anything to, from the installer manifest on disk —
+   never from `CARGO_PKG_VERSION`.
 2. **Pick the asset, fail closed.** Exact asset name; `digest` must be present,
    `sha256:` prefixed, 32 bytes. No digest means `Err`, a WARN, and the service
    stays on the old build.
 3. **Download to staging.** `browser_download_url`, streamed into
-   `%ProgramFiles%\S3Drive\.staging` (same volume as the target, so the final
+   `%ProgramData%\S3Drive\bin\.staging` (same volume as the target, so the final
    step is a rename), hashing while reading, size from the API used as an upper
-   bound, digest compared before anything is moved.
+   bound, digest compared before anything is moved. The staging directory must
+   be a plain directory — a link or junction there is refused — and the transfer
+   has a wall-clock budget sized from the API's size, because a byte-per-second
+   server defeats a byte limit.
 4. **Atomic replace with backup.** `ReplaceFileW(dest, src, backup,
    REPLACEFILE_WRITE_THROUGH)`: atomic swap, immediate `.prev` backup, target
    ACLs preserved. Only after SCM reports `SERVICE_STOPPED`; retry a few times
-   for antivirus handles.
+   for antivirus handles. The staged file is re-hashed immediately before this
+   call, so a file rewritten in staging after the download never gets swapped in.
 5. **Restart and health check.** Start the service, wait for `RUNNING`, run the
-   `doctor` check and confirm the version. Failure means
-   `ReplaceFileW(dest, backup, none)`, start again, log and mark `Failed`.
-6. **Who calls whom.** The service runs `updater --check` on an event (never a
-   timer); a found update hands off to `installer install --unattended`, which
-   stops the service, replaces files and starts it. The installer's own
-   `repair` performs the same steps without the SCM stop.
+   `doctor` check and confirm the version. The child runs under a deadline
+   (`health_timeout_secs`, 120 s default) and is killed when it overruns, so a
+   hung `doctor` takes the same path as a failing one: failure means
+   `ReplaceFileW(dest, backup, none)`, start again, log and mark `Failed`. On
+   success the state file is written and `.prev` is removed.
+6. **Who calls whom.** Something on the machine runs `updater check` on an event
+   (never a timer); `check` exits 10 when a newer release exists. `updater apply`
+   then does the whole cycle itself — stop, swap, start, health check, record,
+   roll back — in one elevated process. The installer is not part of that path:
+   it stays for `install`, `reconfigure` and `repair`, and it is the only thing
+   that writes `install-manifest.toml`. The token is attached to
+   `api.github.com` requests only; the asset download carries none, and the
+   digest is what proves the file.
 
 ## Release artifact policy
 
@@ -115,9 +129,10 @@ proxy use the `platform-verifier` feature and say so in the docs.
   `cargo tree -d` after adding.
 - `ReplaceFileW` fails while the target file is open; wait for `SERVICE_STOPPED`
   and retry on antivirus handles.
-- Updating from the service needs elevation for the installer; decide explicitly
-  whether the service only notifies and installation happens from an elevated
-  context.
+- The installer is not in the update path, so applying an update needs an
+  elevated console for the updater itself. The updater opens the service for
+  start/stop before it downloads anything; a logon-task install has no service
+  to drive and is repaired by the installer instead.
 - Backups are useless without a health check; a "successful" update that leaves
   a broken binary must roll back automatically.
 
