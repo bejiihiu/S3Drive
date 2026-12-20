@@ -1,0 +1,22 @@
+[package]
+name = "s3drive-fs"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "File engine for S3Drive: Windows file semantics over the namespace index, block cache, metadata journal and an object store"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+s3drive-cache = { path = "../s3drive-cache" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-metadata = { path = "../s3drive-metadata" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-storage = { path = "../s3drive-storage" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
