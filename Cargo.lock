@@ -2241,6 +2241,7 @@ dependencies = [
 name = "s3drive-updater"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "semver",
  "serde",
  "serde_json",
