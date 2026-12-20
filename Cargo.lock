@@ -474,6 +474,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachegirl"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae307ea400f0135fabf0290b3b056b29135f2ad1e829f1c61d74ed12ecf3a8c3"
+dependencies = [
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1685,6 +1695,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "cachegirl",
  "moka",
  "s3drive-core",
  "s3drive-utils",

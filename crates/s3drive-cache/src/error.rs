@@ -44,6 +44,12 @@ pub enum CacheError {
     #[error("core type error: {0}")]
     Core(#[from] CoreError),
 
+    /// Internal resource-bookkeeping failure (cachegirl registry, quota or
+    /// backend layer). These are never fetch failures and never corrupt
+    /// data -- they mean the bookkeeping side could not complete.
+    #[error("cache bookkeeping error: {0}")]
+    Internal(String),
+
     #[error("cache io error: {0}")]
     Io(#[from] std::io::Error),
 }

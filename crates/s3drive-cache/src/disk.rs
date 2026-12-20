@@ -1,42 +1,84 @@
-//! L2 on disk: one file per block plus a text sidecar.
+//! L2 on disk: one file per block plus a text sidecar, with the resource
+//! bookkeeping of those files delegated to `cachegirl`.
 //!
-//! Layout: `blocks/<fp[0..2]>/<fp>.bin` for data, `<fp>.meta` for the
-//! sidecar, where `fp` is the BLAKE3 fingerprint of the block key. Writes
-//! are atomic (tmp file in the same dir, sync, rename over), so a crash
-//! mid-write leaves either the old block or a stray tmp file -- never a
-//! torn block under the real name. The sidecar carries the key itself, the
-//! block length, its BLAKE3 hex and the dirty/pinned flags; reads verify
-//! the hash and treat a mismatch as a miss (file deleted, counter bumped),
-//! never as data.
+//! Layout: `<cache root>/<INSTANCE_ID>/<NAMESPACE>/<fp>.bin` for the data,
+//! `<fp>.meta` beside it, where `fp` is the BLAKE3 fingerprint of the block
+//! key. The directory shape is not ours to pick -- cachegirl materializes a
+//! file resource at `root/<instance>/<namespace>/<name>` and hands back that
+//! path -- so the cache adopts the crate's convention instead of writing
+//! data the registry does not know about. Writes stay atomic (tmp file in
+//! the same dir, sync, rename over), so a crash mid-write leaves either the
+//! old block or a stray tmp -- never a torn block under the real name. The
+//! sidecar carries the key, the block length, its BLAKE3 hex and the
+//! dirty/pinned flags; reads verify the hash and treat a mismatch as a miss
+//! (files deleted, counter bumped), never as data.
 //!
-//! The in-memory index at open is built by scanning the directory and
-//! reading every sidecar -- O(entries) startup, no data hashing (hashes
-//! verify lazily on read). With hundreds of thousands of cached blocks
-//! that scan stops being cute; a persistent index is the metadata crate's
-//! wave. Recorded debt, deliberately not solved by bolting on a second DB
-//! here: this crate stays usable standalone and the scan is the honest
-//! price until the SQLite index lands.
+//! Division of labour:
 //!
-//! Index choice: a plain `HashMap` under an `RwLock`, not moka. Eviction
-//! here needs enumeration, per-entry dirty/pinned skipping and an exact
-//! byte total; moka offers none of those (its size is an estimate and it
-//! cannot be told to spare specific entries). LRU order is a monotonic
-//! access sequence number per entry, updated on access -- no timers, no
-//! background anything; eviction runs on insert only.
+//! - **cachegirl owns** the registration of every block file (one resource
+//!   per file, created through the namespace so the registry sees it),
+//!   leases ("While at least one lease is held, the resource cannot be
+//!   physically deleted" -- docs.rs, verbatim), instance-scoped crash
+//!   recovery with a fixed instance id, and the blocking-pool offload of
+//!   the filesystem calls (`AsyncNamespace`).
+//! - **this crate keeps** the BLAKE3 sidecars and the read-path verify,
+//!   the atomic tmp+rename write, and the LRU eviction with a hard byte
+//!   budget, because that is a cache-shaped policy: cachegirl's cleanup is
+//!   TTL/priority driven and runs when the application asks for it.
+//!
+//! What is deliberately *not* delegated:
+//!
+//! - **The byte quota.** cachegirl's quota is checked at creation against
+//!   the requested size, and the file create path passes no size hint, so
+//!   `NamespaceQuota` cannot refuse an oversized block. The hard budget
+//!   stays ours: insert-driven eviction, exact byte total, dirty and
+//!   pinned never touched.
+//! - **Cleanup passes.** We never call `cleanup_expired`; nothing here runs
+//!   on a timer. Eviction on insert is the only reclaimer.
+//! - **The index.** A plain `HashMap` under an `RwLock`, rebuilt by
+//!   scanning sidecars at open -- O(entries) startup, hashes verify lazily
+//!   on read. With hundreds of thousands of blocks that scan stops being
+//!   cute; the persistent index is the metadata crate's wave. Recorded
+//!   debt, deliberately not solved here so the crate stays usable
+//!   standalone.
+//!
+//! Persistence across restarts: the sidecar is the source of truth for
+//! key/len/hash/flags, so dirty and pinned state survives a crash with no
+//! registry at all. cachegirl's instance id is fixed, which keeps our
+//! directory "the current instance" -- recovery never removes it, while it
+//! does reclaim instance dirs left behind by other crashed runs.
+//! Registrations themselves are per-process: cachegirl mints a resource
+//! handle only in its own create path, so blocks adopted from a previous
+//! run's sidecars are served and evicted normally but carry no lease until
+//! the block is written again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
 use bytes::Bytes;
+use cachegirl::{
+    AsyncNamespace, AsyncTempManager, CreateOptions, FileResource, Ownership, RecoveryPolicy,
+    Registry,
+};
 use s3drive_core::{Etag, FileId};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::CacheError;
 use crate::key::BlockKey;
 use crate::metrics::CacheMetrics;
+
+/// Instance id for the cachegirl manager. Fixed on purpose: the cache
+/// directory has to stay "the current instance" across restarts, which is
+/// what makes startup recovery leave our staged data alone while it still
+/// reclaims instance dirs left behind by other (crashed) ids.
+const INSTANCE_ID: &str = "s3drive-cache-v1";
+
+/// The single cachegirl namespace all block files live in.
+const NAMESPACE: &str = "blocks";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -47,12 +89,34 @@ struct DiskEntry {
     dirty: bool,
     pinned: bool,
     last_access: u64,
+    /// cachegirl handle for a block this run registered. Adopted blocks
+    /// (indexed from a previous run's sidecar) have none: the crate mints
+    /// handles only in its own create path, and re-creating over an
+    /// existing file is refused by design.
+    resource: Option<FileResource>,
 }
 
 #[derive(Debug, Default)]
 struct DiskIndex {
     map: HashMap<BlockKey, DiskEntry>,
     total_bytes: u64,
+}
+
+impl DiskIndex {
+    /// Insert an entry, keeping the byte total honest on overwrite.
+    fn insert(&mut self, key: BlockKey, entry: DiskEntry) {
+        self.total_bytes = self.total_bytes.saturating_add(entry.len);
+        if let Some(previous) = self.map.insert(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.len);
+        }
+    }
+
+    /// Remove an entry and take its bytes off the total.
+    fn take(&mut self, key: &BlockKey) -> Option<DiskEntry> {
+        let entry = self.map.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.len);
+        Some(entry)
+    }
 }
 
 /// What a parsed sidecar says.
@@ -185,44 +249,92 @@ async fn remove_quietly(path: &Path) {
     let _ = tokio::fs::remove_file(path).await;
 }
 
+/// Map a cachegirl error onto the cache error type. Registration, lease and
+/// backend failures are bookkeeping problems, not fetch failures, so they
+/// land in the internal variant with the crate's message preserved.
+fn internal(e: cachegirl::Error) -> CacheError {
+    CacheError::Internal(e.to_string())
+}
+
+/// What came of trying to unlink one block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Freed {
+    /// Record gone, physical files unlinked.
+    Removed,
+    /// A lease held the file: nothing was touched, the record went
+    /// `PendingCleanup` and the block stays where it is.
+    Deferred,
+}
+
 /// The disk layer. Cheap to share behind `Arc`; all mutating methods take
 /// `&self` and lock internally for short, IO-free critical sections.
 pub(crate) struct DiskCache {
-    blocks_dir: PathBuf,
+    data_dir: PathBuf,
     capacity_bytes: u64,
     index: RwLock<DiskIndex>,
     access_seq: AtomicU64,
-    metrics: std::sync::Arc<CacheMetrics>,
+    manager: AsyncTempManager,
+    namespace: AsyncNamespace,
+    registry: Arc<Registry>,
+    metrics: Arc<CacheMetrics>,
 }
 
 impl DiskCache {
+    /// Open (create if needed) the cache rooted at `root`. cachegirl runs
+    /// recovery with `OnStartup`: instance dirs whose lock names a dead
+    /// process (or an aged lockless dir) are reclaimed; ours -- under the
+    /// fixed [`INSTANCE_ID`] -- never is, so staged dirty data survives.
     pub(crate) async fn open(
         root: impl Into<PathBuf>,
         capacity_bytes: u64,
-        metrics: std::sync::Arc<CacheMetrics>,
+        metrics: Arc<CacheMetrics>,
     ) -> Result<Self, CacheError> {
-        let root = root.into();
-        let blocks_dir = root.join("blocks");
-        tokio::fs::create_dir_all(&blocks_dir).await?;
+        let manager = AsyncTempManager::builder()
+            .root(root.into())
+            .create_if_missing(true)
+            .instance_id(INSTANCE_ID)
+            .recovery_policy(RecoveryPolicy::OnStartup)
+            .cleanup_on_start(true)
+            .build()
+            .await
+            .map_err(internal)?;
+        let data_dir = manager.root().join(INSTANCE_ID).join(NAMESPACE);
+        tokio::fs::create_dir_all(&data_dir).await?;
+        let namespace = manager.namespace(NAMESPACE).await.map_err(internal)?;
+        let registry = manager.registry();
         let cache = Self {
-            blocks_dir,
+            data_dir,
             capacity_bytes,
             index: RwLock::new(DiskIndex::default()),
             access_seq: AtomicU64::new(0),
+            manager,
+            namespace,
+            registry,
             metrics,
         };
         cache.scan().await?;
         Ok(cache)
     }
 
+    /// Clean shutdown: drop the instance lock file. The instance directory
+    /// itself stays -- the cache is persistent by design.
+    fn shutdown(&self) {
+        // sync on purpose: this runs from `Drop`, where there is no future
+        // to await, and all it does is unlink one lock file
+        let _ = self.manager.as_inner().shutdown();
+    }
+
     pub(crate) fn data_path(&self, key: &BlockKey) -> PathBuf {
-        let fp = key.fingerprint();
-        self.blocks_dir.join(&fp[..2]).join(format!("{fp}.bin"))
+        self.data_dir.join(format!("{}.bin", key.fingerprint()))
     }
 
     fn meta_path(&self, key: &BlockKey) -> PathBuf {
-        let fp = key.fingerprint();
-        self.blocks_dir.join(&fp[..2]).join(format!("{fp}.meta"))
+        self.data_dir.join(format!("{}.meta", key.fingerprint()))
+    }
+
+    /// The cachegirl resource name for a block's data file.
+    fn resource_name(key: &BlockKey) -> String {
+        format!("{}.bin", key.fingerprint())
     }
 
     fn read_index(&self) -> RwLockReadGuard<'_, DiskIndex> {
@@ -235,6 +347,10 @@ impl DiskCache {
 
     fn next_seq(&self) -> u64 {
         self.access_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn take_entry(&self, key: &BlockKey) -> Option<DiskEntry> {
+        self.write_index().take(key)
     }
 
     pub(crate) fn contains(&self, key: &BlockKey) -> bool {
@@ -267,19 +383,24 @@ impl DiskCache {
     /// Read and verify one block. Corruption (hash or length mismatch) is a
     /// miss with the files deleted and the counter bumped -- never an
     /// error, never the bad bytes.
+    ///
+    /// A lease is taken for the duration of the read, which is what makes
+    /// insert-driven eviction stand down instead of unlink the file from
+    /// under us (see [`Self::free_entry`]).
     pub(crate) async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>, CacheError> {
-        let expected = {
+        let (expected, _lease) = {
             let index = self.read_index();
             let Some(entry) = index.map.get(key) else {
                 return Ok(None);
             };
-            (entry.len, entry.blake3_hex.clone())
+            let lease = entry.resource.as_ref().and_then(|r| r.acquire().ok());
+            ((entry.len, entry.blake3_hex.clone()), lease)
         };
         let path = self.data_path(key);
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.drop_from_index(key);
+                self.take_entry(key);
                 return Ok(None);
             }
             Err(e) => return Err(CacheError::Io(e)),
@@ -295,7 +416,8 @@ impl DiskCache {
     }
 
     /// Atomically store one block (data file first, sidecar second; a crash
-    /// between them leaves an orphan the next scan deletes).
+    /// between them leaves an orphan the next scan deletes) and register
+    /// the data file with cachegirl.
     pub(crate) async fn put(
         &self,
         key: &BlockKey,
@@ -311,19 +433,44 @@ impl DiskCache {
                 limit: self.capacity_bytes,
             });
         }
-        let fp = key.fingerprint();
-        tokio::fs::create_dir_all(self.blocks_dir.join(&fp[..2])).await?;
         let hex = blake3::hash(data).to_hex().to_string();
-        write_atomic(&self.data_path(key), data).await?;
-        let meta = format_sidecar(key, len, &hex, dirty, pinned);
-        write_atomic(&self.meta_path(key), meta.as_bytes()).await?;
-        let seq = self.next_seq();
-        let mut index = self.write_index();
-        if let Some(old) = index.map.remove(key) {
-            index.total_bytes -= old.len;
+        let path = self.data_path(key);
+        let previous = self.take_entry(key);
+        let (registered, freshly_registered) = match previous.and_then(|entry| entry.resource) {
+            // Already registered by this run: the name is ours, rewrite in
+            // place and keep the handle (a reader mid-lease keeps its file).
+            Some(resource) => (resource, false),
+            None => {
+                // First write here, or a block adopted from a previous run:
+                // cachegirl creates with create_new, so the path has to be
+                // free before it can be handed to the registry.
+                remove_quietly(&path).await;
+                (self.register(key).await?, true)
+            }
+        };
+        // Bookkeeping from here on: a failure must not leave a live record
+        // pointing at half a block, so a registration made just now is
+        // rolled back. An older block is left for the read-path verify.
+        let finished = async {
+            write_atomic(&path, data).await?;
+            self.namespace
+                .refresh_size(registered.id())
+                .await
+                .map_err(internal)?;
+            let sidecar = format_sidecar(key, len, &hex, dirty, pinned);
+            write_atomic(&self.meta_path(key), sidecar.as_bytes()).await
         }
-        index.total_bytes += len;
-        index.map.insert(
+        .await;
+        if let Err(e) = finished {
+            if freshly_registered {
+                let _ = self.namespace.release(registered.id()).await;
+                remove_quietly(&path).await;
+                remove_quietly(&self.meta_path(key)).await;
+            }
+            return Err(e);
+        }
+        let seq = self.next_seq();
+        self.write_index().insert(
             key.clone(),
             DiskEntry {
                 len,
@@ -331,9 +478,34 @@ impl DiskCache {
                 dirty,
                 pinned,
                 last_access: seq,
+                resource: Some(registered),
             },
         );
         Ok(())
+    }
+
+    /// Create (and register) the block's data file, checking that cachegirl
+    /// really put it where the rest of this module looks for it.
+    async fn register(&self, key: &BlockKey) -> Result<FileResource, CacheError> {
+        let resource = self
+            .namespace
+            .create_file_with(
+                &Self::resource_name(key),
+                CreateOptions::new().ownership(Ownership::Leased),
+            )
+            .await
+            .map_err(internal)?;
+        let expected = self.data_path(key);
+        if resource.path() != expected {
+            let placed = resource.path().to_path_buf();
+            let _ = self.namespace.release(resource.id()).await;
+            return Err(CacheError::Internal(format!(
+                "cachegirl placed the block at {} where the cache expects {}",
+                placed.display(),
+                expected.display()
+            )));
+        }
+        Ok(resource)
     }
 
     /// Update dirty/pinned flags and persist them in the sidecar. Returns
@@ -369,110 +541,137 @@ impl DiskCache {
         Ok(true)
     }
 
-    fn drop_from_index(&self, key: &BlockKey) -> bool {
-        let mut index = self.write_index();
-        match index.map.remove(key) {
-            Some(entry) => {
-                index.total_bytes -= entry.len;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Remove unconditionally (caller already decided this key goes).
+    /// Remove unconditionally (the caller already decided this key goes).
+    /// Explicit invalidation outranks a lease: the block is gone as far as
+    /// callers are concerned, so the files are unlinked either way.
     pub(crate) async fn remove(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        let removed = self.drop_from_index(key);
+        let entry = self.take_entry(key);
+        if let Some(resource) = entry.as_ref().and_then(|e| e.resource.as_ref()) {
+            // Best effort: a deferred release only leaves a stale record
+            // behind, and nothing in this crate runs a cleanup pass that
+            // could act on it.
+            let _ = self.namespace.release(resource.id()).await;
+        }
         remove_quietly(&self.data_path(key)).await;
         remove_quietly(&self.meta_path(key)).await;
-        Ok(removed)
+        Ok(entry.is_some())
+    }
+
+    /// Unregister one block and unlink its files. cachegirl refuses to
+    /// delete a resource while a lease is held, and that verdict is
+    /// respected here: a block being read stays put until the read is done.
+    async fn free_entry(&self, key: &BlockKey, entry: &DiskEntry) -> Result<Freed, CacheError> {
+        if let Some(resource) = &entry.resource {
+            let destroyed = self
+                .namespace
+                .release(resource.id())
+                .await
+                .map_err(internal)?;
+            if !destroyed && self.registry.get(resource.id()).is_ok() {
+                return Ok(Freed::Deferred);
+            }
+        }
+        remove_quietly(&self.data_path(key)).await;
+        remove_quietly(&self.meta_path(key)).await;
+        Ok(Freed::Removed)
     }
 
     /// Evict least-recently-used clean, unpinned blocks until the tracked
-    /// size fits the budget or only protected blocks remain. Runs on insert
+    /// size fits the budget or nothing evictable is left. Runs on insert
     /// only -- no timer, no background thread, ever.
     pub(crate) async fn evict_to_budget(&self) -> Result<usize, CacheError> {
+        let candidates: Vec<(u64, BlockKey)> = {
+            let index = self.read_index();
+            if index.total_bytes <= self.capacity_bytes {
+                return Ok(0);
+            }
+            let mut candidates: Vec<(u64, BlockKey)> = index
+                .map
+                .iter()
+                .filter(|(_, e)| !e.dirty && !e.pinned)
+                .map(|(k, e)| (e.last_access, k.clone()))
+                .collect();
+            candidates.sort_by_key(|(seq, _)| *seq);
+            candidates
+        };
         let mut evicted = 0;
-        loop {
-            let victim = {
-                let mut index = self.write_index();
-                if index.total_bytes <= self.capacity_bytes {
-                    break;
-                }
-                let victim = index
-                    .map
-                    .iter()
-                    .filter(|(_, e)| !e.dirty && !e.pinned)
-                    .min_by_key(|(_, e)| e.last_access)
-                    .map(|(k, _)| k.clone());
-                let Some(victim) = victim else {
-                    break;
-                };
-                match index.map.remove(&victim) {
-                    Some(entry) => {
-                        index.total_bytes -= entry.len;
-                        victim
-                    }
-                    None => break,
-                }
+        for (_, key) in candidates {
+            if self.read_index().total_bytes <= self.capacity_bytes {
+                break;
+            }
+            let Some(entry) = self.take_entry(&key) else {
+                continue;
             };
-            remove_quietly(&self.data_path(&victim)).await;
-            remove_quietly(&self.meta_path(&victim)).await;
-            evicted += 1;
-            self.metrics.eviction();
+            match self.free_entry(&key, &entry).await {
+                Ok(Freed::Removed) => {
+                    evicted += 1;
+                    self.metrics.eviction();
+                }
+                Ok(Freed::Deferred) => {
+                    // someone is reading it: put it back, a later insert
+                    // gets another chance
+                    self.write_index().insert(key, entry);
+                }
+                Err(e) => {
+                    self.write_index().insert(key, entry);
+                    return Err(e);
+                }
+            }
         }
         Ok(evicted)
     }
 
     /// Rebuild the index from disk. Sidecars are trusted for size/flags/
     /// hash; data hashes verify lazily on read. Anything malformed,
-    /// orphaned or tmp is deleted. O(entries) -- see module docs (debt).
+    /// orphaned or tmp is deleted. O(entries) -- see the module docs.
+    ///
+    /// Blocks adopted from a previous run are indexed without a cachegirl
+    /// handle: they are served and evicted exactly like fresh ones, just
+    /// unregistered until the block is written again.
     async fn scan(&self) -> Result<(), CacheError> {
         let mut found: Vec<(SystemTime, BlockKey, DiskEntry)> = Vec::new();
-        let mut shard_entries = match tokio::fs::read_dir(&self.blocks_dir).await {
-            Ok(rd) => rd,
+        match scan_dir(&self.data_dir, &mut found).await {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(CacheError::Io(e)),
-        };
-        while let Ok(Some(shard)) = shard_entries.next_entry().await {
-            let shard_path = shard.path();
-            if !shard_path.is_dir() {
-                continue;
-            }
-            scan_shard(&shard_path, &mut found).await?;
         }
         found.sort_by_key(|(mtime, _, _)| *mtime);
         let mut index = self.write_index();
         for (seq, (_, key, entry)) in found.into_iter().enumerate() {
-            let seq = seq as u64 + 1;
-            if let Some(old) = index.map.remove(&key) {
-                index.total_bytes -= old.len;
-            }
-            index.total_bytes += entry.len;
-            index.map.insert(
+            index.insert(
                 key,
                 DiskEntry {
-                    last_access: seq,
+                    // oldest mtime first, so LRU order survives a restart
+                    last_access: seq as u64 + 1,
                     ..entry
                 },
             );
         }
-        let max_seq = index.map.values().map(|e| e.last_access).max().unwrap_or(0);
-        self.access_seq.store(max_seq, Ordering::Relaxed);
+        self.access_seq
+            .store(index.map.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 }
 
-async fn scan_shard(
-    shard_path: &Path,
+impl Drop for DiskCache {
+    /// Close the cachegirl instance when the cache goes away: the lock file
+    /// must not survive a clean teardown. Failure here is not worth a panic
+    /// -- the next open overwrites the lock anyway.
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn scan_dir(
+    dir: &Path,
     found: &mut Vec<(SystemTime, BlockKey, DiskEntry)>,
-) -> Result<(), CacheError> {
-    let mut dir = tokio::fs::read_dir(shard_path).await?;
+) -> std::io::Result<()> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
     let mut files: Vec<PathBuf> = Vec::new();
-    while let Ok(Some(entry)) = dir.next_entry().await {
+    while let Ok(Some(entry)) = entries.next_entry().await {
         files.push(entry.path());
     }
-    let meta_stems: HashSet<String> = files
+    let meta_stems: std::collections::HashSet<String> = files
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "meta"))
         .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -531,6 +730,7 @@ async fn scan_shard(
                 dirty: parsed.dirty,
                 pinned: parsed.pinned,
                 last_access: 0,
+                resource: None,
             },
         ));
     }
@@ -543,7 +743,7 @@ mod tests {
 
     use super::*;
     use crate::metrics::CacheMetrics as Metrics;
-    use std::sync::Arc;
+    use s3drive_core::FileId;
 
     fn key(etag: &str, idx: u64) -> BlockKey {
         BlockKey::new(
@@ -551,6 +751,14 @@ mod tests {
             s3drive_core::Revision::from_etag(Etag::new(etag).unwrap()),
             idx,
         )
+    }
+
+    fn root() -> PathBuf {
+        std::env::temp_dir().join(format!("s3drive-disk-test-{}", FileId::new_v7()))
+    }
+
+    fn metrics() -> Arc<Metrics> {
+        Arc::new(Metrics::default())
     }
 
     #[test]
@@ -574,9 +782,8 @@ mod tests {
 
     #[tokio::test]
     async fn put_get_evict_cycle() {
-        let root = std::env::temp_dir().join(format!("s3drive-disk-test-{}", FileId::new_v7()));
-        let metrics = Arc::new(Metrics::default());
-        let disk = DiskCache::open(&root, 16, metrics).await.unwrap();
+        let root = root();
+        let disk = DiskCache::open(&root, 16, metrics()).await.unwrap();
         let a = key("\"a\"", 0);
         let b = key("\"a\"", 1);
         let c = key("\"a\"", 2);
@@ -588,10 +795,139 @@ mod tests {
         );
         disk.put(&c, b"cccccccc", false, false).await.unwrap();
         disk.evict_to_budget().await.unwrap();
-        // a is LRU-clean (touched before c landed? get touched a, then c is
-        // newest) -- either way the dirty b binary must survive.
+        // a is LRU-clean, b is dirty -- the dirty binary must survive.
         assert!(disk.contains(&b));
         assert!(disk.total_bytes() <= 16);
+        drop(disk);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_block_is_refused_before_touching_disk() {
+        let root = root();
+        // capacity smaller than the block about to be stored
+        let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+        let big = key("\"q\"", 0);
+        let err = disk.put(&big, b"way-too-long-payload", false, false).await;
+        assert!(matches!(err, Err(CacheError::BlockTooLarge { .. })));
+        assert_eq!(disk.entry_count(), 0);
+        drop(disk);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_then_reopen_adopts_sidecars() {
+        let root = root();
+        {
+            let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+            disk.put(&key("\"r\"", 0), b"persist-me", true, false)
+                .await
+                .unwrap();
+            drop(disk);
+        }
+        let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        let (dirty, pinned, len) = disk2.peek(&key("\"r\"", 0)).unwrap();
+        assert!(
+            dirty && !pinned && len == 10,
+            "sidecar flags must survive restart"
+        );
+        let data = disk2.get(&key("\"r\"", 0)).await.unwrap().unwrap();
+        assert_eq!(data, Bytes::from_static(b"persist-me"));
+        drop(disk2);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn rewrite_of_an_adopted_block_reregisters_it() {
+        let root = root();
+        let k = key("\"s\"", 0);
+        {
+            let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+            disk.put(&k, b"first-write", false, false).await.unwrap();
+            drop(disk);
+        }
+        // adopted: indexed, but the registration died with the process
+        let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        assert!(disk2.contains(&k));
+        // rewriting has to free the name first -- cachegirl creates with
+        // create_new and would refuse the existing path
+        disk2.put(&k, b"second-write", true, false).await.unwrap();
+        assert_eq!(
+            disk2.get(&k).await.unwrap().unwrap(),
+            Bytes::from_static(b"second-write")
+        );
+        assert!(disk2.peek(&k).unwrap().0, "flags follow the rewrite");
+        drop(disk2);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn eviction_defers_a_block_held_by_a_reader() {
+        let root = root();
+        let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+        let a = key("\"t\"", 0);
+        let b = key("\"t\"", 1);
+        disk.put(&a, b"aaaaaaaa", false, false).await.unwrap();
+        let lease = {
+            let index = disk.read_index();
+            index
+                .map
+                .get(&a)
+                .and_then(|e| e.resource.as_ref())
+                .expect("a registered block has a handle")
+                .acquire()
+                .expect("no destruction is in flight")
+        };
+        disk.put(&b, b"bbbbbbbb", false, false).await.unwrap();
+        assert_eq!(
+            disk.evict_to_budget().await.unwrap(),
+            1,
+            "the reader's block is skipped, the other clean block pays"
+        );
+        assert!(disk.contains(&a), "a leased block must not be evicted");
+        assert!(disk.data_path(&a).is_file());
+        assert!(!disk.contains(&b));
+        assert_eq!(disk.total_bytes(), 8);
+
+        // once the lease is gone the block is ordinary eviction fodder again
+        drop(lease);
+        let c = key("\"t\"", 2);
+        disk.put(&c, b"cccccccc", false, false).await.unwrap();
+        assert_eq!(disk.evict_to_budget().await.unwrap(), 1);
+        assert!(
+            !disk.contains(&a),
+            "the LRU block goes once the lease is gone"
+        );
+        assert!(!disk.data_path(&a).is_file());
+        assert_eq!(disk.total_bytes(), 8);
+        drop(disk);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn invalidate_outranks_a_lease() {
+        let root = root();
+        let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        let a = key("\"u\"", 0);
+        disk.put(&a, b"aaaaaaaa", true, false).await.unwrap();
+        let lease = {
+            let index = disk.read_index();
+            index
+                .map
+                .get(&a)
+                .and_then(|e| e.resource.as_ref())
+                .unwrap()
+                .acquire()
+                .unwrap()
+        };
+        assert!(disk.remove(&a).await.unwrap());
+        assert!(!disk.contains(&a));
+        assert!(
+            !disk.data_path(&a).is_file(),
+            "explicit removal is not deferred"
+        );
+        drop(lease);
+        drop(disk);
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }
