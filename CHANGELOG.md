@@ -5,6 +5,12 @@ All notable changes to S3Drive are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Releases are cut from this file: on the tag, `[Unreleased]` becomes
+`## [X.Y.Z] - YYYY-MM-DD` and a fresh `[Unreleased]` opens above it. The tag
+and `[workspace.package] version` must agree, so the changelog entry, the
+version bump and the tag ship together — see
+[docs/release.md](docs/release.md).
+
 ## [Unreleased]
 
 ### Added
