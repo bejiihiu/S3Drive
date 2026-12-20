@@ -278,18 +278,20 @@ impl Inner {
     }
 
     /// Whether the bucket no longer holds the revision the operation started
-    /// from. a missing object counts as moved.
+    /// from. a missing object counts as moved only when the operation had a
+    /// base to move from -- for a first upload the object legitimately does
+    /// not exist yet, and that means "nothing landed", not "somebody moved it".
     async fn remote_moved_since(&self, entry: &EntryRecord, base: &Revision) -> Result<bool> {
         let key = ObjectKey::new(entry.object_key.clone())?;
+        let base_etag = crate::metadata::storage_revision(base)?
+            .etag
+            .map(|etag| etag.as_str().trim().trim_matches('"').to_owned());
         match self
             .store
             .head(HeadRequest::new(key), self.cancel.clone())
             .await
         {
             Ok(metadata) => {
-                let base_etag = crate::metadata::storage_revision(base)?
-                    .etag
-                    .map(|etag| etag.as_str().trim().trim_matches('"').to_owned());
                 let current = metadata
                     .revision
                     .etag
@@ -297,20 +299,26 @@ impl Inner {
                     .map(|etag| etag.as_str().trim().trim_matches('"').to_owned());
                 Ok(base_etag != current)
             }
-            Err(StorageError::NotFound { .. }) => Ok(true),
+            Err(StorageError::NotFound { .. }) => Ok(base_etag.is_some()),
             Err(error) => Err(FsError::Storage(error)),
         }
     }
 
     /// Byte-for-byte comparison of the remote object with the content we can
-    /// still assemble locally. bounded memory: one part at a time.
+    /// still assemble locally. bounded memory: one part at a time. a missing
+    /// object cannot match what we hold.
     async fn remote_matches(&self, entry: &EntryRecord, staging: &mut Staging) -> Result<bool> {
         let key = ObjectKey::new(entry.object_key.clone())?;
         let size = staging.size;
-        let metadata = self
+        let metadata = match self
             .store
             .head(HeadRequest::new(key.clone()), self.cancel.clone())
-            .await?;
+            .await
+        {
+            Ok(metadata) => metadata,
+            Err(StorageError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(FsError::Storage(error)),
+        };
         if metadata.size != size {
             return Ok(false);
         }
