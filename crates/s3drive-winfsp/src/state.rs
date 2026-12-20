@@ -274,6 +274,8 @@ impl AdapterState {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     fn at(seconds: u64, nanos: u32) -> SystemTime {
@@ -334,5 +336,42 @@ mod tests {
     fn out_of_range_ticks_clamp_instead_of_panicking() {
         let _ = system_time_from_filetime(u64::MAX);
         let _ = system_time_from_filetime(0);
+    }
+
+    #[test]
+    fn limits_come_from_the_document() {
+        let config = s3drive_config::Config::from_toml_str(
+            "[global]\nmax_concurrent_requests = 7\n\
+             [mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             dispatcher_threads = 3\n\
+             [mounts.work.deadlines]\nmetadata_ms = 5000\nio_ms = 60000\ncommit_ms = 600000\n",
+        )
+        .unwrap();
+        let limits = AdapterLimits::from_config(&config.global, &config.mounts["work"]);
+        assert_eq!(limits.max_concurrent_requests(), 7);
+        assert_eq!(limits.dispatcher_threads(), 3);
+        assert_eq!(
+            limits.deadlines().for_class(crate::limits::Class::Metadata),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            limits.deadlines().for_class(crate::limits::Class::Commit),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn the_defaults_match_what_the_config_layer_would_write() {
+        let config = s3drive_config::Config::from_toml_str(
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+        )
+        .unwrap();
+        let limits = AdapterLimits::defaults_for(&config.mounts["work"]);
+        assert_eq!(
+            limits.max_concurrent_requests(),
+            DEFAULT_MAX_CONCURRENT_REQUESTS
+        );
+        assert_eq!(limits.dispatcher_threads(), 8);
+        assert_eq!(limits.deadlines(), Deadlines::default());
     }
 }
