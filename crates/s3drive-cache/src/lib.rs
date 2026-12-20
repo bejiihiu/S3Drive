@@ -13,6 +13,17 @@
 //! the same block coalesce onto one leader fetch; followers wait on a watch
 //! channel and get the same bytes or the same failure.
 //!
+//! # One retry budget, and it is not ours
+//!
+//! The fetcher is single-shot: one miss is one `fetch_block` call, with no
+//! internal loop and no policy knob in [`CacheConfig`]. Retrying belongs to
+//! the store underneath, which owns `s3drive_utils::retry` and the endpoint
+//! knowledge that decides what is retryable. A second budget here would
+//! multiply the store's attempts instead of replacing them, which is the
+//! exact failure mode the centralized policy exists to prevent.
+//! [`BlockFetchError`] keeps the transient/permanent classification intact,
+//! so the layer that does own the budget can act on it.
+//!
 //! Write-through of read data depends on [`CacheMode`]: `Minimal` keeps
 //! fetched blocks in RAM only, `Standard` persists them to disk too,
 //! `AggressivePrefetch` adds read-ahead, and `Offline` never touches the
@@ -112,6 +123,59 @@ mod tests {
         let fetcher_arc = Arc::clone(&fetcher);
         let engine = CacheEngine::open(&root, config, fetcher_arc).await.unwrap();
         (engine, fetcher)
+    }
+
+    /// Always transient, never succeeds: the point is how many times the
+    /// cache calls it for one miss.
+    struct TransientFetcher {
+        calls: AtomicUsize,
+    }
+
+    impl BlockFetcher for TransientFetcher {
+        fn fetch_block<'a>(
+            &'a self,
+            _request: &'a FetchRequest,
+            _token: CancellationToken,
+        ) -> BoxFuture<'a, Result<Bytes, BlockFetchError>> {
+            let calls = &self.calls;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(BlockFetchError::Transient("provider wobbled".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_one_fetch_attempt() {
+        // one retry budget per logical operation, and it belongs to the
+        // store below the fetcher. a second loop here multiplies attempts
+        // (store budget x cache budget) instead of replacing them, so one
+        // miss must reach the fetcher exactly once and hand the typed
+        // transient error back up.
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-retry-{}", FileId::new_v7()));
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let fetcher = Arc::new(TransientFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let engine = CacheEngine::open(&root, config, fetcher.clone())
+            .await
+            .unwrap();
+
+        let err = engine
+            .get_block(&test_key(0), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CacheError::Fetch(BlockFetchError::Transient(_))),
+            "the typed failure must survive the cache: {err:?}"
+        );
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            1,
+            "one miss is one fetcher call -- the store owns the retry budget"
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]

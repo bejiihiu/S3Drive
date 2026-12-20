@@ -20,8 +20,6 @@
 //!   what was already downloaded; it does NOT promise that anything queued
 //!   locally will sync later -- conflicts stay visible to the caller.
 
-use s3drive_utils::RetryPolicy;
-
 use crate::error::CacheError;
 
 /// Sanity cap on read-ahead so a config typo cannot turn one read into a
@@ -58,9 +56,6 @@ pub struct CacheConfig {
     pub read_ahead_blocks: u32,
     /// Max concurrent fetches inside one `prefetch` call (semaphore permits).
     pub prefetch_concurrency: usize,
-    /// Optional centralized retry policy for fetcher calls, from
-    /// `s3drive-utils`. `None` means exactly one attempt per fetch.
-    pub fetch_retry: Option<RetryPolicy>,
 }
 
 impl CacheConfig {
@@ -77,7 +72,6 @@ impl CacheConfig {
             mode,
             read_ahead_blocks: 2,
             prefetch_concurrency: 4,
-            fetch_retry: None,
         };
         config.validate()?;
         Ok(config)
@@ -115,11 +109,6 @@ impl CacheConfig {
                 self.read_ahead_blocks
             ));
         }
-        if let Some(policy) = &self.fetch_retry {
-            policy
-                .validate()
-                .map_err(|e| CacheError::InvalidConfig(format!("fetch_retry: {e}")))?;
-        }
         Ok(())
     }
 
@@ -138,12 +127,6 @@ impl CacheConfig {
 
     pub fn with_prefetch_concurrency(mut self, concurrency: usize) -> Result<Self, CacheError> {
         self.prefetch_concurrency = concurrency;
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn with_fetch_retry(mut self, policy: RetryPolicy) -> Result<Self, CacheError> {
-        self.fetch_retry = Some(policy);
         self.validate()?;
         Ok(self)
     }

@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use s3drive_core::{ByteRange, FileId, Revision};
-use s3drive_utils::{RetryError, retry};
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -229,23 +228,10 @@ impl CacheEngine {
         if token.is_cancelled() {
             return Err(BlockFetchError::Cancelled);
         }
-        match &self.config.fetch_retry {
-            Some(policy) => {
-                match retry(
-                    policy,
-                    token,
-                    |e: &BlockFetchError| e.is_retryable(),
-                    || self.fetcher.fetch_block(request, token.clone()),
-                )
-                .await
-                {
-                    Ok(data) => Ok(data),
-                    Err(RetryError::Cancelled) => Err(BlockFetchError::Cancelled),
-                    Err(RetryError::Failed(e)) => Err(e),
-                }
-            }
-            None => self.fetcher.fetch_block(request, token.clone()).await,
-        }
+        // one attempt, always: the retry budget belongs to the store behind
+        // the fetcher (see the crate docs), and a second loop here would
+        // multiply attempts instead of replacing them.
+        self.fetcher.fetch_block(request, token.clone()).await
     }
 
     /// Leader work for one flight: fetch (with retry), validate size, store

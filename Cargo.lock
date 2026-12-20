@@ -2074,7 +2074,6 @@ dependencies = [
  "cachegirl",
  "moka",
  "s3drive-core",
- "s3drive-utils",
  "thiserror",
  "tokio",
  "tokio-util",
