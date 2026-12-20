@@ -138,6 +138,18 @@ impl AdapterState {
             })
             .clone()
     }
+
+    /// Attach a bridge somebody else owns and drives.
+    ///
+    /// the host never calls this: it lets [`AdapterState::bridge`] build the one
+    /// runtime the mount gets. tests do, because a test callback has to hop onto
+    /// the runtime the test itself is running on.
+    #[cfg(all(test, feature = "winfsp-host"))]
+    #[must_use]
+    pub(crate) fn with_bridge(self, bridge: Arc<crate::bridge::Bridge>) -> Self {
+        let _ = self.bridge.set(Some(bridge));
+        self
+    }
 }
 
 #[cfg(test)]
