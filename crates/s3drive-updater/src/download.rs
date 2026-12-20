@@ -240,14 +240,24 @@ mod tests {
     }
 
     #[test]
-    fn the_download_sends_a_user_agent() {
+    fn the_download_carries_a_user_agent_and_no_credential() {
         let dir = temp_dir("headers");
         let body = b"x".to_vec();
         let asset = spec(sha256_of(&body), 1);
         let http = FakeHttp::new(200, &body);
         stage(&http, &asset, &dir).unwrap();
         let seen = http.seen.lock().unwrap();
-        assert!(seen[0].headers.iter().any(|(name, _)| name == "User-Agent"));
+        assert!(
+            seen[0].headers.iter().any(|(name, _)| name == "User-Agent"),
+            "GitHub refuses a request without a user agent"
+        );
+        assert!(
+            !seen[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "Authorization"),
+            "the asset host is not the API host; the digest is what proves the file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

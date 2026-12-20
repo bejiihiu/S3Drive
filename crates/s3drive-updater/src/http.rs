@@ -15,6 +15,9 @@ use crate::error::UpdateError;
 /// Environment variable carrying an optional GitHub token.
 pub const TOKEN_ENV: &str = "S3DRIVE_UPDATE_TOKEN";
 
+/// The only host a token is ever sent to.
+pub const API_HOST: &str = "api.github.com";
+
 /// `User-Agent` for every request; GitHub rejects one that is missing.
 pub const USER_AGENT: &str = concat!("s3drive-updater/", env!("CARGO_PKG_VERSION"));
 
@@ -103,14 +106,47 @@ pub fn token_from_env() -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
-/// Attach the optional bearer token. Callers build on this instead of reading
-/// the environment themselves, so a token is never accidentally written down.
+/// Attach the optional bearer token, and only where it belongs.
+///
+/// The token is accepted by `api.github.com` and by nothing else on our path:
+/// an asset download goes to a `browser_download_url`, which redirects to a
+/// release-asset host. Sending `Authorization` there proves nothing (the digest
+/// is what makes the file trustworthy) and hands a credential to a second host
+/// for no reason. So the header is added by host allow-list, not by "we have a
+/// token".
 #[must_use]
 pub fn with_token(request: HttpRequest) -> HttpRequest {
-    match token_from_env() {
-        Some(token) => request.header("Authorization", format!("Bearer {token}")),
-        None => request,
+    with_token_from(token_from_env().as_deref(), request)
+}
+
+/// [`with_token`] with the token supplied by the caller, which is what the
+/// tests use so no test has to mutate the process environment.
+#[must_use]
+pub fn with_token_from(token: Option<&str>, request: HttpRequest) -> HttpRequest {
+    match token {
+        Some(token) if host_is_api(&request.url) => {
+            request.header("Authorization", format!("Bearer {token}"))
+        }
+        _ => request,
     }
+}
+
+/// Whether a URL points at the GitHub API, the only host that may see a token.
+pub fn host_is_api(url: &str) -> bool {
+    host_of(url).is_some_and(|host| host == API_HOST)
+}
+
+/// Host of an absolute `https://` URL, lowercased, without userinfo or port.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("HTTPS://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 /// The real client: blocking `ureq` over rustls.
@@ -195,5 +231,52 @@ mod tests {
     fn the_status_comes_through_unchanged() {
         let response = HttpResponse::new(404, std::io::Cursor::new(Vec::new()));
         assert_eq!(response.status(), 404);
+    }
+
+    #[test]
+    fn a_token_goes_to_the_api_host_and_nowhere_else() {
+        let api = with_token_from(
+            Some("secret"),
+            HttpRequest::new("https://api.github.com/repos/x/y/releases/latest"),
+        );
+        assert!(
+            api.headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer secret"),
+            "the API host authenticates the check"
+        );
+
+        for url in [
+            "https://example.com/s3drive.exe",
+            "https://objects.githubusercontent.com/a/b?token=1",
+            "https://github.com/x/y/releases/download/v1/s3drive.exe",
+            "http://api.github.com/repos/x/y/releases/latest",
+            "https://api.github.com.evil.example/x",
+        ] {
+            let request = with_token_from(Some("secret"), HttpRequest::new(url));
+            assert!(
+                !request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name == "Authorization"),
+                "no credential to {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_token_nothing_is_added() {
+        let request = with_token_from(None, HttpRequest::new("https://api.github.com/x"));
+        assert!(request.headers.is_empty());
+    }
+
+    #[test]
+    fn the_host_of_an_url_ignores_userinfo_path_and_port() {
+        assert!(host_is_api("https://api.github.com/repos/x"));
+        assert!(host_is_api("https://API.GITHUB.COM/x"));
+        assert!(host_is_api("https://api.github.com:443/x"));
+        assert!(!host_is_api("https://api.github.com@evil.example/x"));
+        assert!(!host_is_api("https://example.com/api.github.com"));
+        assert!(!host_is_api("api.github.com/x"));
     }
 }
