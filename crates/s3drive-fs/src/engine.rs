@@ -20,14 +20,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use s3drive_cache::CacheEngine;
 use s3drive_namespace::{EntryId, EntryKind, EntryRecord, Revision};
-use s3drive_storage::ObjectStore;
+use s3drive_storage::{BoxFuture, ObjectStore, StorageError};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::delete::DeleteOutcome;
 use crate::error::{FsError, Result};
 use crate::handle::{Access, FileHandle};
 use crate::metadata::{SharedIndex, shared_index};
@@ -53,6 +54,13 @@ pub struct EngineConfig {
     /// the provider ignores is exactly the silent overwrite the condition
     /// exists to prevent.
     pub unconditional_commits: bool,
+    /// Cap on one object-store call. `None` (the default) waits for as long
+    /// as the provider takes — a mount that wants a ceiling sets one, and
+    /// then a call that outlives it fails with [`crate::FsError::Timeout`]
+    /// instead of parking a dispatcher thread forever. nothing local is
+    /// rolled back on expiry: staging and journal stay put and recovery can
+    /// pick the operation up.
+    pub store_timeout: Option<Duration>,
 }
 
 impl EngineConfig {
@@ -63,7 +71,15 @@ impl EngineConfig {
             staging_dir: staging_dir.into(),
             part_size: DEFAULT_PART_SIZE,
             unconditional_commits: false,
+            store_timeout: None,
         }
+    }
+
+    /// Cap every store call at `limit`.
+    #[must_use]
+    pub fn with_store_timeout(mut self, limit: Duration) -> Self {
+        self.store_timeout = Some(limit);
+        self
     }
 
     /// Override the multipart part size.
@@ -88,6 +104,30 @@ impl EngineConfig {
             )));
         }
         Ok(())
+    }
+}
+
+/// Which timestamps a caller wants written. every field is optional: `None`
+/// leaves that timestamp as it is, so `SetTimes::default()` is a no-op and a
+/// caller only says what actually changed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetTimes {
+    /// Creation time.
+    pub created: Option<SystemTime>,
+    /// Last access time.
+    pub accessed: Option<SystemTime>,
+    /// Last write time (also what the adapter reports as change time).
+    pub modified: Option<SystemTime>,
+}
+
+impl SetTimes {
+    /// A change that touches one timestamp.
+    #[must_use]
+    pub fn modified(at: SystemTime) -> Self {
+        Self {
+            modified: Some(at),
+            ..Self::default()
+        }
     }
 }
 
@@ -335,6 +375,75 @@ impl FileEngine {
         self.inner.delete_entry(entry).await
     }
 
+    /// Mark an entry delete-pending (windows `set_delete`): the name stays
+    /// taken, the handles that already have it keep working, no new open is
+    /// accepted, and nothing is removed from the bucket yet.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a missing entry, the root, a non-empty
+    /// directory, or an entry that is already marked.
+    pub async fn mark_delete(&self, id: EntryId) -> Result<EntryRecord> {
+        let entry = self.inner.entry(id).await?;
+        self.inner.mark_delete(entry).await
+    }
+
+    /// Finish a marking from [`FileEngine::mark_delete`] (windows
+    /// `cleanup`). while a handle is still open the delete stays
+    /// [`DeleteOutcome::Deferred`] and the last close purges it; repeated
+    /// calls are idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the entry is not delete-pending,
+    /// [`FsError::Conflict`] when the object moved under the base revision.
+    pub async fn finish_defer(&self, id: EntryId) -> Result<DeleteOutcome> {
+        self.inner.finish_defer(id).await
+    }
+
+    /// Take a delete marking back: the entry is active and its name usable
+    /// again. refused once the delete reached the bucket.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the entry is not delete-pending,
+    /// [`FsError::Metadata`] when the delete operation is past the point of
+    /// no return.
+    pub async fn cancel_delete(&self, id: EntryId) -> Result<EntryRecord> {
+        self.inner.cancel_delete(id).await
+    }
+
+    /// Write the entry's timestamps (windows `set_basic_info`). the index is
+    /// the only place times live: nothing is sent to the bucket, and the
+    /// revision does not move, because a timestamp is not file content.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for an unknown id, [`FsError::Metadata`] for a
+    /// value outside the storable range.
+    pub async fn set_times(&self, id: EntryId, times: SetTimes) -> Result<EntryRecord> {
+        let mut index = self.inner.index.lock().await;
+        Ok(index.set_times(id, times.created, times.accessed, times.modified)?)
+    }
+
+    /// Rename an entry, or move it to another directory, or both (windows
+    /// `rename`). index-only in managed mode: the object key is id-shaped,
+    /// so the bucket is not touched and the whole change is one index
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Unsupported`] on a native mount, [`FsError::Index`] for the
+    /// root, a cyclic move, a name/case collision or a delete-pending entry.
+    pub async fn rename(
+        &self,
+        id: EntryId,
+        new_parent: EntryId,
+        new_name: &str,
+    ) -> Result<EntryRecord> {
+        self.inner.rename_entry(id, new_parent, new_name).await
+    }
+
     /// Force a commit of whatever the entry has staged, without closing a
     /// handle. also the manual entry point after a conflict was resolved.
     ///
@@ -355,6 +464,45 @@ impl FileEngine {
 }
 
 impl Inner {
+    /// Run one object-store call under the configured per-call deadline.
+    ///
+    /// the store gets a child token, so cancelling the mount still reaches
+    /// it. when the deadline expires the child token trips first — that is
+    /// the safe point an adapter checks between retries — and the future is
+    /// dropped after it, because "stop waiting" has to actually stop. the
+    /// caller sees [`FsError::Timeout`] and nothing local moves: whoever
+    /// called has already journaled the operation, so recovery resumes it.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Timeout`] on expiry, [`FsError::Cancelled`] when the mount
+    /// token did the cancelling, the store's own failure otherwise.
+    pub(crate) async fn bounded<'a, T, F>(&'a self, operation: &'static str, call: F) -> Result<T>
+    where
+        F: FnOnce(CancellationToken) -> BoxFuture<'a, std::result::Result<T, StorageError>>,
+    {
+        if self.cancel.is_cancelled() {
+            return Err(FsError::Cancelled);
+        }
+        let token = self.cancel.child_token();
+        let future = call(token.clone());
+        let outcome = match self.config.store_timeout {
+            Some(limit) => match tokio::time::timeout(limit, future).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    token.cancel();
+                    return Err(FsError::Timeout { operation, limit });
+                }
+            },
+            None => future.await,
+        };
+        match outcome {
+            Ok(value) => Ok(value),
+            Err(StorageError::Cancelled) if self.cancel.is_cancelled() => Err(FsError::Cancelled),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Where this entry's staging file lives.
     pub(crate) fn staging_path(&self, id: EntryId) -> PathBuf {
         self.config.staging_dir.join(format!("{id}.stage"))

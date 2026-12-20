@@ -164,27 +164,27 @@ impl Inner {
         let size = staging.size;
         if size == 0 {
             let outcome = self
-                .store
-                .put(
-                    PutRequest {
-                        key,
-                        data: Bytes::new(),
-                        condition,
-                        checksum: None,
-                        content_type: None,
-                    },
-                    self.cancel.clone(),
-                )
+                .bounded("put", |cancel| {
+                    self.store.put(
+                        PutRequest {
+                            key,
+                            data: Bytes::new(),
+                            condition,
+                            checksum: None,
+                            content_type: None,
+                        },
+                        cancel,
+                    )
+                })
                 .await?;
             return Ok(outcome.revision);
         }
 
         let upload_id = self
-            .store
-            .create_multipart(
-                CreateMultipartRequest::new(key.clone()),
-                self.cancel.clone(),
-            )
+            .bounded("create_multipart", |cancel| {
+                self.store
+                    .create_multipart(CreateMultipartRequest::new(key.clone()), cancel)
+            })
             .await?
             .upload_id;
 
@@ -206,11 +206,12 @@ impl Inner {
             }
             let part_number = PartNumber::new(number)?;
             let uploaded = self
-                .store
-                .upload_part(
-                    UploadPartRequest::new(key.clone(), upload_id.clone(), part_number, data),
-                    self.cancel.clone(),
-                )
+                .bounded("upload_part", |cancel| {
+                    self.store.upload_part(
+                        UploadPartRequest::new(key.clone(), upload_id.clone(), part_number, data),
+                        cancel,
+                    )
+                })
                 .await?;
             parts.push(CompletedPart::new(part_number, uploaded.etag));
             offset += len;
@@ -225,8 +226,9 @@ impl Inner {
             checksum: None,
         };
         match self
-            .store
-            .complete_multipart(complete, self.cancel.clone())
+            .bounded("complete_multipart", |cancel| {
+                self.store.complete_multipart(complete, cancel)
+            })
             .await
         {
             Ok(outcome) => Ok(outcome.revision),
@@ -235,16 +237,20 @@ impl Inner {
                 // from collecting invisible parts. a conflict is not fixed by
                 // a retry of the same upload, see the storage trait docs.
                 if let Err(abort) = self
-                    .store
-                    .abort_multipart(
-                        AbortMultipartRequest { key, upload_id },
-                        self.cancel.clone(),
-                    )
+                    .bounded("abort_multipart", |cancel| {
+                        self.store.abort_multipart(
+                            AbortMultipartRequest {
+                                key: key.clone(),
+                                upload_id: upload_id.clone(),
+                            },
+                            cancel,
+                        )
+                    })
                     .await
                 {
                     tracing::warn!(error = %abort, "aborting a failed multipart upload failed");
                 }
-                Err(FsError::Storage(error))
+                Err(error)
             }
         }
     }

@@ -6,9 +6,12 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use s3drive_fs::{Access, FsError};
+use s3drive_fs::{Access, DeleteOutcome, FsError, SetTimes};
+use s3drive_metadata::MetadataError;
+use s3drive_namespace::IndexError;
 use support::{CompleteFault, FakeStore, Harness};
 
 #[tokio::test]
@@ -295,4 +298,218 @@ async fn empty_directory_delete_is_index_only() {
     h.engine.create_dir("", "sub").await.unwrap();
     h.engine.remove("sub").await.unwrap();
     assert!(h.engine.lookup("", "sub").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_store_times_out_and_keeps_staging_and_journal() {
+    let h = Harness::with_store_timeout(Duration::from_millis(50)).await;
+    let file = h.create_file("slow.txt").await;
+    let writer = h.engine.open("slow.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"never lands").await.unwrap();
+
+    // the store goes quiet on everything: the deadline has to end the wait
+    h.store.set_delay(Duration::from_secs(30));
+    let error = writer.flush().await.unwrap_err();
+    assert!(
+        matches!(error, FsError::Timeout { .. }),
+        "a stalled store is a typed timeout, got {error:?}"
+    );
+
+    // nothing local was thrown away: the bytes are still under the handle,
+    // staging still holds them, and the journal row is still open.
+    assert_eq!(
+        writer.read_at(0, 11).await.unwrap(),
+        Bytes::from_static(b"never lands")
+    );
+    let staging = h.dir.join("staging").join(format!("{}.stage", file.id));
+    assert!(
+        tokio::fs::metadata(&staging).await.is_ok(),
+        "staging survives a timeout"
+    );
+    assert!(h.object(&file).is_none(), "nothing landed");
+    drop(writer);
+
+    // and once the store answers again, recovery finishes the operation
+    let (index, store, dir) = h.restart();
+    store.set_delay(Duration::ZERO);
+    let h = Harness::over(index, store, dir).await;
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.resumed, vec![file.id], "{report:?}");
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"never lands"));
+}
+
+#[tokio::test]
+async fn a_prompt_store_is_not_disturbed_by_the_deadline() {
+    let h = Harness::with_store_timeout(Duration::from_secs(30)).await;
+    let file = h.create_file("quick.txt").await;
+    {
+        let writer = h.engine.open("quick.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"lands").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"lands"));
+}
+
+#[tokio::test]
+async fn set_times_lands_in_the_index() {
+    let h = Harness::new().await;
+    let file = h.create_file("times.txt").await;
+    let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let (created, accessed, modified) = (at(1_000_000), at(2_000_000), at(3_000_000));
+
+    h.engine
+        .set_times(
+            file.id,
+            SetTimes {
+                created: Some(created),
+                accessed: Some(accessed),
+                modified: Some(modified),
+            },
+        )
+        .await
+        .unwrap();
+
+    let read = h.engine.getattr("times.txt").await.unwrap();
+    assert_eq!(read.created_at, created);
+    assert_eq!(read.accessed_at, accessed);
+    assert_eq!(read.modified_at, modified);
+
+    // a partial change leaves the other two exactly as they were
+    let touched = at(4_000_000);
+    h.engine
+        .set_times(file.id, SetTimes::modified(touched))
+        .await
+        .unwrap();
+    let read = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(read.modified_at, touched);
+    assert_eq!(read.created_at, created);
+    assert_eq!(read.accessed_at, accessed);
+    assert_eq!(read.size, 0, "a timestamp is not content");
+    assert!(read.revision.etag.is_none(), "and not a revision either");
+
+    // directories carry times too
+    let dir = h.engine.create_dir("", "d").await.unwrap();
+    h.engine
+        .set_times(dir.id, SetTimes::modified(touched))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.engine.getattr("d").await.unwrap().modified_at,
+        touched,
+        "a directory timestamp is settable"
+    );
+}
+
+#[tokio::test]
+async fn marking_a_delete_waits_for_the_last_handle() {
+    let h = Harness::new().await;
+    let file = h.create_file("m.txt").await;
+    {
+        let writer = h.engine.open("m.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"bye").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let holder = h.engine.open("m.txt", Access::Read).await.unwrap();
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    let marked = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert!(marked.is_delete_pending(), "the marking is visible");
+    assert!(h.object(&file).is_some(), "nothing is gone yet");
+
+    // finishing now is a no-op while a handle still has the file open
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Deferred
+    );
+    assert!(h.object(&file).is_some());
+
+    // the last close purges, exactly like a plain remove does
+    holder.close().await.unwrap();
+    assert!(h.object(&file).is_none());
+    assert!(h.engine.lookup("", "m.txt").await.unwrap().is_none());
+
+    // and finishing again is idempotent, not an error
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Purged
+    );
+}
+
+#[tokio::test]
+async fn finishing_without_handles_purges_right_away() {
+    let h = Harness::new().await;
+    let file = h.create_file("f.txt").await;
+    {
+        let writer = h.engine.open("f.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"gone").await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    assert!(
+        h.object(&file).is_some(),
+        "the marking alone removes nothing"
+    );
+    assert_eq!(
+        h.engine.finish_defer(file.id).await.unwrap(),
+        DeleteOutcome::Purged
+    );
+    assert!(h.object(&file).is_none());
+    assert!(h.engine.lookup("", "f.txt").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancelling_a_marking_gives_the_name_back() {
+    let h = Harness::new().await;
+    let file = h.create_file("c.txt").await;
+    {
+        let writer = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"mine").await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    h.engine.mark_delete(file.id).await.unwrap();
+    let back = h.engine.cancel_delete(file.id).await.unwrap();
+    assert!(!back.is_delete_pending(), "the entry is active again");
+    assert_eq!(
+        h.engine.lookup("", "c.txt").await.unwrap().unwrap().id,
+        file.id,
+        "the name resolves to the same entry"
+    );
+
+    // it is a normal file again: writable, and the old bytes are still there
+    let handle = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+    assert_eq!(
+        handle.read_at(0, 4).await.unwrap(),
+        Bytes::from_static(b"mine")
+    );
+    handle.write_at(0, b"still mine").await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"still mine"));
+
+    // the cancelled delete left nothing for recovery to finish
+    let report = h.engine.recover().await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(
+        h.object(&file).is_some(),
+        "recovery never deletes a live entry"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_finished_delete_is_an_error() {
+    let h = Harness::new().await;
+    let file = h.create_file("z.txt").await;
+    h.engine.mark_delete(file.id).await.unwrap();
+    h.engine.finish_defer(file.id).await.unwrap();
+
+    let error = h.engine.cancel_delete(file.id).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FsError::Index(IndexError::EntryNotFound { .. })
+                | FsError::Metadata(MetadataError::Index(IndexError::EntryNotFound { .. }))
+        ),
+        "a purged entry cannot be cancelled, got {error:?}"
+    );
 }

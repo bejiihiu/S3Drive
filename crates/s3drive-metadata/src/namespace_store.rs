@@ -163,6 +163,20 @@ pub trait NamespaceStore {
         revision: Revision,
         now: SystemTime,
     ) -> Result<EntryRecord>;
+    /// Overwrite the entry's timestamps. `None` leaves one alone; nothing
+    /// else about the entry changes (no revision, no size, no state), and
+    /// the caller owns the clock: a value passed here is stored as given.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::EntryNotFound`] for an unknown id, sqlite failures.
+    fn set_times(
+        &mut self,
+        id: EntryId,
+        created_at: Option<SystemTime>,
+        accessed_at: Option<SystemTime>,
+        modified_at: Option<SystemTime>,
+    ) -> Result<EntryRecord>;
 }
 
 fn idx<T>(err: IndexError) -> Result<T> {
@@ -722,6 +736,28 @@ impl NamespaceStore for MetadataDb {
                 revision.version_id,
                 ts_to_i64(now)?,
             ],
+        )?;
+        self.get_required(id)
+    }
+
+    fn set_times(
+        &mut self,
+        id: EntryId,
+        created_at: Option<SystemTime>,
+        accessed_at: Option<SystemTime>,
+        modified_at: Option<SystemTime>,
+    ) -> Result<EntryRecord> {
+        // failure checks before the write: an unknown id must not look like
+        // an update that quietly changed nothing.
+        let _ = self.get_required(id)?;
+        let created = created_at.map(ts_to_i64).transpose()?;
+        let accessed = accessed_at.map(ts_to_i64).transpose()?;
+        let modified = modified_at.map(ts_to_i64).transpose()?;
+        self.conn_mut().execute(
+            "UPDATE entries SET created_at = COALESCE(?2, created_at), \
+             accessed_at = COALESCE(?3, accessed_at), \
+             modified_at = COALESCE(?4, modified_at) WHERE id = ?1",
+            params![id.to_string(), created, accessed, modified],
         )?;
         self.get_required(id)
     }

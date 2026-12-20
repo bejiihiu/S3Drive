@@ -6,20 +6,20 @@
 //! and a multipart complete can be made to "land and lose its response" --
 //! the crash window recovery exists for.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs, dead_code)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use s3drive_cache::{BlockFetcher, CacheConfig, CacheEngine, CacheMode};
 use s3drive_core::{Etag, ObjectKey, ObjectMetadata, Revision, UploadId, WriteCondition};
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
-use s3drive_namespace::{EntryRecord, ManagedConfig, NamespaceMode};
+use s3drive_namespace::{EntryId, EntryRecord, ManagedConfig, NamespaceMode};
 use s3drive_storage::{
     AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
     CompleteMultipartRequest, ConditionalWriteSupport, CopyOutcome, CopyRequest,
@@ -65,6 +65,7 @@ pub struct FakeStore {
     state: Mutex<FakeState>,
     caps: Capabilities,
     fault_flag: AtomicU8,
+    delay_ms: AtomicU64,
 }
 
 impl FakeStore {
@@ -83,6 +84,23 @@ impl FakeStore {
                 ..Capabilities::default()
             },
             fault_flag: AtomicU8::new(0),
+            delay_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Make every call take `delay` before it answers: the deadline tests
+    /// need a store that is slow, not one that is broken.
+    pub fn set_delay(&self, delay: Duration) {
+        self.delay_ms.store(
+            delay.as_millis().try_into().unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    async fn wait(&self) {
+        let millis = self.delay_ms.load(Ordering::SeqCst);
+        if millis > 0 {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
         }
     }
 
@@ -325,6 +343,7 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<UploadPartOutcome>> {
         Box::pin(async move {
+            self.wait().await;
             let mut state = self.state.lock().unwrap();
             let n = state.next;
             state.next += 1;
@@ -454,9 +473,33 @@ impl Harness {
         Self::over(shared_index(db), store, dir).await
     }
 
+    /// A fresh engine whose index runs in `mode` (the native-mode cases: same
+    /// engine, different key rules).
+    pub async fn in_mode(mode: NamespaceMode) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(mode, SystemTime::now()).unwrap();
+        Self::over(shared_index(db), Arc::new(FakeStore::new()), dir).await
+    }
+
+    /// The volume root id (what a Windows handle to `\` carries).
+    pub async fn root_id(&self) -> EntryId {
+        self.index.lock().await.root_id()
+    }
+
     /// A second engine over the same metadata and bucket: the "after a
     /// restart" shape.
     pub async fn over(index: SharedIndex, store: Arc<FakeStore>, dir: PathBuf) -> Self {
+        Self::over_tuned(index, store, dir, |config| config).await
+    }
+
+    /// [`Harness::over`] with a say in the engine configuration (the
+    /// store-deadline cases).
+    pub async fn over_tuned(
+        index: SharedIndex,
+        store: Arc<FakeStore>,
+        dir: PathBuf,
+        tune: impl FnOnce(EngineConfig) -> EngineConfig,
+    ) -> Self {
         let config = CacheConfig::new(BLOCK, 1 << 20, 1 << 20, CacheMode::Standard).unwrap();
         let fetcher: Arc<dyn BlockFetcher> = block_fetcher(index.clone(), store.clone());
         let cache = Arc::new(
@@ -468,7 +511,7 @@ impl Harness {
             index.clone(),
             store.clone(),
             cache,
-            EngineConfig::new(dir.join("staging")),
+            tune(EngineConfig::new(dir.join("staging"))),
             CancellationToken::new(),
         )
         .await
@@ -479,6 +522,24 @@ impl Harness {
             index,
             dir,
         }
+    }
+
+    /// A fresh engine that gives every store call `limit` before calling it
+    /// a timeout.
+    pub async fn with_store_timeout(limit: Duration) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(
+            NamespaceMode::Managed(ManagedConfig::default()),
+            SystemTime::now(),
+        )
+        .unwrap();
+        Self::over_tuned(
+            shared_index(db),
+            Arc::new(FakeStore::new()),
+            dir,
+            |config| config.with_store_timeout(limit),
+        )
+        .await
     }
 
     /// Create an empty file in the root and return its record.

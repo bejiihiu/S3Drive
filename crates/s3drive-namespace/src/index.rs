@@ -201,7 +201,8 @@ pub struct EntryRecord {
     pub kind: EntryKind,
     /// Size in bytes. always 0 for directories.
     pub size: u64,
-    /// Creation time (first create; never rewritten).
+    /// Creation time (first create; rewritten only by an explicit
+    /// `set_times`).
     #[serde(with = "time_serde")]
     pub created_at: SystemTime,
     /// Last access time as tracked by the caller (index ops that read

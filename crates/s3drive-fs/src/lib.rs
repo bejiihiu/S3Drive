@@ -71,9 +71,11 @@ pub mod handle;
 mod io;
 pub mod metadata;
 pub mod recovery;
+mod rename;
 mod staging;
 
-pub use engine::{DEFAULT_PART_SIZE, EngineConfig, FileEngine, MIN_PART_SIZE};
+pub use delete::DeleteOutcome;
+pub use engine::{DEFAULT_PART_SIZE, EngineConfig, FileEngine, MIN_PART_SIZE, SetTimes};
 pub use error::{FsError, Result};
 pub use fetcher::{StoreBlockFetcher, block_fetcher};
 pub use handle::{Access, FileHandle};
