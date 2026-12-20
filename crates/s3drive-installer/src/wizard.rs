@@ -518,6 +518,20 @@ impl<'a> Wizard<'a> {
                         return Ok(None);
                     };
                     field.choose(&mut plan, pick);
+                    // the service cannot be registered from an unelevated
+                    // console: say it here, where the choice is, instead of
+                    // failing at the end of the wizard
+                    if field == Field::Autostart
+                        && plan.autostart == AutostartMode::Service
+                        && !self.ctx.is_admin
+                    {
+                        error = Some(
+                            "this console is not elevated, so the service cannot be registered; \
+                             pick the logon task, or close this and run setup as administrator"
+                                .to_owned(),
+                        );
+                        continue;
+                    }
                 }
                 None => {
                     let Some(answer) = self.ask_line(
@@ -1042,6 +1056,33 @@ mod tests {
         assert!(report.all_ok(), "{}", report.render());
         let stored = secret::read(&layout).unwrap();
         assert_eq!(stored.access_key(), "from-file");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn service_mode_without_elevation_is_offered_the_logon_task_instead() {
+        let (layout, source) = temp_layout("wizard-no-admin");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        // the autostart answer (#13) says service first, then logon task
+        answers[12] = "1";
+        answers.insert(13, "2");
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let text = terminal.drawn_text();
+        assert!(text.contains("not elevated"), "{text}");
+        // the refused choice was not written into the config
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert!(config.mounts.contains_key("default"));
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
