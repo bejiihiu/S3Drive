@@ -3,6 +3,7 @@ name = "s3drive-namespace"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94.1"
+license = "AGPL-3.0-only"
 description = "Namespace core for S3Drive: Windows-safe path validation, native/managed S3 key mapping, and an in-memory metadata index"
 
 [dependencies]

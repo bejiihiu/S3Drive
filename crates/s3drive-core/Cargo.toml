@@ -3,6 +3,7 @@ name = "s3drive-core"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Core value types and outcome types shared by every S3Drive layer"
 
 [lints]

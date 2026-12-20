@@ -15,6 +15,7 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.100.0"
+license = "AGPL-3.0-only"
 
 [workspace.lints.cargo]
 # several workspace dependencies are reserved for crates that land in later

@@ -3,6 +3,7 @@ name = "s3drive-utils"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Small shared utilities: human byte sizes and the centralized retry policy"
 
 [lints]
