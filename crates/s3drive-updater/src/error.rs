@@ -67,6 +67,9 @@ pub enum UpdateError {
     #[error("the download of {name} did not finish within {timeout_ms} ms and was stopped")]
     DownloadTimeout { name: String, timeout_ms: u64 },
 
+    #[error("the staging directory {path} is a link; refusing to write through it")]
+    StagingLink { path: PathBuf },
+
     #[error("the download of {name} does not match its digest: expected {expected}, got {actual}")]
     DigestMismatch {
         name: String,

@@ -49,7 +49,15 @@ pub(crate) fn run(
         updater.config.download_budget(plan.asset.size),
     )?;
     if let Err(error) = updater.service.stop() {
-        discard(&staged.path);
+        remove_quietly(&staged.path, "the staged file");
+        return Err(error);
+    }
+
+    // between the download and this line the file sat in a directory other
+    // processes can write to; the digest is the only claim about its bytes
+    if let Err(error) = crate::download::verify_staged(&staged.path, &plan.asset) {
+        remove_quietly(&staged.path, "the staged file");
+        restart_quietly(updater.service.as_ref(), "the staged file did not verify");
         return Err(error);
     }
 
@@ -58,7 +66,7 @@ pub(crate) fn run(
             .replacer
             .replace(&updater.config.binary, &staged.path, &report.backup)
     {
-        discard(&staged.path);
+        remove_quietly(&staged.path, "the staged file");
         restart_quietly(updater.service.as_ref(), "the replacement failed");
         return Err(error);
     }
@@ -94,6 +102,10 @@ pub(crate) fn run(
         detail: error.to_string(),
     })?;
 
+    // the old binary is only needed until the new one passes its check;
+    // leaving a copy of it next to the install is litter
+    remove_quietly(&report.backup, "the previous binary");
+
     Ok(report)
 }
 
@@ -123,11 +135,11 @@ fn roll_back(updater: &Updater, version: &Version, backup: &Path, detail: String
     }
 }
 
-fn discard(path: &Path) {
+fn remove_quietly(path: &Path, context: &str) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(path = %path.display(), %error, "could not remove the staged file");
+        tracing::warn!(path = %path.display(), %error, context, "could not remove the file");
     }
 }
 

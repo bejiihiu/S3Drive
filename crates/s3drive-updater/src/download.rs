@@ -27,6 +27,95 @@ pub struct StagedFile {
     pub digest: Digest,
 }
 
+/// Create the staging directory and prove it is a plain directory.
+///
+/// A junction or symlink planted where `.staging` belongs would make the
+/// updater write the download wherever the link points and then swap that file
+/// in. The check runs after the directory exists, because `create_dir_all`
+/// happily creates subdirectories through a link.
+pub fn prepare(directory: &Path) -> Result<(), UpdateError> {
+    std::fs::create_dir_all(directory)
+        .map_err(|source| UpdateError::io("could not create", directory, source))?;
+    match is_link(directory) {
+        Ok(true) => Err(UpdateError::StagingLink {
+            path: directory.to_path_buf(),
+        }),
+        Ok(false) => Ok(()),
+        Err(source) => Err(UpdateError::io("could not inspect", directory, source)),
+    }
+}
+
+/// Whether the path is a link (any platform) or a reparse point (Windows
+/// junctions are reparse points without being symlinks).
+fn is_link(path: &Path) -> std::io::Result<bool> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        Ok(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Re-hash a staged file and compare it with the release's digest.
+///
+/// Called immediately before the swap: between the download and the
+/// `ReplaceFileW` the file sits in a directory other processes can write to,
+/// and the digest is the only statement about whose bytes are in it.
+pub fn verify_staged(path: &Path, asset: &AssetSpec) -> Result<Digest, UpdateError> {
+    let file = std::fs::File::open(path)
+        .map_err(|source| UpdateError::io("could not open", path, source))?;
+    let (digest, bytes) = digest_of(file, asset.size, path, &asset.name)?;
+    if digest != asset.digest {
+        return Err(UpdateError::DigestMismatch {
+            name: asset.name.clone(),
+            expected: asset.digest.to_string(),
+            actual: digest.to_string(),
+        });
+    }
+    debug_assert_eq!(bytes, asset.size, "the size check above is the guard");
+    Ok(digest)
+}
+
+/// Hash a reader, refusing more than `limit` bytes.
+fn digest_of(
+    mut reader: impl std::io::Read,
+    limit: u64,
+    path: &Path,
+    name: &str,
+) -> Result<(Digest, u64), UpdateError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|source| UpdateError::io("could not read", path, source))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > limit {
+            return Err(UpdateError::TooLarge {
+                name: name.to_owned(),
+                limit,
+            });
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let finished = hasher.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&finished[..]);
+    Ok((Digest::from_bytes(bytes), total))
+}
+
 /// Download `asset` into `directory` and verify it before returning the path.
 ///
 /// `budget` bounds the transfer: when it runs out the partial file is removed
@@ -37,8 +126,7 @@ pub fn stage(
     directory: &Path,
     budget: Duration,
 ) -> Result<StagedFile, UpdateError> {
-    std::fs::create_dir_all(directory)
-        .map_err(|source| UpdateError::io("could not create", directory, source))?;
+    prepare(directory)?;
 
     let part = directory.join(format!("{}.part", asset.name));
     let landed = directory.join(&asset.name);
@@ -331,6 +419,123 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "Authorization"),
             "the asset host is not the API host; the digest is what proves the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the staging directory ---------------------------------------------
+
+    /// A real reparse point: a junction on Windows (no elevation needed), a
+    /// directory symlink elsewhere.
+    fn make_link(link: &Path, target: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("mklink /J failed"))
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+    }
+
+    #[test]
+    fn a_staging_directory_that_is_a_link_is_refused() {
+        let dir = temp_dir("linked");
+        let elsewhere = temp_dir("linked-target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let staging = dir.join("staging");
+        if make_link(&staging, &elsewhere).is_err() {
+            // no privilege to plant a link: nothing to prove on this host
+            eprintln!("skipping: this host cannot create a directory link");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&elsewhere);
+            return;
+        }
+
+        let error = prepare(&staging).unwrap_err();
+
+        assert!(matches!(error, UpdateError::StagingLink { .. }), "{error}");
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "nothing is written through the link"
+        );
+        let _ = std::fs::remove_dir(&staging);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_plain_staging_directory_is_accepted() {
+        let dir = temp_dir("plain");
+        let staging = dir.join("staging");
+        prepare(&staging).unwrap();
+        assert!(staging.is_dir());
+        // idempotent: a second prepare on an existing directory is fine
+        prepare(&staging).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the second look at the staged bytes -------------------------------
+
+    #[test]
+    fn a_staged_file_that_still_matches_is_accepted() {
+        let dir = temp_dir("verify-ok");
+        prepare(&dir).unwrap();
+        let body = b"the new binary".to_vec();
+        let asset = spec(sha256_of(&body), body.len() as u64);
+        let landed = dir.join("s3drive.exe");
+        std::fs::write(&landed, &body).unwrap();
+
+        assert_eq!(verify_staged(&landed, &asset).unwrap(), asset.digest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_staged_file_rewritten_after_the_download_is_refused() {
+        let dir = temp_dir("verify-swapped");
+        prepare(&dir).unwrap();
+        let body = b"the new binary".to_vec();
+        let asset = spec(sha256_of(&body), body.len() as u64);
+        let landed = dir.join("s3drive.exe");
+        std::fs::write(&landed, &body).unwrap();
+        // what an attacker with write access to staging does between the
+        // download and the swap; same length, so only the digest can tell
+        std::fs::write(&landed, b"the old binary").unwrap();
+
+        let error = verify_staged(&landed, &asset).unwrap_err();
+
+        assert!(
+            matches!(error, UpdateError::DigestMismatch { .. }),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_staged_file_that_grew_past_the_declared_size_is_refused() {
+        let dir = temp_dir("verify-grown");
+        prepare(&dir).unwrap();
+        let asset = spec(sha256_of(b"short"), 4);
+        let landed = dir.join("s3drive.exe");
+        std::fs::write(&landed, b"much longer than four").unwrap();
+
+        let error = verify_staged(&landed, &asset).unwrap_err();
+
+        assert!(
+            matches!(error, UpdateError::TooLarge { limit: 4, .. }),
+            "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

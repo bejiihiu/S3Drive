@@ -42,6 +42,7 @@ impl HttpClient for FakeHttp {
 struct FakeService {
     elevated: bool,
     calls: Mutex<Vec<&'static str>>,
+    tamper: Option<PathBuf>,
 }
 
 impl FakeService {
@@ -49,6 +50,17 @@ impl FakeService {
         Self {
             elevated: true,
             calls: Mutex::new(Vec::new()),
+            tamper: None,
+        }
+    }
+
+    /// Rewrite `path` while the service is stopped, which is where an attacker
+    /// would get at the staged file.
+    fn tampering_with(path: PathBuf) -> Self {
+        Self {
+            elevated: true,
+            calls: Mutex::new(Vec::new()),
+            tamper: Some(path),
         }
     }
 
@@ -68,6 +80,9 @@ impl ServiceControl for FakeService {
 
     fn stop(&self) -> Result<(), UpdateError> {
         self.record("stop");
+        if let Some(path) = &self.tamper {
+            std::fs::write(path, b"somebody else's bytes").unwrap();
+        }
         Ok(())
     }
 
@@ -119,11 +134,16 @@ impl FileReplacer for FakeReplacer {
                 code: 5,
             });
         }
+        // `ReplaceFileW` leaves the old target at the backup; a fake that
+        // skipped that would hide a rollback path with nothing to restore and a
+        // success path that leaves litter behind
+        std::fs::write(_backup, b"the previous binary").unwrap();
         Ok(())
     }
 
     fn restore(&self, _target: &Path, _backup: &Path) -> Result<(), UpdateError> {
         self.calls.lock().unwrap().push("restore");
+        let _ = std::fs::remove_file(_backup);
         Ok(())
     }
 }
@@ -536,6 +556,53 @@ fn a_dry_run_changes_nothing() {
     assert!(replacer.calls().is_empty());
     assert_eq!(health.checks(), 0);
     assert!(!harness.staging().exists());
+}
+
+#[test]
+fn a_staged_file_swapped_before_the_swap_is_refused() {
+    let harness = Harness::new("swapped", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let staged = harness.staging().join("s3drive.exe");
+    let service = std::sync::Arc::new(FakeService::tampering_with(staged));
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    let error = updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(
+        matches!(error, UpdateError::DigestMismatch { .. }),
+        "{error}"
+    );
+    assert!(
+        replacer.calls().is_empty(),
+        "a file that no longer matches the digest is never swapped in"
+    );
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start"],
+        "the service comes back up after the refusal"
+    );
+}
+
+#[test]
+fn a_successful_update_leaves_no_previous_binary_behind() {
+    let harness = Harness::new("no-litter", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    let report = updater.apply(&harness.plan(), false).unwrap();
+
+    assert!(
+        !report.backup.exists(),
+        "the backup is only needed until the health check passes: {}",
+        report.backup.display()
+    );
 }
 
 #[test]
