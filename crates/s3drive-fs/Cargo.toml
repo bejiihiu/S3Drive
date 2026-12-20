@@ -16,7 +16,7 @@ s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }

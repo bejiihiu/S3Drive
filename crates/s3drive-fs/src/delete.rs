@@ -218,8 +218,13 @@ impl Inner {
             let condition = self.delete_condition(&base)?;
             let key = ObjectKey::new(record.object_key.clone())?;
             let request = DeleteRequest { key, condition };
-            if let Err(error) = self.store.delete(request, self.cancel.clone()).await {
-                self.classify_delete(entry, &base, error)?;
+            match self
+                .bounded("delete", |cancel| self.store.delete(request, cancel))
+                .await
+            {
+                Ok(()) => {}
+                Err(FsError::Storage(error)) => self.classify_delete(entry, &base, error)?,
+                Err(other) => return Err(other),
             }
         }
         self.advance_journal(operation, JournalState::Committed)

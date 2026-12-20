@@ -301,6 +301,56 @@ async fn empty_directory_delete_is_index_only() {
 }
 
 #[tokio::test]
+async fn a_stalled_store_times_out_and_keeps_staging_and_journal() {
+    let h = Harness::with_store_timeout(Duration::from_millis(50)).await;
+    let file = h.create_file("slow.txt").await;
+    let writer = h.engine.open("slow.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"never lands").await.unwrap();
+
+    // the store goes quiet on everything: the deadline has to end the wait
+    h.store.set_delay(Duration::from_secs(30));
+    let error = writer.flush().await.unwrap_err();
+    assert!(
+        matches!(error, FsError::Timeout { .. }),
+        "a stalled store is a typed timeout, got {error:?}"
+    );
+
+    // nothing local was thrown away: the bytes are still under the handle,
+    // staging still holds them, and the journal row is still open.
+    assert_eq!(
+        writer.read_at(0, 11).await.unwrap(),
+        Bytes::from_static(b"never lands")
+    );
+    let staging = h.dir.join("staging").join(format!("{}.stage", file.id));
+    assert!(
+        tokio::fs::metadata(&staging).await.is_ok(),
+        "staging survives a timeout"
+    );
+    assert!(h.object(&file).is_none(), "nothing landed");
+    drop(writer);
+
+    // and once the store answers again, recovery finishes the operation
+    let (index, store, dir) = h.restart();
+    store.set_delay(Duration::ZERO);
+    let h = Harness::over(index, store, dir).await;
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.resumed, vec![file.id], "{report:?}");
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"never lands"));
+}
+
+#[tokio::test]
+async fn a_prompt_store_is_not_disturbed_by_the_deadline() {
+    let h = Harness::with_store_timeout(Duration::from_secs(30)).await;
+    let file = h.create_file("quick.txt").await;
+    {
+        let writer = h.engine.open("quick.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"lands").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"lands"));
+}
+
+#[tokio::test]
 async fn set_times_lands_in_the_index() {
     let h = Harness::new().await;
     let file = h.create_file("times.txt").await;

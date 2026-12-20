@@ -104,6 +104,16 @@ pub enum FsError {
     /// The operation was cancelled through the engine's token.
     #[error("operation cancelled")]
     Cancelled,
+    /// A store call did not answer within the engine's per-call deadline.
+    /// the operation is not rolled back: staging and the journal are exactly
+    /// where they were, so recovery resumes it once the store is back.
+    #[error("store call {operation} did not answer within {limit:?}")]
+    Timeout {
+        /// What was being sent (`put`, `delete`, `complete_multipart`, ...).
+        operation: &'static str,
+        /// The deadline that expired.
+        limit: std::time::Duration,
+    },
     /// Something the engine deliberately does not do yet, said out loud.
     #[error("unsupported: {0}")]
     Unsupported(String),
