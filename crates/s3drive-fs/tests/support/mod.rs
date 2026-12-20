@@ -1,0 +1,498 @@
+//! Test harness: an in-memory metadata store, a real block cache over a fake
+//! object store, and one engine wired the way production wires them.
+//!
+//! the fake store is deliberately small but honest about the two things the
+//! engine's safety story depends on: write conditions are actually enforced,
+//! and a multipart complete can be made to "land and lose its response" --
+//! the crash window recovery exists for.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use s3drive_cache::{BlockFetcher, CacheConfig, CacheEngine, CacheMode};
+use s3drive_core::{Etag, ObjectKey, ObjectMetadata, Revision, UploadId, WriteCondition};
+use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
+use s3drive_metadata::MetadataDb;
+use s3drive_namespace::{EntryRecord, ManagedConfig, NamespaceMode};
+use s3drive_storage::{
+    AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
+    CompleteMultipartRequest, ConditionalWriteSupport, CopyOutcome, CopyRequest,
+    CreateMultipartOutcome, CreateMultipartRequest, DeleteRequest, GetRangeOutcome,
+    GetRangeRequest, HeadRequest, ListPageOutcome, ListPartsOutcome, ListPartsRequest, ListRequest,
+    ListUploadsOutcome, ListUploadsRequest, ObjectStore, PutOutcome, PutRequest, StorageError,
+    UploadPartOutcome, UploadPartRequest,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Block size the harness caches in. small so a few bytes span blocks.
+pub const BLOCK: u64 = 64;
+
+/// How the next multipart complete should misbehave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteFault {
+    /// behave normally.
+    None,
+    /// commit the object, then fail as if the response was lost on the wire.
+    LandThenFail,
+    /// fail before touching the object (the upload never landed).
+    FailBeforeApply,
+}
+
+struct FakeObject {
+    data: Bytes,
+    etag: String,
+}
+
+struct FakeUpload {
+    parts: BTreeMap<u32, Bytes>,
+}
+
+struct FakeState {
+    objects: BTreeMap<String, FakeObject>,
+    uploads: BTreeMap<String, FakeUpload>,
+    next: u64,
+    fault: CompleteFault,
+}
+
+/// One bucket in memory. clone the `Arc`, not the state.
+pub struct FakeStore {
+    state: Mutex<FakeState>,
+    caps: Capabilities,
+    fault_flag: AtomicU8,
+}
+
+impl FakeStore {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(FakeState {
+                objects: BTreeMap::new(),
+                uploads: BTreeMap::new(),
+                next: 1,
+                fault: CompleteFault::None,
+            }),
+            caps: Capabilities {
+                conditional_writes: ConditionalWriteSupport::Confirmed,
+                multipart: true,
+                range_reads: true,
+                ..Capabilities::default()
+            },
+            fault_flag: AtomicU8::new(0),
+        }
+    }
+
+    /// Pretend the provider never confirmed conditional writes. build the
+    /// store this way before wiring it into a harness -- capabilities are
+    /// handed out by reference and cannot change under a live engine.
+    pub fn unconditioned() -> Self {
+        let mut store = Self::new();
+        store.caps.conditional_writes = ConditionalWriteSupport::Unavailable;
+        store
+    }
+
+    pub fn set_fault(&self, fault: CompleteFault) {
+        let code = match fault {
+            CompleteFault::None => 0,
+            CompleteFault::LandThenFail => 1,
+            CompleteFault::FailBeforeApply => 2,
+        };
+        self.fault_flag.store(code, Ordering::SeqCst);
+        self.state.lock().unwrap().fault = fault;
+    }
+
+    /// Bytes currently in the bucket under `key`.
+    pub fn object(&self, key: &str) -> Option<Bytes> {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .get(key)
+            .map(|object| object.data.clone())
+    }
+
+    /// Somebody else wrote the object: new bytes, new etag.
+    pub fn external_put(&self, key: &str, data: &[u8]) -> String {
+        let mut state = self.state.lock().unwrap();
+        let etag = state.next_etag();
+        state.objects.insert(
+            key.to_owned(),
+            FakeObject {
+                data: Bytes::copy_from_slice(data),
+                etag: etag.clone(),
+            },
+        );
+        etag
+    }
+
+    pub fn upload_count(&self) -> usize {
+        self.state.lock().unwrap().uploads.len()
+    }
+}
+
+impl Default for FakeStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeState {
+    fn next_etag(&mut self) -> String {
+        let n = self.next;
+        self.next += 1;
+        format!("\"e{n}\"")
+    }
+
+    fn condition_ok(&self, key: &str, condition: &WriteCondition) -> bool {
+        let existing = self.objects.get(key);
+        match condition {
+            WriteCondition::Unconditional => true,
+            WriteCondition::CreateNew => existing.is_none(),
+            WriteCondition::MatchEtag(etag) => existing.is_some_and(|o| o.etag == etag.as_str()),
+            WriteCondition::MatchRevision(revision) => match (&revision.etag, existing) {
+                (Some(etag), Some(object)) => object.etag == etag.as_str(),
+                _ => false,
+            },
+        }
+    }
+}
+
+fn not_found(key: &ObjectKey) -> StorageError {
+    StorageError::NotFound { key: key.clone() }
+}
+
+fn revision_of(etag: &str) -> Revision {
+    Revision::from_etag(Etag::new(etag).unwrap())
+}
+
+type StoreResult<T> = std::result::Result<T, StorageError>;
+
+impl ObjectStore for FakeStore {
+    fn capabilities(&self) -> &Capabilities {
+        // do not hand out a reference to a temporary; the caps live here.
+        &self.caps
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        request: GetRangeRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<GetRangeOutcome>> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            let Some(object) = state.objects.get(request.key.as_str()) else {
+                return Err(not_found(&request.key));
+            };
+            if let Some(if_match) = &request.condition.if_match
+                && object.etag != if_match.as_str()
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+            let len = object.data.len() as u64;
+            let start = request.range.start().min(len);
+            let end = request
+                .range
+                .end_inclusive()
+                .map_or(len.saturating_sub(1), |end| end.min(len.saturating_sub(1)));
+            let data = if start >= len || end < start {
+                Bytes::new()
+            } else {
+                object.data.slice(start as usize..=end as usize)
+            };
+            Ok(GetRangeOutcome {
+                data,
+                revision: revision_of(&object.etag),
+                total_size: Some(len),
+                checksum: None,
+            })
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        request: PutRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<PutOutcome>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if !state.condition_ok(request.key.as_str(), &request.condition) {
+                return Err(StorageError::PreconditionFailed);
+            }
+            let etag = state.next_etag();
+            let size = request.data.len() as u64;
+            state.objects.insert(
+                request.key.as_str().to_owned(),
+                FakeObject {
+                    data: request.data,
+                    etag: etag.clone(),
+                },
+            );
+            Ok(PutOutcome {
+                key: request.key,
+                revision: revision_of(&etag),
+                size,
+                checksum: None,
+            })
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        request: HeadRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<ObjectMetadata>> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            let Some(object) = state.objects.get(request.key.as_str()) else {
+                return Err(not_found(&request.key));
+            };
+            if let Some(if_match) = &request.condition.if_match
+                && object.etag != if_match.as_str()
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+            Ok(ObjectMetadata::new(
+                request.key.clone(),
+                object.data.len() as u64,
+                revision_of(&object.etag),
+            ))
+        })
+    }
+
+    fn list_page<'a>(
+        &'a self,
+        _request: ListRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<ListPageOutcome>> {
+        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        request: DeleteRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let Some(object) = state.objects.get(request.key.as_str()) else {
+                return Err(not_found(&request.key));
+            };
+            if let Some(if_match) = &request.condition.if_match
+                && object.etag != if_match.as_str()
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+            state.objects.remove(request.key.as_str());
+            Ok(())
+        })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        _request: CopyRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<CopyOutcome>> {
+        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+    }
+
+    fn create_multipart<'a>(
+        &'a self,
+        _request: CreateMultipartRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<CreateMultipartOutcome>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let n = state.next;
+            state.next += 1;
+            let upload_id = UploadId::new(format!("u{n}")).unwrap();
+            state.uploads.insert(
+                upload_id.as_str().to_owned(),
+                FakeUpload {
+                    parts: BTreeMap::new(),
+                },
+            );
+            Ok(CreateMultipartOutcome { upload_id })
+        })
+    }
+
+    fn upload_part<'a>(
+        &'a self,
+        request: UploadPartRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<UploadPartOutcome>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let n = state.next;
+            state.next += 1;
+            let Some(upload) = state.uploads.get_mut(request.upload_id.as_str()) else {
+                return Err(StorageError::NoSuchUpload(
+                    request.upload_id.as_str().to_owned(),
+                ));
+            };
+            upload.parts.insert(request.part_number.get(), request.data);
+            Ok(UploadPartOutcome {
+                etag: Etag::new(format!("\"p{n}\"")).unwrap(),
+                checksum: None,
+            })
+        })
+    }
+
+    fn complete_multipart<'a>(
+        &'a self,
+        request: CompleteMultipartRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<CompleteMultipartOutcome>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let fault = state.fault;
+            if fault == CompleteFault::FailBeforeApply {
+                return Err(StorageError::provider(
+                    Some("InternalError".into()),
+                    "complete failed before it landed",
+                ));
+            }
+            if !state.condition_ok(request.key.as_str(), &request.condition) {
+                return Err(StorageError::PreconditionFailed);
+            }
+            let Some(upload) = state.uploads.remove(request.upload_id.as_str()) else {
+                return Err(StorageError::NoSuchUpload(
+                    request.upload_id.as_str().to_owned(),
+                ));
+            };
+            let mut data = Vec::new();
+            for part in &request.parts {
+                let Some(bytes) = upload.parts.get(&part.part_number.get()) else {
+                    return Err(StorageError::InvalidRequest(format!(
+                        "part {} was never uploaded",
+                        part.part_number
+                    )));
+                };
+                data.extend_from_slice(bytes);
+            }
+            let etag = state.next_etag();
+            let size = data.len() as u64;
+            state.objects.insert(
+                request.key.as_str().to_owned(),
+                FakeObject {
+                    data: Bytes::from(data),
+                    etag: etag.clone(),
+                },
+            );
+            if fault == CompleteFault::LandThenFail {
+                return Err(StorageError::provider(
+                    Some("InternalError".into()),
+                    "the object landed but the response was lost",
+                ));
+            }
+            Ok(CompleteMultipartOutcome {
+                revision: revision_of(&etag),
+                size: Some(size),
+                checksum: None,
+            })
+        })
+    }
+
+    fn abort_multipart<'a>(
+        &'a self,
+        request: AbortMultipartRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .uploads
+                .remove(request.upload_id.as_str());
+            Ok(())
+        })
+    }
+
+    fn list_parts<'a>(
+        &'a self,
+        _request: ListPartsRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<ListPartsOutcome>> {
+        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+    }
+
+    fn list_uploads<'a>(
+        &'a self,
+        _request: ListUploadsRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, StoreResult<ListUploadsOutcome>> {
+        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+    }
+}
+
+/// Everything a test needs, wired like production.
+pub struct Harness {
+    pub engine: FileEngine,
+    pub store: Arc<FakeStore>,
+    pub index: SharedIndex,
+    pub dir: PathBuf,
+}
+
+impl Harness {
+    /// A fresh engine over fresh in-memory metadata and a fresh fake bucket.
+    pub async fn new() -> Self {
+        Self::with_store(Arc::new(FakeStore::new())).await
+    }
+
+    /// Like [`Harness::new`] but over a store the test prepared (a provider
+    /// with unconfirmed conditional writes, say).
+    pub async fn with_store(store: Arc<FakeStore>) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(
+            NamespaceMode::Managed(ManagedConfig::default()),
+            SystemTime::now(),
+        )
+        .unwrap();
+        Self::over(shared_index(db), store, dir).await
+    }
+
+    /// A second engine over the same metadata and bucket: the "after a
+    /// restart" shape.
+    pub async fn over(index: SharedIndex, store: Arc<FakeStore>, dir: PathBuf) -> Self {
+        let config = CacheConfig::new(BLOCK, 1 << 20, 1 << 20, CacheMode::Standard).unwrap();
+        let fetcher: Arc<dyn BlockFetcher> = block_fetcher(index.clone(), store.clone());
+        let cache = Arc::new(
+            CacheEngine::open(&dir.join("cache"), config, fetcher)
+                .await
+                .unwrap(),
+        );
+        let engine = FileEngine::with_shared_index(
+            index.clone(),
+            store.clone(),
+            cache,
+            EngineConfig::new(dir.join("staging")),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        Self {
+            engine,
+            store,
+            index,
+            dir,
+        }
+    }
+
+    /// Create an empty file in the root and return its record.
+    pub async fn create_file(&self, name: &str) -> EntryRecord {
+        self.engine.create_file("", name).await.unwrap()
+    }
+
+    /// Bytes the bucket holds for an entry, if any.
+    pub fn object(&self, entry: &EntryRecord) -> Option<Bytes> {
+        self.store.object(&entry.object_key)
+    }
+
+    /// Drop the engine, keeping metadata and bucket for a "restart".
+    pub fn restart(self) -> (SharedIndex, Arc<FakeStore>, PathBuf) {
+        (self.index, self.store, self.dir)
+    }
+}

@@ -1716,6 +1716,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-fs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "s3drive-cache",
+ "s3drive-core",
+ "s3drive-metadata",
+ "s3drive-namespace",
+ "s3drive-storage",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "s3drive-metadata"
 version = "0.1.0"
 dependencies = [

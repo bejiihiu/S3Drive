@@ -1,0 +1,298 @@
+//! Behaviour of the engine through its public surface: what a Windows caller
+//! would see after a write, a conflict, a crash and a delete.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use s3drive_fs::{Access, FsError};
+use support::{CompleteFault, FakeStore, Harness};
+
+#[tokio::test]
+async fn write_is_readable_through_another_handle_before_commit() {
+    let h = Harness::new().await;
+    let file = h.create_file("a.txt").await;
+
+    let writer = h.engine.open("a.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"hello world").await.unwrap();
+
+    // a second handle sees the staged bytes without any flush
+    let reader = h.engine.open("a.txt", Access::Read).await.unwrap();
+    assert_eq!(
+        reader.read_at(0, 11).await.unwrap(),
+        Bytes::from_static(b"hello world")
+    );
+    assert_eq!(h.engine.getattr("a.txt").await.unwrap().size, 11);
+
+    writer.close().await.unwrap();
+    assert!(
+        h.object(&file).is_none(),
+        "a still-open handle means nothing is committed yet"
+    );
+
+    // last close commits: the bucket now holds the bytes and the entry the
+    // revision they belong to.
+    reader.close().await.unwrap();
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"hello world"));
+    let committed = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(committed.size, 11);
+    assert!(committed.revision.etag.is_some(), "commit sets a revision");
+}
+
+#[tokio::test]
+async fn truncate_cuts_and_extends_with_zeros() {
+    let h = Harness::new().await;
+    let file = h.create_file("t.txt").await;
+    let handle = h.engine.open("t.txt", Access::ReadWrite).await.unwrap();
+
+    handle.write_at(0, b"0123456789").await.unwrap();
+    handle.truncate(5).await.unwrap();
+    assert_eq!(
+        handle.read_at(0, 10).await.unwrap(),
+        Bytes::from_static(b"01234"),
+        "a read past EOF is short, not stale"
+    );
+    assert_eq!(h.engine.getattr("t.txt").await.unwrap().size, 5);
+
+    // extend across a block boundary: the new tail reads as zeros
+    handle.truncate(support::BLOCK + 6).await.unwrap();
+    let grown = handle
+        .read_at(0, (support::BLOCK + 6) as usize)
+        .await
+        .unwrap();
+    assert_eq!(&grown[..5], b"01234");
+    assert!(grown[5..].iter().all(|byte| *byte == 0));
+
+    handle.close().await.unwrap();
+    let committed = h.object(&file).unwrap();
+    assert_eq!(committed.len() as u64, support::BLOCK + 6);
+    assert_eq!(&committed[..5], b"01234");
+    assert!(committed[5..].iter().all(|byte| *byte == 0));
+}
+
+#[tokio::test]
+async fn a_moved_object_turns_a_commit_into_a_conflict() {
+    let h = Harness::new().await;
+    let file = h.create_file("c.txt").await;
+    let ours = vec![b'a'; support::BLOCK as usize];
+    let theirs = vec![b'b'; support::BLOCK as usize];
+    let local = vec![b'c'; support::BLOCK as usize];
+
+    let first = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+    first.write_at(0, &ours).await.unwrap();
+    first.close().await.unwrap();
+    let base = h.engine.getattr_by_id(file.id).await.unwrap().revision;
+
+    // somebody else overwrites the object between our write and our flush
+    h.store.external_put(&file.object_key, &theirs);
+
+    let writer = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, &local).await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+    assert!(
+        matches!(error, FsError::Conflict { .. }),
+        "expected a typed conflict, got {error:?}"
+    );
+
+    // the other writer's bytes are untouched, our revision is unchanged, and
+    // the local bytes are still readable through the handle
+    assert_eq!(h.object(&file).unwrap(), Bytes::from(theirs));
+    let still = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(still.revision, base, "a conflict never moves the revision");
+    assert_eq!(still.size, support::BLOCK);
+    assert_eq!(
+        writer.read_at(0, support::BLOCK as usize).await.unwrap(),
+        Bytes::from(local)
+    );
+    assert_eq!(h.store.upload_count(), 0, "the failed upload was aborted");
+}
+
+#[tokio::test]
+async fn commit_is_refused_when_the_provider_never_confirmed_conditions() {
+    let h = Harness::with_store(Arc::new(FakeStore::unconditioned())).await;
+    h.create_file("n.txt").await;
+
+    let writer = h.engine.open("n.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"x").await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FsError::ConditionalWritesUnavailable {
+                operation: "commit"
+            }
+        ),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_accepts_an_upload_whose_response_was_lost() {
+    let h = Harness::new().await;
+    let file = h.create_file("r.txt").await;
+    {
+        let writer = h.engine.open("r.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"durable bytes").await.unwrap();
+        h.store.set_fault(CompleteFault::LandThenFail);
+        let error = writer.flush().await.unwrap_err();
+        assert!(matches!(error, FsError::Storage(_)), "got {error:?}");
+    }
+
+    let (index, store, dir) = h.restart();
+    store.set_fault(CompleteFault::None);
+    let h = Harness::over(index, store, dir).await;
+
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.resumed, vec![file.id], "{report:?}");
+    assert!(report.conflicts.is_empty() && report.rolled_back.is_empty());
+
+    assert_eq!(
+        h.object(&file).unwrap(),
+        Bytes::from_static(b"durable bytes")
+    );
+    let entry = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(entry.size, 13);
+    let reader = h.engine.open("r.txt", Access::Read).await.unwrap();
+    assert_eq!(
+        reader.read_at(0, 13).await.unwrap(),
+        Bytes::from_static(b"durable bytes")
+    );
+}
+
+#[tokio::test]
+async fn recovery_reuploads_when_nothing_landed() {
+    let h = Harness::new().await;
+    let file = h.create_file("p.txt").await;
+    {
+        let writer = h.engine.open("p.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"never sent").await.unwrap();
+        h.store.set_fault(CompleteFault::FailBeforeApply);
+        assert!(writer.flush().await.is_err());
+    }
+    assert!(h.object(&file).is_none());
+
+    let (index, store, dir) = h.restart();
+    store.set_fault(CompleteFault::None);
+    let h = Harness::over(index, store, dir).await;
+
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.resumed, vec![file.id], "{report:?}");
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"never sent"));
+}
+
+#[tokio::test]
+async fn recovery_keeps_local_bytes_when_the_remote_moved() {
+    let h = Harness::new().await;
+    let file = h.create_file("x.txt").await;
+    {
+        let writer = h.engine.open("x.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"ours").await.unwrap();
+        h.store.set_fault(CompleteFault::FailBeforeApply);
+        assert!(writer.flush().await.is_err());
+    }
+    // the object changed while we were down: a different size, so the bytes
+    // cannot be ours
+    h.store.external_put(&file.object_key, b"someone else");
+
+    let (index, store, dir) = h.restart();
+    store.set_fault(CompleteFault::None);
+    let h = Harness::over(index, store, dir).await;
+
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.conflicts, vec![file.id], "{report:?}");
+    assert_eq!(
+        h.object(&file).unwrap(),
+        Bytes::from_static(b"someone else"),
+        "recovery never overwrites a moved object"
+    );
+    let entry = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(
+        entry.size, 0,
+        "the entry still describes the committed object"
+    );
+}
+
+#[tokio::test]
+async fn recovery_rolls_back_when_the_staged_bytes_are_gone() {
+    let h = Harness::new().await;
+    let file = h.create_file("g.txt").await;
+    {
+        let writer = h.engine.open("g.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"lost").await.unwrap();
+        h.store.set_fault(CompleteFault::FailBeforeApply);
+        assert!(writer.flush().await.is_err());
+    }
+    // staging was evicted (or the disk died): the bytes we were told about
+    // are not recoverable, and the operation must close without inventing any
+    let staging = h.dir.join("staging").join(format!("{}.stage", file.id));
+    tokio::fs::remove_file(&staging).await.unwrap();
+
+    let (index, store, dir) = h.restart();
+    store.set_fault(CompleteFault::None);
+    let h = Harness::over(index, store, dir).await;
+
+    let report = h.engine.recover().await.unwrap();
+    assert_eq!(report.rolled_back, vec![file.id], "{report:?}");
+    assert!(h.object(&file).is_none(), "nothing was uploaded");
+    assert_eq!(h.engine.getattr_by_id(file.id).await.unwrap().size, 0);
+
+    // idempotent: a second pass has nothing left to do
+    let again = h.engine.recover().await.unwrap();
+    assert!(again.is_clean(), "{again:?}");
+}
+
+#[tokio::test]
+async fn delete_waits_for_the_last_handle() {
+    let h = Harness::new().await;
+    let file = h.create_file("d.txt").await;
+    {
+        let writer = h.engine.open("d.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"bye").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    assert!(h.object(&file).is_some());
+
+    let holder = h.engine.open("d.txt", Access::Read).await.unwrap();
+    h.engine.remove("d.txt").await.unwrap();
+
+    let marked = h.engine.lookup("", "d.txt").await.unwrap().unwrap();
+    assert!(marked.is_delete_pending(), "the name is still taken");
+    assert!(
+        h.object(&file).is_some(),
+        "the object waits for the last handle to close"
+    );
+
+    holder.close().await.unwrap();
+    assert!(h.object(&file).is_none(), "last close removed the object");
+    assert!(
+        h.engine.lookup("", "d.txt").await.unwrap().is_none(),
+        "the entry is purged"
+    );
+}
+
+#[tokio::test]
+async fn deleting_without_open_handles_is_immediate() {
+    let h = Harness::new().await;
+    let file = h.create_file("u.txt").await;
+    {
+        let writer = h.engine.open("u.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"gone soon").await.unwrap();
+        writer.close().await.unwrap();
+    }
+    assert!(h.object(&file).is_some());
+
+    h.engine.remove("u.txt").await.unwrap();
+    assert!(h.object(&file).is_none());
+    assert!(h.engine.lookup("", "u.txt").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn empty_directory_delete_is_index_only() {
+    let h = Harness::new().await;
+    h.engine.create_dir("", "sub").await.unwrap();
+    h.engine.remove("sub").await.unwrap();
+    assert!(h.engine.lookup("", "sub").await.unwrap().is_none());
+}

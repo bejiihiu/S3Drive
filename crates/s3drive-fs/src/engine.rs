@@ -1,0 +1,443 @@
+//! The engine itself: configuration, the shared state, and the namespace
+//! facing operations (open/getattr/lookup/list/create/delete).
+//!
+//! ## lock ordering, the one rule
+//!
+//! `entries` -> `OpenEntry::state` -> `index`. never the other way around.
+//! the index mutex is a leaf: nothing inside it takes another lock. that is
+//! what makes it safe to hold an entry lock across a network fetch (the
+//! fetch needs the index to resolve a key) without inventing a deadlock.
+//!
+//! ## what is deliberately not here
+//!
+//! renames, moves, and directory listings that merge the index with a
+//! bucket listing. the bucket side of a move is a multi-object copy with no
+//! atomic story, and pretending otherwise here would be the lie the managed
+//! mode exists to avoid. the engine exposes what the WinFsp adapter can
+//! serve honestly today.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+
+use s3drive_cache::CacheEngine;
+use s3drive_namespace::{EntryId, EntryKind, EntryRecord, Revision};
+use s3drive_storage::ObjectStore;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{FsError, Result};
+use crate::handle::{Access, FileHandle};
+use crate::metadata::{SharedIndex, shared_index};
+use crate::staging::Staging;
+
+/// Smallest part a provider accepts for everything but the final part of a
+/// multipart upload.
+pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
+
+/// Default part size: big enough to keep the part count sane on large files,
+/// small enough to keep memory bounded while streaming.
+pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
+
+/// How the engine is wired.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Where staging files live. One file per entry, created on first write.
+    pub staging_dir: PathBuf,
+    /// Bytes per multipart part. must be at least [`MIN_PART_SIZE`].
+    pub part_size: u64,
+    /// Write without a condition when the provider never confirmed
+    /// conditional writes. off by default: an unconfirmed `If-Match` that
+    /// the provider ignores is exactly the silent overwrite the condition
+    /// exists to prevent.
+    pub unconditional_commits: bool,
+}
+
+impl EngineConfig {
+    /// Defaults for a staging directory.
+    #[must_use]
+    pub fn new(staging_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            staging_dir: staging_dir.into(),
+            part_size: DEFAULT_PART_SIZE,
+            unconditional_commits: false,
+        }
+    }
+
+    /// Override the multipart part size.
+    #[must_use]
+    pub fn with_part_size(mut self, part_size: u64) -> Self {
+        self.part_size = part_size;
+        self
+    }
+
+    /// Opt into unconditional commits (see the field docs).
+    #[must_use]
+    pub fn with_unconditional_commits(mut self, allow: bool) -> Self {
+        self.unconditional_commits = allow;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.part_size < MIN_PART_SIZE {
+            return Err(FsError::InvalidConfig(format!(
+                "part_size {} is below the {MIN_PART_SIZE}-byte provider minimum for non-final parts",
+                self.part_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Pending local state for one entry, shared by every handle on it.
+pub(crate) struct OpenEntry {
+    pub(crate) id: EntryId,
+    /// Handles currently open on this entry (synchronous decrement so a
+    /// dropped handle can still do its bookkeeping).
+    pub(crate) handles: AtomicUsize,
+    /// Staging + the lock that serialises io for this file.
+    pub(crate) state: Mutex<OpenState>,
+}
+
+impl OpenEntry {
+    fn new(id: EntryId) -> Self {
+        Self {
+            id,
+            handles: AtomicUsize::new(0),
+            state: Mutex::new(OpenState { staging: None }),
+        }
+    }
+
+    pub(crate) fn handle_count(&self) -> usize {
+        self.handles.load(Ordering::SeqCst)
+    }
+}
+
+/// What an open entry holds locally.
+pub(crate) struct OpenState {
+    pub(crate) staging: Option<Staging>,
+}
+
+/// Everything the operations share.
+pub(crate) struct Inner {
+    pub(crate) index: SharedIndex,
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) cache: Arc<CacheEngine>,
+    pub(crate) config: EngineConfig,
+    pub(crate) block_size: u64,
+    pub(crate) entries: Mutex<HashMap<EntryId, Arc<OpenEntry>>>,
+    pub(crate) cancel: CancellationToken,
+}
+
+/// The file engine. Cheap to clone (`Arc` inside); share one per mount.
+#[derive(Clone)]
+pub struct FileEngine {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl FileEngine {
+    /// Wire the engine over an existing metadata store, object store and
+    /// cache. the cache must have been built with
+    /// [`crate::fetcher::block_fetcher`] over the *same* index and store, or
+    /// reads would resolve keys against a different namespace.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::InvalidConfig`] for a part size below the provider
+    /// minimum, io errors creating the staging directory.
+    pub async fn new(
+        index: impl crate::metadata::MetadataStore + Send + 'static,
+        store: Arc<dyn ObjectStore>,
+        cache: Arc<CacheEngine>,
+        config: EngineConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        config.validate()?;
+        tokio::fs::create_dir_all(&config.staging_dir).await?;
+        let block_size = cache.config().block_size;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                index: shared_index(index),
+                store,
+                cache,
+                config,
+                block_size,
+                entries: Mutex::new(HashMap::new()),
+                cancel,
+            }),
+        })
+    }
+
+    /// Wrap an already shared index (the usual case: the cache fetcher holds
+    /// the same handle).
+    ///
+    /// # Errors
+    ///
+    /// as [`FileEngine::new`].
+    pub async fn with_shared_index(
+        index: SharedIndex,
+        store: Arc<dyn ObjectStore>,
+        cache: Arc<CacheEngine>,
+        config: EngineConfig,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        config.validate()?;
+        tokio::fs::create_dir_all(&config.staging_dir).await?;
+        let block_size = cache.config().block_size;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                index,
+                store,
+                cache,
+                config,
+                block_size,
+                entries: Mutex::new(HashMap::new()),
+                cancel,
+            }),
+        })
+    }
+
+    /// The shared metadata handle this engine drives.
+    #[must_use]
+    pub fn index(&self) -> SharedIndex {
+        Arc::clone(&self.inner.index)
+    }
+
+    /// Engine configuration.
+    #[must_use]
+    pub fn config(&self) -> &EngineConfig {
+        &self.inner.config
+    }
+
+    /// Open a file by logical path.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the path does not resolve or names a
+    /// directory, io errors adopting a leftover staging file.
+    pub async fn open(&self, path: &str, access: Access) -> Result<FileHandle> {
+        let entry = self.inner.resolve(path).await?;
+        self.open_entry(entry, access).await
+    }
+
+    /// Open a file by entry id (the WinFsp adapter's usual entry point).
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::NotAFile`] for directories.
+    pub async fn open_entry(&self, entry: EntryRecord, access: Access) -> Result<FileHandle> {
+        if entry.kind != EntryKind::File {
+            return Err(FsError::NotAFile { id: entry.id });
+        }
+        let open = self.inner.open_entry(entry.id).await?;
+        Ok(FileHandle::new(
+            Arc::clone(&self.inner),
+            open,
+            entry.id,
+            access,
+        ))
+    }
+
+    /// Metadata for one path, with the local (uncommitted) size overlaid so
+    /// a pending write is visible to the API that asked for it.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the path does not resolve.
+    pub async fn getattr(&self, path: &str) -> Result<EntryRecord> {
+        let entry = self.inner.resolve(path).await?;
+        Ok(self.inner.with_pending_size(entry).await)
+    }
+
+    /// Metadata for one entry id, pending size overlaid.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] when the id is gone.
+    pub async fn getattr_by_id(&self, id: EntryId) -> Result<EntryRecord> {
+        let entry = self.inner.entry(id).await?;
+        Ok(self.inner.with_pending_size(entry).await)
+    }
+
+    /// Look up one child name in a directory.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a bad name, a missing parent, or a file as
+    /// parent.
+    pub async fn lookup(&self, parent_path: &str, name: &str) -> Result<Option<EntryRecord>> {
+        let parent = self.inner.resolve(parent_path).await?;
+        if parent.kind != EntryKind::Directory {
+            return Err(FsError::NotADirectory { id: parent.id });
+        }
+        let child = {
+            let index = self.inner.index.lock().await;
+            index.lookup_child(parent.id, name)?
+        };
+        match child {
+            Some(child) => Ok(Some(self.inner.with_pending_size(child).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// Direct children of a directory, pending sizes overlaid.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a missing entry or a file.
+    pub async fn list(&self, path: &str) -> Result<Vec<EntryRecord>> {
+        let dir = self.inner.resolve(path).await?;
+        let children = {
+            let index = self.inner.index.lock().await;
+            index.list_children(dir.id)?
+        };
+        let mut out = Vec::with_capacity(children.len());
+        for child in children {
+            out.push(self.inner.with_pending_size(child).await);
+        }
+        Ok(out)
+    }
+
+    /// Create an empty file. it has no committed revision until a write is
+    /// flushed, which is why the entry starts as `Revision::none()`.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for collisions or a bad parent.
+    pub async fn create_file(&self, parent_path: &str, name: &str) -> Result<EntryRecord> {
+        let parent = self.inner.resolve(parent_path).await?;
+        let mut index = self.inner.index.lock().await;
+        Ok(index.create_file(parent.id, name, 0, Revision::none(), SystemTime::now())?)
+    }
+
+    /// Create a directory.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for collisions or a bad parent.
+    pub async fn create_dir(&self, parent_path: &str, name: &str) -> Result<EntryRecord> {
+        let parent = self.inner.resolve(parent_path).await?;
+        let mut index = self.inner.index.lock().await;
+        Ok(index.create_dir(parent.id, name, SystemTime::now())?)
+    }
+
+    /// Delete a path. files are marked delete-pending, then finished right
+    /// away unless a handle is open; directories must be empty.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Index`] for a missing entry, a non-empty directory, or a
+    /// second delete; conflict errors as [`crate::error::classify_commit`].
+    pub async fn remove(&self, path: &str) -> Result<()> {
+        let entry = self.inner.resolve(path).await?;
+        self.inner.delete_entry(entry).await
+    }
+
+    /// Force a commit of whatever the entry has staged, without closing a
+    /// handle. also the manual entry point after a conflict was resolved.
+    ///
+    /// # Errors
+    ///
+    /// conflicts and storage failures, see [`FileHandle::flush`].
+    pub async fn flush_entry(&self, id: EntryId) -> Result<EntryRecord> {
+        let entry = self.inner.entry(id).await?;
+        let open = self.inner.open_entry(id).await?;
+        let mut state = open.state.lock().await;
+        self.inner.commit_locked(&entry, &mut state).await
+    }
+
+    /// Cancel every in-flight store/cache call of this engine.
+    pub fn cancel(&self) {
+        self.inner.cancel.cancel();
+    }
+}
+
+impl Inner {
+    /// Where this entry's staging file lives.
+    pub(crate) fn staging_path(&self, id: EntryId) -> PathBuf {
+        self.config.staging_dir.join(format!("{id}.stage"))
+    }
+
+    /// Fetch an entry, cloning out of the index lock.
+    pub(crate) async fn entry(&self, id: EntryId) -> Result<EntryRecord> {
+        let index = self.index.lock().await;
+        index.get(id).map_err(FsError::from)
+    }
+
+    /// Fetch an entry, `None` if it is gone.
+    pub(crate) async fn entry_opt(&self, id: EntryId) -> Result<Option<EntryRecord>> {
+        let index = self.index.lock().await;
+        index.get_entry(id).map_err(FsError::from)
+    }
+
+    /// Resolve a logical path from the root.
+    pub(crate) async fn resolve(&self, path: &str) -> Result<EntryRecord> {
+        let index = self.index.lock().await;
+        index.resolve_path_str(path).map_err(FsError::from)
+    }
+
+    /// Overlay the pending local size, if any, onto an entry record. a file
+    /// being written reports the size it will have, not the size it had.
+    pub(crate) async fn with_pending_size(&self, mut entry: EntryRecord) -> EntryRecord {
+        if entry.kind != EntryKind::File {
+            return entry;
+        }
+        let open = {
+            let map = self.entries.lock().await;
+            map.get(&entry.id).cloned()
+        };
+        let Some(open) = open else { return entry };
+        let state = open.state.lock().await;
+        if let Some(staging) = state.staging.as_ref()
+            && !staging.is_pristine(entry.size)
+        {
+            entry.size = staging.size;
+        }
+        entry
+    }
+
+    /// Get or create the shared open state for an entry, adopting any
+    /// staging left behind by an earlier run.
+    pub(crate) async fn open_entry(&self, id: EntryId) -> Result<Arc<OpenEntry>> {
+        let mut map = self.entries.lock().await;
+        if let Some(open) = map.get(&id) {
+            return Ok(Arc::clone(open));
+        }
+        let open = Arc::new(OpenEntry::new(id));
+        // adoption runs while the map is locked so two racing opens cannot
+        // both create a staging handle for the same entry.
+        self.adopt_staging(&open).await?;
+        map.insert(id, Arc::clone(&open));
+        Ok(open)
+    }
+
+    /// Drop an entry's open state once its last handle closed.
+    pub(crate) async fn forget_entry(&self, id: EntryId) {
+        let mut map = self.entries.lock().await;
+        if map.get(&id).is_some_and(|open| open.handle_count() == 0) {
+            map.remove(&id);
+        }
+    }
+
+    /// Take over a staging file that survived a restart.
+    async fn adopt_staging(&self, open: &OpenEntry) -> Result<()> {
+        let path = self.staging_path(open.id);
+        let row = {
+            let index = self.index.lock().await;
+            index.get_staging(&path)?
+        };
+        let Some(row) = row else { return Ok(()) };
+        if !row.dirty && row.dirty_ranges.is_empty() {
+            return Ok(());
+        }
+        if tokio::fs::metadata(&path).await.is_err() {
+            return Ok(());
+        }
+        let staging = Staging::adopt(path, row.size, row.dirty_ranges).await?;
+        let mut state = open.state.lock().await;
+        state.staging = Some(staging);
+        Ok(())
+    }
+}

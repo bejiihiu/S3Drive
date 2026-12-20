@@ -1,0 +1,138 @@
+//! Errors the file engine reports.
+//!
+//! the point of this type is that a caller (the WinFsp adapter) can tell a
+//! *conflict* from a *failure* from a *bug* without string matching: a
+//! conflict means "your local bytes are safe, somebody else moved the
+//! object", which is a decision the user gets to make, not a retry.
+
+use std::path::PathBuf;
+
+use s3drive_cache::CacheError;
+use s3drive_core::CoreError;
+use s3drive_metadata::MetadataError;
+use s3drive_namespace::{EntryId, IndexError, Revision};
+use s3drive_storage::StorageError;
+
+/// Convenience alias for fallible engine operations.
+pub type Result<T> = std::result::Result<T, FsError>;
+
+/// Everything that can go wrong driving the engine.
+#[derive(Debug, thiserror::Error)]
+pub enum FsError {
+    /// A namespace rule was violated (validation, collision, wrong state).
+    #[error(transparent)]
+    Index(#[from] IndexError),
+    /// The metadata store failed; the sqlite/index error is preserved.
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    /// The object store failed before the engine could classify it.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// The block cache failed.
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+    /// A core value type rejected its input.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    /// A local staging file operation failed without a known path.
+    #[error("local io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A local staging file operation failed on a known path.
+    #[error("local staging error on {path:?}: {source}")]
+    Staging {
+        /// Staging path the operation touched.
+        path: PathBuf,
+        /// Underlying io failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The engine configuration cannot be used as given.
+    #[error("invalid engine configuration: {0}")]
+    InvalidConfig(String),
+    /// The entry is a directory; the call needs a file.
+    #[error("entry {id} is a directory, not a file")]
+    NotAFile {
+        /// The offending entry id.
+        id: EntryId,
+    },
+    /// The entry is a file; the call needs a directory.
+    #[error("entry {id} is a file, not a directory")]
+    NotADirectory {
+        /// The offending entry id.
+        id: EntryId,
+    },
+    /// The handle was already closed.
+    #[error("file handle is closed")]
+    HandleClosed,
+    /// A write was attempted on a read-only handle.
+    #[error("entry {id} is not open for writing")]
+    NotWritable {
+        /// The entry the handle refers to.
+        id: EntryId,
+    },
+    /// `offset + len` does not fit the file offset space.
+    #[error("write of {len} bytes at offset {offset} overflows the file offset space")]
+    WriteOverflow {
+        /// Requested offset.
+        offset: u64,
+        /// Requested length.
+        len: usize,
+    },
+    /// The remote object moved under a write. local bytes are preserved in
+    /// staging and the journal stays open: nothing is overwritten silently.
+    #[error(
+        "commit conflict on entry {entry}: the object no longer matches base revision {base:?}; \
+         local changes are kept in staging"
+    )]
+    Conflict {
+        /// The entry being committed.
+        entry: EntryId,
+        /// The revision the write was based on.
+        base: Revision,
+    },
+    /// The commit needs a conditional write and the provider never confirmed
+    /// conditional writes. Opting into unconditional commits is explicit
+    /// config, never a silent fallback.
+    #[error(
+        "{operation} needs conditional writes, but the provider never confirmed them \
+         (capabilities.conditional_writes is not Confirmed)"
+    )]
+    ConditionalWritesUnavailable {
+        /// What was being attempted (`commit`, `delete`).
+        operation: &'static str,
+    },
+    /// The operation was cancelled through the engine's token.
+    #[error("operation cancelled")]
+    Cancelled,
+    /// Something the engine deliberately does not do yet, said out loud.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+}
+
+impl FsError {
+    /// True for precondition/conditional failures on a write.
+    #[must_use]
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict { .. })
+    }
+}
+
+/// Attach the staging path to an io failure so the message says which local
+/// file broke.
+pub(crate) fn staging_io(path: &std::path::Path, source: std::io::Error) -> FsError {
+    FsError::Staging {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Map a storage failure onto the engine's vocabulary, keeping conflicts
+/// typed so the caller can offer the user a choice.
+pub(crate) fn classify_commit(entry: EntryId, base: Revision, error: StorageError) -> FsError {
+    match error {
+        StorageError::PreconditionFailed | StorageError::ConditionalConflict => {
+            FsError::Conflict { entry, base }
+        }
+        other => FsError::Storage(other),
+    }
+}
