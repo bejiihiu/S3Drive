@@ -30,6 +30,10 @@ pub enum Command {
     /// Look at or trim the on-disk block cache.
     #[command(subcommand)]
     Cache(CacheCommand),
+    /// Config, service and cache on one screen.
+    Status,
+    /// Pre-flight: config, drive letters, endpoints.
+    Doctor,
 }
 
 #[derive(Debug, Subcommand)]
