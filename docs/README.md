@@ -12,6 +12,9 @@ why it was chosen.
   binary layout.
 - [Namespace core](architecture/namespace.md) — Windows path ↔ S3 key
   mapping, name validation, case policy, native and managed modes.
+- [WinFsp adapter](architecture/winfsp-adapter.md) — callback
+  ownership, NTSTATUS mapping, volume parameters, threads, cancellation
+  and the test strategy.
 
 ## Research
 
@@ -28,6 +31,9 @@ user-facing guides.
   specifics: conditional writes, multipart limits, error taxonomy,
   resource-budget requirements, provider differences (AWS, R2, MinIO,
   B2) and the conformance probe required per provider.
+- [Provider capability matrix](research/provider-matrix.md) —
+  documented capabilities per provider (AWS, R2, B2, MinIO, Wasabi)
+  with sources; what is not documented is treated as unsupported.
 - [Crate selection](research/crates.md) — the dependency set with
   versions, MSRV and resource profile.
 
