@@ -231,6 +231,13 @@ impl Inner {
             .await?;
         self.advance_journal(operation, JournalState::Cleaned)
             .await?;
+        self.purge_deleted(entry).await
+    }
+
+    /// Forget an entry the bucket no longer holds: drop the index row while it
+    /// is still delete-pending, then every local trace of it. the delete path
+    /// and recovery both end here.
+    pub(crate) async fn purge_deleted(&self, entry: EntryId) -> Result<()> {
         {
             let mut index = self.index.lock().await;
             if index
