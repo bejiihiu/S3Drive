@@ -2258,6 +2258,7 @@ dependencies = [
 name = "s3drive-winfsp"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "s3drive-cache",
  "s3drive-config",
  "s3drive-core",

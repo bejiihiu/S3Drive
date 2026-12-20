@@ -32,5 +32,6 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_Fil
 winfsp = { workspace = true, optional = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
