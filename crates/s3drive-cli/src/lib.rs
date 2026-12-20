@@ -16,6 +16,7 @@ pub mod mount;
 pub mod paths;
 pub mod service;
 pub mod status;
+pub mod stop;
 
 pub use cli::{
     AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ServiceCommand, StartMode,

@@ -2104,6 +2104,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows 0.101.0",
 ]
 
 [[package]]

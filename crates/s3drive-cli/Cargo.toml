@@ -32,6 +32,7 @@ s3drive-winfsp = { path = "../s3drive-winfsp", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
 # Link the WinFsp host into the binary so `s3drive mount` can actually mount.
