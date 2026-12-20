@@ -3,9 +3,10 @@
 //! Read path: L1 (verified, revision-checked) -> L2 (hash-verified,
 //! promoted into L1) -> single-flight network fetch. Concurrent requests
 //! for the same block coalesce onto one leader fetch; followers wait on a
-//! watch channel and get the same bytes or the same failure. If the leader
-//! is cancelled the whole flight fails -- the next caller simply becomes a
-//! new leader, so no correctness is lost, just a wasted fetch.
+//! watch channel and get the same bytes or the same failure (see the
+//! `flight` module). If the leader is cancelled the whole flight fails --
+//! the next caller simply becomes a new leader, so no correctness is lost,
+//! just a wasted fetch.
 //!
 //! Eviction happens on insert and on explicit request only (`evict_now`).
 //! There are no background threads and no timers: moka's maintenance runs
@@ -14,25 +15,26 @@
 //! Read-ahead in aggressive mode is inline (awaited before the fetching
 //! call returns) rather than a detached warm-up task -- deterministic and
 //! bounded by construction, at the price of latency on that read.
-//! Fire-and-forget warming belongs to the explicit `prefetch` API, which
-//! the caller drives and can cancel.
+//! Fire-and-forget warming belongs to the explicit `prefetch` API (see the
+//! `prefetch` module), which the caller drives and can cancel.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use s3drive_core::{ByteRange, FileId, Revision};
-use tokio::sync::{Mutex, Semaphore, watch};
-use tokio::task::JoinSet;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CacheConfig, CacheMode};
 use crate::disk::DiskCache;
 use crate::error::CacheError;
 use crate::fetcher::{BlockFetchError, BlockFetcher, FetchRequest};
+use crate::flight::{Flights, fetch_single_flight};
 use crate::key::BlockKey;
 use crate::metrics::{CacheMetrics, CacheStats};
+
+pub use crate::prefetch::PrefetchReport;
 
 /// Where a served block came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,92 +52,10 @@ pub struct BlockData {
     pub source: BlockSource,
 }
 
-/// Outcome of one `prefetch` call. Cancellation is reported here rather
-/// than as an error: whatever got warmed stays warmed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PrefetchReport {
-    pub requested: usize,
-    pub fetched_from_network: usize,
-    pub already_cached: usize,
-    pub failed: usize,
-    pub cancelled: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct CachedBlock {
     data: Bytes,
     blake3_hex: String,
-}
-
-/// Cloneable flight payload -- `CacheError` itself is not `Clone` (it wraps
-/// io errors), so the flight carries this lossy-but-typed mirror and each
-/// waiter rebuilds a fresh `CacheError` from it.
-#[derive(Debug, Clone)]
-enum FlightFailure {
-    Cancelled,
-    Fetch(BlockFetchError),
-    Io(String),
-    InvalidFetchSize {
-        expected: u64,
-        got: usize,
-    },
-    BlockTooLarge {
-        key: BlockKey,
-        len: usize,
-        limit: u64,
-    },
-    InvalidRequest(String),
-}
-
-impl From<&FlightFailure> for CacheError {
-    fn from(f: &FlightFailure) -> Self {
-        match f {
-            FlightFailure::Cancelled => CacheError::Cancelled,
-            FlightFailure::Fetch(e) => CacheError::Fetch(e.clone()),
-            FlightFailure::Io(m) => CacheError::InvalidRequest(format!("io error: {m}")),
-            FlightFailure::InvalidFetchSize { expected, got } => CacheError::InvalidFetchSize {
-                expected: *expected,
-                got: *got,
-            },
-            FlightFailure::BlockTooLarge { key, len, limit } => CacheError::BlockTooLarge {
-                key: key.clone(),
-                len: *len,
-                limit: *limit,
-            },
-            FlightFailure::InvalidRequest(m) => CacheError::InvalidRequest(m.clone()),
-        }
-    }
-}
-
-impl From<&CacheError> for FlightFailure {
-    fn from(e: &CacheError) -> Self {
-        match e {
-            CacheError::Cancelled => FlightFailure::Cancelled,
-            CacheError::Fetch(f) => FlightFailure::Fetch(f.clone()),
-            CacheError::Io(io) => FlightFailure::Io(io.to_string()),
-            CacheError::InvalidFetchSize { expected, got } => FlightFailure::InvalidFetchSize {
-                expected: *expected,
-                got: *got,
-            },
-            CacheError::BlockTooLarge { key, len, limit } => FlightFailure::BlockTooLarge {
-                key: key.clone(),
-                len: *len,
-                limit: *limit,
-            },
-            other => FlightFailure::InvalidRequest(other.to_string()),
-        }
-    }
-}
-
-type FlightPayload = Result<Bytes, FlightFailure>;
-
-/// Who the caller of a single-flight fetch turned out to be.
-enum FlightRole {
-    /// First caller for the key: owns the map entry and talks to the
-    /// fetcher, then publishes the outcome.
-    Leader(watch::Sender<Option<FlightPayload>>),
-    /// Somebody is already fetching this key: wait for their outcome.
-    Follower(watch::Receiver<Option<FlightPayload>>),
 }
 
 /// The cache. Share it as `Arc<CacheEngine>` across filesystem handles.
@@ -144,8 +64,8 @@ pub struct CacheEngine {
     pub(crate) disk: Arc<DiskCache>,
     pub(crate) l1: moka::future::Cache<BlockKey, CachedBlock>,
     fetcher: Arc<dyn BlockFetcher>,
-    inflight: Mutex<HashMap<BlockKey, watch::Sender<Option<FlightPayload>>>>,
-    prefetch_semaphore: Arc<Semaphore>,
+    pub(crate) inflight: Mutex<Flights>,
+    pub(crate) prefetch_semaphore: Arc<Semaphore>,
     metrics: Arc<CacheMetrics>,
 }
 
@@ -174,7 +94,7 @@ impl CacheEngine {
             disk,
             l1,
             fetcher,
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(Flights::new()),
             prefetch_semaphore: Arc::new(Semaphore::new(permits)),
             metrics,
         })
@@ -236,7 +156,7 @@ impl CacheEngine {
 
     /// Leader work for one flight: fetch (with retry), validate size, store
     /// per mode, then aggressive read-ahead. Failures are not cached.
-    async fn fetch_and_store(
+    pub(crate) async fn fetch_and_store(
         &self,
         key: &BlockKey,
         token: &CancellationToken,
@@ -290,68 +210,6 @@ impl CacheEngine {
         }
     }
 
-    /// Single-flight fetch: the first caller for a key becomes the leader
-    /// and talks to the fetcher; concurrent callers wait and share the
-    /// outcome. Store happens in the leader before publishing, so a caller
-    /// arriving after the flight was removed hits L1/L2 instead of
-    /// refetching.
-    ///
-    /// The membership decision and the wait are deliberately separate: the
-    /// `inflight` guard is dropped before anybody awaits, otherwise a
-    /// follower would sit on the map lock for the whole network fetch and
-    /// every miss on every *other* key would queue behind it.
-    async fn fetch_single_flight(
-        &self,
-        key: &BlockKey,
-        token: &CancellationToken,
-    ) -> Result<Bytes, CacheError> {
-        let role = {
-            let mut map = self.inflight.lock().await;
-            match map.get(key) {
-                Some(existing) => FlightRole::Follower(existing.subscribe()),
-                None => {
-                    let (tx, _rx) = watch::channel::<Option<FlightPayload>>(None);
-                    map.insert(key.clone(), tx.clone());
-                    FlightRole::Leader(tx)
-                }
-            }
-        };
-        let tx = match role {
-            FlightRole::Follower(rx) => return self.await_flight(rx, token).await,
-            FlightRole::Leader(tx) => tx,
-        };
-        let result = self.fetch_and_store(key, token, true).await;
-        let payload: FlightPayload = match &result {
-            Ok(data) => Ok(data.clone()),
-            Err(e) => Err(FlightFailure::from(e)),
-        };
-        let _ = tx.send(Some(payload));
-        self.inflight.lock().await.remove(key);
-        result
-    }
-
-    async fn await_flight(
-        &self,
-        mut rx: watch::Receiver<Option<FlightPayload>>,
-        token: &CancellationToken,
-    ) -> Result<Bytes, CacheError> {
-        loop {
-            if let Some(payload) = rx.borrow().clone() {
-                return payload.map_err(|f| CacheError::from(&f));
-            }
-            tokio::select! {
-                () = token.cancelled() => return Err(CacheError::Cancelled),
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        return Err(CacheError::Fetch(BlockFetchError::Permanent(
-                            "fetch leader dropped without a result".into(),
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
     async fn peek_contains(&self, key: &BlockKey) -> bool {
         if self.l1.get(key).await.is_some() {
             return true;
@@ -402,7 +260,7 @@ impl CacheEngine {
         // Re-check L1/L2 inside the flight?? No: fetch_and_store is the
         // single writer; a racing caller that just missed both layers joins
         // this flight instead of starting a second fetch.
-        let data = self.fetch_single_flight(key, token).await?;
+        let data = fetch_single_flight(self, key, token).await?;
         Ok(BlockData {
             key: key.clone(),
             data,
@@ -550,76 +408,14 @@ impl CacheEngine {
         self.disk.evict_to_budget().await
     }
 
-    /// Warm the given blocks with bounded concurrency: at most
-    /// `config.prefetch_concurrency` fetches in flight (semaphore permits),
-    /// at most that many spawned tasks (windowed join set -- the task list
-    /// is never unbounded). Already-cached blocks are counted, not
-    /// refetched. Cancellation stops new launches and reports partial
-    /// progress instead of failing the call.
+    /// Warm the given blocks with bounded concurrency. See the `prefetch`
+    /// module for the windowing and cancellation policy.
     pub async fn prefetch(
         self: &Arc<Self>,
         keys: Vec<BlockKey>,
         token: &CancellationToken,
     ) -> PrefetchReport {
-        let mut report = PrefetchReport {
-            requested: keys.len(),
-            ..PrefetchReport::default()
-        };
-        if token.is_cancelled() {
-            report.cancelled = true;
-            return report;
-        }
-        let concurrency = self.config.prefetch_concurrency.max(1);
-        let mut set: JoinSet<Result<BlockSource, CacheError>> = JoinSet::new();
-        let mut iter = keys.into_iter();
-        let mut exhausted = false;
-        while !exhausted || !set.is_empty() {
-            while !exhausted && set.len() < concurrency {
-                if token.is_cancelled() {
-                    report.cancelled = true;
-                    exhausted = true;
-                    break;
-                }
-                let Some(key) = iter.next() else {
-                    exhausted = true;
-                    break;
-                };
-                let engine = Arc::clone(self);
-                let semaphore = Arc::clone(&self.prefetch_semaphore);
-                let task_token = token.clone();
-                set.spawn(async move {
-                    let Ok(_permit) = semaphore.acquire_owned().await else {
-                        return Err(CacheError::Cancelled);
-                    };
-                    engine
-                        .get_block(&key, &task_token)
-                        .await
-                        .map(|block| block.source)
-                });
-            }
-            let Some(joined) = set.join_next().await else {
-                break;
-            };
-            match joined {
-                Ok(Ok(source)) => match source {
-                    BlockSource::Network => report.fetched_from_network += 1,
-                    BlockSource::Memory | BlockSource::Disk => report.already_cached += 1,
-                },
-                Ok(Err(CacheError::Cancelled)) => {
-                    report.cancelled = true;
-                    report.failed += 1;
-                }
-                Ok(Err(_)) => report.failed += 1,
-                Err(_) => report.failed += 1,
-            }
-            if token.is_cancelled() {
-                report.cancelled = true;
-            }
-        }
-        if token.is_cancelled() {
-            report.cancelled = true;
-        }
-        report
+        crate::prefetch::prefetch(self, keys, token).await
     }
 
     /// Snapshot counters and sizes. Runs moka maintenance first so the L1

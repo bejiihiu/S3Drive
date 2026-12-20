@@ -48,6 +48,9 @@ pub mod fetcher;
 pub mod key;
 pub mod metrics;
 
+mod flight;
+mod prefetch;
+
 pub use config::{CacheConfig, CacheMode};
 pub use disk::{CacheClearReport, CacheDirReport, clear_cache_dir_clean, inspect_cache_dir};
 pub use engine::{BlockData, BlockSource, CacheEngine, PrefetchReport};
