@@ -540,6 +540,72 @@ fn a_rolled_back_update_records_nothing() {
 }
 
 #[test]
+fn the_state_file_beats_the_manifest_whichever_says_what() {
+    let harness = Harness::new("state-wins", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![
+        (200, release_json().into_bytes()),
+        (200, release_json().into_bytes()),
+    ]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    // the manifest claims something older than what the updater applied
+    std::fs::write(&harness.config.manifest, "version = \"0.0.1\"\n").unwrap();
+    crate::state::record(
+        &harness.config.state,
+        &Version::new(0, 2, 0),
+        "v0.2.0",
+        harness.plan().asset.digest,
+    )
+    .unwrap();
+
+    assert_eq!(
+        updater.check().unwrap(),
+        CheckOutcome::UpToDate {
+            current: Version::parse(VERSION).unwrap()
+        },
+        "the manifest must not resurrect a release the updater already applied"
+    );
+
+    // and the other way round: a manifest ahead of the state does not hide the
+    // release either, because the state is what is actually on disk
+    std::fs::write(&harness.config.manifest, "version = \"9.9.9\"\n").unwrap();
+    crate::state::record(
+        &harness.config.state,
+        &Version::new(0, 1, 0),
+        "v0.1.0",
+        harness.plan().asset.digest,
+    )
+    .unwrap();
+    assert!(
+        matches!(updater.check().unwrap(), CheckOutcome::Available(_)),
+        "the state file, not the manifest, decides what is installed"
+    );
+}
+
+#[test]
+fn a_machine_without_a_state_file_falls_back_to_the_manifest() {
+    let harness = Harness::new("manifest-fallback", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, release_json().into_bytes())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    assert!(!harness.config.state.exists());
+    assert!(matches!(
+        updater.check().unwrap(),
+        CheckOutcome::Available(_)
+    ));
+}
+
+#[test]
 fn a_dry_run_changes_nothing() {
     let harness = Harness::new("dry-run", "0.1.0");
     let http = std::sync::Arc::new(FakeHttp::sequence(vec![]));

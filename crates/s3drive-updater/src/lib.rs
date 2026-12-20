@@ -18,6 +18,12 @@
 //! runs the download/stop/swap/start/rollback cycle, `manifest` reads the
 //! version the installer recorded.
 //!
+//! Version bookkeeping is split the same way. The installer's manifest says
+//! what it installed and is never rewritten here; the version this crate
+//! applied lives in its own [`state`] file, which `check` reads first and
+//! `apply` writes after the new build passes its health check. The manifest
+//! answers only for a machine the updater has not touched.
+//!
 //! Windows only in practice: the swap and the SCM are Win32. The transport and
 //! the orchestration compile anywhere, which is what lets the tests run
 //! everywhere.
