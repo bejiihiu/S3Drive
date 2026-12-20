@@ -2246,7 +2246,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tracing",
  "ureq",
+ "windows 0.101.0",
+ "windows-service",
 ]
 
 [[package]]
