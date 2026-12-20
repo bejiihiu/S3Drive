@@ -2,13 +2,22 @@
 
 ## Does it work today?
 
-Not yet as a drive. The storage core is built and tested — the S3
-provider, the SQLite metadata index, the two-layer cache and the
-namespace layer — together with the file engine (staging, conditional
-commits, crash recovery), the consistency layer and a CLI whose
-config, cache, status, doctor and service commands work. The WinFsp
-adapter is in skeleton form; completing its callback semantics is the
-current work. See the [roadmap](../README.md#roadmap).
+Yes, as a drive — in a build compiled with the `winfsp-host` feature.
+The storage core is built and tested — the S3 provider, the SQLite
+metadata index, the two-layer cache and the namespace layer — together
+with the file engine (staging, conditional commits, crash recovery),
+the consistency layer and a CLI whose config, cache, status, doctor
+and service commands work. On top of that, `s3drive mount` brings a
+configured bucket up as a drive letter (WinFsp 2.2 must be installed),
+and `s3drive unmount` or Ctrl+C takes it down again; the mount
+lifecycle is exercised by live tests against a real volume. What is
+still ahead: the installer wizard as a subcommand, the first published
+release, and a live mount against real credentials. See the
+[roadmap](../README.md#roadmap).
+
+Building without the `winfsp-host` feature gives you a binary that
+does everything except mount; its `mount` command exits with code 3
+and a hint to rebuild.
 
 ## Which S3 providers are supported?
 
@@ -67,8 +76,8 @@ Two layers, described in the
   verification on read.
 
 Dirty staged data — writes not yet committed to S3 — is pinned and
-never evicted. The persistent transaction journal (planned crate) is
-what makes staged writes recoverable after a crash.
+never evicted. The persistent transaction journal (part of the
+metadata store) is what makes staged writes recoverable after a crash.
 
 ## Where do credentials live?
 
