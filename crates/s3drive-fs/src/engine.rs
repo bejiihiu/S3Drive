@@ -411,6 +411,24 @@ impl FileEngine {
         Ok(index.set_times(id, times.created, times.accessed, times.modified)?)
     }
 
+    /// Rename an entry, or move it to another directory, or both (windows
+    /// `rename`). index-only in managed mode: the object key is id-shaped,
+    /// so the bucket is not touched and the whole change is one index
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::Unsupported`] on a native mount, [`FsError::Index`] for the
+    /// root, a cyclic move, a name/case collision or a delete-pending entry.
+    pub async fn rename(
+        &self,
+        id: EntryId,
+        new_parent: EntryId,
+        new_name: &str,
+    ) -> Result<EntryRecord> {
+        self.inner.rename_entry(id, new_parent, new_name).await
+    }
+
     /// Force a commit of whatever the entry has staged, without closing a
     /// handle. also the manual entry point after a conflict was resolved.
     ///

@@ -6,7 +6,7 @@
 //! and a multipart complete can be made to "land and lose its response" --
 //! the crash window recovery exists for.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs, dead_code)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use s3drive_cache::{BlockFetcher, CacheConfig, CacheEngine, CacheMode};
 use s3drive_core::{Etag, ObjectKey, ObjectMetadata, Revision, UploadId, WriteCondition};
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
-use s3drive_namespace::{EntryRecord, ManagedConfig, NamespaceMode};
+use s3drive_namespace::{EntryId, EntryRecord, ManagedConfig, NamespaceMode};
 use s3drive_storage::{
     AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
     CompleteMultipartRequest, ConditionalWriteSupport, CopyOutcome, CopyRequest,
@@ -452,6 +452,19 @@ impl Harness {
         )
         .unwrap();
         Self::over(shared_index(db), store, dir).await
+    }
+
+    /// A fresh engine whose index runs in `mode` (the native-mode cases: same
+    /// engine, different key rules).
+    pub async fn in_mode(mode: NamespaceMode) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(mode, SystemTime::now()).unwrap();
+        Self::over(shared_index(db), Arc::new(FakeStore::new()), dir).await
+    }
+
+    /// The volume root id (what a Windows handle to `\` carries).
+    pub async fn root_id(&self) -> EntryId {
+        self.index.lock().await.root_id()
     }
 
     /// A second engine over the same metadata and bucket: the "after a

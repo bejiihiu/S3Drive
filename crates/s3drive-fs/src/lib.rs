@@ -71,6 +71,7 @@ pub mod handle;
 mod io;
 pub mod metadata;
 pub mod recovery;
+mod rename;
 mod staging;
 
 pub use delete::DeleteOutcome;
