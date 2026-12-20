@@ -1,0 +1,22 @@
+[package]
+name = "s3drive-updater"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Checks GitHub Releases and swaps an installed binary in place, fail-closed on digest"
+
+[lints]
+workspace = true
+
+[lib]
+name = "s3drive_updater"
+path = "src/lib.rs"
+
+[dependencies]
+semver = "1.0.28"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
