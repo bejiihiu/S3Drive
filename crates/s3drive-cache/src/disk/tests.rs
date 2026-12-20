@@ -1,0 +1,271 @@
+//! The disk layer's own tests: sidecar round-trips, the inspect/clear
+//! reports, and the put/get/evict/reopen cycle against a real cachegirl
+//! instance in a temp directory.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::entry::{format_sidecar, parse_sidecar};
+use super::*;
+use crate::metrics::CacheMetrics as Metrics;
+use bytes::Bytes;
+use s3drive_core::{Etag, FileId};
+
+fn key(etag: &str, idx: u64) -> BlockKey {
+    BlockKey::new(
+        FileId::from_uuid(uuid::Uuid::from_bytes([7u8; 16])),
+        s3drive_core::Revision::from_etag(Etag::new(etag).unwrap()),
+        idx,
+    )
+}
+
+fn root() -> PathBuf {
+    std::env::temp_dir().join(format!("s3drive-disk-test-{}", FileId::new_v7()))
+}
+
+fn metrics() -> Arc<Metrics> {
+    Arc::new(Metrics::default())
+}
+
+#[test]
+fn sidecar_roundtrips() {
+    let k = key("\"etag-1\"", 5);
+    let hex = blake3::hash(b"payload").to_hex().to_string();
+    let text = format_sidecar(&k, 7, &hex, true, false);
+    let parsed = parse_sidecar(&text).unwrap();
+    assert_eq!(parsed.key, k);
+    assert_eq!(parsed.len, 7);
+    assert_eq!(parsed.blake3_hex, hex);
+    assert!(parsed.dirty && !parsed.pinned);
+}
+
+#[test]
+fn sidecar_rejects_garbage() {
+    assert!(parse_sidecar("").is_none());
+    assert!(parse_sidecar("file_id=not-a-uuid\n").is_none());
+    assert!(parse_sidecar("blake3=xyz\n").is_none());
+}
+
+#[tokio::test]
+async fn cache_dir_report_counts_clean_dirty_and_pinned() {
+    let root = std::env::temp_dir().join(format!("s3drive-inspect-test-{}", FileId::new_v7()));
+    let metrics = Arc::new(Metrics::default());
+    let disk = DiskCache::open(&root, 1024, metrics).await.unwrap();
+    let clean = key("\"c\"", 0);
+    let dirty = key("\"c\"", 1);
+    let pinned = key("\"c\"", 2);
+    disk.put(&clean, b"12345678", false, false).await.unwrap();
+    disk.put(&dirty, b"12345678", true, false).await.unwrap();
+    disk.put(&pinned, b"12345678", false, true).await.unwrap();
+
+    let report = inspect_cache_dir(&root).unwrap();
+    assert!(report.exists);
+    assert_eq!(report.entries, 3);
+    assert_eq!(report.clean_entries, 1);
+    assert_eq!(report.dirty_entries, 1);
+    assert_eq!(report.pinned_entries, 1);
+    assert_eq!(report.malformed_entries, 0);
+    assert_eq!(report.orphan_data_files, 0);
+    assert_eq!(report.total_bytes, 24);
+    assert_eq!(report.clean_bytes, 8);
+    assert_eq!(report.protected_bytes, 16);
+
+    let cleared = clear_cache_dir_clean(&root).unwrap();
+    assert_eq!(cleared.removed_entries, 1);
+    assert_eq!(cleared.removed_bytes, 8);
+    assert_eq!(cleared.skipped_protected, 2);
+    assert_eq!(cleared.skipped_malformed, 0);
+
+    // dirty + pinned survive, the clean pair is gone.
+    let after = inspect_cache_dir(&root).unwrap();
+    assert_eq!(after.entries, 2);
+    assert_eq!(after.clean_entries, 0);
+    assert_eq!(after.orphan_data_files, 0);
+    assert_eq!(after.total_bytes, 16);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cache_dir_report_flags_orphans_and_garbage() {
+    let root = std::env::temp_dir().join(format!("s3drive-inspect-bad-{}", FileId::new_v7()));
+    let blocks = blocks_dir(&root);
+    std::fs::create_dir_all(&blocks).unwrap();
+    // .bin with no sidecar beside it.
+    std::fs::write(blocks.join("deadbeef.bin"), b"orphan").unwrap();
+    // sidecar that does not parse.
+    std::fs::write(blocks.join("garbage.meta"), b"not a sidecar").unwrap();
+    std::fs::write(blocks.join("garbage.bin"), b"x").unwrap();
+
+    let report = inspect_cache_dir(&root).unwrap();
+    assert_eq!(report.entries, 0);
+    assert_eq!(report.orphan_data_files, 1);
+    assert_eq!(report.malformed_entries, 1);
+    assert_eq!(report.total_bytes, 7);
+
+    // clearing leaves malformed entries alone for inspection.
+    let cleared = clear_cache_dir_clean(&root).unwrap();
+    assert_eq!(cleared.removed_entries, 0);
+    assert_eq!(cleared.skipped_malformed, 1);
+    assert!(blocks.join("garbage.meta").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cache_dir_report_on_missing_root_is_empty_not_error() {
+    let root = std::env::temp_dir().join(format!("s3drive-inspect-none-{}", FileId::new_v7()));
+    let report = inspect_cache_dir(&root).unwrap();
+    assert!(!report.exists);
+    assert_eq!(report.entries, 0);
+    let cleared = clear_cache_dir_clean(&root).unwrap();
+    assert_eq!(cleared.removed_entries, 0);
+}
+
+#[tokio::test]
+async fn put_get_evict_cycle() {
+    let root = root();
+    let disk = DiskCache::open(&root, 16, metrics()).await.unwrap();
+    let a = key("\"a\"", 0);
+    let b = key("\"a\"", 1);
+    let c = key("\"a\"", 2);
+    disk.put(&a, b"aaaaaaaa", false, false).await.unwrap();
+    disk.put(&b, b"bbbbbbbb", true, false).await.unwrap();
+    assert_eq!(
+        disk.get(&a).await.unwrap().unwrap(),
+        Bytes::from_static(b"aaaaaaaa")
+    );
+    disk.put(&c, b"cccccccc", false, false).await.unwrap();
+    disk.evict_to_budget().await.unwrap();
+    // a is LRU-clean, b is dirty -- the dirty binary must survive.
+    assert!(disk.contains(&b));
+    assert!(disk.total_bytes() <= 16);
+    drop(disk);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn oversized_block_is_refused_before_touching_disk() {
+    let root = root();
+    // capacity smaller than the block about to be stored
+    let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+    let big = key("\"q\"", 0);
+    let err = disk.put(&big, b"way-too-long-payload", false, false).await;
+    assert!(matches!(err, Err(CacheError::BlockTooLarge { .. })));
+    assert_eq!(disk.entry_count(), 0);
+    drop(disk);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn shutdown_then_reopen_adopts_sidecars() {
+    let root = root();
+    {
+        let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        disk.put(&key("\"r\"", 0), b"persist-me", true, false)
+            .await
+            .unwrap();
+        drop(disk);
+    }
+    let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    let (dirty, pinned, len) = disk2.peek(&key("\"r\"", 0)).unwrap();
+    assert!(
+        dirty && !pinned && len == 10,
+        "sidecar flags must survive restart"
+    );
+    let data = disk2.get(&key("\"r\"", 0)).await.unwrap().unwrap();
+    assert_eq!(data, Bytes::from_static(b"persist-me"));
+    drop(disk2);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn rewrite_of_an_adopted_block_reregisters_it() {
+    let root = root();
+    let k = key("\"s\"", 0);
+    {
+        let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        disk.put(&k, b"first-write", false, false).await.unwrap();
+        drop(disk);
+    }
+    // adopted: indexed, but the registration died with the process
+    let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    assert!(disk2.contains(&k));
+    // rewriting has to free the name first -- cachegirl creates with
+    // create_new and would refuse the existing path
+    disk2.put(&k, b"second-write", true, false).await.unwrap();
+    assert_eq!(
+        disk2.get(&k).await.unwrap().unwrap(),
+        Bytes::from_static(b"second-write")
+    );
+    assert!(disk2.peek(&k).unwrap().0, "flags follow the rewrite");
+    drop(disk2);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn eviction_defers_a_block_held_by_a_reader() {
+    let root = root();
+    let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+    let a = key("\"t\"", 0);
+    let b = key("\"t\"", 1);
+    disk.put(&a, b"aaaaaaaa", false, false).await.unwrap();
+    let lease = {
+        let index = disk.read_index();
+        index
+            .map
+            .get(&a)
+            .and_then(|e| e.resource.as_ref())
+            .expect("a registered block has a handle")
+            .acquire()
+            .expect("no destruction is in flight")
+    };
+    disk.put(&b, b"bbbbbbbb", false, false).await.unwrap();
+    assert_eq!(
+        disk.evict_to_budget().await.unwrap(),
+        1,
+        "the reader's block is skipped, the other clean block pays"
+    );
+    assert!(disk.contains(&a), "a leased block must not be evicted");
+    assert!(disk.data_path(&a).is_file());
+    assert!(!disk.contains(&b));
+    assert_eq!(disk.total_bytes(), 8);
+
+    // once the lease is gone the block is ordinary eviction fodder again
+    drop(lease);
+    let c = key("\"t\"", 2);
+    disk.put(&c, b"cccccccc", false, false).await.unwrap();
+    assert_eq!(disk.evict_to_budget().await.unwrap(), 1);
+    assert!(
+        !disk.contains(&a),
+        "the LRU block goes once the lease is gone"
+    );
+    assert!(!disk.data_path(&a).is_file());
+    assert_eq!(disk.total_bytes(), 8);
+    drop(disk);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn invalidate_outranks_a_lease() {
+    let root = root();
+    let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    let a = key("\"u\"", 0);
+    disk.put(&a, b"aaaaaaaa", true, false).await.unwrap();
+    let lease = {
+        let index = disk.read_index();
+        index
+            .map
+            .get(&a)
+            .and_then(|e| e.resource.as_ref())
+            .unwrap()
+            .acquire()
+            .unwrap()
+    };
+    assert!(disk.remove(&a).await.unwrap());
+    assert!(!disk.contains(&a));
+    assert!(
+        !disk.data_path(&a).is_file(),
+        "explicit removal is not deferred"
+    );
+    drop(lease);
+    drop(disk);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
