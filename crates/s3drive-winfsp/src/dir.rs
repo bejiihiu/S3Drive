@@ -280,7 +280,7 @@ impl Semantics {
     /// # Errors
     ///
     /// everything except "not found".
-    fn entry_if_present(&self, path: &str) -> winfsp::Result<Option<EntryRecord>> {
+    pub(crate) fn entry_if_present(&self, path: &str) -> winfsp::Result<Option<EntryRecord>> {
         let engine = Arc::clone(self.state.engine());
         let posix = path.to_owned();
         self.call("getattr", METADATA_DEADLINE, async move {

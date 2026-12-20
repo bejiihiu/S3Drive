@@ -108,7 +108,7 @@ impl Semantics {
         _context: &FileContext,
         _buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        Err(fsp(windows::Win32::Foundation::STATUS_NOT_SUPPORTED))
+        Err(self.refuse("get_stream_info"))
     }
 }
 
