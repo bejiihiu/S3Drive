@@ -112,10 +112,15 @@
 //!
 //! [`RetryPolicy`]: s3drive_utils::RetryPolicy
 
+mod checksum;
+mod conditions;
 mod config;
 mod convert;
 mod credentials;
 mod error;
+mod listing;
+mod multipart;
+mod objects;
 mod response;
 mod store;
 
