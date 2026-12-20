@@ -35,6 +35,9 @@ user-facing guides.
 
 - [Getting started](getting-started.md) — prerequisites and the first
   mount (planned surface; the mount itself is not built yet).
+- [Installer](installer.md) — the setup program: scenarios, questions,
+  where everything lands, the unattended file format, repair and
+  uninstall.
 - [CLI reference](cli.md) — command surface, with implementation
   status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,

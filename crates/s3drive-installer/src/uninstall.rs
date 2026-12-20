@@ -167,7 +167,11 @@ fn remove_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
         return Ok(());
     }
     match std::fs::remove_file(&path) {
-        Ok(()) => report.push(State::Done, "binary", "removed"),
+        Ok(()) => {
+            report.push(State::Done, "binary", "removed");
+            // the bin folder is ours and is empty once the binary is gone
+            let _ = std::fs::remove_dir(ctx.layout.bin_dir());
+        }
         Err(_) => report.push(
             State::Skipped,
             "binary",
