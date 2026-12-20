@@ -227,6 +227,14 @@ impl MetadataDb {
                 supported: SCHEMA_VERSION,
             });
         }
+        if version < SCHEMA_VERSION {
+            // a reader has no business migrating, and the tables below would
+            // be a shape this build does not know
+            return Err(MetadataError::SchemaTooOld {
+                found: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
         let mapper = NamespaceMapper::from_mode(&mode);
         let db = Self {
             conn,
@@ -724,6 +732,34 @@ mod tests {
         assert!(
             matches!(err, MetadataError::SchemaTooNew { .. }),
             "got {err:?}"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn read_only_open_refuses_an_old_schema() {
+        let path = unique_temp_db("readonly-old");
+        let now = ts_from_i64(4_000_000_000);
+        let mode = NamespaceMode::Managed(Default::default());
+        {
+            let db = MetadataDb::open(&path, mode.clone(), now).unwrap();
+            assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        }
+        {
+            // a database a previous build left behind: one migration short
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+        }
+        let err = MetadataDb::open_read_only(&path, mode.clone()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MetadataError::SchemaTooOld { found, supported }
+                    if found == SCHEMA_VERSION - 1 && supported == SCHEMA_VERSION
+            ),
+            "a reader cannot migrate, so it says so instead of tripping over a \
+             table it does not know: got {err:?}"
         );
         cleanup(&path);
     }

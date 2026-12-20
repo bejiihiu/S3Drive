@@ -58,6 +58,18 @@ pub enum MetadataError {
         /// Highest user_version this build knows.
         supported: i64,
     },
+    /// The on-disk schema is older than this build needs. A read-only reader
+    /// cannot migrate it, and walking a shape it does not know is how a reader
+    /// trips over a missing column later instead of saying what is wrong.
+    #[error(
+        "database schema version {found} is older than required version {supported}; open it writable once to migrate"
+    )]
+    SchemaTooOld {
+        /// user_version found in the database file.
+        found: i64,
+        /// Lowest user_version this build can read.
+        supported: i64,
+    },
     /// The database was created for a different namespace mode (native vs
     /// managed, different prefix, ...) than the one requested at open.
     #[error("database was created with namespace mode {stored:?}, not {requested:?}")]
