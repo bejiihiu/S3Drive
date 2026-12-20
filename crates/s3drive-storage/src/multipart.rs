@@ -148,6 +148,75 @@ pub struct ListPartsOutcome {
     pub next_part_number_marker: Option<PartNumber>,
 }
 
+/// Maximum multipart uploads returned by one list-uploads page (provider limit).
+pub const MAX_LIST_UPLOADS: u32 = 1_000;
+
+/// List the in-progress multipart uploads in the bucket, one page at a time.
+///
+/// This request type was added after the trait first froze: the lifecycle
+/// (create -> parts -> complete/abort) needs a way to rediscover uploads
+/// abandoned by a crashed writer, which `list_parts` cannot do (it needs an
+/// upload id already). It is the minimal addition that makes the lifecycle
+/// operable; see the default `list_uploads` impl on the trait for why
+/// existing implementors keep working.
+#[derive(Debug, Clone)]
+pub struct ListUploadsRequest {
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub max_uploads: u32,
+    pub key_marker: Option<String>,
+    pub upload_id_marker: Option<String>,
+}
+
+impl Default for ListUploadsRequest {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            delimiter: None,
+            max_uploads: MAX_LIST_UPLOADS,
+            key_marker: None,
+            upload_id_marker: None,
+        }
+    }
+}
+
+impl ListUploadsRequest {
+    /// Whole-bucket listing, first page.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.max_uploads == 0 || self.max_uploads > MAX_LIST_UPLOADS {
+            return Err(StorageError::InvalidRequest(format!(
+                "max_uploads {} is outside 1..={MAX_LIST_UPLOADS}",
+                self.max_uploads
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One in-progress upload as reported by a list-uploads page.
+/// `initiated` is the provider's own timestamp rendering (RFC 3339 when the
+/// provider gives one); callers that need upload age compare it against
+/// their own clock policy, the core types intentionally have no clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedUpload {
+    pub key: ObjectKey,
+    pub upload_id: UploadId,
+    pub initiated: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListUploadsOutcome {
+    pub uploads: Vec<ListedUpload>,
+    pub common_prefixes: Vec<String>,
+    pub is_truncated: bool,
+    pub next_key_marker: Option<String>,
+    pub next_upload_id_marker: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -192,6 +261,21 @@ mod tests {
         assert!(bad.validate().is_err());
         bad.max_parts = MAX_LIST_PARTS + 1;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn list_uploads_request_validates_page_size() {
+        assert!(ListUploadsRequest::default().validate().is_ok());
+        let zero = ListUploadsRequest {
+            max_uploads: 0,
+            ..ListUploadsRequest::default()
+        };
+        assert!(zero.validate().is_err());
+        let over = ListUploadsRequest {
+            max_uploads: MAX_LIST_UPLOADS + 1,
+            ..ListUploadsRequest::default()
+        };
+        assert!(over.validate().is_err());
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::error::StorageError;
 use crate::multipart::{
     AbortMultipartRequest, CompleteMultipartOutcome, CompleteMultipartRequest,
     CreateMultipartOutcome, CreateMultipartRequest, ListPartsOutcome, ListPartsRequest,
-    UploadPartOutcome, UploadPartRequest,
+    ListUploadsOutcome, ListUploadsRequest, UploadPartOutcome, UploadPartRequest,
 };
 use crate::objects::{
     CopyOutcome, CopyRequest, DeleteRequest, GetRangeOutcome, GetRangeRequest, HeadRequest,
@@ -125,6 +125,27 @@ pub trait ObjectStore: Send + Sync {
         request: ListPartsRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ListPartsOutcome, StorageError>>;
+
+    /// List the in-progress multipart uploads, one page at a time.
+    ///
+    /// Added after the trait froze (minimal expansion): recovering from a
+    /// crashed writer requires rediscovering its uploads, and no other
+    /// method can do that. The default impl keeps pre-existing implementors
+    /// source-compatible -- they simply report the operation as invalid --
+    /// while real adapters override it. Silence would be worse: a caller
+    /// doing abandoned-upload cleanup must get a loud unsupported, not an
+    /// empty page that looks like "nothing to clean up".
+    fn list_uploads<'a>(
+        &'a self,
+        _request: ListUploadsRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ListUploadsOutcome, StorageError>> {
+        Box::pin(async {
+            Err(crate::error::StorageError::InvalidRequest(
+                "list_uploads is not implemented by this store".to_owned(),
+            ))
+        })
+    }
 }
 
 #[cfg(test)]

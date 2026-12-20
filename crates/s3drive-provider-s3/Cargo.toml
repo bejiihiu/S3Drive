@@ -1,0 +1,30 @@
+[package]
+name = "s3drive-provider-s3"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "ObjectStore adapter over aws-sdk-s3: one mounted bucket, conditional writes, multipart"
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-credential-types = "1.4.0"
+aws-sdk-s3 = { workspace = true }
+aws-smithy-runtime-api = "1"
+aws-smithy-types = "1"
+bytes = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-storage = { path = "../s3drive-storage" }
+s3drive-utils = { path = "../s3drive-utils" }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-storage = { path = "../s3drive-storage" }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

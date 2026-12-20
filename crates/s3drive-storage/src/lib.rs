@@ -21,7 +21,7 @@ pub use error::StorageError;
 pub use multipart::{
     AbortMultipartRequest, CompleteMultipartOutcome, CompleteMultipartRequest,
     CreateMultipartOutcome, CreateMultipartRequest, ListPartsOutcome, ListPartsRequest,
-    UploadPartOutcome, UploadPartRequest,
+    ListUploadsOutcome, ListUploadsRequest, ListedUpload, UploadPartOutcome, UploadPartRequest,
 };
 pub use objects::{
     CopyOutcome, CopyRequest, DeleteRequest, GetRangeOutcome, GetRangeRequest, HeadRequest,
