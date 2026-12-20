@@ -22,11 +22,6 @@
 //! - the bare root (`\`) is a directory by definition, with or without the
 //!   trailing mark.
 
-// the first caller is the open/create path in `dir`; nothing else in the crate
-// references this module yet, and a dead-code error on a module whose tests all
-// pass would be noise. drop this line when `dir` lands.
-#![allow(dead_code)]
-
 use s3drive_fs::FsError;
 use s3drive_namespace::{IndexError, LogicalPath, ValidationError};
 use winfsp::U16CStr;

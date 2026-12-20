@@ -35,7 +35,7 @@ use s3drive_namespace::{EntryId, EntryRecord};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
-use winfsp::filesystem::FileInfo;
+use winfsp::filesystem::{DirInfo, FileInfo, WideNameInfo};
 
 use crate::context::{FileContext, Semantics};
 use crate::ntstatus::{self, fsp};
@@ -153,6 +153,95 @@ fn attributes(directory: bool, read_only: bool) -> u32 {
     } else {
         kind
     }
+}
+
+// ---------------------------------------------------------------------------
+// listings: what a directory handle hands the driver
+// ---------------------------------------------------------------------------
+
+/// Longest name one listing record carries, in UTF-16 units: WinFsp's default,
+/// which is also the namespace's segment limit. they agree, so no name that
+/// resolves can fail to be listed.
+pub(crate) const MAX_NAME_UNITS: usize = 255;
+
+/// One entry of a listing: the name the driver matches on and the info it
+/// shows.
+pub(crate) struct DirEntry {
+    pub(crate) name: String,
+    pub(crate) info: FileInfo,
+}
+
+/// The listing of one directory as Windows expects to walk it.
+///
+/// `.` and `..` come first and name the directory itself and its parent; the
+/// volume root has no parent entry to name, so it lists neither. children keep
+/// the order the index hands over, which is name order under the mount's case
+/// policy.
+pub(crate) fn listing(
+    own: &EntryRecord,
+    parent: Option<&EntryRecord>,
+    children: &[EntryRecord],
+    read_only: bool,
+) -> Vec<DirEntry> {
+    let mut entries = Vec::with_capacity(children.len() + 2);
+    if let Some(parent) = parent {
+        entries.push(DirEntry {
+            name: ".".to_owned(),
+            info: file_info_of(own, read_only),
+        });
+        entries.push(DirEntry {
+            name: "..".to_owned(),
+            info: file_info_of(parent, read_only),
+        });
+    }
+    entries.extend(children.iter().map(|child| DirEntry {
+        name: child.name.clone(),
+        info: file_info_of(child, read_only),
+    }));
+    entries
+}
+
+/// The part of the listing that follows the marker.
+///
+/// the marker is "the last name the caller got", not an offset, so a rename
+/// between two calls can repeat one name but never skip one. a marker naming
+/// something that no longer exists restarts from the top: the caller sees a
+/// name twice rather than losing it.
+pub(crate) fn listing_page<'a>(entries: &'a [DirEntry], marker: Option<&str>) -> &'a [DirEntry] {
+    match marker {
+        None => entries,
+        Some(last) => match entries.iter().position(|entry| entry.name == last) {
+            Some(index) => &entries[index + 1..],
+            None => entries,
+        },
+    }
+}
+
+/// Copy as many entries as fit into the driver's buffer, and say how many bytes
+/// were written.
+///
+/// the first entry that does not fit ends the page: the driver keeps the last
+/// name it managed to read as the next marker.
+///
+/// # Errors
+///
+/// `STATUS_INSUFFICIENT_RESOURCES` for a name longer than a record can carry,
+/// which the namespace's segment limit already rules out.
+pub(crate) fn fill(buffer: &mut [u8], entries: &[DirEntry]) -> winfsp::Result<u32> {
+    let mut info = DirInfo::<MAX_NAME_UNITS>::new();
+    let mut cursor = 0_u32;
+    for entry in entries {
+        info.reset();
+        info.set_name(&entry.name)?;
+        *info.file_info_mut() = entry.info.clone();
+        if !info.append_to_buffer(buffer, &mut cursor) {
+            break;
+        }
+    }
+    // the terminator: tells the driver this page ended at `cursor`, which is
+    // also how an empty directory answers with zero bytes
+    DirInfo::<MAX_NAME_UNITS>::finalize_buffer(buffer, &mut cursor);
+    Ok(cursor)
 }
 
 /// The 8-byte file reference Windows shows as "file ID" (and `dir /q` prints).
@@ -303,6 +392,108 @@ pub(crate) mod tests {
         )));
         assert_ne!(distinct, before);
         assert_eq!(index_number(EntryId::root()), 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // listings
+    // ---------------------------------------------------------------------
+
+    /// Build the listing of a directory with `children` under it.
+    fn listing_of(children: &[&str], root: bool) -> Vec<DirEntry> {
+        let own = dir();
+        let parent = if root { None } else { Some(file(0)) };
+        let children: Vec<EntryRecord> = children
+            .iter()
+            .map(|name| {
+                let mut record = file(1);
+                record.name = (*name).to_owned();
+                record
+            })
+            .collect();
+        listing(&own, parent.as_ref(), &children, false)
+    }
+
+    fn names(page: &[DirEntry]) -> Vec<&str> {
+        page.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_volume_root_lists_children_without_dot_entries() {
+        let page = listing_of(&["a.txt", "b.txt"], true);
+        assert_eq!(names(&page), ["a.txt", "b.txt"]);
+        assert_eq!(page[0].info.file_attributes, FILE_ATTRIBUTE_ARCHIVE.0);
+    }
+
+    #[test]
+    fn a_subdirectory_lists_itself_and_its_parent_first() {
+        let page = listing_of(&["a.txt"], false);
+        assert_eq!(names(&page), [".", "..", "a.txt"]);
+        // `.` reports the directory, `..` the parent it came from
+        assert_eq!(page[0].info.file_attributes, FILE_ATTRIBUTE_DIRECTORY.0);
+        assert_eq!(page[1].info.file_attributes, FILE_ATTRIBUTE_ARCHIVE.0);
+    }
+
+    #[test]
+    fn a_marker_resumes_right_after_the_name_it_names() {
+        let page = listing_of(&["a.txt", "b.txt", "c.txt"], true);
+        let rest = listing_page(&page, Some("b.txt"));
+        assert_eq!(names(rest), ["c.txt"]);
+        let all = listing_page(&page, None);
+        assert_eq!(names(all), ["a.txt", "b.txt", "c.txt"]);
+        let none = listing_page(&page, Some("c.txt"));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_marker_that_names_nothing_restarts_instead_of_skipping() {
+        // a rename between two calls: repeating a name is fine, losing one is not
+        let page = listing_of(&["a.txt", "b.txt"], true);
+        assert_eq!(
+            names(listing_page(&page, Some("gone.txt"))),
+            ["a.txt", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn a_large_buffer_takes_the_whole_page() {
+        let page = listing_of(&["a.txt", "b.txt", "c.txt"], true);
+        let mut buffer = vec![0_u8; 4096];
+        let written = fill(&mut buffer, &page).expect("three short names fit");
+        assert!(written as usize >= 3 * std::mem::size_of::<DirInfo<0>>());
+        assert!(written as usize <= buffer.len());
+    }
+
+    #[test]
+    fn a_one_record_buffer_hands_out_one_name_at_a_time() {
+        // room for one record with a one-character name; the driver would read
+        // that name out of the buffer and hand it back as the next marker
+        let page = listing_of(&["a", "b", "c"], true);
+        let mut buffer = vec![0_u8; std::mem::size_of::<DirInfo<0>>() + 8];
+        let mut marker: Option<String> = None;
+        let mut seen = Vec::new();
+        loop {
+            let rest = listing_page(&page, marker.as_deref());
+            if rest.is_empty() {
+                break;
+            }
+            let written = fill(&mut buffer, rest).expect("one short name fits");
+            if written == 0 {
+                break;
+            }
+            seen.push(rest[0].name.clone());
+            marker = Some(rest[0].name.clone());
+        }
+        // iteration over N entries with a one-entry buffer terminates, and
+        // covers every name exactly once
+        assert_eq!(seen, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_empty_listing_writes_no_entries() {
+        let mut buffer = vec![0_u8; 256];
+        let written = fill(&mut buffer, &[]).expect("an empty page");
+        // whatever the terminator costs, it is not a record
+        assert!((written as usize) < std::mem::size_of::<DirInfo<0>>());
     }
 
     // ---------------------------------------------------------------------

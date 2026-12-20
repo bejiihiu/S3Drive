@@ -36,7 +36,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use s3drive_fs::{Access, FileHandle, FsError};
-use s3drive_namespace::{EntryRecord, IndexError};
+use s3drive_namespace::{EntryId, EntryRecord, IndexError};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, STATUS_DELETE_PENDING, STATUS_NOT_SUPPORTED,
@@ -44,10 +44,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_DATA};
 use winfsp::U16CStr;
-use winfsp::filesystem::{DirInfo, DirMarker, OpenFileInfo};
+use winfsp::filesystem::{DirInfo, DirMarker, OpenFileInfo, WideNameInfo};
 
 use crate::context::{FileContext, Semantics};
-use crate::fileinfo::file_info_of;
+use crate::fileinfo::{file_info_of, fill, listing, listing_page};
 use crate::names::{self, FsPath};
 use crate::ntstatus::{self, fsp};
 use crate::state::METADATA_DEADLINE;
@@ -381,22 +381,82 @@ impl Semantics {
     /// marker.
     pub(crate) fn read_directory(
         &self,
-        _context: &FileContext,
-        _pattern: Option<&U16CStr>,
-        _marker: DirMarker,
-        _buffer: &mut [u8],
+        context: &FileContext,
+        pattern: Option<&U16CStr>,
+        marker: DirMarker,
+        buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        Err(self.refuse("read_directory"))
+        if let Some(pattern) = pattern {
+            // `pass_query_directory_pattern` is off, so WinFsp matched the
+            // pattern itself and this is a trace line, never a filter
+            tracing::trace!(
+                pattern = %pattern.to_string_lossy(),
+                "the driver is listing with a pattern it already applied"
+            );
+        }
+        let marker = marker.inner_as_cstr().map(names::marker_name).transpose()?;
+        let (own, parent, children) = self.listing_records(context.entry_id())?;
+        let listing = listing(&own, parent.as_ref(), &children, self.read_only());
+        let page = listing_page(&listing, marker.as_deref());
+        fill(buffer, page)
+    }
+
+    /// The three records one listing needs, in one hop: the directory itself,
+    /// its parent (for `..`) and one page of children.
+    ///
+    /// # Errors
+    ///
+    /// `STATUS_NOT_A_DIRECTORY` for a file handle, plus the usual engine
+    /// statuses.
+    pub(crate) fn listing_records(
+        &self,
+        id: EntryId,
+    ) -> winfsp::Result<(EntryRecord, Option<EntryRecord>, Vec<EntryRecord>)> {
+        let engine = Arc::clone(self.state.engine());
+        self.call("read_directory", METADATA_DEADLINE, async move {
+            let own = engine.getattr_by_id(id).await?;
+            if !own.is_directory() {
+                return Err(FsError::NotADirectory { id });
+            }
+            let parent = match own.parent_id {
+                Some(parent) => Some(engine.getattr_by_id(parent).await?),
+                None => None,
+            };
+            let path = {
+                let index = engine.index();
+                let guard = index.lock().await;
+                guard.path_of(id).map_err(FsError::from)?
+            };
+            let children = engine.list(&path.to_posix()).await?;
+            Ok((own, parent, children))
+        })
     }
 
     /// A single child by name, without walking the directory.
+    ///
+    /// `pass_query_directory_filename` is on, so Explorer and `dir` ask for one
+    /// name at a time; answering costs one index read instead of a page walk.
     pub(crate) fn get_dir_info_by_name(
         &self,
-        _context: &FileContext,
-        _file_name: &U16CStr,
-        _out_dir_info: &mut DirInfo,
+        context: &FileContext,
+        file_name: &U16CStr,
+        out_dir_info: &mut DirInfo,
     ) -> winfsp::Result<()> {
-        Err(self.refuse("get_dir_info_by_name"))
+        let path = names::parse(file_name)?;
+        let entry = self.entry_at(&path.posix())?;
+        if entry.parent_id != Some(context.entry_id()) {
+            // the driver asked this handle for a name that is not its child
+            tracing::debug!(
+                path = %path.posix(),
+                handle = %context.entry_id(),
+                "single-name lookup outside the handle's directory"
+            );
+            return Err(fsp(STATUS_OBJECT_NAME_NOT_FOUND));
+        }
+        out_dir_info.reset();
+        out_dir_info.set_name(&entry.name)?;
+        *out_dir_info.file_info_mut() = file_info_of(&entry, self.read_only());
+        Ok(())
     }
 }
 
@@ -406,6 +466,7 @@ pub(crate) mod tests {
 
     use s3drive_fs::Access;
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY};
+    use winfsp::U16CString;
 
     use crate::fileinfo::tests::Volume;
 
@@ -641,5 +702,86 @@ pub(crate) mod tests {
             .err()
             .expect("a delete-pending entry accepts no new open");
         assert_eq!(status(error), STATUS_DELETE_PENDING.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_directory_listing_walks_the_index() {
+        let volume = Volume::new().await;
+        volume.engine.create_dir("", "docs").await.unwrap();
+        volume.engine.create_file("docs", "b.txt").await.unwrap();
+        volume.engine.create_file("docs", "a.txt").await.unwrap();
+        let docs = volume.semantics.entry_at("docs").unwrap();
+        assert!(docs.is_directory());
+
+        let (own, parent, children) = volume.semantics.listing_records(docs.id).unwrap();
+        assert_eq!(own.id, docs.id);
+        assert_eq!(
+            parent.as_ref().map(|record| record.id),
+            Some(EntryId::root())
+        );
+        let mut names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+
+        // and the page the driver gets starts with `.` and `..`
+        let page = listing(&own, parent.as_ref(), &children, false);
+        assert_eq!(page[0].name, ".");
+        assert_eq!(page[1].name, "..");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_listing_of_a_file_is_not_a_directory() {
+        let volume = Volume::new().await;
+        let file = volume.create_file("a.txt").await;
+        let error = volume
+            .semantics
+            .listing_records(file.id)
+            .expect_err("a file has no children");
+        assert_eq!(
+            status(error),
+            windows::Win32::Foundation::STATUS_NOT_A_DIRECTORY.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_name_lookup_answers_only_for_direct_children() {
+        let volume = Volume::new().await;
+        volume.engine.create_dir("", "docs").await.unwrap();
+        volume.engine.create_file("docs", "a.txt").await.unwrap();
+        volume.create_file("outside.txt").await;
+        let docs = volume.semantics.entry_at("docs").unwrap();
+        let context = volume
+            .semantics
+            .context_for(
+                &docs,
+                &volume.path("\\docs"),
+                FILE_DIRECTORY_FILE,
+                Access::Read,
+            )
+            .unwrap();
+
+        let mut info = DirInfo::new();
+        let child = U16CString::from_str("\\docs\\a.txt").unwrap();
+        volume
+            .semantics
+            .get_dir_info_by_name(&context, child.as_ucstr(), &mut info)
+            .expect("the child of this handle");
+        assert_eq!(info.file_info_mut().file_size, 0);
+
+        let missing = U16CString::from_str("\\docs\\gone.txt").unwrap();
+        let error = volume
+            .semantics
+            .get_dir_info_by_name(&context, missing.as_ucstr(), &mut info)
+            .expect_err("no such child");
+        assert_eq!(status(error), STATUS_OBJECT_NAME_NOT_FOUND.0);
+
+        // a name that exists but belongs to another directory is not this
+        // handle's business: the driver asked the wrong handle
+        let elsewhere = U16CString::from_str("\\outside.txt").unwrap();
+        let error = volume
+            .semantics
+            .get_dir_info_by_name(&context, elsewhere.as_ucstr(), &mut info)
+            .expect_err("not a child of this handle");
+        assert_eq!(status(error), STATUS_OBJECT_NAME_NOT_FOUND.0);
     }
 }
