@@ -3,6 +3,7 @@ name = "s3drive-winfsp"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "WinFsp adapter for S3Drive: mount host, volume parameters and NTSTATUS mapping"
 
 [lints]

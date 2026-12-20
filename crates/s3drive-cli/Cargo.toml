@@ -3,6 +3,7 @@ name = "s3drive-cli"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "s3drive command line: config, cache, status, doctor, service and mount surfaces"
 
 [lints]
