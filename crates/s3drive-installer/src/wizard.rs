@@ -297,6 +297,14 @@ impl<'a> Wizard<'a> {
         }
     }
 
+    /// Draw with a theme of the caller's choosing instead of the one the console
+    /// implies. Only the screen preview uses this: it wants the coloured frames
+    /// whatever the environment around the test says.
+    #[cfg(test)]
+    pub(crate) fn use_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
     /// Ask for a scenario when `start` is `None`, then run it. Returns the
     /// report of the work done; a quit returns an empty one.
     pub fn run(&mut self, start: Option<Scenario>) -> Result<Report, InstallerError> {
@@ -376,6 +384,14 @@ impl<'a> Wizard<'a> {
         if !self.confirm(&plan, &credentials)? {
             return Ok(self.cancelled());
         }
+        self.working(
+            "Installing",
+            &[
+                "copying the binary and writing the configuration",
+                "storing the keys and registering the autostart",
+                "starting the mount",
+            ],
+        )?;
         let request = InstallRequest {
             plan,
             credentials,
@@ -414,6 +430,13 @@ impl<'a> Wizard<'a> {
         if !self.confirm(&plan, &credentials)? {
             return Ok(self.cancelled());
         }
+        self.working(
+            "Applying the configuration",
+            &[
+                "writing the configuration and storing the keys",
+                "switching the autostart to the mode you picked",
+            ],
+        )?;
         let request = InstallRequest {
             plan,
             credentials,
@@ -425,6 +448,13 @@ impl<'a> Wizard<'a> {
     }
 
     fn repair_scenario(&mut self) -> Result<Report, InstallerError> {
+        self.working(
+            "Repairing",
+            &[
+                "checking the binary, the configuration and the keys",
+                "putting back the autostart if it went missing",
+            ],
+        )?;
         let report = repair(self.ctx)?;
         self.show_report("Repair", &report)?;
         Ok(report)
@@ -445,6 +475,13 @@ impl<'a> Wizard<'a> {
         if !self.confirm_action("Uninstall", &body)? {
             return Ok(self.cancelled());
         }
+        self.working(
+            "Uninstalling",
+            &[
+                "stopping the mount",
+                "removing the autostart and the stored keys",
+            ],
+        )?;
         let options = UninstallOptions {
             keep_config,
             keep_cache,
@@ -668,6 +705,20 @@ impl<'a> Wizard<'a> {
     }
 
     // -- drawing -----------------------------------------------------------
+
+    /// The gap between the last question and the report: the machine is being
+    /// changed and there is nothing to report while it happens, so the screen
+    /// says what setup is doing instead of sitting on the answer the user just
+    /// gave.
+    fn working(&mut self, title: &str, doing: &[&str]) -> Result<(), InstallerError> {
+        let body: Vec<String> = doing.iter().map(|line| (*line).to_owned()).collect();
+        self.terminal.draw(&frame(
+            &self.theme,
+            title,
+            &body,
+            &["this runs on its own; the result follows"],
+        ))
+    }
 
     /// A list of choices with a bar on the current one. Returns `None` when the
     /// user backs out (Escape, `q`, end of input).
