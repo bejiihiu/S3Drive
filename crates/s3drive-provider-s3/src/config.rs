@@ -18,6 +18,7 @@ use s3drive_storage::capabilities::Capabilities;
 use s3drive_utils::RetryPolicy;
 
 use crate::convert::invalid;
+use crate::credentials::DefaultChain;
 use crate::store::S3Store;
 
 /// Upper bound on simultaneous provider requests when the caller does not
@@ -29,8 +30,12 @@ pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
 /// crate never opens secret files itself.
 #[derive(Clone)]
 pub enum CredentialsKind {
-    /// SDK default chain (env vars, shared config, IMDS...). The chain's
-    /// file access, if any, is the SDK's business at signing time.
+    /// The SDK's own default chain, installed as a real provider and
+    /// resolved lazily on the first signing attempt: environment variables,
+    /// shared config/credentials (SSO profiles included), web identity
+    /// token, ECS container credentials, EC2 IMDSv2. The chain's file and
+    /// HTTP access is the SDK's business, and nothing it reads is ever
+    /// logged or formatted by this crate.
     DefaultChain,
     /// Static keys handed in by the embedding app (DPAPI blob, Credential
     /// Manager, test env...). Stored zeroized inside `Credentials`.
@@ -222,7 +227,10 @@ impl S3StoreConfig {
             builder = builder.endpoint_url(endpoint.clone());
         }
         builder = match self.credentials {
-            CredentialsKind::DefaultChain => builder,
+            // a real provider, not "leave it to the SDK": aws-sdk-s3's
+            // config has no chain of its own, so an unset provider means an
+            // unsigned request regardless of what the environment holds.
+            CredentialsKind::DefaultChain => builder.credentials_provider(DefaultChain::new()),
             CredentialsKind::Static(creds) => builder.credentials_provider(creds),
             CredentialsKind::Provider(provider) => builder.credentials_provider(provider),
         };

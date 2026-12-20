@@ -114,6 +114,7 @@
 
 mod config;
 mod convert;
+mod credentials;
 mod error;
 mod response;
 mod store;
