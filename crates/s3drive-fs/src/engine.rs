@@ -453,10 +453,13 @@ impl FileEngine {
     ///
     /// conflicts and storage failures, see [`FileHandle::flush`].
     pub async fn flush_entry(&self, id: EntryId) -> Result<EntryRecord> {
-        let entry = self.inner.entry(id).await?;
-        let open = self.inner.open_entry(id).await?;
-        let mut state = open.state.lock().await;
-        self.inner.commit_locked(&entry, &mut state).await
+        self.inner.flush_entry(id).await
+    }
+
+    /// How many entries currently hold local open state. a mount reports this
+    /// as a gauge; nothing may leave an entry behind here without a handle.
+    pub async fn local_state_count(&self) -> usize {
+        self.inner.entries.lock().await.len()
     }
 
     /// Cancel every in-flight store/cache call of this engine.
@@ -552,25 +555,36 @@ impl Inner {
     /// staging left behind by an earlier run. a delete-pending entry is
     /// refused here, which is the one door both `open` and the adapter's
     /// entry-by-id open come through.
+    ///
+    /// the entry is registered before its staging is adopted: adoption then
+    /// runs under that entry's own state lock, not under the map's, so a slow
+    /// staging file for one file does not park an open on another.
     pub(crate) async fn open_entry(&self, id: EntryId) -> Result<Arc<OpenEntry>> {
         // the stored state, not the caller's record: a marking that landed
         // after the caller resolved the path still has to keep it out.
         if self.entry(id).await?.is_delete_pending() {
             return Err(FsError::DeletePending { id });
         }
-        let mut map = self.entries.lock().await;
-        if let Some(open) = map.get(&id) {
-            return Ok(Arc::clone(open));
+        let existing = {
+            let map = self.entries.lock().await;
+            map.get(&id).cloned()
+        };
+        let open = match existing {
+            Some(open) => open,
+            None => {
+                let open = Arc::new(OpenEntry::new(id));
+                self.entries.lock().await.insert(id, Arc::clone(&open));
+                open
+            }
+        };
+        {
+            let mut state = open.state.lock().await;
+            self.adopt_staging(id, &mut state).await?;
         }
-        let open = Arc::new(OpenEntry::new(id));
-        // adoption runs while the map is locked so two racing opens cannot
-        // both create a staging handle for the same entry.
-        self.adopt_staging(&open).await?;
-        map.insert(id, Arc::clone(&open));
         Ok(open)
     }
 
-    /// Drop an entry's open state once its last handle closed.
+    /// Drop an entry's open state once its last use is over.
     pub(crate) async fn forget_entry(&self, id: EntryId) {
         let mut map = self.entries.lock().await;
         if map.get(&id).is_some_and(|open| open.handle_count() == 0) {
@@ -578,9 +592,14 @@ impl Inner {
         }
     }
 
-    /// Take over a staging file that survived a restart.
-    async fn adopt_staging(&self, open: &OpenEntry) -> Result<()> {
-        let path = self.staging_path(open.id);
+    /// Take over a staging file that survived a restart into `state`. callers
+    /// hold the entry's state lock: adoption is per entry, and a second caller
+    /// finds the staging already in place instead of opening it twice.
+    async fn adopt_staging(&self, id: EntryId, state: &mut OpenState) -> Result<()> {
+        if state.staging.is_some() {
+            return Ok(());
+        }
+        let path = self.staging_path(id);
         let row = {
             let index = self.index.lock().await;
             index.get_staging(&path)?
@@ -592,9 +611,7 @@ impl Inner {
         if tokio::fs::metadata(&path).await.is_err() {
             return Ok(());
         }
-        let staging = Staging::adopt(path, row.size, row.dirty_ranges).await?;
-        let mut state = open.state.lock().await;
-        state.staging = Some(staging);
+        state.staging = Some(Staging::adopt(path, row.size, row.dirty_ranges).await?);
         Ok(())
     }
 }
