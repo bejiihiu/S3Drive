@@ -25,6 +25,8 @@ pub struct FakeHost {
     pub running: Mutex<bool>,
     pub task_present: Mutex<bool>,
     pub fail_acl: bool,
+    /// The scheduler says no to new tasks (a locked-down machine).
+    pub refuse_tasks: bool,
 }
 
 impl FakeHost {
@@ -37,6 +39,14 @@ impl FakeHost {
     pub fn with_task(self) -> Self {
         *self.task_present.lock().expect("lock") = true;
         self
+    }
+
+    /// A locked-down machine: the scheduler refuses new tasks.
+    pub fn refusing_tasks(self) -> Self {
+        Self {
+            refuse_tasks: true,
+            ..self
+        }
     }
 
     pub fn calls(&self) -> Vec<(String, Vec<String>)> {
@@ -152,6 +162,7 @@ impl FakeHost {
         Ok(match verb {
             "/Query" if *present => ok("TaskName: S3Drive-Mount"),
             "/Query" => failed("ERROR: cannot find the file specified"),
+            "/Create" if self.refuse_tasks => failed("ERROR: Access is denied."),
             "/Create" => {
                 *present = true;
                 ok("SUCCESS")

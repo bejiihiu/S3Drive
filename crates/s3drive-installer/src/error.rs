@@ -42,6 +42,12 @@ pub enum InstallerError {
     #[error("S3Drive is not installed under {path}; run `installer install` first")]
     NotInstalled { path: PathBuf },
 
+    #[error(
+        "the Task Scheduler refused the logon task: {detail}. On a machine where on-logon tasks \
+         need elevation, rerun this setup as administrator"
+    )]
+    LogonTask { detail: String },
+
     #[error("stored credentials: {message}")]
     Credentials { message: String },
 

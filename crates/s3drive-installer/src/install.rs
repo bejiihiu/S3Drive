@@ -179,7 +179,11 @@ pub(crate) fn start_logon_task(ctx: &Context, report: &mut Report) -> Result<(),
         );
         return Ok(());
     }
-    autostart.enable(&binary, MOUNT_TASK_ARGS)?;
+    autostart
+        .enable(&binary, MOUNT_TASK_ARGS)
+        .map_err(|source| InstallerError::LogonTask {
+            detail: source.to_string(),
+        })?;
     report.push(
         State::Done,
         "logon task",
@@ -300,6 +304,21 @@ mod tests {
         install(&ctx, &request).unwrap();
         let text = std::fs::read_to_string(layout.config()).unwrap();
         assert!(text.contains("my-bucket"), "{text}");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_refused_logon_task_says_what_to_do() {
+        let (layout, source) = temp_layout("install-task-refused");
+        let host = Arc::new(FakeHost::new().refusing_tasks());
+        let ctx = context(&layout, &source, &host, false);
+        let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Task Scheduler"), "{text}");
+        assert!(text.contains("administrator"), "{text}");
+        // the binary, config and keys are already down: repair can finish this
+        assert!(layout.config().is_file());
+        assert!(layout.credentials().is_file());
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

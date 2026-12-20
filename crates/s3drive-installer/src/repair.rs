@@ -152,7 +152,11 @@ fn check_logon_task(ctx: &Context, report: &mut Report) -> Result<(), InstallerE
         );
         return Ok(());
     }
-    autostart.enable(&ctx.layout.binary(), MOUNT_TASK_ARGS)?;
+    autostart
+        .enable(&ctx.layout.binary(), MOUNT_TASK_ARGS)
+        .map_err(|source| InstallerError::LogonTask {
+            detail: source.to_string(),
+        })?;
     report.push(
         State::Repaired,
         "logon task",
