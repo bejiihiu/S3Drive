@@ -3,6 +3,7 @@ name = "s3drive-fs"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "File engine for S3Drive: Windows file semantics over the namespace index, block cache, metadata journal and an object store"
 
 [lints]
