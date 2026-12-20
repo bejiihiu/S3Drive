@@ -140,6 +140,9 @@ pub enum UpdateError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("{program} did not answer within {timeout_ms} ms; the process was killed")]
+    HealthTimeout { program: String, timeout_ms: u64 },
 }
 
 impl UpdateError {

@@ -130,6 +130,7 @@ impl FileReplacer for FakeReplacer {
 
 struct FakeHealth {
     healthy: bool,
+    timed_out: bool,
     checks: Mutex<usize>,
 }
 
@@ -137,6 +138,7 @@ impl FakeHealth {
     fn healthy() -> Self {
         Self {
             healthy: true,
+            timed_out: false,
             checks: Mutex::new(0),
         }
     }
@@ -144,6 +146,16 @@ impl FakeHealth {
     fn unhealthy() -> Self {
         Self {
             healthy: false,
+            timed_out: false,
+            checks: Mutex::new(0),
+        }
+    }
+
+    /// What a `doctor` that never returns looks like from the seam.
+    fn timed_out() -> Self {
+        Self {
+            healthy: false,
+            timed_out: true,
             checks: Mutex::new(0),
         }
     }
@@ -156,6 +168,12 @@ impl FakeHealth {
 impl HealthCheck for FakeHealth {
     fn check(&self, _binary: &Path, expected: &Version) -> Result<(), UpdateError> {
         *self.checks.lock().unwrap() += 1;
+        if self.timed_out {
+            return Err(UpdateError::HealthTimeout {
+                program: "s3drive.exe".to_owned(),
+                timeout_ms: 120_000,
+            });
+        }
         if self.healthy {
             Ok(())
         } else {
@@ -354,6 +372,27 @@ fn a_failed_health_check_rolls_back_and_restarts_the_old_build() {
     assert!(matches!(error, UpdateError::RolledBack { .. }), "{error}");
     assert_eq!(replacer.calls(), vec!["replace", "restore"]);
     assert_eq!(service.calls(), vec!["stop", "start", "stop", "start"]);
+}
+
+#[test]
+fn a_hung_health_check_rolls_back_and_restarts_the_old_build() {
+    let harness = Harness::new("hung-health", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::timed_out());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    let error = updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(matches!(error, UpdateError::RolledBack { .. }), "{error}");
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    assert_eq!(replacer.calls(), vec!["replace", "restore"]);
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start", "stop", "start"],
+        "the old build is started again after the rollback"
+    );
 }
 
 #[test]

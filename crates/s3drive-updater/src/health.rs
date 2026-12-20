@@ -6,6 +6,7 @@
 //! replacement that put the wrong file in place.
 
 use std::path::Path;
+use std::time::Duration;
 
 use semver::Version;
 
@@ -122,18 +123,74 @@ pub fn version_of(text: &str) -> Option<Version> {
         .next_back()
 }
 
-/// The real runner: one child process, no shell.
-pub struct SystemProcessRunner;
+/// The real runner: one child process, no shell, and a wall-clock budget.
+///
+/// `doctor` probes the endpoint, so "hangs forever" is a plausible outcome of a
+/// bad build or a wedged network stack. Without a deadline the apply would wait
+/// forever and never reach the rollback that exists for exactly this case. At
+/// the deadline the child is killed and [`UpdateError::HealthTimeout`] sends the
+/// caller down the rollback path like any other failed check.
+pub struct SystemProcessRunner {
+    timeout: std::time::Duration,
+}
+
+impl SystemProcessRunner {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl Default for SystemProcessRunner {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    }
+}
+
+/// How long a health-check child may run before it counts as hung.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// How often the child is reaped-or-killed check runs. Small enough that a
+/// healthy `doctor` is not slowed down, large enough to cost nothing while
+/// waiting.
+const POLL: Duration = Duration::from_millis(25);
 
 impl ProcessRunner for SystemProcessRunner {
     fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutcome, UpdateError> {
-        let output = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .args(args)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|source| UpdateError::Spawn {
                 program: program.display().to_string(),
                 source,
             })?;
+
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(source) => {
+                    let _ = child.kill();
+                    return Err(UpdateError::io("could not wait for", program, source));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(UpdateError::HealthTimeout {
+                    program: program.display().to_string(),
+                    timeout_ms: self.timeout.as_millis() as u64,
+                });
+            }
+            std::thread::sleep(POLL);
+        }
+
+        let output = child.wait_with_output().map_err(|source| {
+            UpdateError::io("could not collect the output of", program, source)
+        })?;
         Ok(CommandOutcome {
             success: output.status.success(),
             exit_code: output.status.code(),
@@ -263,5 +320,70 @@ mod tests {
         let calls = check.runner.calls.lock().unwrap();
         assert_eq!(calls[0], vec!["doctor".to_owned()]);
         assert_eq!(calls[1], vec!["--version".to_owned()]);
+    }
+
+    // ---- the real runner ---------------------------------------------------
+
+    /// A child that outlives any sane deadline, and would run for ~30 s on its
+    /// own if nobody killed it.
+    #[cfg(windows)]
+    fn hanging_command() -> (PathBuf, Vec<&'static str>) {
+        (PathBuf::from("cmd.exe"), vec!["/c", "ping -n 30 127.0.0.1"])
+    }
+
+    #[cfg(unix)]
+    fn hanging_command() -> (PathBuf, Vec<&'static str>) {
+        (PathBuf::from("sh"), vec!["-c", "sleep 30"])
+    }
+
+    #[test]
+    fn a_hung_child_is_killed_at_the_deadline() {
+        let (program, args) = hanging_command();
+        let runner = SystemProcessRunner::new(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let error = runner.run(&program, &args).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                UpdateError::HealthTimeout {
+                    timeout_ms: 300,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the child was killed early instead of running its full 30 s: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quick_child_still_reports_its_output() {
+        let outcome = SystemProcessRunner::default()
+            .run(&PathBuf::from("cmd.exe"), &["/c", "echo hello"])
+            .unwrap();
+        assert!(outcome.success);
+        assert!(outcome.stdout.contains("hello"), "{}", outcome.stdout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quick_child_still_reports_its_output() {
+        let outcome = SystemProcessRunner::default()
+            .run(&PathBuf::from("sh"), &["-c", "echo hello"])
+            .unwrap();
+        assert!(outcome.success);
+        assert!(outcome.stdout.contains("hello"), "{}", outcome.stdout);
+    }
+
+    #[test]
+    fn the_default_deadline_is_two_minutes() {
+        let runner = SystemProcessRunner::default();
+        assert_eq!(runner.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     }
 }

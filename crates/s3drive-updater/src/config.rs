@@ -30,6 +30,7 @@ pub const STAGING_DIR_NAME: &str = ".staging";
 /// Hard cap on a download, independent of what the API claims.
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const STOP_TIMEOUT_SECS: u64 = 30;
+const HEALTH_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -59,6 +60,9 @@ pub struct UpdaterConfig {
     pub max_download_bytes: u64,
     /// How long a stop or start may take before it counts as failed.
     pub stop_timeout_secs: u64,
+    /// How long `doctor` and `--version` may take before the child is killed
+    /// and the update rolls back.
+    pub health_timeout_secs: u64,
 }
 
 impl Default for UpdaterConfig {
@@ -75,6 +79,7 @@ impl Default for UpdaterConfig {
             service: DEFAULT_SERVICE.to_owned(),
             max_download_bytes: MAX_DOWNLOAD_BYTES,
             stop_timeout_secs: STOP_TIMEOUT_SECS,
+            health_timeout_secs: HEALTH_TIMEOUT_SECS,
         }
     }
 }

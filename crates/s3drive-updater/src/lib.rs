@@ -107,12 +107,15 @@ impl Updater {
             config.service.clone(),
             std::time::Duration::from_secs(config.stop_timeout_secs),
         );
+        let health = DoctorHealthCheck::new(SystemProcessRunner::new(
+            std::time::Duration::from_secs(config.health_timeout_secs),
+        ));
         Self::new(
             config,
             Box::new(UreqClient::new()),
             Box::new(service),
             Box::new(replace::WindowsReplacer::new()),
-            Box::new(DoctorHealthCheck::new(SystemProcessRunner)),
+            Box::new(health),
         )
     }
 
