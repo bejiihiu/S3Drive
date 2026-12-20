@@ -72,3 +72,4 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 # cache / rate limiting
 moka = { version = "0.12.16", features = ["future"] }
 governor = { version = "0.10.4", default-features = false, features = ["std", "jitter"] }
+cachegirl = { version = "1.0.1", features = ["tokio"] }

@@ -4,7 +4,9 @@
 //! `(file_id, revision, block_index)` so a stale revision can never be served
 //! as current). L2 is a per-block on-disk store with BLAKE3 integrity,
 //! atomic `tmp`+`rename` writes, hash-verify-on-read, and a hard byte budget
-//! with LRU eviction that never touches dirty or pinned blocks.
+//! with LRU eviction that never touches dirty or pinned blocks. The
+//! bookkeeping of the L2 files -- registration, leases, crash recovery --
+//! is `cachegirl`'s job; see the `disk` module for the exact split.
 //!
 //! Read path: L1 (verified, revision-checked) -> L2 (hash-verified,
 //! promoted into L1) -> single-flight network fetch. Concurrent requests for
@@ -40,6 +42,8 @@ pub use metrics::CacheStats;
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::fetcher::BoxFuture;
     use super::*;
     use bytes::Bytes;
