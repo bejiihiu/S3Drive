@@ -33,9 +33,14 @@ user-facing guides.
 
 ## Guides
 
-- [Getting started](getting-started.md) — prerequisites and the first
-  mount (planned surface; the mount itself is not built yet).
-- [CLI reference](cli.md) — command surface, with implementation
-  status per command.
+- [Getting started](getting-started.md) — prerequisites, first run and
+  building from source.
+- [CLI reference](cli.md) — the command surface, flags and exit codes,
+  with implementation status per command.
 - [FAQ](faq.md) — common questions about namespaces, caching,
   consistency and provider support.
+
+## Reviews
+
+- [Core audit](reviews/2026-12-21-core-audit.md) — findings,
+  confirmations and decisions from the audit of the core waves.
