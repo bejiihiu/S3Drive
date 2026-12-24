@@ -130,9 +130,10 @@ fn listings(c: &mut Criterion) {
 }
 
 /// Renaming a directory that holds 10100 entries. In managed mode the object
-/// keys are id-shaped, so this should be index-only; the bench exists to keep
-/// the index side honest (every descendant's key is recomputed and compared
-/// against the path it would have).
+/// keys are id-shaped, so the rename never walks the subtree — it touches the
+/// parent link, the name, and the entry's own row, nothing else. This bench
+/// exists to catch a regression that reintroduces the walk: it would show up
+/// as tens of milliseconds instead of microseconds.
 fn rename_subtree(c: &mut Criterion) {
     let mut tree = tree();
     let big_dir = tree.big_dir;

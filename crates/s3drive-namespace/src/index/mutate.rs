@@ -117,8 +117,21 @@ impl InMemoryIndex {
     }
 
     /// Recompute object keys for a whole subtree after a rename/move.
-    /// managed keys come out identical (id-shaped); native keys follow path.
+    ///
+    /// managed keys are id-shaped (`.s3drive/data/<id>`), so a path change
+    /// does not touch them: the subtree walk would recompute every key to the
+    /// same string. skip it — a managed rename is O(1) in object keys by
+    /// design, not O(subtree). the renamed entry's own new path is already
+    /// validated for the service-prefix reservation in `rename_entry` /
+    /// `move_entry`; descendants share that path prefix, so they cannot newly
+    /// collide.
+    ///
+    /// native keys are the path, so every descendant's key must follow it —
+    /// that walk stays, and it is the honest signal the caller owes S3 copies.
     fn refresh_subtree_keys(&mut self, id: EntryId) -> Result<(), IndexError> {
+        if self.mode.is_managed() {
+            return Ok(());
+        }
         for node in self.subtree_ids(id) {
             let path = self.path_of_entry(node)?;
             let kind = self.get_ref(node)?.kind;
