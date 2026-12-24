@@ -221,6 +221,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
+    /// Repair restores the one file the manifest names, and nothing else: the
+    /// answer to "where is the binary" is `bin\s3drive.exe` whatever setup ran
+    /// from.
+    #[test]
+    fn repair_restores_the_single_named_binary() {
+        let (layout, source, host) = installed("repair-one-binary", AutostartMode::LogonTask);
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.binary, layout.binary());
+        std::fs::remove_file(layout.binary()).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("binary"), Some(State::Repaired));
+        let names: Vec<String> = std::fs::read_dir(layout.bin_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["s3drive.exe".to_owned()]);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
     #[test]
     fn a_stopped_service_is_started_again() {
         let (layout, source, host) = installed("repair-service", AutostartMode::Service);

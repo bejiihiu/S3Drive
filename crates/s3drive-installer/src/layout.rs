@@ -16,6 +16,10 @@ use crate::error::InstallerError;
 pub const BINARY_NAME: &str = "s3drive.exe";
 /// Subdirectory holding the installed binary.
 pub const BIN_DIR_NAME: &str = "bin";
+/// What earlier releases also copied into `bin/`, one file per program. The
+/// release ships a single exe now, so a machine installed before that keeps
+/// these as leftovers until setup or uninstall sweeps them.
+pub const LEGACY_BINARY_NAMES: [&str; 2] = ["installer.exe", "updater.exe"];
 /// DPAPI-protected credentials, next to the config but never inside it.
 pub const CREDENTIALS_FILE_NAME: &str = "credentials.dpapi";
 /// Record of what the installer put on the machine, used by repair/uninstall.
@@ -76,6 +80,22 @@ impl Layout {
         }
         Ok(())
     }
+
+    /// Remove the per-program files older releases put next to the single exe.
+    ///
+    /// Returns the paths that went. A file that is not there is not an error,
+    /// and a locked one is left for the next run: the sweep exists to tidy a
+    /// machine up, never to fail an install or an uninstall over a stray copy.
+    pub fn remove_legacy_binaries(&self) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        for name in LEGACY_BINARY_NAMES {
+            let path = self.bin_dir().join(name);
+            if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+        removed
+    }
 }
 
 /// `%ProgramData%` on a normal Windows install; the environment wins so tests
@@ -127,6 +147,28 @@ mod tests {
         layout.create_dirs().unwrap();
         layout.create_dirs().unwrap();
         assert!(layout.bin_dir().is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_legacy_sweep_takes_only_the_old_program_files() {
+        let root = std::env::temp_dir().join("s3drive-installer-layout-legacy");
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout::rooted(&root);
+        layout.create_dirs().unwrap();
+        for name in LEGACY_BINARY_NAMES {
+            std::fs::write(layout.bin_dir().join(name), b"old").unwrap();
+        }
+        std::fs::write(layout.binary(), b"current").unwrap();
+        std::fs::write(layout.bin_dir().join("notes.txt"), b"not ours").unwrap();
+
+        let removed = layout.remove_legacy_binaries();
+        assert_eq!(removed.len(), LEGACY_BINARY_NAMES.len());
+        // the installed binary and an unrelated file stay
+        assert!(layout.binary().is_file());
+        assert!(layout.bin_dir().join("notes.txt").is_file());
+        // a second sweep finds nothing and does not fail
+        assert!(layout.remove_legacy_binaries().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

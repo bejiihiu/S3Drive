@@ -113,6 +113,10 @@ pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, Instal
 
 /// Copy the release binary into place. Running setup from the installed
 /// location is not an error: there is nothing to copy, the file is already it.
+///
+/// The copy always lands on `bin\s3drive.exe`, whatever the file being run is
+/// called -- that is what makes one exe (also the one named `installer.exe`)
+/// enough, and what leaves the SCM and the logon task pointing at one name.
 pub(crate) fn place_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
     let target = ctx.layout.binary();
     match fsutil::copy_atomic(&ctx.source_binary, &target)? {
@@ -122,6 +126,14 @@ pub(crate) fn place_binary(ctx: &Context, report: &mut Report) -> Result<(), Ins
             format!("installed at {}", target.display()),
         ),
         false => report.push(State::Skipped, "binary", "already the running binary"),
+    }
+    // an install made by an older release left one file per program here
+    for path in ctx.layout.remove_legacy_binaries() {
+        report.push(
+            State::Repaired,
+            "legacy binary",
+            format!("removed the old per-program copy at {}", path.display()),
+        );
     }
     Ok(())
 }
@@ -231,6 +243,60 @@ mod tests {
         // manifest remembers the mode
         let manifest = Manifest::load(&layout.manifest()).unwrap();
         assert_eq!(manifest.autostart_mode(), AutostartMode::Service);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// One exe is the whole install: whatever the running file is called, the
+    /// SCM, the logon task and the manifest all name `bin\s3drive.exe` and
+    /// nothing else sits next to it.
+    #[test]
+    fn the_install_holds_one_binary_and_the_manifest_names_it() {
+        let (layout, source) = temp_layout("install-one-binary");
+        // stand in for a copy named installer.exe: the bytes are what matters
+        let source_as_installer = layout.data_dir().join("installer.exe");
+        std::fs::copy(&source, &source_as_installer).unwrap();
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source_as_installer, &host, true);
+        install(&ctx, &request(AutostartMode::Service)).unwrap();
+
+        let mut names: Vec<String> = std::fs::read_dir(layout.bin_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["s3drive.exe".to_owned()]);
+        assert_eq!(
+            std::fs::read(layout.binary()).unwrap(),
+            std::fs::read(&source).unwrap(),
+            "the installed file is the bytes setup ran from"
+        );
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.binary, layout.binary());
+        // and the SCM was pointed at that one path
+        assert!(host.calls().iter().any(|(program, args)| {
+            program == "sc.exe"
+                && args.first().map(String::as_str) == Some("create")
+                && args
+                    .iter()
+                    .any(|arg| arg.to_lowercase().contains("bin\\s3drive.exe"))
+        }));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn an_old_install_loses_its_per_program_copies() {
+        let (layout, source) = temp_layout("install-legacy");
+        // what a machine installed by an older release still has
+        std::fs::write(layout.bin_dir().join("installer.exe"), b"old setup").unwrap();
+        std::fs::write(layout.bin_dir().join("updater.exe"), b"old updater").unwrap();
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("legacy binary"), Some(State::Repaired));
+        assert!(!layout.bin_dir().join("installer.exe").exists());
+        assert!(!layout.bin_dir().join("updater.exe").exists());
+        assert!(layout.binary().is_file());
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

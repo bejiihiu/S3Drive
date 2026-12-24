@@ -164,23 +164,32 @@ fn remove_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
     let path = ctx.layout.binary();
     if !path.exists() {
         report.push(State::Skipped, "binary", "was not there");
-        return Ok(());
-    }
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
-            report.push(State::Done, "binary", "removed");
-            // the bin folder is ours and is empty once the binary is gone
-            let _ = std::fs::remove_dir(ctx.layout.bin_dir());
-        }
-        Err(_) => report.push(
-            State::Skipped,
-            "binary",
-            format!(
-                "{} is in use by this window; delete it once the console closes",
-                path.display()
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.push(State::Done, "binary", "removed");
+                // the bin folder is ours and is empty once the binary is gone
+                let _ = std::fs::remove_dir(ctx.layout.bin_dir());
+            }
+            Err(_) => report.push(
+                State::Skipped,
+                "binary",
+                format!(
+                    "{} is in use by this window; delete it once the console closes",
+                    path.display()
+                ),
             ),
-        ),
+        }
     }
+    // whatever an older release left behind goes with it
+    for legacy in ctx.layout.remove_legacy_binaries() {
+        report.push(
+            State::Done,
+            "legacy binary",
+            format!("removed {}", legacy.display()),
+        );
+    }
+    let _ = std::fs::remove_dir(ctx.layout.bin_dir());
     Ok(())
 }
 
@@ -243,6 +252,18 @@ mod tests {
         assert_eq!(report.state_of("cache"), Some(State::Skipped));
         // the keys go either way
         assert!(!layout.credentials().exists());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn uninstall_sweeps_the_per_program_copies_of_older_releases() {
+        let (layout, source, host) = installed("uninstall-legacy", AutostartMode::LogonTask);
+        std::fs::write(layout.bin_dir().join("installer.exe"), b"old setup").unwrap();
+        std::fs::write(layout.bin_dir().join("updater.exe"), b"old updater").unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!layout.bin_dir().exists(), "nothing is left in bin");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
