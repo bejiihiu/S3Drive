@@ -1,0 +1,272 @@
+# Consistency and recovery
+
+S3Drive writes can die in three places: the process is killed
+mid-upload, the network drops right before the commit, or Windows goes
+down with bytes still staged and nothing remote. This document is the
+story of how the system settles that wreckage — by policy, never by
+guessing.
+
+The layers involved:
+
+```
+s3drive-metadata     the journal + staging registry (SQLite, WAL)
+s3drive-fs           the commit path and the offline recovery scan
+s3drive-consistency  RecoveryManager, ConflictResolver, OrphanCollector
+s3drive-fault-tests  the evidence that all of it holds
+```
+
+## The durability model, in one sentence
+
+**Staging is the only copy of dirty bytes, and the cache only ever
+serves committed content.**
+
+- A write goes to a per-entry staging file, is `sync_data`'d, and only
+  then recorded in the staging registry. The order is the whole crash
+  story: recording before syncing would let a crash leave a "dirty"
+  range full of holes, which recovery would faithfully upload as the
+  user's data; the reverse just loses a write nobody was told was
+  durable.
+- A dirty block in staging always holds its *complete* content: before
+  a partial overwrite marks a block dirty, the block's committed bytes
+  are pulled in ("localized"), so no block is ever half-mine.
+- Reads of clean blocks go through the cache under the entry's
+  committed revision; reads of dirty blocks come from staging.
+- Nothing in the cache is invalidated on a commit, because nothing in
+  the cache was ever written: the new revision is a new block key, and
+  the old key still names bytes that are what they say they are.
+
+## The journal
+
+Every file write gets a journal row *before any bytes move*,
+`s3drive-metadata/src/journal`. The lifecycle is strict:
+
+```
+pending -> staged -> uploading -> committed -> cleaned
+```
+
+Each transition may only go one step; `cleaned` is terminal and
+recovery ignores it. Two exits that are not plain transitions exist on
+purpose:
+
+- `discard_journal` deletes a row that is still `pending` — nothing was
+  staged, nothing was sent, so there is no remote state to forget.
+- `abandon_journal` closes a row from any non-`cleaned` state. It is
+  the one bypass of the one-step rule, and it exists because recovery
+  has no other exit: work being thrown away (not skipped this round)
+  must be able to stop resurrecting itself in every future sweep.
+
+Two details that matter under crashes:
+
+- `begin_journal` snapshots the object key at open, so a later rename
+  cannot retroactively rewrite what an in-flight operation was
+  uploading to.
+- `recover_journal` finds every non-`cleaned` operation untouched since
+  `stale_before`, bumps its retry count, and returns it. An operation
+  stamped *in the future* — a clock that ran ahead and came back —
+  counts as stale too: it cannot be a live writer's recent touch, and
+  leaving it invisible would park the work until wall-clock caught up
+  with the stamp.
+
+### The atomic put-commit
+
+`commit_file` is the one expressive transition: it lands the journal's
+`uploading -> committed` **and** the entry's new size/revision in a
+single SQLite transaction. Either both land or neither does, so the
+index can never claim a revision the journal disagrees with — which is
+what makes "the bucket has the bytes" a decidable question after a
+crash instead of a guess.
+
+## The commit path
+
+`s3drive-fs/src/commit.rs` fixes the order as a contract:
+
+1. journal `pending -> staged -> uploading` (with the staging path), so
+   a crash from here on leaves a resumable record;
+2. stream the logical content into a multipart upload and complete it
+   under the **base revision's** write condition — the base captured
+   when the operation began, not whatever the entry says now (a second
+   operation would carry a fresher base and quietly defeat the conflict
+   check the first one was founded on, so the open operation is reused);
+3. `commit_file` — the atomic pair above;
+4. journal `cleaned`, staging file removed.
+
+A conflict at step 2 aborts the upload and stops: staging keeps the
+user's bytes, the journal keeps the operation open, and the caller gets
+a typed `FsError::Conflict`. Nothing is retried against a fresh base
+behind the user's back. Any failure after `create_multipart` aborts the
+upload best-effort — a multipart that is neither completed nor aborted
+keeps invisible parts alive until the provider's own orphan sweep.
+
+An empty file takes a single conditional put (providers reject a
+multipart upload with no parts).
+
+### The capability gate
+
+A commit (or a delete) that needs a condition fails with
+`FsError::ConditionalWritesUnavailable` unless the provider confirmed
+conditional writes — or the configuration explicitly opted into
+unconditional commits (`EngineConfig::unconditional_commits`, off by
+default). An unconfirmed `If-Match` that a provider silently ignores is
+exactly the silent overwrite the condition exists to prevent, so there
+is no quiet fallback. Under the WinFsp adapter this surfaces as
+`STATUS_MEDIA_WRITE_PROTECTED`.
+
+## Recovery
+
+Recovery exists twice, by design:
+
+- **`FileEngine::recover`** (`s3drive-fs/src/recovery.rs`) — the
+  offline scan the mount performs with the engine's own machinery;
+- **`RecoveryManager`** (`s3drive-consistency/src/recovery.rs`) — the
+  explicit pass over the journal, usable with or without a store handle.
+
+They settle a committed operation identically (release the staging
+copy, close the journal, leave the entry's revision alone); they differ
+in what they can ask the bucket.
+
+### The offline scan
+
+The hard case is a put that reached `uploading` before the process
+died: `complete` may already have landed or may not, and the journal
+cannot tell. Guessing either loses a user's write or commits somebody
+else's content as ours — so recovery asks the bucket:
+
+- same revision as the base → the upload never landed; redo it;
+- different revision → compare the remote bytes against the content we
+  can still assemble locally. Equal means our upload landed: commit it
+  with the remote revision. Different means somebody else wrote, and
+  the operation stays open as a conflict for the user to resolve.
+
+An operation whose staging bytes are gone rolls back instead: the
+journal is advanced to `committed` with the entry's *unchanged*
+revision, which closes it without inventing content. The lost bytes
+were bytes nobody was told were durable — the safe direction is the
+index and the bucket continuing to agree.
+
+A staging file that is *shorter* than its registry row claims is
+refused, not repaired (`FsError::StagingCorrupt`, `STATUS_CRC_ERROR` at
+the adapter): stretching it back would upload the gap as zeros.
+Recovery reports the operation as failed and leaves it open — the row
+is still dirty, so eviction and orphan sweeps leave the file alone and
+the damage stays visible for a person.
+
+The scan runs deletes before puts (a delete decides the entry's fate)
+and ends by purging delete-pending entries whose journal is already
+finished — the crash-after-cleanup case. Per-entry failures are
+collected into the report instead of aborting the scan: one bad entry
+must not keep the volume from mounting. The scan is idempotent.
+
+### The recovery pass
+
+`RecoveryManager` walks every unfinished operation oldest first under a
+policy:
+
+- `min_age` (default 60 s): only operations untouched that long are
+  considered — the thing that keeps a pass from yanking an upload a
+  live writer is still holding.
+- `staged` policy (`Resume` by default, `Discard` opt-in): dirty staged
+  bytes are resumed (and pinned first, so eviction cannot eat them
+  before the caller retries) or deleted. A `Discard` is **refused** for
+  an `uploading` operation whose object may have landed
+  (`ConsistencyError::DiscardForbidden`) — there the local copy is the
+  last thing that knows about the write, and refusing is the one answer
+  that cannot make the bucket and the index disagree.
+- `upload_grace` (default 24 h): abandoned multipart uploads for a key
+  past the grace are aborted; fresh ones are left for a later pass. An
+  upload whose timestamp the provider did not give in a readable form
+  is never aborted — an upload we cannot date is not an upload we get
+  to abort.
+- `committed` operations: the bucket has the bytes; release the local
+  copy and close the operation.
+
+With `store = None` the pass still works — everything except aborting
+remote uploads is local work — which is what makes recovery after a
+network drop possible. Each settled operation is atomic on its own, so
+a pass that dies halfway leaves a strictly smaller mess, never a
+half-settled one.
+
+## Conflicts
+
+After the bucket rejects a conditional write with 412 or 409,
+`s3drive-consistency/src/conflict.rs` applies one rule: **the local
+revision is copied into the conflict area before any decision is
+reported.** The branch may then throw the local bytes away (remote
+wins) or park the file for a human, but by then a copy already exists
+on disk — no resolution is ever the moment an edit disappears.
+
+`ConflictPolicy` decides who wins:
+
+| Policy | Meaning |
+| --- | --- |
+| `LocalWins` (default) | the caller retries the write with a forced (unconditional) put; bytes are preserved anyway as a backup |
+| `RemoteWins` | the caller takes the remote revision; the local bytes stay in the conflict area, because "dropped" and "unrecoverable" are not the same thing |
+| `Manual` | the record is parked and shows up in `open_conflicts` until a human picks a side |
+
+Records are one JSON file per conflict plus a sibling `.local` copy of
+the bytes; the copy lands before the JSON, so a crash between the two
+leaves an unreferenced `.local` file, never a record with a dangling
+path. The conflict itself reaches the adapter as `FsError::Conflict`
+and out to applications as `STATUS_FILE_LOCK_CONFLICT`.
+
+## Orphan sweeps
+
+`OrphanCollector` catches what recovery does not own, two kinds of
+leftovers:
+
+- staging files under the staging root that no registry row and no open
+  journal operation points at, or that are registered but clean and
+  unpinned (the upload finished, the row was never swept);
+- multipart uploads in the bucket that no open journal operation owns
+  and that have sat past their grace.
+
+`scan` reports and touches nothing; `collect` does the same sweep and
+then removes. Between the report and the removal a writer can appear,
+so every deletion re-reads the registry row immediately before it acts:
+dirty or pinned wins over the report, every time. The collector is
+explicit — no timers, no background sweeper; the caller decides when a
+run happens.
+
+## Fault injection as evidence
+
+`crates/s3drive-fault-tests` carries no production code: a fake object
+store that breaks in deterministic, armed ways, and a "world" (SQLite
+metadata, staging directory, block cache) that can be mounted, crashed,
+and mounted again. Every test states the invariant it checks first, and
+an armed injection that never fired fails the test — a crash window the
+test did not actually visit proves nothing.
+
+- **Crash windows** (`tests/crash_window.rs`): a lost complete response
+  is settled by comparing bytes and resumed, not re-uploaded on top of
+  a moved base; a complete that failed before applying is uploaded
+  again; an interrupted part leaves no object behind; a failed abort
+  warns and never replaces the original failure; a committed put only
+  needs its local half finished; staging that vanished rolls back
+  without inventing bytes; a lost put response for an empty file is
+  settled by size; a locked metadata database is a typed error and a
+  retry works; a future-stamped operation is still recovered; a broken
+  listing fails the pass and the next one finishes it. The property
+  test runs 16 seeded plans — one fault each, optionally a foreign
+  write — and asserts the same invariant every time: *after a crash
+  and one recovery pass, the file is entirely the old version or
+  entirely the new one, the bucket never holds a partial object, and a
+  second pass has nothing to do.*
+- **Corruption** (`tests/corruption.rs`): a corrupt cache block is a
+  miss, never garbage; a garbage sidecar is dropped at open; a deleted
+  block file drops with its sidecar; a short read body is a typed
+  error and is not cached; a truncated or garbage metadata database is
+  a typed error; a torn WAL is replayed as far as it goes, a WAL full
+  of garbage is refused or ignored; a newer schema version is refused
+  and left alone; a corrupt entry or journal row is a typed error, not
+  a panic; a truncated staging file is refused, never zero-filled.
+- **Process kill** (`tests/process_kill.rs`): a real child process
+  killed mid-write leaves a recoverable write (gated behind
+  `S3DRIVE_FAULT_PROCESS=1`).
+- **Races** (`tests/races.rs`): two volumes over one bucket — the
+  second writer gets a conflict with its local bytes kept, never a
+  silent overwrite; a reader during a commit gets the old version or an
+  error, never a mix. Both are driven by a gate, not a sleep, so the
+  outcome is the same on every machine.
+
+The last point is the point of the whole layer: the worst-case crash
+loses writes nobody was told were durable — and never corrupts a
+committed object or serves stale bytes as current.
