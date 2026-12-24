@@ -12,6 +12,11 @@
 //! There are no background threads and no timers: moka's maintenance runs
 //! lazily on access, L2 eviction runs when a store pushes over budget.
 //!
+//! The disk layer is an optimisation, so no read depends on it: a block
+//! directory the host refuses costs the L2 (see the `l2` module), a store that
+//! fails costs a cached copy, and a lookup that fails is a miss. The one
+//! exception is `put_block`, which exists for durability and says so.
+//!
 //! Read-ahead in aggressive mode is inline (awaited before the fetching
 //! call returns) rather than a detached warm-up task -- deterministic and
 //! bounded by construction, at the price of latency on that read.
@@ -27,11 +32,11 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CacheConfig, CacheMode};
-use crate::disk::DiskCache;
 use crate::error::CacheError;
 use crate::fetcher::{BlockFetchError, BlockFetcher, FetchRequest};
 use crate::flight::{Flights, fetch_single_flight};
 use crate::key::BlockKey;
+use crate::l2::L2;
 use crate::metrics::{CacheMetrics, CacheStats};
 
 pub use crate::prefetch::PrefetchReport;
@@ -61,7 +66,7 @@ pub(crate) struct CachedBlock {
 /// The cache. Share it as `Arc<CacheEngine>` across filesystem handles.
 pub struct CacheEngine {
     config: CacheConfig,
-    pub(crate) disk: Arc<DiskCache>,
+    pub(crate) l2: L2,
     pub(crate) l1: moka::future::Cache<BlockKey, CachedBlock>,
     fetcher: Arc<dyn BlockFetcher>,
     pub(crate) inflight: Mutex<Flights>,
@@ -73,6 +78,11 @@ impl CacheEngine {
     /// Open (creating if needed) the cache rooted at `root`. The disk index
     /// is rebuilt by scanning sidecars -- see the disk module for the debt
     /// note on that scan.
+    ///
+    /// An unusable `root` does not fail the open: the engine comes up with L1
+    /// and the network only, logs one warn and reports it through
+    /// [`CacheEngine::l2_available`]. The cache is an optimisation, so losing
+    /// it must cost throughput, not the volume.
     pub async fn open(
         root: impl Into<PathBuf>,
         config: CacheConfig,
@@ -80,8 +90,7 @@ impl CacheEngine {
     ) -> Result<Self, CacheError> {
         config.validate()?;
         let metrics = Arc::new(CacheMetrics::default());
-        let disk =
-            Arc::new(DiskCache::open(root, config.l2_capacity_bytes, Arc::clone(&metrics)).await?);
+        let l2 = L2::open(root, &config, Arc::clone(&metrics)).await;
         let l1 = moka::future::Cache::builder()
             .weigher(|_key: &BlockKey, value: &CachedBlock| -> u32 {
                 u32::try_from(value.data.len()).unwrap_or(u32::MAX)
@@ -91,7 +100,7 @@ impl CacheEngine {
         let permits = config.prefetch_concurrency.max(1);
         Ok(Self {
             config,
-            disk,
+            l2,
             l1,
             fetcher,
             inflight: Mutex::new(Flights::new()),
@@ -106,6 +115,23 @@ impl CacheEngine {
 
     pub fn mode(&self) -> CacheMode {
         self.config.mode
+    }
+
+    /// Whether the disk layer is in play. `false` means the cache opened
+    /// degraded -- the block directory could not be opened, so reads are
+    /// served from L1 and the network and nothing read-through is persisted.
+    /// See the `l2` module for what still works and what refuses.
+    pub fn l2_available(&self) -> bool {
+        self.l2.available()
+    }
+
+    /// The disk layer, for tests that assert on the L2 directly. Production
+    /// code asks [`CacheEngine::l2_available`] and `stats`.
+    #[cfg(test)]
+    pub(crate) fn disk(&self) -> &crate::disk::DiskCache {
+        self.l2
+            .disk()
+            .expect("this test cache was opened with a working root")
     }
 
     fn ensure_not_cancelled(token: &CancellationToken) -> Result<(), CacheError> {
@@ -123,20 +149,37 @@ impl CacheEngine {
             .await;
     }
 
-    /// Store fetched bytes per mode policy.
-    async fn store_fetched(&self, key: &BlockKey, data: &Bytes) -> Result<(), CacheError> {
-        match self.config.mode {
-            CacheMode::Minimal | CacheMode::Offline => {
-                self.store_l1(key, data.clone()).await;
-            }
-            CacheMode::Standard | CacheMode::AggressivePrefetch => {
-                let pinned = self.disk.peek(key).is_some_and(|(_, pinned, _)| pinned);
-                self.disk.put(key, data, false, pinned).await?;
-                self.disk.evict_to_budget().await?;
-                self.store_l1(key, data.clone()).await;
-            }
+    /// Store fetched bytes per mode policy: L1 always, L2 when the mode
+    /// read-through persists. Infallible on purpose -- the bytes are already in
+    /// hand, and a cache that cannot keep a copy of them has no business
+    /// failing the read that fetched them.
+    async fn store_fetched(&self, key: &BlockKey, data: &Bytes) {
+        if matches!(
+            self.config.mode,
+            CacheMode::Standard | CacheMode::AggressivePrefetch
+        ) {
+            self.persist_fetched(key, data).await;
         }
-        Ok(())
+        self.store_l1(key, data.clone()).await;
+    }
+
+    /// Best-effort L2 write on the read path. A refused store is counted as a
+    /// write failure and logged once: it costs the cache a block, never the
+    /// caller a byte. A full volume, a read-only directory and a budget below
+    /// one block all land here.
+    async fn persist_fetched(&self, key: &BlockKey, data: &Bytes) {
+        let Some(disk) = self.l2.disk() else {
+            return;
+        };
+        let pinned = disk.peek(key).is_some_and(|(_, pinned, _)| pinned);
+        if let Err(error) = disk.put(key, data, false, pinned).await {
+            self.metrics.write_failure();
+            self.l2.fault("store", key, &error);
+            return;
+        }
+        if let Err(error) = disk.evict_to_budget().await {
+            self.l2.fault("evict", key, &error);
+        }
     }
 
     async fn fetch_once(
@@ -191,7 +234,7 @@ impl CacheEngine {
                 got: data.len(),
             });
         }
-        self.store_fetched(key, &data).await?;
+        self.store_fetched(key, &data).await;
         Ok(data)
     }
 
@@ -218,7 +261,23 @@ impl CacheEngine {
         if self.l1.get(key).await.is_some() {
             return true;
         }
-        self.disk.contains(key)
+        self.l2.disk().is_some_and(|disk| disk.contains(key))
+    }
+
+    /// One L2 lookup. "Not cached here" is the only answer a read path can act
+    /// on, so a missing disk layer, an index miss and a block directory that
+    /// stopped working all come back the same way: `None`. The network can
+    /// still serve the block, and a cache lookup has no business failing a
+    /// read.
+    async fn block_from_disk(&self, key: &BlockKey) -> Option<Bytes> {
+        let disk = self.l2.disk()?;
+        match disk.get(key).await {
+            Ok(block) => block,
+            Err(error) => {
+                self.l2.fault("load", key, &error);
+                None
+            }
+        }
     }
 
     /// Serve one complete block. Revision is part of the key, and the
@@ -237,7 +296,9 @@ impl CacheEngine {
             // surface as current. The BLAKE3 re-verify below is the integrity guard.
             if verified {
                 self.metrics.hit();
-                self.disk.touch(key);
+                if let Some(disk) = self.l2.disk() {
+                    disk.touch(key);
+                }
                 return Ok(BlockData {
                     key: key.clone(),
                     data: cached.data,
@@ -247,7 +308,7 @@ impl CacheEngine {
             self.metrics.hash_failure();
             self.l1.invalidate(key).await;
         }
-        if let Some(data) = self.disk.get(key).await? {
+        if let Some(data) = self.block_from_disk(key).await {
             self.metrics.l2_hit();
             self.store_l1(key, data.clone()).await;
             return Ok(BlockData {
@@ -316,6 +377,10 @@ impl CacheEngine {
     /// mode; minimal/offline restrict read-through storage, not writes the
     /// caller explicitly staged). Length must fit one block and the disk
     /// budget as a single entry.
+    ///
+    /// Unlike a read, this refuses when the cache has no disk layer: the whole
+    /// point of the call is durability, and a silent success would claim bytes
+    /// that a crash would lose.
     pub async fn put_block(
         &self,
         key: &BlockKey,
@@ -329,9 +394,10 @@ impl CacheEngine {
                 limit: self.config.block_size,
             });
         }
-        let pinned = self.disk.peek(key).is_some_and(|(_, pinned, _)| pinned);
-        self.disk.put(key, &data, dirty, pinned).await?;
-        self.disk.evict_to_budget().await?;
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        let pinned = disk.peek(key).is_some_and(|(_, pinned, _)| pinned);
+        disk.put(key, &data, dirty, pinned).await?;
+        disk.evict_to_budget().await?;
         self.store_l1(key, data).await;
         Ok(())
     }
@@ -340,13 +406,14 @@ impl CacheEngine {
     /// never touches dirty blocks. Promotes an L1-only block to disk so
     /// the dirty bytes are durable. Returns whether the block was found.
     pub async fn mark_dirty(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        if self.disk.set_flags(key, Some(true), None).await? {
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        if disk.set_flags(key, Some(true), None).await? {
             return Ok(true);
         }
         match self.l1.get(key).await {
             Some(cached) => {
-                self.disk.put(key, &cached.data, true, false).await?;
-                self.disk.evict_to_budget().await?;
+                disk.put(key, &cached.data, true, false).await?;
+                disk.evict_to_budget().await?;
                 Ok(true)
             }
             None => Ok(false),
@@ -354,21 +421,26 @@ impl CacheEngine {
     }
 
     /// Clear the dirty flag (the block was uploaded/flushed). The block
-    /// becomes evictable again; it is not removed here.
+    /// becomes evictable again; it is not removed here. A cache with no disk
+    /// layer tracks nothing on disk, so there is no flag to clear.
     pub async fn mark_clean(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        self.disk.set_flags(key, Some(false), None).await
+        match self.l2.disk() {
+            Some(disk) => disk.set_flags(key, Some(false), None).await,
+            None => Ok(false),
+        }
     }
 
     /// Pin a block: eviction never touches it, even under budget pressure.
     /// Promotes L1-only blocks to disk, same reasoning as `mark_dirty`.
     pub async fn pin(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        if self.disk.set_flags(key, None, Some(true)).await? {
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        if disk.set_flags(key, None, Some(true)).await? {
             return Ok(true);
         }
         match self.l1.get(key).await {
             Some(cached) => {
-                self.disk.put(key, &cached.data, false, true).await?;
-                self.disk.evict_to_budget().await?;
+                disk.put(key, &cached.data, false, true).await?;
+                disk.evict_to_budget().await?;
                 Ok(true)
             }
             None => Ok(false),
@@ -377,15 +449,22 @@ impl CacheEngine {
 
     /// Remove the pin. The block becomes evictable again.
     pub async fn unpin(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        self.disk.set_flags(key, None, Some(false)).await
+        match self.l2.disk() {
+            Some(disk) => disk.set_flags(key, None, Some(false)).await,
+            None => Ok(false),
+        }
     }
 
     pub fn is_dirty(&self, key: &BlockKey) -> bool {
-        self.disk.peek(key).is_some_and(|(dirty, _, _)| dirty)
+        self.l2
+            .disk()
+            .is_some_and(|disk| disk.peek(key).is_some_and(|(dirty, _, _)| dirty))
     }
 
     pub fn is_pinned(&self, key: &BlockKey) -> bool {
-        self.disk.peek(key).is_some_and(|(_, pinned, _)| pinned)
+        self.l2
+            .disk()
+            .is_some_and(|disk| disk.peek(key).is_some_and(|(_, pinned, _)| pinned))
     }
 
     /// Whether the block is in L1 or L2 right now. No fetch, no promotion.
@@ -402,14 +481,21 @@ impl CacheEngine {
         if had_l1 {
             self.l1.invalidate(key).await;
         }
-        let had_disk = self.disk.remove(key).await?;
+        let had_disk = match self.l2.disk() {
+            Some(disk) => disk.remove(key).await?,
+            None => false,
+        };
         Ok(had_l1 || had_disk)
     }
 
     /// Run L2 eviction now (also runs automatically on every insert that
-    /// pushes over budget). Returns how many blocks were evicted.
+    /// pushes over budget). Returns how many blocks were evicted; a cache with
+    /// no disk layer has nothing to evict.
     pub async fn evict_now(&self) -> Result<usize, CacheError> {
-        self.disk.evict_to_budget().await
+        match self.l2.disk() {
+            Some(disk) => disk.evict_to_budget().await,
+            None => Ok(0),
+        }
     }
 
     /// Warm the given blocks with bounded concurrency. See the `prefetch`
@@ -426,11 +512,16 @@ impl CacheEngine {
     /// size estimate is honest.
     pub async fn stats(&self) -> CacheStats {
         self.l1.run_pending_tasks().await;
+        let (l2_bytes, l2_entries) = match self.l2.disk() {
+            Some(disk) => (disk.total_bytes(), disk.entry_count()),
+            None => (0, 0),
+        };
         self.metrics.snapshot(
             self.l1.weighted_size(),
-            self.disk.total_bytes(),
-            self.disk.entry_count(),
+            l2_bytes,
+            l2_entries,
             self.config.mode,
+            self.l2.available(),
         )
     }
 }

@@ -59,6 +59,11 @@ mod emit {
     pub(super) fn hash_failure() {
         Metrics::new().cache_hash_failure();
     }
+
+    #[inline]
+    pub(super) fn write_failure() {
+        Metrics::new().cache_write_failure();
+    }
 }
 
 #[cfg(not(feature = "metrics"))]
@@ -83,6 +88,9 @@ mod emit {
 
     #[inline]
     pub(super) fn hash_failure() {}
+
+    #[inline]
+    pub(super) fn write_failure() {}
 }
 
 /// Point-in-time copy of every counter plus current sizes.
@@ -106,6 +114,15 @@ pub struct CacheStats {
     /// Blocks whose BLAKE3 did not match their sidecar (or L1 copy).
     /// Always treated as a miss, never served.
     pub hash_failures: u64,
+    /// L2 stores the disk refused on the read path. Each one cost a cached
+    /// copy, never the read: the bytes were served from L1 and the network
+    /// anyway. A climbing counter means the cache is shrinking, not that
+    /// anything is broken for the caller.
+    pub write_failures: u64,
+    /// Whether the disk layer is in play. `false` means the cache opened
+    /// degraded -- the block directory could not be opened -- and reads run
+    /// from L1 and the network only.
+    pub l2_available: bool,
     /// Approximate L1 weighted size in bytes (moka estimate, after a
     /// maintenance pass).
     pub l1_bytes_estimate: u64,
@@ -125,6 +142,7 @@ pub(crate) struct CacheMetrics {
     fetches: AtomicU64,
     evictions: AtomicU64,
     hash_failures: AtomicU64,
+    write_failures: AtomicU64,
 }
 
 impl CacheMetrics {
@@ -167,12 +185,18 @@ impl CacheMetrics {
         emit::hash_failure();
     }
 
+    pub(crate) fn write_failure(&self) {
+        Self::inc(&self.write_failures);
+        emit::write_failure();
+    }
+
     pub(crate) fn snapshot(
         &self,
         l1_bytes_estimate: u64,
         l2_bytes: u64,
         l2_entries: usize,
         mode: CacheMode,
+        l2_available: bool,
     ) -> CacheStats {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         CacheStats {
@@ -183,6 +207,8 @@ impl CacheMetrics {
             fetches: load(&self.fetches),
             evictions: load(&self.evictions),
             hash_failures: load(&self.hash_failures),
+            write_failures: load(&self.write_failures),
+            l2_available,
             l1_bytes_estimate,
             l2_bytes,
             l2_entries,
@@ -214,6 +240,7 @@ mod tests {
             metrics.fetch();
             metrics.eviction();
             metrics.hash_failure();
+            metrics.write_failure();
         });
 
         let snapshot = snapshotter.snapshot().into_vec();
@@ -235,8 +262,9 @@ mod tests {
         assert_eq!(recorded("s3drive_cache_fetches_total"), 1);
         assert_eq!(recorded("s3drive_cache_evictions_total"), 1);
         assert_eq!(recorded("s3drive_cache_hash_failures_total"), 1);
+        assert_eq!(recorded("s3drive_cache_write_failures_total"), 1);
 
-        let stats = metrics.snapshot(0, 0, 0, CacheMode::Standard);
+        let stats = metrics.snapshot(0, 0, 0, CacheMode::Standard, true);
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.l2_hits, 1);
         assert_eq!(stats.misses, 1);
@@ -244,5 +272,7 @@ mod tests {
         assert_eq!(stats.fetches, 1);
         assert_eq!(stats.evictions, 1);
         assert_eq!(stats.hash_failures, 1);
+        assert_eq!(stats.write_failures, 1);
+        assert!(stats.l2_available);
     }
 }

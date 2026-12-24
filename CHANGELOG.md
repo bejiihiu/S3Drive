@@ -129,6 +129,21 @@ version bump and the tag ship together — see
   [docs/compatibility.md](docs/compatibility.md),
   [docs/providers.md](docs/providers.md)).
 
+### Fixed
+
+- Block cache (`s3drive-cache`): a resource fault on the disk layer no
+  longer reaches the reader or the mount. A cache root the host refuses
+  (no rights, a file where the directory belongs) opens the engine
+  degraded — L1 and the network, one `warn`, `CacheEngine::l2_available()`
+  false — instead of failing every mount in every mode; a store the disk
+  refuses on the read path (`BlockTooLarge` under a small budget,
+  `Internal` from a read-only directory, `Io` from a full volume) is
+  counted in the new `cache_write_failures` counter and the fetched bytes
+  are served from L1 anyway; an L2 lookup that fails is a miss, not an
+  error. Explicit `put_block` still refuses typed without a disk layer,
+  because it exists for durability. See
+  [docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md).
+
 ### Notes
 
 - Mounting works in a `winfsp-host` build: one configured mount per

@@ -6,15 +6,17 @@
 //! everything here, same as the rest of the suite:
 //!
 //! - a refusal is a **typed error** naming the layer that refused (staging
-//!   file, cache root, metadata database), never a panic and never a silent
-//!   success;
+//!   file, metadata database), never a panic and never a silent success;
 //! - bytes that were already durable stay durable: a write that fails because
 //!   the host ran out of something must not take earlier bytes with it, and
 //!   the same operation must go through once the resource is back.
 //!
-//! Two of the tests below pin behaviour that is *wrong* and are named so (see
-//! the comments on `a_read_whose_block_...` and `a_cache_directory_...`): the
-//! point of pinning is to make a fix deliberate, not to bless the defect.
+//! The block cache is where both rules meet their limit, on purpose: it is an
+//! optimisation, so a cache directory the host will not give us costs the
+//! **cache**, never the volume. Reads fall back to L1 and the network and the
+//! mount still comes up; only an operation that exists *for* durability is
+//! refused, and it is refused typed. The tests in the cache section pin that
+//! boundary from both sides.
 //!
 //! Nothing here needs privileges by default. The ACL and the real-volume
 //! tests need a host that can express the fault, so they are gated:
@@ -26,7 +28,6 @@
 
 use std::path::{Path, PathBuf};
 
-use s3drive_cache::CacheError;
 use s3drive_fault_tests::support::{
     MountFailure, TINY_BLOCK, World, cache_files, managed_mode, payload_of,
 };
@@ -206,66 +207,80 @@ async fn a_refused_write_survives_a_crash_as_an_empty_entry() {
 // cache: a directory the host will not give us, and one that cannot grow
 // ---------------------------------------------------------------------------
 
-/// A cache root that cannot be created refuses the mount typed, and the refusal
-/// names the cache layer -- not the metadata or the staging one.
+/// A cache root that cannot be created costs the L2, not the volume: the mount
+/// comes up with L1 and the network only, the data path roundtrips, and the
+/// cache does not hold a single block it could not really write.
 ///
-/// Pinned as-is, and it is a finding: the cache is an optimisation, but a
-/// cache directory the process cannot write to takes the whole volume down
-/// before a single byte is served. See the note in the crate's report.
+/// This used to take the whole mount down before a byte was served, in every
+/// mode -- `CacheMode::Minimal` included, where read-through is not persisted
+/// at all. A cache is an optimisation; losing it costs throughput.
 #[tokio::test]
-async fn a_cache_directory_that_cannot_be_created_is_a_typed_mount_failure() {
-    let world = World::new("res-cache-dir")
-        .with_cache_mode(s3drive_cache::CacheMode::Minimal)
-        .with_block_size(TINY_BLOCK);
+async fn a_cache_directory_that_cannot_be_created_costs_the_cache_not_the_mount() {
+    let world = standard_world("res-cache-dir");
     block_with_a_file(&world.cache_dir());
 
-    let failure = world
+    let session = world
         .try_mount()
         .await
-        .err()
-        .expect("a cache root that cannot be created must not mount");
+        .expect("a cache root the host refuses must not stop the mount");
+    let data = payload_of(103, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "a read must not depend on a cache directory the host refused"
+    );
     assert!(
-        matches!(failure, MountFailure::Cache(CacheError::Internal(_))),
-        "the cache layer has to refuse, got {failure:?}"
+        cache_files(&world.cache_dir()).is_empty(),
+        "a cache that could not open must not hold blocks"
     );
 
     unblock(&world.cache_dir());
+    drop(session);
     let session = world.mount().await;
-    let data = payload_of(103, 40);
-    session.commit_write("a.bin", &data).await;
-    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "the same volume serves the same file once the cache directory works"
+    );
+    assert!(
+        !cache_files(&world.cache_dir()).is_empty(),
+        "and the recovered cache keeps what it reads again"
+    );
 }
 
-/// An L2 budget smaller than one block is a legal config. What it does today:
-/// the block is fetched, the L2 refuses to hold it (`BlockTooLarge`), and the
-/// *read* fails instead of being served from the bytes that are already in
-/// hand.
+/// An L2 budget smaller than one block is a legal config, and a read no longer
+/// pays for it: the block is fetched, the L2 refuses to hold it, and the caller
+/// gets the bytes anyway -- straight from memory, with the refusal counted as a
+/// write failure instead of handed back as a read error.
 ///
 /// This is the deterministic stand-in for a full disk on the cache volume: the
-/// same `disk.put(...)?` on the read path, the same blast radius. Pinned as a
-/// finding, with `CacheMode::Minimal` alongside as the control that proves the
-/// read path itself is fine -- only the L2 write decides the outcome.
+/// same `disk.put(...)` on the read path, the same blast radius, now on the
+/// cache side only. `CacheMode::Minimal` sits alongside as the control that the
+/// read path itself was never the problem.
 #[tokio::test]
-async fn a_read_whose_block_does_not_fit_the_l2_budget_fails_typed_and_caches_nothing() {
+async fn a_read_whose_block_does_not_fit_the_l2_budget_is_served_not_cached() {
     let world = standard_world("res-quota").with_l2_capacity(TINY_BLOCK / 4);
     let session = world.mount().await;
     let data = payload_of(104, DATA as u64);
     session.commit_write("a.bin", &data).await;
 
-    let failure = session
-        .try_read_all("a.bin")
-        .await
-        .expect_err("a block the L2 budget cannot hold fails the read today");
-    assert!(
-        matches!(failure, FsError::Cache(CacheError::BlockTooLarge { .. })),
-        "got {failure:?}"
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "a block the L2 budget cannot hold is still a block the caller gets"
     );
+    let over_budget: Vec<PathBuf> = cache_files(&world.cache_dir())
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "bin"))
+        .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > TINY_BLOCK / 4))
+        .collect();
     assert!(
-        cache_files(&world.cache_dir()).is_empty(),
-        "nothing may be left in a cache that refused the block"
+        over_budget.is_empty(),
+        "a block over the budget was written anyway: {over_budget:?}"
     );
 
-    // a short tail block fits the budget, and only it is served
+    // a short tail block fits the budget, and only it is served from disk
     let tail = payload_of(105, 8);
     session.commit_write("tail.bin", &tail).await;
     assert_eq!(session.read_all("tail.bin").await.as_ref(), &tail[..]);
@@ -281,30 +296,27 @@ async fn a_read_whose_block_does_not_fit_the_l2_budget_fails_typed_and_caches_no
     assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
 }
 
-/// The same failure with the budget intact and the *directory* broken: after
-/// the mount, the block directory is replaced by a file, so registering a new
-/// block fails. Reads that need a new block fail typed and repeatably (no
-/// half-populated index, no panic); `CacheMode::Minimal` is again unaffected.
+/// The same fault with the budget intact and the *directory* broken: after the
+/// mount, the block directory is replaced by a file, so registering a new block
+/// fails. Reads are served anyway -- repeatedly, from the network -- because an
+/// unusable block directory means a miss, not a failed read. The engine itself
+/// stays usable, and `CacheMode::Minimal` is unaffected as always.
 #[tokio::test]
-async fn a_broken_l2_directory_fails_reads_typed_and_leaves_the_engine_usable() {
+async fn a_broken_l2_directory_costs_the_l2_not_the_read() {
     let world = standard_world("res-l2-broken");
     let session = world.mount().await;
-    session
-        .commit_write("a.bin", &payload_of(107, DATA as u64))
-        .await;
+    let data = payload_of(107, DATA as u64);
+    session.commit_write("a.bin", &data).await;
 
     let blocks = world.cache_dir().join("s3drive-cache-v1").join("blocks");
     std::fs::remove_dir_all(&blocks).unwrap();
     std::fs::write(&blocks, b"not a directory").unwrap();
 
     for attempt in 0..2 {
-        let failure = session
-            .try_read_all("a.bin")
-            .await
-            .expect_err("a read that cannot register its block fails today");
-        assert!(
-            matches!(failure, FsError::Cache(CacheError::Internal(_))),
-            "attempt {attempt}: got {failure:?}"
+        assert_eq!(
+            session.read_all("a.bin").await.as_ref(),
+            &data[..],
+            "attempt {attempt}: a read must not depend on the block directory"
         );
     }
 
@@ -562,15 +574,15 @@ impl Drop for DenyWrite {
     }
 }
 
-/// A cache directory the process may not write to: the mount is refused with a
-/// typed cache error, and the volume comes up as soon as the ACL is back.
+/// A cache directory the process may not write to costs the L2, not the mount:
+/// the engine comes up on L1 and the network, the data written before the ACL is
+/// still readable, and the blocks that were on disk are served again once the
+/// rights are back.
 ///
-/// The refusal is the finding pinned by
-/// `a_cache_directory_that_cannot_be_created_is_a_typed_mount_failure`, shown
-/// here on a directory that already holds blocks -- that is the shape a stale
-/// cache left by another account has in the field.
+/// This is the shape a stale cache left by another account has in the field, and
+/// it used to mean "the volume does not mount".
 #[tokio::test]
-async fn an_acl_denied_cache_directory_refuses_the_mount_typed() {
+async fn an_acl_denied_cache_directory_costs_the_cache_not_the_mount() {
     if !acl_gate() {
         skip("S3DRIVE_FAULT_ACL is not set: needs icacls deny on the cache root");
         return;
@@ -594,15 +606,16 @@ async fn an_acl_denied_cache_directory_refuses_the_mount_typed() {
         }
     };
 
-    let failure = world
+    let session = world
         .try_mount()
         .await
-        .err()
-        .expect("a cache root that cannot be written must not mount");
-    assert!(
-        matches!(failure, MountFailure::Cache(_)),
-        "the cache layer has to refuse, got {failure:?}"
+        .expect("a cache root that cannot be written must not stop the mount");
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "the bytes are served from the network while the cache directory is dead"
     );
+    drop(session);
 
     denied.release();
     let session = world.mount().await;
@@ -614,15 +627,12 @@ async fn an_acl_denied_cache_directory_refuses_the_mount_typed() {
 }
 
 /// The read-only cache case the field actually has: the engine is up, the
-/// block directory stops taking new files, and the volume has to keep serving
-/// what is already cached.
+/// block directory stops taking new files, and the volume has to keep serving.
 ///
 /// Blocks that are on disk are still served (the read path only ever reads
-/// them), a read that needs a *new* block fails typed, the engine itself stays
-/// usable, and the same read goes through once the directory takes writes
-/// again. That last part is the finding pinned by
-/// `a_read_whose_block_...`: the bytes were fetched and are thrown away
-/// because the L2 could not keep them.
+/// them), a read that needs a *new* block goes to the network instead of
+/// failing, the engine itself stays usable, and the same read goes through once
+/// the directory takes writes again -- now with the block kept in L2.
 #[tokio::test]
 async fn an_acl_denied_block_directory_keeps_serving_cached_blocks() {
     if !acl_gate() {
@@ -659,24 +669,23 @@ async fn an_acl_denied_block_directory_keeps_serving_cached_blocks() {
         "a block already on disk is served from a directory that takes no writes"
     );
 
-    let failure = session
-        .try_read_all("b.bin")
-        .await
-        .expect_err("a block that cannot be registered fails the read today");
-    assert!(
-        matches!(failure, FsError::Cache(CacheError::Internal(_))),
-        "got {failure:?}"
+    assert_eq!(
+        session.read_all("b.bin").await.as_ref(),
+        &fresh[..],
+        "a block that cannot be registered is served from the network"
     );
 
-    // the engine is not poisoned: metadata still answers, and the failure repeats
+    // the engine is not poisoned: metadata still answers, and the failure is a
+    // cache miss every time rather than sometimes an error
     assert_eq!(
         session.engine.getattr("b.bin").await.unwrap().size,
         40,
         "the engine keeps answering while the cache refuses writes"
     );
-    assert!(
-        session.try_read_all("b.bin").await.is_err(),
-        "the same read fails the same way, not sometimes"
+    assert_eq!(
+        session.read_all("b.bin").await.as_ref(),
+        &fresh[..],
+        "the same read answers the same way, not sometimes"
     );
 
     denied.release();

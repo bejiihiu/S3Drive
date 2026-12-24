@@ -225,6 +225,7 @@ fn every_cache_counter_reaches_the_recorder() {
         metrics.cache_fetch();
         metrics.cache_eviction();
         metrics.cache_hash_failure();
+        metrics.cache_write_failure();
     });
 
     assert_eq!(got.counter(names::cache::L1_HITS), 2);
@@ -234,6 +235,7 @@ fn every_cache_counter_reaches_the_recorder() {
     assert_eq!(got.counter(names::cache::FETCHES), 1);
     assert_eq!(got.counter(names::cache::EVICTIONS), 1);
     assert_eq!(got.counter(names::cache::HASH_FAILURES), 1);
+    assert_eq!(got.counter(names::cache::WRITE_FAILURES), 1);
 }
 
 #[test]

@@ -125,6 +125,14 @@ Emitted where the engine already keeps its atomic counters, so `CacheStats` (wha
 | `s3drive_cache_fetches_total` | counter | logical network fetches (single-flight leaders, not retries) |
 | `s3drive_cache_evictions_total` | counter | L2 entries evicted to stay inside the disk budget |
 | `s3drive_cache_hash_failures_total` | counter | blocks whose BLAKE3 did not match; never served |
+| `s3drive_cache_write_failures_total` | counter | L2 stores the disk refused on the read path; the read was served from L1 or the network anyway |
+
+A climbing `write_failures` rate means the cache is not keeping what it reads —
+a full volume, a read-only cache directory, a budget below the block size. It is
+a capacity signal, not an error signal: nothing failed for the caller. The same
+story is visible without a recorder through `CacheStats::write_failures` and
+`CacheStats::l2_available` (`false` = the engine opened without its disk layer
+and reads run from L1 and the network).
 
 ### File engine (`s3drive-fs`)
 

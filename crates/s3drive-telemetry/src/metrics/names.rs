@@ -24,6 +24,9 @@ pub mod cache {
     pub const EVICTIONS: &str = "s3drive_cache_evictions_total";
     /// Blocks whose bytes did not match their recorded hash; never served.
     pub const HASH_FAILURES: &str = "s3drive_cache_hash_failures_total";
+    /// L2 stores the disk refused on the read path. The read was served from
+    /// L1 or the network anyway; the counter says the cache is shrinking.
+    pub const WRITE_FAILURES: &str = "s3drive_cache_write_failures_total";
 }
 
 /// Counters, a gauge and a histogram from the file engine.

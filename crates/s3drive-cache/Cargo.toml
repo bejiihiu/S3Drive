@@ -19,6 +19,7 @@ s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
