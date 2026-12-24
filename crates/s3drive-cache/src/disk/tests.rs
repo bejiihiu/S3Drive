@@ -49,7 +49,7 @@ fn sidecar_rejects_garbage() {
 async fn cache_dir_report_counts_clean_dirty_and_pinned() {
     let root = std::env::temp_dir().join(format!("s3drive-inspect-test-{}", FileId::new_v7()));
     let metrics = Arc::new(Metrics::default());
-    let disk = DiskCache::open(&root, 1024, metrics).await.unwrap();
+    let disk = DiskCache::open(&root, 1024, 4096, metrics).await.unwrap();
     let clean = key("\"c\"", 0);
     let dirty = key("\"c\"", 1);
     let pinned = key("\"c\"", 2);
@@ -122,7 +122,7 @@ fn cache_dir_report_on_missing_root_is_empty_not_error() {
 #[tokio::test]
 async fn put_get_evict_cycle() {
     let root = root();
-    let disk = DiskCache::open(&root, 16, metrics()).await.unwrap();
+    let disk = DiskCache::open(&root, 16, 4096, metrics()).await.unwrap();
     let a = key("\"a\"", 0);
     let b = key("\"a\"", 1);
     let c = key("\"a\"", 2);
@@ -145,7 +145,7 @@ async fn put_get_evict_cycle() {
 async fn oversized_block_is_refused_before_touching_disk() {
     let root = root();
     // capacity smaller than the block about to be stored
-    let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+    let disk = DiskCache::open(&root, 8, 4096, metrics()).await.unwrap();
     let big = key("\"q\"", 0);
     let err = disk.put(&big, b"way-too-long-payload", false, false).await;
     assert!(matches!(err, Err(CacheError::BlockTooLarge { .. })));
@@ -158,13 +158,13 @@ async fn oversized_block_is_refused_before_touching_disk() {
 async fn shutdown_then_reopen_adopts_sidecars() {
     let root = root();
     {
-        let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        let disk = DiskCache::open(&root, 64, 4096, metrics()).await.unwrap();
         disk.put(&key("\"r\"", 0), b"persist-me", true, false)
             .await
             .unwrap();
         drop(disk);
     }
-    let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    let disk2 = DiskCache::open(&root, 64, 4096, metrics()).await.unwrap();
     let (dirty, pinned, len) = disk2.peek(&key("\"r\"", 0)).unwrap();
     assert!(
         dirty && !pinned && len == 10,
@@ -181,12 +181,12 @@ async fn rewrite_of_an_adopted_block_reregisters_it() {
     let root = root();
     let k = key("\"s\"", 0);
     {
-        let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+        let disk = DiskCache::open(&root, 64, 4096, metrics()).await.unwrap();
         disk.put(&k, b"first-write", false, false).await.unwrap();
         drop(disk);
     }
     // adopted: indexed, but the registration died with the process
-    let disk2 = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    let disk2 = DiskCache::open(&root, 64, 4096, metrics()).await.unwrap();
     assert!(disk2.contains(&k));
     // rewriting has to free the name first -- cachegirl creates with
     // create_new and would refuse the existing path
@@ -203,7 +203,7 @@ async fn rewrite_of_an_adopted_block_reregisters_it() {
 #[tokio::test]
 async fn eviction_defers_a_block_held_by_a_reader() {
     let root = root();
-    let disk = DiskCache::open(&root, 8, metrics()).await.unwrap();
+    let disk = DiskCache::open(&root, 8, 4096, metrics()).await.unwrap();
     let a = key("\"t\"", 0);
     let b = key("\"t\"", 1);
     disk.put(&a, b"aaaaaaaa", false, false).await.unwrap();
@@ -243,10 +243,44 @@ async fn eviction_defers_a_block_held_by_a_reader() {
     let _ = tokio::fs::remove_dir_all(&root).await;
 }
 
+/// A block file is named by index, so the block size is part of the layout:
+/// opening a directory with a different one drops its blocks instead of
+/// serving old bytes at new offsets.
+#[tokio::test]
+async fn a_different_block_size_costs_the_cache_its_blocks() {
+    let root = root();
+    {
+        let disk = DiskCache::open(&root, 1 << 20, 4096, metrics())
+            .await
+            .unwrap();
+        for index in 0..4 {
+            disk.put(&key("\"b\"", index), b"0123456789ab", false, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(disk.entry_count(), 4);
+    }
+    // written with 4 KiB blocks: reopened the same way, the blocks are there
+    {
+        let disk = DiskCache::open(&root, 1 << 20, 4096, metrics())
+            .await
+            .unwrap();
+        assert_eq!(disk.entry_count(), 4, "same block size keeps the cache");
+    }
+    // a larger block: the same index now means another offset
+    let disk = DiskCache::open(&root, 1 << 20, 8192, metrics())
+        .await
+        .unwrap();
+    assert_eq!(disk.entry_count(), 0, "a new block size starts cold");
+    assert_eq!(inspect_cache_dir(&root).unwrap().entries, 0);
+    drop(disk);
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
 #[tokio::test]
 async fn invalidate_outranks_a_lease() {
     let root = root();
-    let disk = DiskCache::open(&root, 64, metrics()).await.unwrap();
+    let disk = DiskCache::open(&root, 64, 4096, metrics()).await.unwrap();
     let a = key("\"u\"", 0);
     disk.put(&a, b"aaaaaaaa", true, false).await.unwrap();
     let lease = {

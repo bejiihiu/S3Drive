@@ -133,7 +133,7 @@ pub(crate) fn verify_checksum(
         }
     };
     let hex = hex_encode(&digest);
-    let b64 = base64_encode(&digest);
+    let b64 = s3drive_utils::base64_encode(&digest);
     let want = expected.value();
     if !want.eq_ignore_ascii_case(&hex) && want != b64 {
         return Err(StorageError::ChecksumMismatch {
@@ -157,33 +157,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-/// Standard base64 with padding. Tiny on purpose: the workspace has no
-/// base64 dep and this is only used to compare one digest per ranged read,
-/// never on a hot path.
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
     }
     out
 }
@@ -232,6 +205,9 @@ mod tests {
         )
         .unwrap();
         assert!(verify_checksum(&expected, b"hello world").is_ok());
-        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(
+            s3drive_utils::base64_encode(b"hello world"),
+            "aGVsbG8gd29ybGQ="
+        );
     }
 }

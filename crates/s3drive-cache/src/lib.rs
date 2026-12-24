@@ -62,6 +62,7 @@ pub mod metrics;
 mod flight;
 mod l2;
 mod prefetch;
+mod range;
 
 pub use config::{CacheConfig, CacheMode};
 pub use disk::{CacheClearReport, CacheDirReport, clear_cache_dir_clean, inspect_cache_dir};

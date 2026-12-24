@@ -27,11 +27,6 @@ use crate::error::CliError;
 use crate::provider;
 use crate::recovery::{Recovery, StartupReport};
 
-/// Cache block size. matches the volume's allocation unit, so a cached block
-/// and an allocated cluster are the same 4 KiB and `allocation_size` stays
-/// meaningful.
-pub const CACHE_BLOCK_BYTES: u64 = 4096;
-
 /// How much of the disk budget the RAM tier gets: a tenth, bounded so a small
 /// cache still has a usable L1 and a large one does not hold a gigabyte of RAM
 /// for one volume.
@@ -226,7 +221,7 @@ async fn open_cache(
 ) -> Result<Arc<CacheEngine>, CliError> {
     let disk_budget = config.cache.max_size.as_bytes();
     let cache_config = CacheConfig::new(
-        CACHE_BLOCK_BYTES,
+        config.cache.block_size.as_bytes(),
         l1_budget(disk_budget),
         disk_budget,
         engine_cache_mode(mount.cache_mode),
@@ -238,11 +233,14 @@ async fn open_cache(
     ))
 }
 
-/// The engine's own settings: staging, part size, and the ceiling on one store
-/// call.
+/// The engine's own settings: staging, part size, part concurrency, and the
+/// ceiling on one store call.
 fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConfig {
     EngineConfig::new(layout.staging(name))
         .with_part_size(mount.multipart.part_size.as_bytes())
+        .with_part_concurrency(
+            usize::try_from(mount.multipart.max_concurrency).unwrap_or(usize::MAX),
+        )
         // the commit class is the one that talks to the store for the longest,
         // so its deadline is the right ceiling for one store call
         .with_store_timeout(std::time::Duration::from_millis(mount.deadlines.commit_ms))

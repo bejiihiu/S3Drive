@@ -63,6 +63,12 @@ stacks a dozen of them.
   the leader held open until every follower has queued. Every iteration
   asserts one fetch, so a broken coalescer fails the benchmark instead of
   quietly getting faster.
+- *range*: a cold 1 MiB range over 64 KiB blocks — sixteen fetches — against
+  a fetcher that pays a fixed delay per block (`DelayFetcher`). Nothing is
+  cached between iterations (a fresh file id each time) and every iteration
+  asserts one fetch per block, so the number is "how many block fetches
+  overlap" and nothing else. This is the one benchmark with a latency model
+  on purpose: without one every fetch is free and the question disappears.
 - *eviction*: an insert that lands over the disk budget, i.e. the cost a
   full cache pays for every newly fetched block.
 
@@ -110,6 +116,13 @@ toolchain and an idle system. Absolute values are I/O- and scheduling-
 bound and vary by a factor of several between machines; treat them as
 order of magnitude.
 
+One caveat specific to `cache_range`: `DelayFetcher` sleeps, and the
+Windows timer granularity is coarse (~15.6 ms by default), so a 5 ms
+"latency" is measured as ~15.6 ms per block. That is fine for the
+question the benchmark asks — how many waves the range takes — but it
+makes the absolute number look like a slow network rather than a sleep
+floor.
+
 ## What these benchmarks do not cover
 
 - **The network.** The object store is in memory. Every number here is
@@ -151,6 +164,7 @@ read the interval, not the third digit.
 | `cache_l2_hit/4096B` | ~350 µs |
 | `cache_l2_hit/1048576B` | ~4 ms |
 | `cache_single_flight/64_waiters` | ~600 µs |
+| `cache_range/1mib_64kib_blocks` | ~63 ms (was ~251 ms serial) |
 | `cache_eviction/insert_over_budget` | ~13 ms |
 | `namespace_lookup/resolve_path_str_shallow` | ~3.2 µs |
 | `namespace_list/10101_children` | ~70 µs |
@@ -162,9 +176,9 @@ read the interval, not the third digit.
 | `fs_read_after_write/block_4kib` | ~190 µs |
 | `fs_read_after_write/block_4mib` | ~12 ms |
 | `fs_staging_write/4kib_into_dirty_block` | ~1 ms |
-| `fs_commit/multipart_3x5mib` | ~63–77 ms |
+| `fs_commit/multipart_3x5mib` | ~25–28 ms (parts overlap since the concurrency work) |
 
-Three of those were worth a second look when they first appeared:
+Four of those were worth a second look when they first appeared:
 
 - **`namespace_rename/dir_with_10101_entries`** used to walk the whole
   subtree recomputing object keys. In managed mode those keys are id-shaped
@@ -177,6 +191,13 @@ Three of those were worth a second look when they first appeared:
 - **`fs_staging_write/4kib_into_dirty_block`** is ~1 ms for 4 KiB because
   every write syncs the staging file before the registry row is written.
   That ordering is the crash story, not an accident.
+- **`cache_range/1mib_64kib_blocks`** was ~251 ms because `get_range`
+  awaited its blocks one at a time: sixteen round trips in series. The
+  blocks are independent, so they now go out under a semaphore of four and
+  the same read lands at ~63 ms (four waves of four, which on this host is
+  four times the ~15.6 ms timer floor). The default is `fetch_concurrency`
+  in `CacheConfig`; the RAM cost of a bigger window is
+  `fetch_concurrency * block_size` on top of the bytes asked for.
 - **`sqlite_rename/dir_with_10101_entries`** carried the same walk in the
   persistent store: `refresh_subtree_keys_on` ran the recursive CTE, rebuilt
   every descendant path and rewrote its key — 10101 UPDATEs inside the

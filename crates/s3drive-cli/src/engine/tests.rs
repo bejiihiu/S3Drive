@@ -19,6 +19,7 @@ max_concurrent_requests = 6
 [cache]
 directory = {}
 max_size = "2GiB"
+block_size = "1MiB"
 
 [mounts.work]
 endpoint = "https://s3.example.com"
@@ -67,6 +68,15 @@ fn the_engine_gets_the_values_the_document_names() {
     assert_eq!(engine.part_size, 16 * 1024 * 1024);
     assert_eq!(engine.store_timeout, Some(Duration::from_secs(900)));
     assert!(!engine.unconditional_commits);
+    assert_eq!(
+        engine.part_concurrency, 4,
+        "multipart.max_concurrency reaches the engine"
+    );
+    assert_eq!(
+        opened.live.engine.block_size(),
+        1024 * 1024,
+        "the cache block size comes from the document, not a constant"
+    );
     assert!(layout.index("work").is_file(), "the index was not opened");
 
     // a mount with nothing to settle still says so
@@ -243,7 +253,6 @@ fn the_cache_budgets_and_modes_come_from_the_document() {
     );
     assert_eq!(l1_budget(64 * 1024 * 1024), L1_FLOOR_BYTES);
     assert_eq!(l1_budget(8 * 1024 * 1024 * 1024), L1_CEILING_BYTES);
-    assert_eq!(CACHE_BLOCK_BYTES, 4096);
 }
 
 #[test]

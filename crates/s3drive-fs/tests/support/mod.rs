@@ -10,13 +10,16 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use s3drive_cache::{BlockFetcher, CacheConfig, CacheEngine, CacheMode};
-use s3drive_core::{Etag, ObjectKey, ObjectMetadata, Revision, UploadId, WriteCondition};
+use s3drive_core::{
+    Checksum, ChecksumAlgorithm, Etag, ObjectKey, ObjectMetadata, Revision, UploadId,
+    WriteCondition,
+};
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
 use s3drive_namespace::{EntryId, EntryRecord, ManagedConfig, NamespaceMode};
@@ -66,10 +69,26 @@ pub struct FakeStore {
     caps: Capabilities,
     fault_flag: AtomicU8,
     delay_ms: AtomicU64,
+    /// Calls of each shape: how a commit went out is a behaviour, not an
+    /// implementation detail.
+    puts: AtomicUsize,
+    multiparts: AtomicUsize,
+    parts: AtomicUsize,
+    parts_in_flight: AtomicUsize,
+    parts_peak: AtomicUsize,
+    /// Part number `upload_part` refuses with a provider error (0 = none).
+    part_fault: AtomicU32,
+    put_checksums: Mutex<Vec<Option<Checksum>>>,
 }
 
 impl FakeStore {
     pub fn new() -> Self {
+        Self::with_checksums(Vec::new())
+    }
+
+    /// A store that advertises the given checksum algorithms (a probed
+    /// provider that verifies what it receives).
+    pub fn with_checksums(algorithms: Vec<ChecksumAlgorithm>) -> Self {
         Self {
             state: Mutex::new(FakeState {
                 objects: BTreeMap::new(),
@@ -81,11 +100,50 @@ impl FakeStore {
                 conditional_writes: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 range_reads: true,
+                checksums: algorithms,
                 ..Capabilities::default()
             },
             fault_flag: AtomicU8::new(0),
             delay_ms: AtomicU64::new(0),
+            puts: AtomicUsize::new(0),
+            multiparts: AtomicUsize::new(0),
+            parts: AtomicUsize::new(0),
+            parts_in_flight: AtomicUsize::new(0),
+            parts_peak: AtomicUsize::new(0),
+            part_fault: AtomicU32::new(0),
+            put_checksums: Mutex::new(Vec::new()),
         }
+    }
+
+    /// How many `put` calls the store answered.
+    pub fn put_count(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+
+    /// How many multipart uploads were started.
+    pub fn multipart_count(&self) -> usize {
+        self.multiparts.load(Ordering::SeqCst)
+    }
+
+    /// How many parts were uploaded, over every commit.
+    pub fn part_count(&self) -> usize {
+        self.parts.load(Ordering::SeqCst)
+    }
+
+    /// The most `upload_part` calls that were ever inside the store at once.
+    pub fn parts_peak(&self) -> usize {
+        self.parts_peak.load(Ordering::SeqCst)
+    }
+
+    /// Make `upload_part` refuse part `number` the way a provider refuses a
+    /// part it lost (`0` disables the fault).
+    pub fn fail_part(&self, number: u32) {
+        self.part_fault.store(number, Ordering::SeqCst);
+    }
+
+    /// The checksums every put carried, in order.
+    pub fn put_checksums(&self) -> Vec<Option<Checksum>> {
+        self.put_checksums.lock().unwrap().clone()
     }
 
     /// Make every call take `delay` before it answers: the deadline tests
@@ -245,6 +303,22 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<PutOutcome>> {
         Box::pin(async move {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.put_checksums
+                .lock()
+                .unwrap()
+                .push(request.checksum.clone());
+            self.wait().await;
+            // a commit's last call may land and lose its answer, or fail
+            // before it lands -- one call for a single put, `complete` for a
+            // multipart. the crash window is the same either way.
+            let fault = self.state.lock().unwrap().fault;
+            if fault == CompleteFault::FailBeforeApply {
+                return Err(StorageError::provider(
+                    Some("InternalError".into()),
+                    "put failed before it landed",
+                ));
+            }
             let mut state = self.state.lock().unwrap();
             if !state.condition_ok(request.key.as_str(), &request.condition) {
                 return Err(StorageError::PreconditionFailed);
@@ -258,6 +332,12 @@ impl ObjectStore for FakeStore {
                     etag: etag.clone(),
                 },
             );
+            if fault == CompleteFault::LandThenFail {
+                return Err(StorageError::provider(
+                    Some("InternalError".into()),
+                    "the object landed but the response was lost",
+                ));
+            }
             Ok(PutOutcome {
                 key: request.key,
                 revision: revision_of(&etag),
@@ -332,6 +412,7 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<CreateMultipartOutcome>> {
         Box::pin(async move {
+            self.multiparts.fetch_add(1, Ordering::SeqCst);
             let mut state = self.state.lock().unwrap();
             let n = state.next;
             state.next += 1;
@@ -352,20 +433,34 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<UploadPartOutcome>> {
         Box::pin(async move {
-            self.wait().await;
-            let mut state = self.state.lock().unwrap();
-            let n = state.next;
-            state.next += 1;
-            let Some(upload) = state.uploads.get_mut(request.upload_id.as_str()) else {
-                return Err(StorageError::NoSuchUpload(
-                    request.upload_id.as_str().to_owned(),
-                ));
-            };
-            upload.parts.insert(request.part_number.get(), request.data);
-            Ok(UploadPartOutcome {
-                etag: Etag::new(format!("\"p{n}\"")).unwrap(),
-                checksum: None,
-            })
+            self.parts.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.parts_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.parts_peak.fetch_max(in_flight, Ordering::SeqCst);
+            let outcome = async {
+                self.wait().await;
+                if self.part_fault.load(Ordering::SeqCst) == request.part_number.get() {
+                    return Err(StorageError::provider(
+                        Some("InternalError".into()),
+                        "the part upload failed",
+                    ));
+                }
+                let mut state = self.state.lock().unwrap();
+                let n = state.next;
+                state.next += 1;
+                let Some(upload) = state.uploads.get_mut(request.upload_id.as_str()) else {
+                    return Err(StorageError::NoSuchUpload(
+                        request.upload_id.as_str().to_owned(),
+                    ));
+                };
+                upload.parts.insert(request.part_number.get(), request.data);
+                Ok(UploadPartOutcome {
+                    etag: Etag::new(format!("\"p{n}\"")).unwrap(),
+                    checksum: None,
+                })
+            }
+            .await;
+            self.parts_in_flight.fetch_sub(1, Ordering::SeqCst);
+            outcome
         })
     }
 
@@ -497,6 +592,19 @@ impl Harness {
         let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
         let db = MetadataDb::open_in_memory(mode, SystemTime::now()).unwrap();
         Self::over(shared_index(db), Arc::new(FakeStore::new()), dir).await
+    }
+
+    /// A fresh engine (managed mode, fresh bucket) whose `EngineConfig` the
+    /// caller tunes -- the commit-shape cases need a part size and a put
+    /// threshold of their own.
+    pub async fn tuned(tune: impl FnOnce(EngineConfig) -> EngineConfig) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(
+            NamespaceMode::Managed(ManagedConfig::default()),
+            SystemTime::now(),
+        )
+        .unwrap();
+        Self::over_tuned(shared_index(db), Arc::new(FakeStore::new()), dir, tune).await
     }
 
     /// The volume root id (what a Windows handle to `\` carries).

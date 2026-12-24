@@ -124,6 +124,11 @@ max_concurrent_requests = 64
 directory = "C:/ProgramData/S3Drive/cache"
 max_size = "100GB"
 metadata_cache_ttl_secs = 60
+# Bytes per cached block: the unit of a fetch, an eviction and a dirty
+# range. 64KiB..=4MiB in whole 4KiB allocation units, default 256KiB.
+# Changing it drops the on-disk cache (a block index means another offset
+# at another size).
+block_size = "256KiB"
 
 [mounts.production]
 endpoint = "https://s3.example.com"
@@ -149,6 +154,9 @@ io_ms = 120000
 commit_ms = 300000
 
 [mounts.production.multipart]
+# Bytes per part and how many parts of one commit may be in flight
+# (1..=16, default 8). The second number is a memory bound: a commit
+# holds at most max_concurrency * part_size bytes of parts.
 part_size = "32MiB"
 max_concurrency = 8
 

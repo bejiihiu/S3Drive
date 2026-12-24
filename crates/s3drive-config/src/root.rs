@@ -54,6 +54,26 @@ fn default_metadata_cache_ttl_secs() -> u64 {
     60
 }
 
+/// Smallest cache block a mount may ask for. Below this a block is a handful
+/// of allocation units and every cold read pays a whole round trip for a few
+/// kilobytes.
+pub const MIN_CACHE_BLOCK_BYTES: u64 = 64 * 1024;
+
+/// Largest cache block: one block is one fetch, so the block is also the
+/// smallest thing worth a round trip -- and the RAM held per in-flight fetch
+/// grows with it.
+pub const MAX_CACHE_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The allocation unit Windows sees on a mounted volume. A block is a whole
+/// number of these, so `allocation_size` still describes real clusters.
+pub const ALLOCATION_UNIT_BYTES: u64 = 4 * 1024;
+
+fn default_cache_block_size() -> ByteSize {
+    // one fetch per 256 KiB: a 1 MiB sequential read is four GETs instead of
+    // 256, while a small file still costs one fetch of a bounded size
+    ByteSize::from_bytes(256 * 1024)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheConfig {
     #[serde(default = "default_cache_directory")]
@@ -62,6 +82,13 @@ pub struct CacheConfig {
     pub max_size: ByteSize,
     #[serde(default = "default_metadata_cache_ttl_secs")]
     pub metadata_cache_ttl_secs: u64,
+    /// Bytes per cached block: the unit of a fetch, an eviction and a dirty
+    /// range. Changing it invalidates the on-disk cache (blocks are keyed by
+    /// index, and an index means a different offset at a different size), so
+    /// the disk layer wipes itself when this does not match what it was
+    /// written with.
+    #[serde(default = "default_cache_block_size")]
+    pub block_size: ByteSize,
 }
 
 impl Default for CacheConfig {
@@ -70,7 +97,31 @@ impl Default for CacheConfig {
             directory: default_cache_directory(),
             max_size: default_cache_max_size(),
             metadata_cache_ttl_secs: default_metadata_cache_ttl_secs(),
+            block_size: default_cache_block_size(),
         }
+    }
+}
+
+impl CacheConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let size = self.block_size.as_bytes();
+        if !(MIN_CACHE_BLOCK_BYTES..=MAX_CACHE_BLOCK_BYTES).contains(&size) {
+            return Err(ConfigError::invalid(
+                "cache.block_size",
+                format!(
+                    "block size {size} bytes is outside {MIN_CACHE_BLOCK_BYTES}..={MAX_CACHE_BLOCK_BYTES}"
+                ),
+            ));
+        }
+        if !size.is_multiple_of(ALLOCATION_UNIT_BYTES) {
+            return Err(ConfigError::invalid(
+                "cache.block_size",
+                format!(
+                    "block size {size} bytes is not a whole number of {ALLOCATION_UNIT_BYTES}-byte allocation units"
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -134,6 +185,7 @@ impl Config {
                 "cache size must be non-zero",
             ));
         }
+        self.cache.validate()?;
         let mut drive_letters: BTreeMap<String, String> = BTreeMap::new();
         for (name, mount) in &self.mounts {
             validate_mount_name(name)?;
@@ -428,6 +480,34 @@ bucket = "b1"
         assert!(
             Config::from_toml_str("[cache]\ndirectory = \"x\"\nmax_size = \"huge\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn the_cache_block_size_has_a_product_range() {
+        let bare = Config::from_toml_str("").unwrap();
+        assert_eq!(bare.cache.block_size.as_bytes(), 256 * 1024);
+
+        let parsed = Config::from_toml_str("[cache]\nblock_size = \"1MiB\"\n").unwrap();
+        assert_eq!(parsed.cache.block_size.as_bytes(), 1024 * 1024);
+
+        // the range is the product's, not the block type's: a block is a
+        // fetch, and a fetch below 64 KiB or above 4 MiB is a bad trade
+        for bad in [
+            MIN_CACHE_BLOCK_BYTES - ALLOCATION_UNIT_BYTES,
+            MAX_CACHE_BLOCK_BYTES + ALLOCATION_UNIT_BYTES,
+            // inside the range but not a whole number of allocation units
+            MIN_CACHE_BLOCK_BYTES + 512,
+            0,
+        ] {
+            let text = format!("[cache]\nblock_size = \"{bad}B\"\n");
+            let error = Config::from_toml_str(&text).unwrap_err();
+            assert!(error.to_string().contains("block_size"), "{error}");
+        }
+        // both ends are legal
+        for good in [MIN_CACHE_BLOCK_BYTES, MAX_CACHE_BLOCK_BYTES] {
+            let text = format!("[cache]\nblock_size = \"{good}B\"\n");
+            assert!(Config::from_toml_str(&text).is_ok(), "{good} must be legal");
+        }
     }
 
     #[test]

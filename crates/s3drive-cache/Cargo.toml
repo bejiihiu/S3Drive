@@ -13,6 +13,7 @@ workspace = true
 blake3 = { workspace = true }
 bytes = { workspace = true }
 cachegirl = { version = "1.0.1", features = ["tokio"] }
+futures-util = { workspace = true }
 moka = { workspace = true }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }

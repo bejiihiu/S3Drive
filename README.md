@@ -28,9 +28,11 @@ design goals from the architecture docs.
 - One bucket mounted as a Windows drive via WinFsp 2.2, one mount per
   foreground `s3drive mount` process *(landed; needs the `winfsp-host`
   build feature and WinFsp 2.2 installed)*
-- Write path through local staging: files below the multipart threshold
-  commit as one conditional `PutObject`, larger files as multipart
-  uploads with a bounded byte budget and bounded concurrency *(landed)*
+- Write path through local staging: files at or below 8 MiB (the
+  configurable threshold) commit as one conditional `PutObject` with a
+  SHA-256 when the provider confirms checksums; larger files go up as a
+  multipart upload whose parts run in parallel under the configured
+  concurrency, with bounded memory *(landed)*
 - Optimistic concurrency: conditional writes (`If-Match` /
   `If-None-Match`) so one client never silently overwrites another
   client's newer version — conflicts are surfaced, not hidden *(landed)*
@@ -40,8 +42,9 @@ design goals from the architecture docs.
 - Local index and cache on SQLite in WAL mode with ordered migrations
   *(landed)*
 - Two-layer cache: in-memory byte-weighed L1, disk-backed L2 with
-  BLAKE3 integrity verification; dirty staged data is never evicted
-  *(landed)*
+  BLAKE3 integrity verification; blocks are 256 KiB by default
+  (configurable, 64 KiB to 4 MiB) and a range is fetched from several
+  blocks at once; dirty staged data is never evicted *(landed)*
 - Two namespace modes: **native** (1:1 key-to-path mapping for
   transparent compatibility with existing buckets and other S3 tools)
   and **managed** (index-authoritative layout that makes renames cheap

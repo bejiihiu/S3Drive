@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use s3drive_bench::fake::ZeroFetcher;
+use s3drive_bench::fake::{DelayFetcher, ZeroFetcher};
 use s3drive_cache::{BlockKey, BlockSource, CacheConfig, CacheEngine, CacheMode};
-use s3drive_core::{Etag, FileId, Revision};
+use s3drive_core::{ByteRange, Etag, FileId, Revision};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
@@ -264,5 +264,46 @@ fn eviction(c: &mut Criterion) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-criterion_group!(benches, l1_hit, l2_hit, single_flight, eviction);
+/// A cold 1 MiB range over 64 KiB blocks: sixteen fetches, each as long as the
+/// fetcher's delay. Nothing is cached between iterations (fresh file id), so
+/// the number is "how many block fetches can be in flight at once" and nothing
+/// else -- which is exactly what a real provider round trip makes visible.
+fn range_mib(c: &mut Criterion) {
+    let rt = runtime();
+    let block = 64 * 1024u64;
+    let total = 1 << 20;
+    let root = cache_root("range");
+    let config = CacheConfig::new(block, 8 * block, 4 * total, CacheMode::Minimal).unwrap();
+    let fetcher = Arc::new(DelayFetcher::new(Duration::from_millis(5)));
+    let engine = rt
+        .block_on(CacheEngine::open(&root, config, fetcher.clone()))
+        .unwrap();
+    let token = CancellationToken::new();
+    let range = ByteRange::new(0, total - 1).unwrap();
+
+    let mut group = c.benchmark_group("cache_range");
+    group.sample_size(10);
+    group.throughput(Throughput::Bytes(total));
+    group.bench_function("1mib_64kib_blocks", |b| {
+        b.iter(|| {
+            // a fresh file id per iteration: the same bytes under a new key
+            let file = FileId::new_v7();
+            fetcher.reset();
+            let bytes = rt
+                .block_on(engine.get_range(file, &revision(), range, &token))
+                .unwrap();
+            assert_eq!(bytes.len() as u64, total, "the whole range is assembled");
+            assert_eq!(
+                fetcher.calls(),
+                usize::try_from(total / block).unwrap(),
+                "one fetch per block, none served from a previous iteration"
+            );
+        });
+    });
+    group.finish();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+criterion_group!(benches, l1_hit, l2_hit, single_flight, eviction, range_mib);
 criterion_main!(benches);

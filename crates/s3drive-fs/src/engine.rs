@@ -42,6 +42,18 @@ pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// small enough to keep memory bounded while streaming.
 pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 
+/// Largest commit that goes out as one conditional `PutObject` unless the
+/// configuration says otherwise. A multipart round trip is three calls
+/// (create, part, complete) and an in-progress upload to sweep if it dies; a
+/// file a person would call "small" does not deserve that.
+pub const DEFAULT_PUT_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+/// Most parts of one commit that may be on the wire at once. A part is read
+/// into memory before it is sent, so this number times the part size is the
+/// commit's RAM bill: sixteen parts of the default 32 MiB is already more
+/// parallelism than any link needs and still a bounded half gigabyte.
+pub const MAX_PART_CONCURRENCY: usize = 16;
+
 /// How the engine is wired.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -49,6 +61,16 @@ pub struct EngineConfig {
     pub staging_dir: PathBuf,
     /// Bytes per multipart part. must be at least [`MIN_PART_SIZE`].
     pub part_size: u64,
+    /// How many parts of one commit may be on the wire at once. This is also
+    /// the RAM bound on a commit's in-flight parts (`part_concurrency *
+    /// part_size`), because a part is read from staging only when a permit is
+    /// in hand.
+    pub part_concurrency: usize,
+    /// Largest file that commits as a single conditional put; `0` sends every
+    /// commit through multipart (an empty file still takes one put: providers
+    /// reject an upload with no parts). Above the threshold the whole file is
+    /// read into memory, so this number is a RAM bound as well as a shape.
+    pub put_threshold: u64,
     /// Write without a condition when the provider never confirmed
     /// conditional writes. off by default: an unconfirmed `If-Match` that
     /// the provider ignores is exactly the silent overwrite the condition
@@ -70,6 +92,8 @@ impl EngineConfig {
         Self {
             staging_dir: staging_dir.into(),
             part_size: DEFAULT_PART_SIZE,
+            part_concurrency: 4,
+            put_threshold: DEFAULT_PUT_THRESHOLD,
             unconditional_commits: false,
             store_timeout: None,
         }
@@ -89,6 +113,20 @@ impl EngineConfig {
         self
     }
 
+    /// Override how many parts of one commit may be in flight.
+    #[must_use]
+    pub fn with_part_concurrency(mut self, concurrency: usize) -> Self {
+        self.part_concurrency = concurrency;
+        self
+    }
+
+    /// Override the single-put threshold (`0` = always multipart).
+    #[must_use]
+    pub fn with_put_threshold(mut self, bytes: u64) -> Self {
+        self.put_threshold = bytes;
+        self
+    }
+
     /// Opt into unconditional commits (see the field docs).
     #[must_use]
     pub fn with_unconditional_commits(mut self, allow: bool) -> Self {
@@ -101,6 +139,17 @@ impl EngineConfig {
             return Err(FsError::InvalidConfig(format!(
                 "part_size {} is below the {MIN_PART_SIZE}-byte provider minimum for non-final parts",
                 self.part_size
+            )));
+        }
+        if self.part_concurrency == 0 {
+            return Err(FsError::InvalidConfig(
+                "part_concurrency must be at least 1".to_owned(),
+            ));
+        }
+        if self.part_concurrency > MAX_PART_CONCURRENCY {
+            return Err(FsError::InvalidConfig(format!(
+                "part_concurrency {} exceeds the sane maximum of {MAX_PART_CONCURRENCY} parts in flight",
+                self.part_concurrency
             )));
         }
         Ok(())
@@ -249,6 +298,14 @@ impl FileEngine {
     #[must_use]
     pub fn config(&self) -> &EngineConfig {
         &self.inner.config
+    }
+
+    /// Bytes per cached block. Everything the engine reads, writes and
+    /// localises is a whole number of these, and the number comes from the
+    /// cache it was wired over.
+    #[must_use]
+    pub fn block_size(&self) -> u64 {
+        self.inner.block_size
     }
 
     /// Open a file by logical path.

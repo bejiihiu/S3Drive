@@ -6,8 +6,8 @@
 //! volumes never collide.
 //!
 //! the values follow the table in the adapter plan: 512-byte sectors with 8
-//! sectors per allocation unit (so `allocation_size` matches the cache block
-//! granularity), 255-character components (the namespace's own limit), 256 IRPs
+//! sectors per allocation unit (4 KiB clusters, which a cache block is a whole
+//! number of), 255-character components (the namespace's own limit), 256 IRPs
 //! and the crate's maximum IRP timeout. listings are never cached, file info is
 //! cached for a second, volume info and the security descriptor are static for
 //! the life of the mount.
@@ -20,7 +20,9 @@ use crate::state::filetime_from_system_time;
 
 /// Bytes per sector, matching every real disk Windows talks to.
 pub const SECTOR_SIZE: u16 = 512;
-/// Sectors in an allocation unit: 4 KiB, the cache's block size.
+/// Sectors in an allocation unit: 4 KiB, what Windows sees as a cluster. A
+/// cache block is a whole number of these, so `allocation_size` still
+/// describes real clusters.
 pub const SECTORS_PER_ALLOCATION_UNIT: u16 = 8;
 /// Allocation unit in bytes, the granularity `allocation_size` rounds up to.
 pub const ALLOCATION_UNIT: u64 = SECTOR_SIZE as u64 * SECTORS_PER_ALLOCATION_UNIT as u64;

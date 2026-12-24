@@ -893,7 +893,13 @@ impl World {
             index,
             self.store.clone(),
             cache,
-            EngineConfig::new(self.staging_dir()).with_part_size(self.part_size),
+            EngineConfig::new(self.staging_dir())
+                .with_part_size(self.part_size)
+                // the suite is about the multipart lifecycle -- interrupted
+                // parts, orphan sweeps, lost completions -- so every commit
+                // takes it, whatever the production threshold would do with a
+                // payload this size
+                .with_put_threshold(0),
             CancellationToken::new(),
         )
         .await

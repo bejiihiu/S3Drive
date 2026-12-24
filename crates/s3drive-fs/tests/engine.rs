@@ -135,8 +135,14 @@ async fn commit_is_refused_when_the_provider_never_confirmed_conditions() {
 #[tokio::test]
 async fn a_multipart_commit_refuses_when_the_complete_drops_its_condition() {
     // the endpoint takes the condition on a put but ignores it on complete:
-    // the upload must stop before it overwrites somebody else's object
-    let h = Harness::with_store(Arc::new(FakeStore::confirms_put_only())).await;
+    // the upload must stop before it overwrites somebody else's object. the
+    // file is small on purpose, so the single-put threshold is switched off
+    // here: this case is about the complete, not about the shape a small
+    // commit takes (that is `a_small_file_commits_as_one_put`)
+    let h = Harness::with_store_tuned(Arc::new(FakeStore::confirms_put_only()), |config| {
+        config.with_put_threshold(0)
+    })
+    .await;
     h.create_file("m.txt").await;
 
     let writer = h.engine.open("m.txt", Access::ReadWrite).await.unwrap();
@@ -155,7 +161,9 @@ async fn a_multipart_commit_refuses_when_the_complete_drops_its_condition() {
 
     // the documented escape hatch: an operator who says so gets the write
     let h = Harness::with_store_tuned(Arc::new(FakeStore::confirms_put_only()), |config| {
-        config.with_unconditional_commits(true)
+        config
+            .with_unconditional_commits(true)
+            .with_put_threshold(0)
     })
     .await;
     let file = h.create_file("m.txt").await;
