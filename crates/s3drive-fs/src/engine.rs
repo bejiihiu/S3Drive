@@ -137,6 +137,13 @@ pub(crate) struct OpenEntry {
     /// Handles currently open on this entry (synchronous decrement so a
     /// dropped handle can still do its bookkeeping).
     pub(crate) handles: AtomicUsize,
+    /// How many of those may write. the staged bytes of an entry belong to
+    /// them: the close of the *last* writer is the only close that publishes.
+    pub(crate) writers: AtomicUsize,
+    /// Closes in flight. an entry with one stays in the map even once its last
+    /// handle is gone, so a fresh open cannot mint a second staging for a file
+    /// whose bytes are being published right now.
+    closing: AtomicUsize,
     /// Staging + the lock that serialises io for this file.
     pub(crate) state: Mutex<OpenState>,
 }
@@ -146,12 +153,46 @@ impl OpenEntry {
         Self {
             id,
             handles: AtomicUsize::new(0),
+            writers: AtomicUsize::new(0),
+            closing: AtomicUsize::new(0),
             state: Mutex::new(OpenState { staging: None }),
         }
     }
 
     pub(crate) fn handle_count(&self) -> usize {
         self.handles.load(Ordering::SeqCst)
+    }
+
+    /// How many handles on this entry may write.
+    pub(crate) fn writer_count(&self) -> usize {
+        self.writers.load(Ordering::SeqCst)
+    }
+
+    /// Whether a close of this entry's work is still running.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst) > 0
+    }
+
+    /// Note that one close started, so no fresh open may take the entry over.
+    pub(crate) fn close_started(&self) {
+        self.closing.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Note that one close finished.
+    pub(crate) fn close_finished(&self) {
+        self.closing.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Whether a handle opened with `access` may read this entry's staged
+    /// bytes.
+    ///
+    /// staging is the writer's copy of the file: a handle that may write is
+    /// (or may still become) that writer, and everybody else sees it only
+    /// while a writer of *this* engine still holds the entry. a read-only
+    /// handle on its own never sees it -- the bytes in a leftover staging file
+    /// are the ones a dead run never confirmed.
+    pub(crate) fn staging_visible_to(&self, access: Access) -> bool {
+        access.can_write() || self.writer_count() > 0
     }
 }
 
@@ -273,7 +314,7 @@ impl FileEngine {
         if entry.kind != EntryKind::File {
             return crate::observe::open(Err(FsError::NotAFile { id: entry.id }));
         }
-        let open = crate::observe::open(self.inner.open_entry(entry.id).await)?;
+        let open = crate::observe::open(self.inner.open_entry(entry.id, access.can_write()).await)?;
         Ok(FileHandle::new(
             Arc::clone(&self.inner),
             open,
@@ -533,6 +574,10 @@ impl Inner {
 
     /// Overlay the pending local size, if any, onto an entry record. a file
     /// being written reports the size it will have, not the size it had.
+    ///
+    /// only a live writer's view is overlaid: without one, whatever staging
+    /// is around is a leftover nobody has confirmed (a crash, a dropped
+    /// handle), and the committed size is the honest answer.
     pub(crate) async fn with_pending_size(&self, mut entry: EntryRecord) -> EntryRecord {
         if entry.kind != EntryKind::File {
             return entry;
@@ -542,6 +587,9 @@ impl Inner {
             map.get(&entry.id).cloned()
         };
         let Some(open) = open else { return entry };
+        if open.writer_count() == 0 {
+            return entry;
+        }
         let state = open.state.lock().await;
         if let Some(staging) = state.staging.as_ref()
             && !staging.is_pristine(entry.size)
@@ -551,15 +599,25 @@ impl Inner {
         entry
     }
 
-    /// Get or create the shared open state for an entry, adopting any
-    /// staging left behind by an earlier run. a delete-pending entry is
-    /// refused here, which is the one door both `open` and the adapter's
-    /// entry-by-id open come through.
+    /// Get or create the shared open state for an entry, adopting any staging
+    /// left behind by an earlier run when the caller may write. a delete-
+    /// pending entry is refused here, which is the one door both `open` and
+    /// the adapter's entry-by-id open come through.
+    ///
+    /// `admit_staging` is the caller's write access. a leftover staging file
+    /// holds bytes a *writer* staged and never confirmed, so only a handle
+    /// that could have written them -- and could still commit them -- takes
+    /// them over. a read-only open leaves them on disk and reads the committed
+    /// revision instead, which is what keeps a read from being a write.
     ///
     /// the entry is registered before its staging is adopted: adoption then
     /// runs under that entry's own state lock, not under the map's, so a slow
     /// staging file for one file does not park an open on another.
-    pub(crate) async fn open_entry(&self, id: EntryId) -> Result<Arc<OpenEntry>> {
+    pub(crate) async fn open_entry(
+        &self,
+        id: EntryId,
+        admit_staging: bool,
+    ) -> Result<Arc<OpenEntry>> {
         // the stored state, not the caller's record: a marking that landed
         // after the caller resolved the path still has to keep it out.
         if self.entry(id).await?.is_delete_pending() {
@@ -577,7 +635,7 @@ impl Inner {
                 open
             }
         };
-        {
+        if admit_staging {
             let mut state = open.state.lock().await;
             self.adopt_staging(id, &mut state).await?;
         }
@@ -587,7 +645,10 @@ impl Inner {
     /// Drop an entry's open state once its last use is over.
     pub(crate) async fn forget_entry(&self, id: EntryId) {
         let mut map = self.entries.lock().await;
-        if map.get(&id).is_some_and(|open| open.handle_count() == 0) {
+        if map
+            .get(&id)
+            .is_some_and(|open| open.handle_count() == 0 && !open.is_closing())
+        {
             map.remove(&id);
         }
     }
@@ -595,6 +656,10 @@ impl Inner {
     /// Take over a staging file that survived a restart into `state`. callers
     /// hold the entry's state lock: adoption is per entry, and a second caller
     /// finds the staging already in place instead of opening it twice.
+    ///
+    /// only a handle that may write asks for this (see
+    /// [`Inner::open_entry`]): the bytes were staged by a writer, and reading
+    /// them is the writer's privilege until they are committed.
     async fn adopt_staging(&self, id: EntryId, state: &mut OpenState) -> Result<()> {
         if state.staging.is_some() {
             return Ok(());

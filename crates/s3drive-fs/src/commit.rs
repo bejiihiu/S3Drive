@@ -55,7 +55,7 @@ impl Inner {
         if entry.kind != EntryKind::File || entry.is_delete_pending() {
             return Ok(entry);
         }
-        let open = self.open_entry(id).await?;
+        let open = self.open_entry(id, true).await?;
         let committed = {
             let mut state = open.state.lock().await;
             self.commit_locked(&entry, &mut state).await

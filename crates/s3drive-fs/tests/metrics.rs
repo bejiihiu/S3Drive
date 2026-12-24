@@ -45,6 +45,27 @@ fn an_open_a_commit_and_the_in_flight_gauge_are_reported() {
 
         // the bucket has the bytes, so this really was a commit
         assert_eq!(harness.object(&file).unwrap().as_ref(), b"hello");
+        let committed = harness.engine.getattr_by_id(file.id).await.unwrap();
+
+        // a read-only handle is never a committer: the writer that staged
+        // these bytes is gone without a close, so they are unconfirmed, and
+        // neither the read nor the close may publish them
+        let leftover = harness
+            .engine
+            .open("a.txt", Access::ReadWrite)
+            .await
+            .unwrap();
+        leftover.write_at(0, b"unpublished").await.unwrap();
+        drop(leftover);
+        let reader = harness.engine.open("a.txt", Access::Read).await.unwrap();
+        assert_eq!(reader.read_at(0, 5).await.unwrap().as_ref(), b"hello");
+        reader.close().await.unwrap();
+        assert_eq!(harness.object(&file).unwrap().as_ref(), b"hello");
+        assert_eq!(
+            harness.engine.getattr_by_id(file.id).await.unwrap(),
+            committed,
+            "a read-only close moved nothing"
+        );
 
         // a clean journal: recovery runs and settles nothing
         let report = harness.engine.recover().await.unwrap();
@@ -68,13 +89,13 @@ fn an_open_a_commit_and_the_in_flight_gauge_are_reported() {
 
     assert_eq!(
         total(&collected, "s3drive_fs_opens_total"),
-        1,
-        "one open happened: {collected:?}"
+        3,
+        "three opens happened (one writer, one writer that was dropped, one reader): {collected:?}"
     );
     assert_eq!(
         total(&collected, "s3drive_fs_commits_total"),
         1,
-        "the close committed once: {collected:?}"
+        "only the writer's close committed; a read-only close never does: {collected:?}"
     );
     assert_eq!(
         total(&collected, "s3drive_fs_errors_total"),

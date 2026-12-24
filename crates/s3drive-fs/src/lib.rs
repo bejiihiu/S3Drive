@@ -32,6 +32,16 @@
 //!   then runs `commit_file` -- journal `uploading -> committed` plus the
 //!   entry's new size/revision in one transaction. a conflict before that
 //!   point keeps staging and leaves the journal open.
+//! - staging is the *writer's* copy of the file, and three things follow from
+//!   that. only a handle that may write adopts a staging file left behind by
+//!   an earlier run; only a handle that may write -- or one that opened while
+//!   a writer of this engine still holds the entry -- reads staged bytes;
+//!   and only the close of the last writer publishes them. a read-only handle
+//!   reads the committed revision at the committed size, its `flush` has
+//!   nothing to do, and its `close` commits nothing and cannot be handed the
+//!   commit's conflict. a read is never a write, and bytes a crashed run
+//!   never confirmed cannot be published by somebody who merely looked at the
+//!   file: they wait for a writer or for recovery.
 //! - nothing in the cache is invalidated on commit because nothing in the
 //!   cache was ever written: the new revision is a new key, and the old key
 //!   names bytes that are still what they say they are.

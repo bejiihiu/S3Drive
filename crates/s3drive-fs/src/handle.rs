@@ -3,9 +3,14 @@
 //!
 //! several handles on the same file are normal on Windows, and they must see
 //! each other's writes. they do, because the staging file and its dirty set
-//! belong to the *entry*, not to the handle -- the handle only adds a cursor
-//! and an access mode. that also means a write through one handle is
-//! immediately readable through another, without a flush in between.
+//! belong to the *entry*, not to the handle -- the handle only adds a cursor,
+//! an access mode and a place in the writer count. that also means a write
+//! through one handle is immediately readable through another while a writer
+//! still holds the entry, without a flush in between.
+//!
+//! access decides who writes and who publishes: a handle opened
+//! [`Access::Read`] never stages anything, never adopts a leftover staging
+//! file, and its close commits nothing (see [`FileHandle::close`]).
 //!
 //! dropping a handle without closing it is a bug in the caller: the staging
 //! bytes survive (recovery can still commit them) but nothing commits on
@@ -66,6 +71,9 @@ impl FileHandle {
         access: Access,
     ) -> Self {
         open.handles.fetch_add(1, Ordering::SeqCst);
+        if access.can_write() {
+            open.writers.fetch_add(1, Ordering::SeqCst);
+        }
         Self {
             inner,
             open,
@@ -120,6 +128,11 @@ impl FileHandle {
     /// Read up to `len` bytes at `offset`. a read at or past EOF is empty,
     /// never an error -- that is what a Windows caller expects.
     ///
+    /// staged bytes are the writer's copy of the file, so they are served only
+    /// to a handle that may write, or while a writer of this engine still
+    /// holds the entry (see [`crate::engine::OpenEntry`]). everybody else gets
+    /// the committed revision.
+    ///
     /// # Errors
     ///
     /// [`FsError::HandleClosed`], committed-block read failures.
@@ -127,9 +140,12 @@ impl FileHandle {
         self.ensure_open()?;
         let entry = self.inner.entry(self.entry).await?;
         let mut state = self.open.state.lock().await;
-        self.inner
-            .read_range(&entry, state.staging.as_mut(), offset, len)
-            .await
+        let staging = if self.open.staging_visible_to(self.access) {
+            state.staging.as_mut()
+        } else {
+            None
+        };
+        self.inner.read_range(&entry, staging, offset, len).await
     }
 
     /// Write at the cursor and advance it.
@@ -197,25 +213,45 @@ impl FileHandle {
         Ok(())
     }
 
-    /// Close the handle. the last close commits what is staged and, for an
-    /// entry marked delete-pending, finishes the delete.
+    /// Close the handle.
+    ///
+    /// the close of the **last writer** publishes what that writer staged, even
+    /// when other handles still hold the entry -- nothing else would ever
+    /// publish those bytes. a read-only close only lets go: it has nothing to
+    /// commit, it cannot be handed the commit's conflict, and it never takes
+    /// over a staging file nobody confirmed.
+    ///
+    /// the last close of the entry, whoever made it, finishes a delete that was
+    /// already marked: that delete is somebody else's write, and the handle
+    /// count is the only thing it was waiting for.
     ///
     /// # Errors
     ///
-    /// as [`FileHandle::flush`], plus delete failures.
+    /// as [`FileHandle::flush`] for a writer's close, plus delete failures for
+    /// the last close of a delete-pending entry.
     pub async fn close(self) -> Result<()> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // the work below must not race a fresh open minting a second staging
+        // for the same file: the entry stays in the map until the close is over
+        self.open.close_started();
         let remaining = self
             .open
             .handles
             .fetch_sub(1, Ordering::SeqCst)
             .saturating_sub(1);
-        if remaining > 0 {
-            return Ok(());
-        }
-        let result = self.inner.finalize(&self.open).await;
+        // a handle that may not write never counted itself a writer
+        let last_writer =
+            self.access.can_write() && self.open.writers.fetch_sub(1, Ordering::SeqCst) == 1;
+        let result = if remaining == 0 {
+            self.inner.finalize(&self.open, last_writer).await
+        } else if last_writer {
+            self.inner.publish_staged(&self.open).await
+        } else {
+            Ok(())
+        };
+        self.open.close_finished();
         self.inner.forget_entry(self.entry).await;
         result
     }
@@ -238,6 +274,9 @@ impl Drop for FileHandle {
             .handles
             .fetch_sub(1, Ordering::SeqCst)
             .saturating_sub(1);
+        if self.access.can_write() {
+            self.open.writers.fetch_sub(1, Ordering::SeqCst);
+        }
         if remaining > 0 {
             return;
         }
