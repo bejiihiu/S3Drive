@@ -42,3 +42,7 @@ harness = false
 [[bench]]
 name = "fs"
 harness = false
+
+[[bench]]
+name = "sqlite"
+harness = false
