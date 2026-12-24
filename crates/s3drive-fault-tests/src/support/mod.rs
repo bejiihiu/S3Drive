@@ -30,12 +30,12 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use s3drive_cache::{CacheConfig, CacheEngine, CacheMode};
+use s3drive_cache::{CacheConfig, CacheEngine, CacheError, CacheMode};
 use s3drive_core::{Etag, ObjectKey, ObjectMetadata, Revision, UploadId, WriteCondition};
 use s3drive_fs::{
-    Access, EngineConfig, FileEngine, FileHandle, SharedIndex, block_fetcher, shared_index,
+    Access, EngineConfig, FileEngine, FileHandle, FsError, SharedIndex, block_fetcher, shared_index,
 };
-use s3drive_metadata::MetadataDb;
+use s3drive_metadata::{MetadataDb, MetadataError};
 use s3drive_namespace::{EntryId, EntryRecord, ManagedConfig, NamespaceMode, NativeConfig};
 use s3drive_storage::{
     AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
@@ -731,6 +731,10 @@ pub struct World {
     pub block_size: u64,
     pub part_size: u64,
     pub cache_mode: CacheMode,
+    /// L1 (RAM) budget in bytes; `None` keeps the derived default.
+    pub l1_capacity: Option<u64>,
+    /// L2 (disk) budget in bytes; `None` keeps `block_size * 4096`.
+    pub l2_capacity: Option<u64>,
     /// How long the metadata connection waits on a locked table before it
     /// reports `SQLITE_BUSY`. production default (5s) is the right shape for
     /// a mount; a test that locks the database on purpose wants less.
@@ -763,6 +767,8 @@ impl World {
             block_size: BLOCK,
             part_size: PART,
             cache_mode: CacheMode::Minimal,
+            l1_capacity: None,
+            l2_capacity: None,
             busy_timeout: std::time::Duration::from_secs(5),
             db_path: db_path.into(),
         }
@@ -777,6 +783,20 @@ impl World {
     /// Override the block size (tiny blocks for multi-block tests).
     pub fn with_block_size(mut self, block_size: u64) -> Self {
         self.block_size = block_size;
+        self
+    }
+
+    /// Override the L2 byte budget. A budget below one block is a legal
+    /// config (`CacheConfig` only forbids zero) and its behaviour is what the
+    /// resource tests pin: blocks that do not fit are refused, not looped on.
+    pub fn with_l2_capacity(mut self, bytes: u64) -> Self {
+        self.l2_capacity = Some(bytes);
+        self
+    }
+
+    /// Override the L1 byte budget.
+    pub fn with_l1_capacity(mut self, bytes: u64) -> Self {
+        self.l1_capacity = Some(bytes);
         self
     }
 
@@ -818,7 +838,20 @@ impl World {
     /// Mount an engine over this world: open the database (running
     /// migrations and WAL recovery, exactly like a service start), open the
     /// block cache, wire the engine.
+    ///
+    /// # Panics
+    ///
+    /// When anything on the local disk refuses the mount. Tests that are
+    /// *about* a host refusing (ACL, read-only, no space) use
+    /// [`World::try_mount`] instead: an expectation there would hide the
+    /// exact error they came to look at.
     pub async fn mount(&self) -> Session {
+        self.try_mount().await.expect("the world must mount")
+    }
+
+    /// [`World::mount`] with the failure kept typed, so a resource test can
+    /// say *which* layer refused instead of catching a panic.
+    pub async fn try_mount(&self) -> Result<Session, MountFailure> {
         let db = MetadataDb::open_with_options(
             &self.db_path,
             self.mode.clone(),
@@ -828,16 +861,18 @@ impl World {
                 ..s3drive_metadata::OpenOptions::default()
             },
         )
-        .expect("the metadata database must open");
+        .map_err(MountFailure::Metadata)?;
         let index: SharedIndex = shared_index(db);
         let capacity = self.block_size.saturating_mul(4096);
-        let config = CacheConfig::new(self.block_size, capacity, capacity, self.cache_mode)
-            .expect("cache config");
+        let l1 = self.l1_capacity.unwrap_or(capacity);
+        let l2 = self.l2_capacity.unwrap_or(capacity);
+        let config = CacheConfig::new(self.block_size, l1, l2, self.cache_mode)
+            .map_err(MountFailure::Cache)?;
         let fetcher = block_fetcher(index.clone(), self.store.clone());
         let cache = Arc::new(
             CacheEngine::open(self.cache_dir(), config, fetcher)
                 .await
-                .expect("the cache must open"),
+                .map_err(MountFailure::Cache)?,
         );
         let engine = FileEngine::with_shared_index(
             index,
@@ -847,11 +882,11 @@ impl World {
             CancellationToken::new(),
         )
         .await
-        .expect("the engine must start");
-        Session {
+        .map_err(MountFailure::Engine)?;
+        Ok(Session {
             engine,
             world: self.clone(),
-        }
+        })
     }
 
     /// A sibling world: same bucket, same database file, its own cache and
@@ -895,6 +930,30 @@ pub struct Session {
     pub world: World,
 }
 
+/// Which layer of a mount refused a host that cannot take it. Three layers
+/// open in order, and a resource test cares *which* one said no: the cache
+/// directory and the staging directory are separate failures with separate
+/// blast radii.
+#[derive(Debug)]
+pub enum MountFailure {
+    /// The sqlite database (or its directory) would not open.
+    Metadata(MetadataError),
+    /// The block cache would not open.
+    Cache(CacheError),
+    /// The engine would not start -- in practice, the staging directory.
+    Engine(FsError),
+}
+
+impl std::fmt::Display for MountFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Metadata(error) => write!(f, "metadata: {error}"),
+            Self::Cache(error) => write!(f, "cache: {error}"),
+            Self::Engine(error) => write!(f, "engine: {error}"),
+        }
+    }
+}
+
 impl Session {
     pub fn index(&self) -> SharedIndex {
         self.engine.index()
@@ -908,26 +967,38 @@ impl Session {
     /// handle is not closed: closing would commit, and these tests are about
     /// what a crash does to a commit that has not happened.
     pub async fn stage_write(&self, name: &str, data: &[u8]) -> (EntryRecord, FileHandle) {
-        let entry = self.engine.create_file("", name).await.expect("create");
-        let handle = self
-            .engine
-            .open_entry(entry, Access::ReadWrite)
+        self.try_stage_write(name, data)
             .await
-            .expect("open");
-        handle.write_at(0, data).await.expect("stage the write");
-        let entry = self.engine.getattr(name).await.expect("getattr");
-        (entry, handle)
+            .expect("the write must land in staging")
+    }
+
+    /// [`Session::stage_write`] with the failure kept: the host refusing a
+    /// staging write is a `FsError`, not a panic.
+    pub async fn try_stage_write(
+        &self,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(EntryRecord, FileHandle), FsError> {
+        let entry = self.engine.create_file("", name).await?;
+        let handle = self.engine.open_entry(entry, Access::ReadWrite).await?;
+        handle.write_at(0, data).await?;
+        let entry = self.engine.getattr(name).await?;
+        Ok((entry, handle))
     }
 
     /// Create a file, write `data` and close the handle: one committed
     /// revision, no staging left over.
     pub async fn commit_write(&self, name: &str, data: &[u8]) -> EntryRecord {
-        let (entry, handle) = self.stage_write(name, data).await;
-        handle.close().await.expect("the close must commit");
-        self.engine
-            .getattr_by_id(entry.id)
+        self.try_commit_write(name, data)
             .await
-            .expect("getattr after commit")
+            .expect("the close must commit")
+    }
+
+    /// [`Session::commit_write`] with the failure kept.
+    pub async fn try_commit_write(&self, name: &str, data: &[u8]) -> Result<EntryRecord, FsError> {
+        let (entry, handle) = self.try_stage_write(name, data).await?;
+        handle.close().await?;
+        self.engine.getattr_by_id(entry.id).await
     }
 
     /// Read a whole file through the engine.

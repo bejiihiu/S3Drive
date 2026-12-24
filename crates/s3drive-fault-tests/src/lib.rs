@@ -4,8 +4,16 @@
 //! "world" (sqlite metadata, staging directory, block cache) that can be
 //! mounted, crashed and mounted again.
 //!
-//! Run with `cargo test -p s3drive-fault-tests`. The one test that kills a
-//! real child process is gated behind `S3DRIVE_FAULT_PROCESS=1`: it needs a
-//! stable environment and would only add noise to an ordinary run.
+//! Run with `cargo test -p s3drive-fault-tests`. Three groups are gated
+//! behind environment variables because they need a host that can express the
+//! fault; without the gate they print why they were skipped and pass, so an
+//! ordinary run stays green everywhere:
+//!
+//! - `S3DRIVE_FAULT_PROCESS=1` -- kills a real child process (needs a stable
+//!   environment and would only add noise elsewhere);
+//! - `S3DRIVE_FAULT_ACL=1` -- denies write access to the cache/staging
+//!   directories with `icacls` (the deny is removed again on drop);
+//! - `S3DRIVE_FAULT_VOLUME=<path>` -- fills a *small* volume until the disk
+//!   reports full, then checks the engine says so typed.
 
 pub mod support;
