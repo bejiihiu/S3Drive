@@ -120,6 +120,14 @@ version bump and the tag ship together — see
   each have a `metrics` feature. No listener, no thread, no timer:
   off by default, local only; see
   [docs/observability.md](docs/observability.md).
+- Architecture and provider documentation: the storage and cache
+  layers, the consistency and recovery story, the Windows
+  compatibility matrix of the mounted volume, and a practical provider
+  guide with per-endpoint capabilities and a pre-production checklist
+  ([docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md),
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md),
+  [docs/compatibility.md](docs/compatibility.md),
+  [docs/providers.md](docs/providers.md)).
 
 ### Notes
 
