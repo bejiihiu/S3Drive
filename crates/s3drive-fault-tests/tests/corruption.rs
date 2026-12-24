@@ -189,42 +189,34 @@ async fn a_truncated_block_file_is_dropped_at_open() {
 /// A 206 whose body stopped one byte early. The store contract says a read
 /// returns exactly the requested range (short only at EOF), so a provider
 /// that does this is broken -- but "the provider broke its contract" is
-/// exactly what a saboteur is supposed to act out, and the answer the engine
-/// gives today is **not** an error: the short body is cached under the right
-/// revision and the missing tail becomes zeros.
-///
-/// Pinned, not blessed: see the finding in the report.
+/// exactly what a saboteur is supposed to act out. The block must not be
+/// served and, above all, must not be cached under the file's revision: a
+/// short body that the object's own end does not explain is a typed read
+/// failure, never zeros in the middle of a file.
 #[tokio::test]
-async fn a_short_read_body_is_served_as_zeros_instead_of_erroring() {
+async fn a_short_read_body_is_a_typed_error_and_is_not_cached() {
     let world = World::new("short-read").with_block_size(TINY_BLOCK);
     let data = payload_of(15, 200);
     let session = world.mount().await;
     session.commit_write("a.bin", &data).await;
 
     world.store.arm(Injection::GetRangeShort);
-    let read = session.read_all("a.bin").await;
-    // `CacheEngine::fetch_and_store_once` rejects a body that is *too long*
-    // but has no check for one that is too short
-    // (crates/s3drive-cache/src/engine.rs:184), and `read_range`
-    // zero-fills whatever a block did not deliver
-    // (crates/s3drive-fs/src/io.rs:124).
-    assert_eq!(read.len(), data.len());
-    assert_eq!(read[0], data[0], "the bytes that arrived are the real ones");
-    assert_eq!(
-        read[TINY_BLOCK as usize - 1],
-        0,
-        "the last byte of the first block was never sent and came back as a zero"
-    );
-    assert_ne!(
-        data[TINY_BLOCK as usize - 1],
-        0,
-        "the payload has a non-zero byte there, so the zero above is invented"
+    let error = session
+        .try_read_all("a.bin")
+        .await
+        .expect_err("a block that arrived short must fail the read, not invent bytes");
+    assert!(
+        matches!(error, FsError::Cache(_)),
+        "a short body is a typed read failure: {error:?}"
     );
 
-    // and it is not a one-off: the short block was cached, so a second read
-    // inside the same session serves the same invented byte
-    let again = session.read_all("a.bin").await;
-    assert_eq!(again[TINY_BLOCK as usize - 1], 0);
+    // nothing was stored under the revision either: with the provider honest
+    // again the very same read is correct, and the invented byte never was
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "a refused fetch leaves no cached block behind"
+    );
 }
 
 /// Half a database file. Opening it must fail with a typed error (or open and

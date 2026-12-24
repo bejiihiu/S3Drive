@@ -181,6 +181,10 @@ impl CacheEngine {
         let expected = range.len().unwrap_or(self.config.block_size);
         let request = FetchRequest::new(key.file_id(), key.revision(), range, key.block_index());
         let data = self.fetch_once(&request, token).await?;
+        // A body longer than the range is never legitimate. A shorter one is
+        // not judged here: the last block of a file is short by definition,
+        // and only the fetcher sees the object's total size, which is what
+        // separates that from a body that was cut (see `StoreBlockFetcher`).
         if data.len() as u64 > expected {
             return Err(CacheError::InvalidFetchSize {
                 expected,

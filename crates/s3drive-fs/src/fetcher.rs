@@ -97,9 +97,40 @@ impl BlockFetcher for StoreBlockFetcher {
                     outcome.revision.etag.map(|e| e.as_str().to_owned())
                 )));
             }
+            check_block_body(request.range(), &outcome)?;
             Ok(outcome.data)
         })
     }
+}
+
+/// A body that stopped before the requested range ended is legal only when
+/// the *object* ends there too, and only the store's total size can prove
+/// that: the last block of a file is short by definition. anything else --
+/// a body cut inside the object, or a provider that never said how long the
+/// object is -- is a broken read. letting it through is how invented zeros
+/// get cached under a perfectly good revision, because the caller cannot
+/// tell a hole from a body that never arrived.
+fn check_block_body(
+    range: s3drive_core::ByteRange,
+    outcome: &s3drive_storage::GetRangeOutcome,
+) -> std::result::Result<(), BlockFetchError> {
+    let got = outcome.data.len() as u64;
+    let Some(want) = range.len() else {
+        return Ok(());
+    };
+    if got >= want {
+        return Ok(());
+    }
+    let ends_with_the_object = outcome
+        .total_size
+        .is_some_and(|total| range.start().checked_add(got) == Some(total));
+    if ends_with_the_object {
+        return Ok(());
+    }
+    Err(BlockFetchError::Permanent(format!(
+        "short block body: {} of {want} bytes for {range:?}, object size {:?}",
+        got, outcome.total_size
+    )))
 }
 
 /// Classify a storage failure for the cache's retry policy. only what the
@@ -178,5 +209,31 @@ mod tests {
             classify(StorageError::InvalidRequest("nope".into())),
             BlockFetchError::Permanent(_)
         ));
+    }
+
+    fn body(len: usize, total: Option<u64>) -> s3drive_storage::GetRangeOutcome {
+        s3drive_storage::GetRangeOutcome {
+            data: Bytes::from(vec![0x11; len]),
+            revision: s3drive_core::Revision::new(
+                Some(s3drive_core::Etag::new("e1").unwrap()),
+                None,
+            )
+            .unwrap(),
+            total_size: total,
+            checksum: None,
+        }
+    }
+
+    #[test]
+    fn a_short_body_must_end_at_the_object() {
+        let whole = s3drive_core::ByteRange::new(0, 63).unwrap();
+        // 64 wanted, 63 arrived, the object is 200 bytes: the cut is inside
+        assert!(check_block_body(whole, &body(63, Some(200))).is_err());
+        // the object itself is 63 bytes: the last block is legitimately short
+        assert!(check_block_body(whole, &body(63, Some(63))).is_ok());
+        // no total size is no proof, and "cannot prove" is not "fine"
+        assert!(check_block_body(whole, &body(63, None)).is_err());
+        // an exact body is always fine
+        assert!(check_block_body(whole, &body(64, Some(200))).is_ok());
     }
 }
