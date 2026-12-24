@@ -455,3 +455,50 @@ impl s3drive_cache::BlockFetcher for ZeroFetcher {
         })
     }
 }
+
+/// A block fetcher with a latency model: pays a fixed sleep per block.
+///
+/// [`ZeroFetcher`] makes every fetch free, which is right for "how much local
+/// work is this" and useless for "how long does a cold read take" — there the
+/// only question is how many round trips overlap. This answers zeros after
+/// `delay`, so a range read's time is a count of waves.
+pub struct DelayFetcher {
+    delay: std::time::Duration,
+    calls: AtomicUsize,
+}
+
+impl DelayFetcher {
+    /// Every block costs `delay`.
+    pub fn new(delay: std::time::Duration) -> Self {
+        Self {
+            delay,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub fn reset(&self) {
+        self.calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl s3drive_cache::BlockFetcher for DelayFetcher {
+    fn fetch_block<'a>(
+        &'a self,
+        request: &'a s3drive_cache::FetchRequest,
+        _token: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<Bytes, s3drive_cache::BlockFetchError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            let len = request
+                .range()
+                .len()
+                .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX));
+            Ok(Bytes::from(vec![0u8; len]))
+        })
+    }
+}
