@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     }
 
     match s3drive_cli::run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(outcome) => ExitCode::from(outcome.code()),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(error.exit_code())

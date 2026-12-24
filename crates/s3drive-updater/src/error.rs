@@ -77,7 +77,7 @@ pub enum UpdateError {
         actual: String,
     },
 
-    #[error("{action} {path}")]
+    #[error("{action} {path}: {source}")]
     Io {
         action: String,
         path: PathBuf,

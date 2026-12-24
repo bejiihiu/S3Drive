@@ -12,6 +12,32 @@ use thiserror::Error;
 pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_ENGINE_NOT_LINKED: u8 = 3;
 
+/// What a successful run tells the process to exit with.
+///
+/// Almost always [`Outcome::DONE`]. The exception is `s3drive update check`,
+/// which keeps the updater's contract: `10` means "a newer release exists", so
+/// a scheduler can branch on the code instead of parsing the line above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome(u8);
+
+impl Outcome {
+    pub const DONE: Self = Self(0);
+
+    pub fn new(code: u8) -> Self {
+        Self(code)
+    }
+
+    pub fn code(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for Outcome {
+    fn default() -> Self {
+        Self::DONE
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error("configuration file {path} does not exist; create it or pass --config")]
@@ -41,6 +67,14 @@ pub enum CliError {
 
     #[error("service error: {0}")]
     Service(#[from] s3drive_service::ServiceError),
+
+    #[cfg(feature = "setup")]
+    #[error(transparent)]
+    Setup(#[from] s3drive_installer::InstallerError),
+
+    #[cfg(feature = "update")]
+    #[error(transparent)]
+    Update(#[from] s3drive_updater::UpdateError),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
