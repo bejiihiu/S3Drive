@@ -710,7 +710,15 @@ async fn a_full_volume_is_a_typed_error_and_freeing_space_lets_the_write_through
     );
 
     std::fs::remove_file(&ballast).unwrap();
-    session.commit_write("big.bin", &big).await;
+    // the entry was created before the write failed: the retry opens it
+    // instead of creating it again
+    let handle = session
+        .engine
+        .open("big.bin", Access::ReadWrite)
+        .await
+        .unwrap();
+    handle.write_at(0, &big).await.unwrap();
+    handle.close().await.unwrap();
     assert_eq!(session.read_all("big.bin").await.as_ref(), &big[..]);
     assert_eq!(
         session.read_all("a.bin").await.as_ref(),
