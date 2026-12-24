@@ -7,6 +7,11 @@
 //! revision has (zeros where the committed object is shorter). one write
 //! can therefore be assembled block by block without ever asking "is this
 //! half-mine".
+//!
+//! whether staging may be read at all is the caller's question, not this
+//! module's: `read_range` serves whatever staging it is handed, and the handle
+//! decides (a writer, or somebody reading while a writer holds the entry --
+//! see [`crate::engine::OpenEntry::staging_visible_to`]).
 
 use bytes::{Bytes, BytesMut};
 use s3drive_core::{ByteRange, FileId};

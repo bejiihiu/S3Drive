@@ -340,15 +340,20 @@ turns into `STATUS_IO_TIMEOUT` at the deadline instead of an invisible hang.
 - `close(context)` cannot await and returns nothing. Dropping an engine
   `FileHandle` without calling close leaves staged bytes uncommitted and logs a
   warning, so the adapter must not do it: `close` hands the handle to the
-  runtime, which calls `handle.close()` (that is where the last close commits,
-  and where a pending delete finishes) and ignores the result beyond a trace
+  runtime, which calls `handle.close()` and ignores the result beyond a trace
   line. The `FileContext` holds the single owner of the handle so the release
-  always reaches the engine exactly once.
+  always reaches the engine exactly once. Two things happen on that close, and
+  only for the handles that may do them: the close of the **last writer**
+  publishes what it staged (even if readers still hold the file), and the close
+  of the **last handle overall** finishes a delete that was already marked
+  (`set_delete`). A read-only close commits nothing — it has no bytes of its own
+  to publish — so a reader can never be handed the commit's conflict.
 - `flush(context, file_info)` is the last chance to report a failure, and it is
   the durability point: it commits through the engine and maps a conflict to a
-  status the application can see. A commit that fails during `close` has no
-  return channel; the staged bytes survive, the journal stays open, and
-  `s3drive status` is where the user learns about it.
+  status the application can see. A flush on a read-only handle has nothing to
+  commit and succeeds. A commit that fails during `close` has no return channel;
+  the staged bytes survive, the journal stays open, and `s3drive status` is
+  where the user learns about it.
 - Cancelling a kernel-side pending read (handle closed while the read hangs) has
   no trait hook and is unverified (B6). What we do instead: each handle owns a
   child token, `cleanup`/`close` trips it, and read futures select on it. Writes

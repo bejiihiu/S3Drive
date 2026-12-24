@@ -631,8 +631,28 @@ async fn a_truncated_staging_file_is_refused_not_zero_filled() {
         "nothing was committed, so the entry keeps its size"
     );
 
-    let error = match recovered.engine.open("big.bin", Access::Read).await {
-        Ok(_) => panic!("opening the entry cannot adopt a staging file that lost bytes"),
+    // a read-only handle is not a writer and does not take the damaged file
+    // over: it reads the committed revision (here: nothing), and its close
+    // publishes nothing. the refusal belongs to the door that would adopt it.
+    let size_before = after.size;
+    let reader = recovered
+        .engine
+        .open("big.bin", Access::Read)
+        .await
+        .expect("a read-only open reads committed bytes and never adopts staging");
+    assert!(
+        reader.read_at(0, 64).await.unwrap().is_empty(),
+        "the committed entry is empty, so there is nothing to read"
+    );
+    reader.close().await.unwrap();
+    assert_eq!(
+        recovered.engine.getattr_by_id(entry.id).await.unwrap().size,
+        size_before,
+        "a read-only close published nothing"
+    );
+
+    let error = match recovered.engine.open("big.bin", Access::ReadWrite).await {
+        Ok(_) => panic!("a write-access open cannot adopt a staging file that lost bytes"),
         Err(error) => error,
     };
     assert!(

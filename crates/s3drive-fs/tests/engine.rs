@@ -22,27 +22,155 @@ async fn write_is_readable_through_another_handle_before_commit() {
     let writer = h.engine.open("a.txt", Access::ReadWrite).await.unwrap();
     writer.write_at(0, b"hello world").await.unwrap();
 
-    // a second handle sees the staged bytes without any flush
+    // a second handle sees the staged bytes without any flush: a writer is
+    // still holding the entry, so staging is the live copy of the file
     let reader = h.engine.open("a.txt", Access::Read).await.unwrap();
     assert_eq!(
         reader.read_at(0, 11).await.unwrap(),
         Bytes::from_static(b"hello world")
     );
-    assert_eq!(h.engine.getattr("a.txt").await.unwrap().size, 11);
-
-    writer.close().await.unwrap();
-    assert!(
-        h.object(&file).is_none(),
-        "a still-open handle means nothing is committed yet"
+    assert_eq!(
+        h.engine.getattr("a.txt").await.unwrap().size,
+        11,
+        "the writer's pending size is what the volume reports"
     );
 
-    // last close commits: the bucket now holds the bytes and the entry the
-    // revision they belong to.
-    reader.close().await.unwrap();
+    // the writer's close is the durability point even while a reader holds
+    // the entry: nothing else would ever publish these bytes
+    writer.close().await.unwrap();
     assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"hello world"));
     let committed = h.engine.getattr_by_id(file.id).await.unwrap();
     assert_eq!(committed.size, 11);
     assert!(committed.revision.etag.is_some(), "commit sets a revision");
+
+    // and the reader still reads the bytes, now from the committed revision
+    assert_eq!(
+        reader.read_at(0, 11).await.unwrap(),
+        Bytes::from_static(b"hello world")
+    );
+    assert!(
+        h.object(&file).is_some(),
+        "a reader's close publishes nothing"
+    );
+    reader.close().await.unwrap();
+    assert_eq!(h.engine.getattr_by_id(file.id).await.unwrap(), committed);
+}
+
+/// A staging file that survived a dead writer is *unconfirmed* bytes: no
+/// journal row, nobody to answer for them. A read-only handle must not adopt
+/// them, must not serve them, and its close must publish nothing -- otherwise
+/// a read is a write and a reader is handed a commit it never asked for.
+#[tokio::test]
+async fn a_leftover_staging_is_invisible_to_a_read_only_handle() {
+    let h = Harness::new().await;
+    let file = h.create_file("s.txt").await;
+    let committed = Bytes::from_static(b"the committed version");
+    {
+        let writer = h.engine.open("s.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, &committed).await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let base = h.engine.getattr_by_id(file.id).await.unwrap();
+
+    // bytes in staging, nothing in the journal, engine gone without a close:
+    // the shape a killed writer leaves behind
+    {
+        let writer = h.engine.open("s.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, b"bytes nobody confirmed").await.unwrap();
+        drop(writer);
+    }
+    let (index, store, dir) = h.restart();
+    let h = Harness::over(index, store, dir).await;
+    let staging = h.dir.join("staging").join(format!("{}.stage", file.id));
+    assert!(
+        staging.exists(),
+        "the dead writer's staging file is still on disk"
+    );
+    let before = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(before.size, base.size, "the crash moved nothing");
+    assert_eq!(before.revision, base.revision);
+
+    // a read-only handle reads the committed revision, at the committed size
+    let reader = h.engine.open("s.txt", Access::Read).await.unwrap();
+    assert_eq!(
+        reader.read_at(0, 64).await.unwrap(),
+        committed,
+        "a read-only handle must not serve bytes the writer never confirmed"
+    );
+    assert_eq!(
+        h.engine.getattr("s.txt").await.unwrap().size,
+        base.size,
+        "and must not report the staged size"
+    );
+
+    // its close is bookkeeping: no commit, no revision, no conflict
+    reader.close().await.unwrap();
+    let after = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert_eq!(after.size, base.size, "a reader's close publishes nothing");
+    assert_eq!(after.revision, base.revision, "and moves no revision");
+    assert_eq!(
+        h.object(&file).unwrap(),
+        committed,
+        "the bucket still holds what the writer committed"
+    );
+    assert!(
+        staging.exists(),
+        "the unconfirmed bytes stay staged, for a writer or for recovery"
+    );
+    assert_eq!(
+        h.engine.local_state_count().await,
+        0,
+        "a read-only close leaves no local state behind"
+    );
+}
+
+/// A read-only close has no commit to make, so it can never be handed the
+/// commit's conflict -- not even when it is the last close and the staged
+/// bytes *would* conflict. The writer's bytes stay staged for whoever owns
+/// them; the reader only lets go.
+#[tokio::test]
+async fn a_reader_close_never_conflicts_even_when_the_commit_would() {
+    let h = Harness::new().await;
+    let file = h.create_file("rc.txt").await;
+    let local = vec![b'c'; support::BLOCK as usize];
+    let theirs = vec![b'b'; support::BLOCK as usize];
+    {
+        let writer = h.engine.open("rc.txt", Access::ReadWrite).await.unwrap();
+        writer.write_at(0, &local).await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    let writer = h.engine.open("rc.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"local edit").await.unwrap();
+    // somebody else moves the object between our write and our close
+    h.store.external_put(&file.object_key, &theirs);
+
+    // a reader sees the live writer's staged bytes, and nothing else
+    let reader = h.engine.open("rc.txt", Access::Read).await.unwrap();
+    assert_eq!(
+        reader.read_at(0, 10).await.unwrap(),
+        Bytes::from_static(b"local edit")
+    );
+    // the writer is gone without a close (an application that was killed), so
+    // the reader's close is the last one -- and it is not a committer
+    drop(writer);
+    reader
+        .close()
+        .await
+        .expect("a read-only close has nothing to publish and nothing to refuse");
+
+    assert_eq!(
+        h.object(&file).unwrap(),
+        Bytes::from(theirs),
+        "the moved object is untouched"
+    );
+    assert!(
+        h.dir
+            .join("staging")
+            .join(format!("{}.stage", file.id))
+            .exists(),
+        "the writer's bytes are kept for whoever resolves the conflict"
+    );
 }
 
 #[tokio::test]

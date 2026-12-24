@@ -44,9 +44,15 @@ pub enum DeleteOutcome {
 }
 
 impl Inner {
-    /// Last-close work for one handle set: commit pending bytes, or finish a
-    /// delete that was waiting for the handles to go away.
-    pub(crate) async fn finalize(&self, open: &Arc<OpenEntry>) -> Result<()> {
+    /// Last-close work for one handle set: publish a writer's bytes, or finish
+    /// a delete that was waiting for the handles to go away.
+    ///
+    /// `publish` is the closing handle's last-writer flag. staged bytes are the
+    /// writer's, so only the close of the last writer commits them; a read-only
+    /// close passes `false` and commits nothing at all. a delete that was
+    /// already marked is finished either way -- the handle count is all it was
+    /// waiting for.
+    pub(crate) async fn finalize(&self, open: &Arc<OpenEntry>, publish: bool) -> Result<()> {
         let Some(entry) = self.entry_opt(open.id).await? else {
             self.cleanup_local(open.id).await;
             return Ok(());
@@ -57,9 +63,30 @@ impl Inner {
         if entry.is_delete_pending() {
             return self.finish_pending_delete(open.id).await;
         }
+        if !publish {
+            return Ok(());
+        }
+        self.commit_open(open, &entry).await
+    }
+
+    /// Publish the staged bytes of an entry whose last writer is closing while
+    /// other handles (readers, usually) still hold it. no last-close
+    /// bookkeeping: a delete-pending entry still waits for every handle.
+    pub(crate) async fn publish_staged(&self, open: &Arc<OpenEntry>) -> Result<()> {
+        let Some(entry) = self.entry_opt(open.id).await? else {
+            return Ok(());
+        };
+        if entry.kind != EntryKind::File || entry.is_delete_pending() {
+            return Ok(());
+        }
+        self.commit_open(open, &entry).await
+    }
+
+    /// Commit under the entry's state lock, for a caller that already decided
+    /// these bytes should land.
+    async fn commit_open(&self, open: &Arc<OpenEntry>, entry: &EntryRecord) -> Result<()> {
         let mut state = open.state.lock().await;
-        self.commit_locked(&entry, &mut state).await?;
-        Ok(())
+        self.commit_locked(entry, &mut state).await.map(|_| ())
     }
 
     /// Delete a path: mark it, then finish. files go through the journal,
