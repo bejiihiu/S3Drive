@@ -82,23 +82,41 @@ crash instead of a guess.
 
 1. journal `pending -> staged -> uploading` (with the staging path), so
    a crash from here on leaves a resumable record;
-2. stream the logical content into a multipart upload and complete it
-   under the **base revision's** write condition — the base captured
-   when the operation began, not whatever the entry says now (a second
-   operation would carry a fresher base and quietly defeat the conflict
-   check the first one was founded on, so the open operation is reused);
+2. push the logical content to the bucket and land it under the **base
+   revision's** write condition — the base captured when the operation
+   began, not whatever the entry says now (a second operation would
+   carry a fresher base and quietly defeat the conflict check the first
+   one was founded on, so the open operation is reused);
 3. `commit_file` — the atomic pair above;
 4. journal `cleaned`, staging file removed.
 
-A conflict at step 2 aborts the upload and stops: staging keeps the
-user's bytes, the journal keeps the operation open, and the caller gets
-a typed `FsError::Conflict`. Nothing is retried against a fresh base
-behind the user's back. Any failure after `create_multipart` aborts the
-upload best-effort — a multipart that is neither completed nor aborted
-keeps invisible parts alive until the provider's own orphan sweep.
+Step 2 has two shapes, and which one a commit takes is a configuration
+number, not a heuristic:
 
-An empty file takes a single conditional put (providers reject a
-multipart upload with no parts).
+- **one conditional `PutObject`** when the file is at or below
+  `EngineConfig::put_threshold` (8 MiB by default; `0` means "always
+  multipart"). A small write does not need three round trips and an
+  in-progress upload to sweep if the machine dies. When the provider
+  confirmed SHA-256 the put carries the digest of the bytes being sent,
+  so an endpoint that verifies bodies fails a corrupt upload instead of
+  storing it; an unprobed provider gets no checksum rather than one it
+  would silently ignore.
+- **a multipart upload** above it. Parts are read out of staging one at
+  a time into a window of `part_concurrency` (the configured
+  `multipart.max_concurrency`, capped at 16), so the commit holds at most
+  `part_concurrency * part_size` bytes in RAM while the parts are on the
+  wire; completed parts are sorted back into part order, because the
+  provider answers them in whatever order they finish.
+
+An empty file is always a single put, threshold or not: providers reject a
+multipart upload with no parts.
+
+A conflict at step 2 stops the commit: staging keeps the user's bytes,
+the journal keeps the operation open, and the caller gets a typed
+`FsError::Conflict`. Nothing is retried against a fresh base behind the
+user's back. Any failure once a multipart upload exists aborts it
+best-effort — a multipart that is neither completed nor aborted keeps
+invisible parts alive until the provider's own orphan sweep.
 
 ### The capability gate
 

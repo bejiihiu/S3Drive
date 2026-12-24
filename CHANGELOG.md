@@ -132,6 +132,30 @@ version bump and the tag ship together — see
   [docs/compatibility.md](docs/compatibility.md),
   [docs/providers.md](docs/providers.md)).
 
+### Changed
+
+- Block cache (`s3drive-cache`): the block size is configuration, not a
+  4 KiB constant. `cache.block_size` (64 KiB..=4 MiB, whole allocation
+  units, 256 KiB by default) decides the unit of a fetch, an eviction and a
+  dirty range, so a 1 MiB sequential read is four GETs instead of 256. The
+  disk layer stamps its layout with the size and drops a directory written
+  with another one (blocks are keyed by index, and an index is a different
+  offset at a different size); see
+  [docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md).
+- Block cache (`s3drive-cache`): `CacheEngine::get_range` fetches its blocks
+  concurrently under `fetch_concurrency` permits (4 by default), keeping the
+  assembled bytes in block order. A 1 MiB range over 64 KiB blocks went from
+  ~251 ms to ~63 ms with a per-block latency in the criterion bench; the
+  extra RAM is `fetch_concurrency * block_size`.
+- File engine (`s3drive-fs`): a commit at or below
+  `EngineConfig::put_threshold` (8 MiB by default, `0` = always multipart;
+  an empty file is always one put) is a single conditional `PutObject`
+  instead of create + part + complete, and it carries the SHA-256 of the
+  bytes when the provider confirmed the algorithm. Multipart parts of a
+  larger commit now upload in parallel under `multipart.max_concurrency`
+  (capped at 16, memory bounded by concurrency × part size); a part failure
+  still aborts the upload.
+
 ### Fixed
 
 - S3 provider (`s3drive-provider-s3`): an empty object is readable. A

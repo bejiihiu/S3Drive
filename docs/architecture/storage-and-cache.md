@@ -141,6 +141,34 @@ predictable:
 `(file_id, revision, block_index)` — a stale revision can never be
 served as current, because it is a different key.
 
+### Block size
+
+A block is the unit of a fetch, an eviction and a dirty range: the byte
+range of block `index` is `[index * block_size, (index + 1) * block_size)`.
+`s3drive-config` owns the number a person may type — `cache.block_size`,
+64 KiB to 4 MiB in whole 4 KiB allocation units, **256 KiB by default** —
+and the file engine takes its block arithmetic from the cache it was wired
+over, so one number decides how many GETs a read costs and how much RAM an
+in-flight block takes.
+
+The default is a trade, not a measurement: 256 KiB turns a 1 MiB
+sequential read into four GETs instead of 256 (at 4 KiB, the old fixed
+constant), while a small file still costs one fetch of a bounded size.
+Bigger blocks buy fewer round trips and lose on small reads and on L1
+hash cost per hit (`docs/benchmarks.md` has the L1/L2 numbers by size).
+
+### Layout: the block size is part of the bytes on disk
+
+Block files are named after the block key, never after the byte offset,
+so a directory written with one block size describes different offsets
+under another. The cache root therefore carries a layout marker
+(`<root>/layout`, written before the cachegirl instance directory is
+opened); an engine that finds a different block size — or a directory old
+enough to have no marker — **drops the instance's blocks** and starts
+cold, logging the old and new size. Everything in there is
+re-downloadable, and a cache that answers with a block from another
+offset would be worse than an empty one.
+
 ### L1 — memory
 
 A `moka` future cache with a byte weigher. The byte limit is a
@@ -194,6 +222,22 @@ coalesce onto one leader fetch; followers wait on a watch channel and
 get the same bytes or the same failure. If the leader is cancelled the
 whole flight fails and the next caller becomes a new leader — a wasted
 fetch, never a correctness problem.
+
+A read larger than one block is assembled from blocks, and the blocks are
+independent: `get_range` fetches them concurrently under a semaphore of
+`fetch_concurrency` permits (**4 by default**), which is how many block
+fetches one range may have on the wire and also the extra RAM it may hold
+(`fetch_concurrency * block_size` on top of the bytes asked for). The
+results are collected in block order, so the answer is deterministic and
+the first failure is the caller's; every block still goes through the
+single-block path, so hits, the disk layer and single-flight behave the
+same for a range as for one block. A single 4 KiB read out of a 256 KiB
+block is still one fetch of 256 KiB — that is the price of picking the
+block size, and the reason it is a knob.
+
+Read-ahead in aggressive mode runs inside the permit its own block already
+holds, so it never takes a second one (a limit of 1 would otherwise
+deadlock on itself).
 
 The fetcher itself is an engine-side type (`s3drive-fs/src/fetcher.rs`,
 `StoreBlockFetcher`): it resolves the file id to the entry's object key
