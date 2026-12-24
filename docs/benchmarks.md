@@ -67,7 +67,8 @@ stacks a dozen of them.
 path resolution, a child lookup in a 100-entry directory, `path_of`, a
 listing of 100 and of 10101 children, and a rename of a directory holding
 10101 entries. Managed mode, because that is what a mount runs by default
-and the mode where a directory rename is supposed to be index-only.
+and the mode where a directory rename is index-only — the keys are
+id-shaped, so the rename never walks the subtree.
 
 **`fs`** — the engine over an in-memory object store: a read of a staged
 (dirty) block at 4 KiB and at 4 MiB (the read that must never touch the
@@ -137,19 +138,22 @@ read the interval, not the third digit.
 | `cache_eviction/insert_over_budget` | ~13 ms |
 | `namespace_lookup/resolve_path_str_shallow` | ~3.2 µs |
 | `namespace_list/10101_children` | ~70 µs |
-| `namespace_rename/dir_with_10101_entries` | ~44 ms |
+| `namespace_rename/dir_with_10101_entries` | ~5.5 µs |
 | `fs_read_after_write/block_4kib` | ~190 µs |
 | `fs_read_after_write/block_4mib` | ~12 ms |
 | `fs_staging_write/4kib_into_dirty_block` | ~1 ms |
 | `fs_commit/multipart_3x5mib` | ~63–77 ms |
 
-Two of those were worth a second look when they first appeared, and both
-are open questions rather than regressions:
+Two of those were worth a second look when they first appeared:
 
-- **`namespace_rename/dir_with_10101_entries`** walks the whole subtree to
-  recompute object keys. In managed mode the keys are id-shaped and come
-  out identical, so the walk is wasted work for a default mount — it costs
-  ~44 ms per rename of a 10k-entry directory.
+- **`namespace_rename/dir_with_10101_entries`** used to walk the whole
+  subtree recomputing object keys. In managed mode those keys are id-shaped
+  and came out identical, so the walk was pure waste — it cost ~44 ms per
+  rename of a 10k-entry directory. It now skips the walk in managed mode
+  (native keeps it: there the key *is* the path, so every descendant must
+  follow it) and lands at ~5.5 µs, a ~10 000× drop. The rename still
+  touches the parent link, the name and the entry's own row, and nothing
+  else.
 - **`fs_staging_write/4kib_into_dirty_block`** is ~1 ms for 4 KiB because
   every write syncs the staging file before the registry row is written.
   That ordering is the crash story, not an accident.
