@@ -1,9 +1,9 @@
 //! `s3drive` -- the binary.
 //!
-//! Everything worth testing lives in the library. This file does three things:
-//! set logging up, recognise the SCM entry point (the service control manager
-//! starts this same executable with `service run`), and turn the command's
-//! result into a process exit code.
+//! Everything worth testing lives in the library. This file does four things:
+//! set logging up, find out which program it is by its own file name, recognise
+//! the SCM entry point (the service control manager starts this same executable
+//! with `service run`), and turn the command's result into a process exit code.
 
 use std::process::ExitCode;
 
@@ -16,7 +16,14 @@ fn main() -> ExitCode {
         Err(error) => eprintln!("logging setup failed: {error}"),
     }
 
-    let cli = Cli::parse();
+    // a copy named installer.exe or updater.exe says what it wants before the
+    // command line does
+    let cli = match Cli::try_parse_from(s3drive_cli::dispatch::normalize(std::env::args_os())) {
+        Ok(cli) => cli,
+        // help, --version and a bad command line print themselves and pick
+        // their own exit code (0 and 2), which is the contract scripts expect
+        Err(error) => error.exit(),
+    };
     if matches!(cli.command, Command::Service(ServiceCommand::Run)) {
         return run_as_service();
     }
