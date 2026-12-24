@@ -95,17 +95,17 @@ jobs:
         run: >-
           cargo clippy
           -p s3drive-cache -p s3drive-fs -p s3drive-consistency
-          -p s3drive-updater -p s3drive-telemetry
+          -p s3drive-updater -p s3drive-telemetry -p s3drive-cli
           --all-targets
-          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
           -- -D warnings
 
       - name: Tests with metrics
         run: >-
           cargo test
           -p s3drive-cache -p s3drive-fs -p s3drive-consistency
-          -p s3drive-updater -p s3drive-telemetry
-          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus
+          -p s3drive-updater -p s3drive-telemetry -p s3drive-cli
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
 
   # The provider contract suite: eighteen scenarios whose answers are wire facts
   # about an S3 endpoint (does it honour `If-None-Match: *`, does a ranged GET

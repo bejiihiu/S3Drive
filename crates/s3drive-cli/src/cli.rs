@@ -1,6 +1,7 @@
 //! The clap tree. Parsing only -- no IO, no side effects, so the shape of the
 //! command line can be asserted in tests without touching the machine.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
@@ -48,6 +49,8 @@ pub enum Command {
     Status,
     /// Pre-flight: config, drive letters, endpoints.
     Doctor,
+    /// Print this process's metric surface, or serve it for a scraper.
+    Metrics(MetricsArgs),
     /// Install, remove and drive the Windows service.
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -67,6 +70,20 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+}
+
+/// `s3drive metrics`: what the metric surface offers.
+#[derive(Debug, Args)]
+pub struct MetricsArgs {
+    /// Serve `/metrics` over HTTP on this address instead of printing the
+    /// scrape once. Needs a build with the `metrics` feature; loopback only
+    /// unless `--allow-remote` is given.
+    #[arg(long, value_name = "ADDR")]
+    pub serve: Option<SocketAddr>,
+
+    /// Let `--serve` bind an address other machines can reach.
+    #[arg(long, requires = "serve")]
+    pub allow_remote: bool,
 }
 
 #[derive(Debug, Args)]
@@ -218,6 +235,59 @@ mod tests {
     #[test]
     fn the_tree_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn metrics_prints_by_default_even_in_a_build_without_the_feature() {
+        let cli = Cli::try_parse_from(["s3drive", "metrics"]).unwrap();
+        match cli.command {
+            Command::Metrics(args) => {
+                assert!(args.serve.is_none());
+                assert!(!args.allow_remote);
+            }
+            other => panic!("expected metrics, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn metrics_serve_takes_an_address() {
+        let cli = Cli::try_parse_from(["s3drive", "metrics", "--serve", "127.0.0.1:9099"]).unwrap();
+        match cli.command {
+            Command::Metrics(args) => {
+                assert_eq!(args.serve, Some("127.0.0.1:9099".parse().unwrap()));
+                assert!(!args.allow_remote);
+            }
+            other => panic!("expected metrics, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "s3drive",
+            "metrics",
+            "--serve",
+            "0.0.0.0:9099",
+            "--allow-remote",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Metrics(args) => assert!(args.allow_remote),
+            other => panic!("expected metrics, got {other:?}"),
+        }
+    }
+
+    /// `--allow-remote` alone says nothing: it only qualifies `--serve`.
+    #[test]
+    fn allow_remote_without_serve_is_a_usage_error() {
+        let error = Cli::try_parse_from(["s3drive", "metrics", "--allow-remote"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn a_serve_address_has_to_parse() {
+        let error =
+            Cli::try_parse_from(["s3drive", "metrics", "--serve", "not-an-address"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[cfg(feature = "setup")]

@@ -270,6 +270,13 @@ impl Metrics {
     pub fn updater_rollback(&self) {
         counter!(names::updater::ROLLBACKS).increment(1);
     }
+
+    // -- the command line ------------------------------------------------
+
+    /// One scrape payload handed out (printed once, or answered on `/metrics`).
+    pub fn scrape_rendered(&self) {
+        counter!(names::cli::SCRAPES).increment(1);
+    }
 }
 
 /// Keeps the in-flight gauge honest across early returns, `?` and cancels:
