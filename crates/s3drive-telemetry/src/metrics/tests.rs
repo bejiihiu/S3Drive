@@ -331,6 +331,19 @@ fn the_updater_counters_are_independent() {
     assert_eq!(got.counter(names::updater::ROLLBACKS), 1);
 }
 
+/// A scrape payload the CLI hands out is itself a sample, so a freshly
+/// installed recorder renders something rather than an empty page.
+#[test]
+fn a_handed_out_scrape_counts_itself() {
+    let got = record(|| {
+        let metrics = Metrics::new();
+        metrics.scrape_rendered();
+        metrics.scrape_rendered();
+    });
+
+    assert_eq!(got.counter(names::cli::SCRAPES), 2);
+}
+
 #[test]
 fn without_a_recorder_the_facade_is_a_no_op() {
     // nothing installed for this thread, and nothing to observe: the point is

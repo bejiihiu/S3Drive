@@ -67,6 +67,14 @@ pub mod updater {
     pub const ROLLBACKS: &str = "s3drive_updater_rollbacks_total";
 }
 
+/// Counters the command line keeps about the metric surface itself.
+pub mod cli {
+    /// Scrape payloads produced: one per `s3drive metrics`, one per answered
+    /// `/metrics` request. The only sample a fresh recorder has, and the proof
+    /// that the endpoint is being read rather than polled blindly.
+    pub const SCRAPES: &str = "s3drive_cli_scrapes_total";
+}
+
 /// Label keys. Values are documented on the enums that produce them.
 pub mod labels {
     /// Kind of failure, see `ErrorClass`.
@@ -102,6 +110,7 @@ mod tests {
             updater::AVAILABLE,
             updater::APPLIED,
             updater::ROLLBACKS,
+            cli::SCRAPES,
         ]
     }
 
