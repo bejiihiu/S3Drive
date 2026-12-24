@@ -107,8 +107,175 @@ jobs:
           -p s3drive-updater -p s3drive-telemetry
           --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus
 
+  # The provider contract suite: eighteen scenarios whose answers are wire facts
+  # about an S3 endpoint (does it honour `If-None-Match: *`, does a ranged GET
+  # return the span it asked for, is a multipart upload visible in
+  # `list_uploads`). No fake store can answer those, and without
+  # `S3DRIVE_IT_ENDPOINT` the suite is green while proving nothing -- which is
+  # exactly what the windows `test` job gets. So this job stands up a real
+  # SeaweedFS and then asserts that no scenario skipped.
+  providers:
+    name: Providers (SeaweedFS)
+    runs-on: ubuntu-latest
+    # The adapter has no request timeout of its own (deadlines belong to the
+    # layer above), so an endpoint that accepts and never answers would hang the
+    # job instead of failing it. The budget is generous: it is a build from a
+    # cold cargo cache plus 18 scenarios at one request in flight.
+    timeout-minutes: 20
+    env:
+      S3DRIVE_IT_ENDPOINT: http://127.0.0.1:8333
+      S3DRIVE_IT_REGION: us-east-1
+      S3DRIVE_IT_BUCKET: s3drive-it
+      S3DRIVE_IT_PROVIDER: seaweedfs-4.59
+      # Throwaway credentials for the local server this job starts, not a
+      # secret and not anything a provider ever sees.
+      S3DRIVE_IT_KEY: s3drive
+      S3DRIVE_IT_SECRET: s3drive-test-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: linux-cargo-providers-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: linux-cargo-providers-
+
+      # A pinned release binary rather than a moving docker tag: the suite's
+      # verdict is a statement about one server version, and a silent upgrade
+      # would change the answer without changing this file. The md5 next to the
+      # tarball is the project's own integrity check.
+      - name: Install SeaweedFS 4.59
+        run: |
+          set -euo pipefail
+          version=4.59
+          dir="$RUNNER_TEMP/weed"
+          mkdir -p "$dir"
+          cd "$dir"
+          base="https://github.com/seaweedfs/seaweedfs/releases/download/$version"
+          curl -fsSL -o weed.tgz "$base/linux_amd64.tar.gz"
+          curl -fsSL -o weed.tgz.md5 "$base/linux_amd64.tar.gz.md5"
+          echo "$(cat weed.tgz.md5)  weed.tgz" | md5sum -c -
+          tar -xzf weed.tgz
+          ./weed version
+
+      - name: Start SeaweedFS
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/weed"
+          data="$RUNNER_TEMP/weed-data"
+          mkdir -p "$data"
+          # The suite always signs its requests, so a real identity is what makes
+          # the run exercise the signature path too. Same shape as the s3.json
+          # upstream's own `make server` points at.
+          printf '%s\n' '{"identities":[{"name":"s3drive","credentials":[{"accessKey":"s3drive","secretKey":"s3drive-test-secret"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' > "$dir/s3.json"
+          cd "$dir"
+          # 8333 S3, 9333 master, 8080 volume, 8888 filer. -ip=127.0.0.1 keeps
+          # every address the cluster advertises on loopback, which is the shape
+          # the suite was proven against; a container would advertise its own
+          # bridge address and every redirect would leave the runner's view of
+          # "local". -volume.minFreeSpace=0 so a nearly full runner disk still
+          # gets a writable volume instead of hanging the first PUT.
+          ./weed server -dir="$data" -s3 -s3.port=8333 -s3.config="$dir/s3.json" \
+            -master.port=9333 -volume.port=8080 -filer.port=8888 \
+            -ip=127.0.0.1 -volume.minFreeSpace=0 > "$dir/weed.log" 2>&1 &
+          echo $! > "$dir/weed.pid"
+
+      # Readiness with a deadline, no fixed sleep: the gateway answers HTTP (403
+      # to an unsigned root request) only once it serves, and curl's exit code
+      # separates "not listening yet" from "answered". The bucket creation that
+      # follows is the first real signed request, so a server that is listening
+      # but not yet useful fails here instead of inside a test.
+      - name: Create the test bucket
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/weed"
+          deadline=$((SECONDS + 180))
+          until curl -s -o /dev/null --max-time 2 "$S3DRIVE_IT_ENDPOINT/"; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::SeaweedFS did not answer on $S3DRIVE_IT_ENDPOINT within 180s"
+              tail -n 80 "$dir/weed.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          export AWS_ACCESS_KEY_ID="$S3DRIVE_IT_KEY"
+          export AWS_SECRET_ACCESS_KEY="$S3DRIVE_IT_SECRET"
+          export AWS_DEFAULT_REGION="$S3DRIVE_IT_REGION"
+          # The suite deliberately never creates a bucket. This is also the one
+          # place where a retry is legitimate: a 500 from the filer in the first
+          # moments of a cold start says nothing about the contract.
+          for attempt in 1 2 3 4 5; do
+            if aws --endpoint-url "$S3DRIVE_IT_ENDPOINT" s3 mb "s3://$S3DRIVE_IT_BUCKET"; then
+              exit 0
+            fi
+            echo "bucket creation attempt $attempt failed"
+            sleep 3
+          done
+          echo "::error::could not create s3://$S3DRIVE_IT_BUCKET"
+          tail -n 80 "$dir/weed.log"
+          exit 1
+
+      # Every scenario file, one binary at a time: `--test provider_it` alone
+      # would leave the object, listing and multipart scenarios unrun, and a
+      # glob is not something cargo expands.
+      - name: Provider contract suite
+        run: |
+          set -euo pipefail
+          cargo test -p s3drive-provider-s3 \
+            --test provider_it \
+            --test provider_it_objects \
+            --test provider_it_listing \
+            --test provider_it_multipart \
+            -- --nocapture | tee "$RUNNER_TEMP/provider-it.log"
+
+      # A green skip is not a green suite, and "the suite ran" is a claim this
+      # job has to check rather than infer from an exit code. SeaweedFS honours
+      # both conditional probes, so on this endpoint a SKIP is a real signal.
+      - name: Assert the suite verified something
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/provider-it.log"
+          log="$RUNNER_TEMP/provider-it.plain.log"
+          sed -E 's/\x1B\[[0-9;]*[mK]//g' "$raw" > "$log"
+          if grep -q 'SKIP provider_it: S3DRIVE_IT_ENDPOINT is not set' "$log"; then
+            echo "::error::the suite skipped for lack of an endpoint, so nothing was verified"
+            exit 1
+          fi
+          if grep -q '^SKIP ' "$log"; then
+            echo "::error::a scenario skipped on an endpoint that is expected to support it:"
+            grep '^SKIP ' "$log"
+            exit 1
+          fi
+          if ! grep -q 'PROBE \[provider=seaweedfs' "$log"; then
+            echo "::error::no PROBE line in the log, so the suite never reached the endpoint"
+            exit 1
+          fi
+          passed=$(awk -F'[ ;]+' '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")
+          echo "live scenarios passed: $passed"
+          if [ "$passed" -lt 18 ]; then
+            echo "::error::expected at least 18 live scenarios, saw $passed"
+            exit 1
+          fi
+
+      - name: SeaweedFS log on failure
+        if: failure()
+        run: tail -n 120 "$RUNNER_TEMP/weed/weed.log"
+
+      - name: Stop SeaweedFS
+        if: always()
+        run: |
+          pid="$RUNNER_TEMP/weed/weed.pid"
+          if [ -f "$pid" ]; then kill "$(cat "$pid")" || true; fi
+
   # A live mount: the adapter driving a real volume on a real drive letter.
-  # Separate from the job above on purpose -- it installs a kernel driver, so it
+  # Separate from the jobs above on purpose -- it installs a kernel driver, so it
   # is slower and it is the only job that needs the WinFsp runtime at all. The
   # default `test` job still builds and tests the workspace without the
   # `winfsp-host` feature, which is what a machine without the driver gets.

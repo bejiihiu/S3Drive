@@ -99,6 +99,11 @@ version bump and the tag ship together — see
   failing aborts), crash windows against real SQLite WAL + staging + cache,
   corruption runs over blocks, sidecars, database and WAL, seeded schedules,
   writer/reader races, and an environment-gated process-kill test.
+- Provider contract CI (`.github/workflows/ci.yml`): a `providers` job downloads
+  a pinned SeaweedFS release, starts its S3 gateway on the runner, creates the
+  bucket and runs the whole live provider suite against it, then fails the build
+  when any scenario skipped — a suite that skips for lack of `S3DRIVE_IT_ENDPOINT`
+  is green while proving nothing.
 - Documentation: workspace, namespace and WinFsp adapter architecture,
   WinFsp API research and a working WinFsp↔Tokio bridge spike, S3
   provider research plus a provider capability matrix, crate selection,
