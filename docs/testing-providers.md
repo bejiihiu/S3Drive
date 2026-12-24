@@ -95,7 +95,11 @@ cargo test -p s3drive-provider-s3 --test provider_it -- --nocapture
 ```
 
 `--nocapture` is what shows the `PROBE` and `SKIP` lines; without it they are
-swallowed unless the test fails. Tests keep their own
+swallowed unless the test fails. The suite is split by responsibility -- 
+`provider_it.rs` (the capability probe and the conditional-write scenarios),
+`provider_it_objects.rs` (bytes in and out at the edges), `provider_it_listing.rs`
+(pagination) and `provider_it_multipart.rs` (the upload lifecycle) -- so
+`--tests` runs all four. Tests keep their own
 `it/<run-uuid>/<test-name>/` prefix, so they are isolated from each other and a
 parallel run cannot collide. Load is capped separately: the suite holds a
 global gate that lets **one** test talk to the endpoint at a time by default,
