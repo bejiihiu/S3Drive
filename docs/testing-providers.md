@@ -31,6 +31,9 @@ The suite never creates the bucket. That keeps a typo from writing into a
 bucket nobody meant to touch, and creating a bucket is a one-liner for every
 provider anyway.
 
+The `providers` CI job sets all six variables itself (see below); everything in
+this document is for a local run against an endpoint of your choosing.
+
 ## Getting an endpoint
 
 ### MinIO
@@ -110,7 +113,7 @@ Raise it for a cloud bucket with `S3DRIVE_IT_CONCURRENCY=8`.
 
 An endpoint that accepts a request and never answers will hang the test that
 made it: the adapter deliberately has no request timeout of its own (deadlines
-belong to the layer above), so give a CI job that runs this suite a job
+belong to the layer above), so the CI job below carries a 20-minute job
 timeout.
 
 Without the environment the suite is green and says nothing was verified:
@@ -141,6 +144,55 @@ A failure is never turned into a skip. If a provider ignores a conditional
 header the probe did not cover -- say `CompleteMultipartUpload` -- the scenario
 fails loudly, because the adapter claimed a capability it does not have.
 
+## In CI: the `providers` job
+
+`.github/workflows/ci.yml` runs this suite for real in the `providers` job
+(ubuntu-latest, 20-minute timeout). It exists because every other job gets the
+skip path: a green tick that never touched a network. The job turns that into a
+pass or a fail:
+
+1. Downloads the pinned SeaweedFS release for Linux (`4.59`, the binary, not
+   `chrislusf/seaweedfs:latest`) and checks it against the `.md5` the project
+   publishes beside it. Pinned because the suite's verdict is a statement about
+   *one* server version: a silent upgrade would change the answer without
+   changing a line of the workflow.
+2. Starts `weed server -s3` on loopback with the same flags as the local recipe
+   above (S3 8333, master 9333, volume 8080, filer 8888,
+   `-volume.minFreeSpace=0`) and a single-identity `s3.json`, so the run
+   exercises signing instead of anonymous access. A container is deliberately
+   not used: it would advertise its bridge address, and every redirect the
+   gateway hands out would point somewhere the runner cannot reach as "local".
+3. Waits for readiness with a deadline rather than a sleep: `curl` on the S3
+   port until the gateway answers HTTP at all, then `aws s3 mb` for the bucket
+   (the suite never creates one). Bucket creation is retried a few times --
+   during the first seconds of a cold start the filer can answer `500`, which
+   says nothing about the contract.
+4. Runs all four scenario binaries with `--nocapture`, then checks the *log*
+   instead of trusting the exit code: no `SKIP provider_it: S3DRIVE_IT_ENDPOINT
+   is not set`, no per-scenario `SKIP`, a `PROBE` line, and at least 18 passed
+   scenarios. A run that skipped is a red job here, which is the whole point.
+
+The credentials in the job (`s3drive` / `s3drive-test-secret`) belong to the
+throwaway server it starts on `127.0.0.1`; they are not a secret.
+
+What this covers is the full contract against one real endpoint: conditional
+writes (both probes come back confirmed), single objects and ranges, listing
+pagination, multipart and abort. What it cannot cover is provider-specific
+behaviour: B2 and Wasabi answering those same probes with "unsupported" and
+being held to the engine's refusal path instead, R2's `auto` region, and the
+write-checksum and key-edge rows at the end of this document. Those stay manual
+runs against that provider.
+
+To reproduce the job by hand, run the same four binaries against the same
+server as in the recipe above:
+
+```bash
+cargo test -p s3drive-provider-s3 --test provider_it --test provider_it_objects \
+  --test provider_it_listing --test provider_it_multipart -- --nocapture
+```
+
+and read the log the same way: `grep` for `SKIP` and for the `PROBE` lines.
+
 ## What the scenarios prove
 
 | test | what it pins down |
@@ -168,12 +220,31 @@ fails loudly, because the adapter claimed a capability it does not have.
 
 | endpoint | version | date | result |
 | --- | --- | --- | --- |
+| CI job `providers`, SeaweedFS release binary on `ubuntu-latest` | 4.59 | -- | not yet observed: the first run of the job is pending, see below |
 | SeaweedFS, `weed server -s3` on 127.0.0.1:8333 (path-style, static keys) | 4.59 | 2026-12-24 | 17 passed, 1 failed: `empty_object_roundtrips_as_zero_bytes` (see below). Both conditional probes came back `confirmed` |
 | MinIO AIStor, local binary | `RELEASE.2026-09-19T17-05-25Z` | 2026-12-24 | unusable without a licence: every S3 operation denied at the gateway |
 | No endpoint configured | -- | 2026-12-24 | 18 tests green through the skip path, 0.01 s |
 
 A "last run against X" line is worth keeping current: the capability matrix
-(`research/provider-matrix.md`) is documentation, this table is evidence.
+(`research/provider-matrix.md`) is documentation, this table is evidence. The CI
+row is filled in once the job has actually gone green on the runner; until then
+it is a claim about the workflow, not evidence about a server.
+
+### Not yet observed in CI
+
+The `providers` job is written against the recipe above but has not produced a
+green run on GitHub's runners: Actions is blocked on billing for this
+repository, so nothing in `.github/workflows` has executed since the job was
+added. Everything up to the suite itself was verified without a runner -- the
+workflow parses, `actionlint` is clean, every `run:` body is valid shell, the
+log-assertion step was exercised against synthetic cargo output (18 passed =
+green; a per-scenario `SKIP`, the endpoint-less `SKIP`, 17 passed, or a missing
+`PROBE` line = red), and the pinned release, its md5, the tarball layout
+(`weed` at top level) and the image-free `weed server` invocation match what the
+2026-12-24 local run used. What is unverified is the part only a runner can show:
+cargo build on Linux and the suite's timing there. The first green run should
+move this section and the table row from "pending" to a date.
+
 
 ### Fixed finding: a zero-byte object could not be read back
 
@@ -218,6 +289,13 @@ span remains an error. The scenario is green against SeaweedFS 4.59
   behaviour, part-size boundaries). These are rows 1, 6, 9 and 11 of the live
   probe suite in `research/provider-matrix.md` §10 and need a deliberate,
   provider-specific profile -- they are not part of this contract suite.
+- **Every provider except SeaweedFS.** CI drives one endpoint, and it is the one
+  that answers "yes" to both conditional probes. The branches that only appear
+  on other providers -- B2 and Wasabi refusing a conditional header, R2's `auto`
+  region, an endpoint whose `CompleteMultipartUpload` ignores `If-None-Match`
+  while its `PutObject` honours it -- exist only as manual runs against that
+  provider. A green `providers` job says the adapter still works against a
+  demanding endpoint; it says nothing about B2, Wasabi or R2.
 
 ## Cleanup
 
