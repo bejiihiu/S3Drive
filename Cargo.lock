@@ -2254,7 +2254,11 @@ dependencies = [
  "criterion",
  "s3drive-cache",
  "s3drive-core",
+ "s3drive-fs",
+ "s3drive-metadata",
+ "s3drive-namespace",
  "s3drive-storage",
+ "s3drive-utils",
  "tokio",
  "tokio-util",
 ]
