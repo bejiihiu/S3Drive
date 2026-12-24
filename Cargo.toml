@@ -80,7 +80,6 @@ clap_complete = "4.6.12"
 
 # errors / logging / metrics
 thiserror = "2.0.21"
-anyhow = "1.0.105"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "json"] }
 metrics = "0.25.1"
