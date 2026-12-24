@@ -33,6 +33,7 @@ use std::path::PathBuf;
 use semver::Version;
 
 pub mod asset;
+pub mod cli;
 pub mod config;
 pub mod download;
 pub mod error;

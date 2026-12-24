@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "s3drive command line: config, cache, status, doctor, service and mount surfaces"
+description = "s3drive command line: setup, config, cache, status, doctor, service, mount and update surfaces"
 
 [lints]
 workspace = true
@@ -22,12 +22,14 @@ clap = { workspace = true }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-config = { path = "../s3drive-config" }
 s3drive-fs = { path = "../s3drive-fs" }
+s3drive-installer = { path = "../s3drive-installer", optional = true }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-provider-s3 = { path = "../s3drive-provider-s3" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-telemetry = { path = "../s3drive-telemetry" }
+s3drive-updater = { path = "../s3drive-updater", optional = true }
 s3drive-winfsp = { path = "../s3drive-winfsp", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -35,6 +37,15 @@ tokio-util = { workspace = true }
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
+# What the release ships is one exe that does everything, so both are on by
+# default: `s3drive setup` has to run the wizard and `s3drive update` has to
+# talk to GitHub. Turning them off leaves a mount-only CLI for CI and for
+# debugging an install, without the wizard or the HTTPS client in the image.
+default = ["setup", "update"]
+# Run the installer wizard as `s3drive setup`.
+setup = ["dep:s3drive-installer"]
+# Check GitHub Releases and swap the binary as `s3drive update`.
+update = ["dep:s3drive-updater"]
 # Link the WinFsp host into the binary so `s3drive mount` can actually mount.
 # Off by default: it pulls the bindings in and needs libclang at build time, so
 # the plain `cargo build` of this workspace keeps working without either.

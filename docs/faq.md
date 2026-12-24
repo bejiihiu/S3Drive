@@ -10,9 +10,10 @@ the consistency layer and a CLI whose config, cache, status, doctor
 and service commands work. On top of that, `s3drive mount` brings a
 configured bucket up as a drive letter (WinFsp 2.2 must be installed),
 and `s3drive unmount` or Ctrl+C takes it down again; the mount
-lifecycle is exercised by live tests against a real volume. What is
-still ahead: the installer wizard as a subcommand, the first published
-release, and a live mount against real credentials. See the
+lifecycle is exercised by live tests against a real volume. `s3drive setup`
+installs the machine from one exe, and `s3drive update check` asks GitHub for a
+newer release. What is still ahead: the first published release, a scheduled
+update check, and a live mount against real credentials. See the
 [roadmap](../README.md#roadmap).
 
 Building without the `winfsp-host` feature gives you a binary that

@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod dispatch;
 pub mod doctor;
 pub mod engine;
 pub mod error;
@@ -21,7 +22,9 @@ pub mod stop;
 pub use cli::{
     AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ServiceCommand, StartMode,
 };
-pub use error::{CliError, EXIT_ENGINE_NOT_LINKED, EXIT_FAILURE};
+#[cfg(feature = "update")]
+pub use cli::{UpdateArgs, UpdateCommand};
+pub use error::{CliError, EXIT_ENGINE_NOT_LINKED, EXIT_FAILURE, Outcome};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,11 +36,19 @@ use cli::Command as Cmd;
 /// How long the doctor waits for an endpoint before calling it dead.
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Exit code for "the run finished, but some steps did not reach their target".
+/// The same number the standalone installer always used.
+pub const EXIT_INCOMPLETE_STEPS: u8 = 2;
+
 /// Run one parsed command. Output goes to stdout; a failure comes back as
 /// [`CliError`] and the binary turns its exit code into its own.
-pub fn run(cli: Cli) -> Result<(), CliError> {
+pub fn run(cli: Cli) -> Result<Outcome, CliError> {
     let config_path = paths::config_path(cli.config.as_deref());
     match cli.command {
+        #[cfg(feature = "setup")]
+        Cmd::Setup(args) => run_setup(&args),
+        #[cfg(feature = "update")]
+        Cmd::Update(args) => run_update(args.command),
         Cmd::Config(command) => run_config(command, &config_path),
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status => run_status(&config_path),
@@ -48,15 +59,42 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-fn run_config(command: ConfigCommand, config_path: &Path) -> Result<(), CliError> {
+/// The setup wizard, which keeps its own exit codes: 0 done, 2 finished with
+/// failures.
+#[cfg(feature = "setup")]
+fn run_setup(args: &s3drive_installer::cli::SetupArgs) -> Result<Outcome, CliError> {
+    let failed = s3drive_installer::cli::run(args)?;
+    Ok(if failed == 0 {
+        Outcome::DONE
+    } else {
+        Outcome::new(EXIT_INCOMPLETE_STEPS)
+    })
+}
+
+/// The updater keeps its own contract, including exit code 10 for "a newer
+/// release exists"; that code travels through untouched.
+#[cfg(feature = "update")]
+fn run_update(command: UpdateCommand) -> Result<Outcome, CliError> {
+    let options = match command {
+        UpdateCommand::Check { config } => {
+            s3drive_updater::cli::Options::check().with_config(config)
+        }
+        UpdateCommand::Apply { config, dry_run } => {
+            s3drive_updater::cli::Options::apply(dry_run).with_config(config)
+        }
+    };
+    Ok(Outcome::new(s3drive_updater::cli::execute(&options)?))
+}
+
+fn run_config(command: ConfigCommand, config_path: &Path) -> Result<Outcome, CliError> {
     match command {
         ConfigCommand::Validate => print!("{}", config::validate_report(config_path)?),
         ConfigCommand::Show => print!("{}", config::show_report(config_path)?),
     }
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
-fn run_cache(command: CacheCommand, config_path: &Path) -> Result<(), CliError> {
+fn run_cache(command: CacheCommand, config_path: &Path) -> Result<Outcome, CliError> {
     match command {
         CacheCommand::Inspect { dir } => {
             let root = cache_root(dir.as_deref(), config_path)?;
@@ -67,17 +105,17 @@ fn run_cache(command: CacheCommand, config_path: &Path) -> Result<(), CliError> 
             print!("{}", cache::clear_report(&root, yes)?);
         }
     }
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
-fn run_status(config_path: &Path) -> Result<(), CliError> {
+fn run_status(config_path: &Path) -> Result<Outcome, CliError> {
     let service = service_manager()?;
     let cache = cache_root(None, config_path)?;
     print!("{}", status::report(config_path, &cache, &service));
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
-fn run_doctor(config_path: &Path) -> Result<(), CliError> {
+fn run_doctor(config_path: &Path) -> Result<Outcome, CliError> {
     let report = doctor::run(
         config_path,
         &doctor::Probes {
@@ -87,7 +125,7 @@ fn run_doctor(config_path: &Path) -> Result<(), CliError> {
     );
     print!("{}", report.render());
     if report.all_ok() {
-        Ok(())
+        Ok(Outcome::DONE)
     } else {
         Err(CliError::message(format!(
             "doctor found {} problem(s)",
@@ -96,7 +134,7 @@ fn run_doctor(config_path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn run_service(command: ServiceCommand) -> Result<(), CliError> {
+fn run_service(command: ServiceCommand) -> Result<Outcome, CliError> {
     let (manager, autostart) = service::system();
     let text = match command {
         ServiceCommand::Install {
@@ -133,17 +171,17 @@ fn run_service(command: ServiceCommand) -> Result<(), CliError> {
         }
     };
     print!("{text}");
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
-fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<(), CliError> {
+fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
     print!("{}", mount::mount(config_path, name, all)?);
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
-fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<(), CliError> {
+fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
     print!("{}", mount::unmount(config_path, name, all)?);
-    Ok(())
+    Ok(Outcome::DONE)
 }
 
 fn to_service_start(mode: StartMode) -> ServiceStart {
@@ -205,6 +243,28 @@ mod tests {
         };
         let error = run(cli).unwrap_err();
         assert!(error.to_string().contains("service start"), "{error}");
+        assert_eq!(error.exit_code(), EXIT_FAILURE);
+    }
+
+    /// A dry run nobody can answer stays a typed setup failure, with the
+    /// installer's own sentence and the plain failure exit code.
+    #[cfg(feature = "setup")]
+    #[test]
+    fn a_setup_dry_run_without_a_file_is_a_typed_error() {
+        let cli = Cli {
+            config: None,
+            command: Cmd::Setup(s3drive_installer::cli::SetupArgs {
+                scenario: None,
+                unattended: None,
+                dry_run: true,
+                yes: false,
+                data_dir: None,
+                exe: None,
+            }),
+        };
+        let error = run(cli).unwrap_err();
+        assert!(matches!(error, CliError::Setup(_)), "{error:?}");
+        assert!(error.to_string().contains("--unattended"), "{error}");
         assert_eq!(error.exit_code(), EXIT_FAILURE);
     }
 }

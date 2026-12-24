@@ -77,7 +77,7 @@ pub enum UpdateError {
         actual: String,
     },
 
-    #[error("{action} {path}")]
+    #[error("{action} {path}: {source}")]
     Io {
         action: String,
         path: PathBuf,
@@ -96,7 +96,7 @@ pub enum UpdateError {
 
     #[error(
         "the update to {version} is on disk but could not be recorded: {detail}. The next check \
-         will offer it again; fix the state file or run `installer repair`"
+         will offer it again; fix the state file or run `s3drive setup repair`"
     )]
     StateNotRecorded { version: String, detail: String },
 
@@ -130,7 +130,7 @@ pub enum UpdateError {
 
     #[error(
         "the update failed and the rollback did not complete: {detail}. The installation needs \
-         attention: run `installer repair`, then start the service again"
+         attention: run `s3drive setup repair`, then start the service again"
     )]
     RollbackFailed { detail: String },
 
@@ -149,6 +149,9 @@ pub enum UpdateError {
 
     #[error("{program} did not answer within {timeout_ms} ms; the process was killed")]
     HealthTimeout { program: String, timeout_ms: u64 },
+
+    #[error("{what} runs on Windows only")]
+    Platform { what: &'static str },
 }
 
 impl UpdateError {

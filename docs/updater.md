@@ -1,11 +1,14 @@
 # Auto-update
 
-S3Drive updates itself from GitHub Releases. The updater is a separate
-program, `updater.exe`, next to `installer.exe` in the release; it asks
-GitHub what the newest release is, and — when that release is newer than
-the version it last applied — downloads the published binary, verifies
-it, swaps it in, restarts the service and proves the new build still
-works. If it does not, the previous binary comes back automatically.
+S3Drive updates itself from GitHub Releases. The updater is part of the same
+program: `s3drive update check` asks GitHub what the newest release is, and —
+when that release is newer than the version it last applied — `s3drive update
+apply` downloads the published binary, verifies it, swaps it in, restarts the
+service and proves the new build still works. If it does not, the previous
+binary comes back automatically.
+
+A build of `s3drive-updater` on its own still answers to `updater check` and
+`updater apply`; the two are the same code with the same exit codes.
 
 The installer still owns installation: configuration, credentials, SCM
 registration, repair. The updater only replaces the executable of a
@@ -21,9 +24,12 @@ newer release exists, and the caller then runs `updater apply` from an
 elevated context. That keeps an idle machine idle.
 
 ```
-updater check [--config <path>]
-updater apply [--config <path>] [--dry-run]
+s3drive update check [--config <path>]
+s3drive update apply [--config <path>] [--dry-run]
 ```
+
+A copy of the exe named `updater.exe` takes the same two verbs without the
+`update` word: `updater check`, `updater apply --dry-run`.
 
 | Exit | Meaning |
 | --- | --- |
@@ -89,7 +95,7 @@ becomes a message that says to run it as administrator.
    `s3drive.exe.prev` back with the same atomic call, start again. The
    caller gets a `RolledBack` error naming the failed check; if the
    rollback itself fails, the error says the installation needs
-   `installer repair`.
+   attention: run `s3drive setup repair`, then start the service again.
 
 A digest mismatch, a missing asset, a rate limit or a failed health
 check never leaves a half-updated machine: the swap is atomic and the
@@ -182,8 +188,9 @@ stays on the build it has.
 
 ## How a release must be published
 
-- Publish bare executables as separate assets: `s3drive.exe` and
-  `installer.exe`, one digest each. No archive, no unpacking.
+- Publish one bare executable as an asset: `s3drive.exe`, with a digest. No
+  archive, no unpacking. It is the whole product — setup, the CLI, the service
+  and the updater — so there is nothing else to publish.
 - Upload through the API (`gh release upload`, or the release workflow),
   so GitHub populates `digest`. Files dragged into the web UI
   historically carry `digest: null`, and the updater refuses those.
@@ -199,7 +206,7 @@ stays on the build it has.
 - `doctor` probes the network, so it is the slowest step of an apply; the
   child is killed at `health_timeout_secs` rather than waited on forever.
 - `apply` drives the SCM service. A logon-task install has no service to
-  stop; run the installer there instead.
+  stop; run `s3drive setup install` on that machine instead.
 - Default TLS roots are the bundled webpki set. Behind a corporate proxy
   that re-signs traffic, the crate needs the `platform-verifier` feature
   and a note in this document.

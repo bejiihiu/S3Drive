@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// Command line entry point.
 #[derive(Debug, Parser)]
@@ -11,7 +11,10 @@ use clap::{Parser, Subcommand};
     name = "s3drive",
     version,
     about = "Mount S3 buckets as Windows drives",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    // `s3drive setup --version` has to answer: a release check runs it, and a
+    // copy named installer.exe reaches setup through the same subcommand
+    propagate_version = true
 )]
 pub struct Cli {
     /// Configuration file to use instead of the machine-wide default.
@@ -24,6 +27,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    // hidden: the release ships one exe, so a new user runs `s3drive`; setup
+    // arrives here through `s3drive setup` or through a copy named
+    // installer.exe
+    /// Set up, repair or remove S3Drive on this machine.
+    #[cfg(feature = "setup")]
+    #[command(hide = true)]
+    Setup(s3drive_installer::cli::SetupArgs),
+    /// Ask GitHub for a newer release, or install one.
+    #[cfg(feature = "update")]
+    #[command(hide = true)]
+    Update(UpdateArgs),
     /// Check the configuration document and print its summary.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -52,6 +66,31 @@ pub enum Command {
         /// Every configured mount.
         #[arg(long)]
         all: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    #[command(subcommand)]
+    pub command: UpdateCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UpdateCommand {
+    /// Ask GitHub for the latest release; exit 10 when one is newer.
+    Check {
+        /// JSON document overriding the updater's defaults.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// Download, verify, stop the service, swap the binary, start it again.
+    Apply {
+        /// JSON document overriding the updater's defaults.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Print what would happen and touch nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -143,6 +182,8 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+    #[cfg(feature = "setup")]
+    use clap::error::ErrorKind;
 
     #[test]
     fn config_validate_parses() {
@@ -178,6 +219,84 @@ mod tests {
     #[test]
     fn the_tree_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[cfg(feature = "setup")]
+    #[test]
+    fn setup_parses_under_s3drive() {
+        let cli = Cli::try_parse_from(["s3drive", "setup", "repair"]).unwrap();
+        match cli.command {
+            Command::Setup(args) => assert_eq!(
+                args.scenario,
+                Some(s3drive_installer::cli::ScenarioCommand::Repair)
+            ),
+            other => panic!("expected setup, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "setup")]
+    #[test]
+    fn setup_help_is_a_clean_exit() {
+        let error = Cli::try_parse_from(["s3drive", "setup", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+        assert_eq!(error.exit_code(), 0);
+    }
+
+    /// A release check runs `--version` on the shipped file, so a copy named
+    /// `installer.exe` has to answer it from inside the setup subcommand.
+    #[cfg(feature = "setup")]
+    #[test]
+    fn setup_version_is_a_clean_exit() {
+        let error = Cli::try_parse_from(["s3drive", "setup", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(error.exit_code(), 0);
+    }
+
+    #[cfg(feature = "setup")]
+    #[test]
+    fn an_unknown_setup_scenario_is_a_usage_error() {
+        let error = Cli::try_parse_from(["s3drive", "setup", "frobnicate"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[cfg(feature = "update")]
+    #[test]
+    fn update_check_and_apply_parse() {
+        let check = Cli::try_parse_from(["s3drive", "update", "check"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Check { config: None }
+            })
+        ));
+        let apply = Cli::try_parse_from([
+            "s3drive",
+            "update",
+            "apply",
+            "--dry-run",
+            "--config",
+            "u.json",
+        ])
+        .unwrap();
+        match apply.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Apply { config, dry_run },
+            }) => {
+                assert!(dry_run);
+                assert_eq!(config, Some(PathBuf::from("u.json")));
+            }
+            other => panic!("expected update apply, got {other:?}"),
+        }
+    }
+
+    /// Hidden means hidden: `s3drive --help` is the screen a person reads, and
+    /// setup/update arrive there through their own entry point.
+    #[test]
+    fn the_hidden_verbs_stay_out_of_the_help_screen() {
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("setup"), "{help}");
+        assert!(!help.contains("update"), "{help}");
     }
 
     #[test]

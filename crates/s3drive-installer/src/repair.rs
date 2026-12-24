@@ -83,7 +83,7 @@ fn check_config(ctx: &Context, report: &mut Report) -> Result<(), InstallerError
             report.push(
                 State::Failed,
                 "config",
-                format!("{error}; run `installer reconfigure` to write it again"),
+                format!("{error}; run `s3drive setup reconfigure` to write it again"),
             );
             Ok(())
         }
@@ -100,7 +100,7 @@ fn check_credentials(ctx: &Context, report: &mut Report) -> Result<(), Installer
             report.push(
                 State::Failed,
                 "credentials",
-                format!("{error}; run `installer reconfigure` to store the keys again"),
+                format!("{error}; run `s3drive setup reconfigure` to store the keys again"),
             );
             Ok(())
         }
@@ -218,6 +218,27 @@ mod tests {
         assert!(report.all_ok(), "{}", report.render());
         assert_eq!(report.state_of("binary"), Some(State::Repaired));
         assert!(layout.binary().is_file());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// Repair restores the one file the manifest names, and nothing else: the
+    /// answer to "where is the binary" is `bin\s3drive.exe` whatever setup ran
+    /// from.
+    #[test]
+    fn repair_restores_the_single_named_binary() {
+        let (layout, source, host) = installed("repair-one-binary", AutostartMode::LogonTask);
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.binary, layout.binary());
+        std::fs::remove_file(layout.binary()).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("binary"), Some(State::Repaired));
+        let names: Vec<String> = std::fs::read_dir(layout.bin_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["s3drive.exe".to_owned()]);
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

@@ -39,16 +39,17 @@ version.
   "Known limits" for why that matters.
 - Installs LLVM (`libclang` for bindgen), the Visual C++ environment and the
   WinFsp 2.2 runtime, the same recipe the live-mount CI job uses.
-- Builds the three shipped binaries with the mount engine linked in:
+- Builds the shipped binary with the mount engine linked in:
   ```
-  cargo build --release --features s3drive-cli/winfsp-host
+  cargo build --release -p s3drive-cli --features s3drive-cli/winfsp-host
   ```
-  (restricted to `s3drive-cli`, `s3drive-installer` and `s3drive-updater`).
-- Runs each executable with `--version` and checks that it prints the tag's
+  (the default features of `s3drive-cli` bring setup and update along, so that
+  one build contains the CLI, the setup wizard and the updater).
+- Runs the executable with `--version` and checks that it prints the tag's
   version. A binary that cannot start never becomes an asset.
 - Writes `SHA256SUMS.txt` (`sha256sum` format: hash, two spaces, file name).
-- Creates the release with `gh release create --generate-notes`, uploading
-  the executables and the sums file.
+- Creates the release with `gh release create --generate-notes`, uploading the
+  executable and the sums file.
 - Reads the release back through the API and fails the run unless every asset
   has a `sha256:<hex>` digest that matches `SHA256SUMS.txt`.
 
@@ -56,14 +57,23 @@ version.
 
 | Asset | What it is |
 | --- | --- |
-| `s3drive.exe` | the CLI and the service entry point; what the updater replaces |
-| `installer.exe` | the setup program; the thing a new user downloads |
-| `updater.exe` | `updater check` / `updater apply`, shipped next to the installer |
-| `SHA256SUMS.txt` | the same digests, for people who verify by hand |
+| `s3drive.exe` | the whole product: setup (`s3drive setup`), the CLI, the service entry point and the update (`s3drive update`) |
+| `SHA256SUMS.txt` | the digests, for people who verify by hand |
 
-Bare executables, one file per digest, no archive: the updater downloads one
-asset and verifies one hash, and unpacking would put a second format between
-the published digest and the file on disk.
+One file, one digest, no archive: the user downloads `s3drive.exe`, runs
+`s3drive setup`, and the updater later replaces that same asset name. Unpacking
+would put a second format between the published digest and the file on disk.
+
+`s3drive-installer` and `s3drive-updater` still build their own `installer.exe`
+and `updater.exe`; those are useful for CI and for reproducing a bug from a
+single surface, and they are not release assets. The published exe answers to
+those names anyway when a copy is renamed (see
+[the installer](installer.md#command-line)), so nothing that used to work on a
+user's machine stops working.
+
+The asset name is not cosmetic: `s3drive-updater` looks for an asset called
+exactly `s3drive.exe` and refuses a release that does not carry one with a
+digest.
 
 ## Why the digest depends on the API
 
@@ -102,8 +112,8 @@ provenance (`gh attestation verify`), which this pipeline does not do yet.
 ## Checking an update by hand
 
 ```
-updater check          # exit 10 means a newer release is out
-updater apply --dry-run
+s3drive update check          # exit 10 means a newer release is out
+s3drive update apply --dry-run
 gh release view vX.Y.Z --json assets --jq '.assets[] | "\(.name) \(.digest)"'
 ```
 
