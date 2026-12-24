@@ -20,7 +20,7 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use s3drive_core::{
-    CompletedPart, ObjectKey, PartNumber, Revision as StorageRevision, WriteCondition,
+    CompletedPart, ObjectKey, PartNumber, Revision as StorageRevision, UploadId, WriteCondition,
 };
 use s3drive_metadata::{JournalOpType, JournalState};
 use s3drive_namespace::{EntryId, EntryKind, EntryRecord, Revision};
@@ -214,32 +214,52 @@ impl Inner {
         let mut parts: Vec<CompletedPart> = Vec::new();
         let mut offset = 0u64;
         let mut number = 1u32;
-        while offset < size {
-            let len = (size - offset).min(self.config.part_size);
-            let chunk_len = usize::try_from(len)
-                .map_err(|_| FsError::InvalidConfig("part does not fit usize".to_owned()))?;
-            let data = self
-                .read_range(entry, Some(&mut *staging), offset, chunk_len)
-                .await?;
-            if data.len() != chunk_len {
-                return Err(FsError::Unsupported(format!(
-                    "assembled {} bytes for a {chunk_len}-byte part",
-                    data.len()
-                )));
+        // every failure after `create_multipart` owns the upload: the loop
+        // that feeds it, the part count, and the complete below. a multipart
+        // that is neither completed nor aborted keeps invisible parts alive
+        // until the provider's own orphan sweep, which is up to a day.
+        let parts_result = async {
+            while offset < size {
+                let len = (size - offset).min(self.config.part_size);
+                let chunk_len = usize::try_from(len)
+                    .map_err(|_| FsError::InvalidConfig("part does not fit usize".to_owned()))?;
+                let data = self
+                    .read_range(entry, Some(&mut *staging), offset, chunk_len)
+                    .await?;
+                if data.len() != chunk_len {
+                    return Err(FsError::Unsupported(format!(
+                        "assembled {} bytes for a {chunk_len}-byte part",
+                        data.len()
+                    )));
+                }
+                let part_number = PartNumber::new(number)?;
+                let uploaded = self
+                    .bounded("upload_part", |cancel| {
+                        self.store.upload_part(
+                            UploadPartRequest::new(
+                                key.clone(),
+                                upload_id.clone(),
+                                part_number,
+                                data,
+                            ),
+                            cancel,
+                        )
+                    })
+                    .await?;
+                parts.push(CompletedPart::new(part_number, uploaded.etag));
+                offset += len;
+                number += 1;
             }
-            let part_number = PartNumber::new(number)?;
-            let uploaded = self
-                .bounded("upload_part", |cancel| {
-                    self.store.upload_part(
-                        UploadPartRequest::new(key.clone(), upload_id.clone(), part_number, data),
-                        cancel,
-                    )
-                })
-                .await?;
-            parts.push(CompletedPart::new(part_number, uploaded.etag));
-            offset += len;
-            number += 1;
+            Ok::<_, FsError>(parts)
         }
+        .await;
+        let parts = match parts_result {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.abort_upload(&key, &upload_id).await;
+                return Err(error);
+            }
+        };
 
         let complete = CompleteMultipartRequest {
             key: key.clone(),
@@ -259,22 +279,29 @@ impl Inner {
                 // the upload is dead either way; aborting keeps the bucket
                 // from collecting invisible parts. a conflict is not fixed by
                 // a retry of the same upload, see the storage trait docs.
-                if let Err(abort) = self
-                    .bounded("abort_multipart", |cancel| {
-                        self.store.abort_multipart(
-                            AbortMultipartRequest {
-                                key: key.clone(),
-                                upload_id: upload_id.clone(),
-                            },
-                            cancel,
-                        )
-                    })
-                    .await
-                {
-                    tracing::warn!(error = %abort, "aborting a failed multipart upload failed");
-                }
+                self.abort_upload(&key, &upload_id).await;
                 Err(error)
             }
+        }
+    }
+
+    /// Best-effort abort of a multipart upload nothing will complete. the
+    /// failure that brought us here is the one the caller gets, so an abort
+    /// that also fails is a warning and never a replacement error.
+    async fn abort_upload(&self, key: &ObjectKey, upload_id: &UploadId) {
+        if let Err(abort) = self
+            .bounded("abort_multipart", |cancel| {
+                self.store.abort_multipart(
+                    AbortMultipartRequest {
+                        key: key.clone(),
+                        upload_id: upload_id.clone(),
+                    },
+                    cancel,
+                )
+            })
+            .await
+        {
+            tracing::warn!(error = %abort, "aborting a multipart upload failed");
         }
     }
 

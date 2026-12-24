@@ -145,19 +145,19 @@ async fn an_interrupted_part_leaves_no_object_behind() {
         world.store.object(&entry.object_key).is_none(),
         "one part out of two is not a file"
     );
-    // finding, pinned here so a fix is deliberate: the abort is wired to a
-    // failed `complete_multipart` only (crates/s3drive-fs/src/commit.rs:259).
-    // a part that dies returns through `?` at the `upload_part` call
-    // (commit.rs:232) and leaves the multipart upload behind in the bucket --
-    // invisible parts that only the 24h orphan grace reclaims, while the
-    // comment a few lines down says the abort exists exactly to keep that
-    // from happening.
+    // a failure anywhere after `create_multipart` owns the upload: the
+    // part loop, the part count, the complete. anything less leaves parts in
+    // the bucket that nothing looks at again but the 24h orphan sweep.
     assert_eq!(
         world.store.upload_count(),
-        1,
-        "an interrupted part leaves a dangling multipart upload"
+        0,
+        "an interrupted part must not leave a dangling multipart upload"
     );
-    assert_eq!(world.store.aborts(), 0, "and nothing ever aborts it");
+    assert_eq!(
+        world.store.aborts(),
+        1,
+        "the upload that died mid-part was aborted"
+    );
 
     drop(handle);
     let crash = session.crash();
