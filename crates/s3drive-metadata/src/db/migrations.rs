@@ -37,7 +37,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         });
     }
     while version < SCHEMA_VERSION {
-        let sql = MIGRATIONS[version as usize];
+        let sql = migration_step(version)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", version + 1)?;
@@ -45,4 +45,19 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         version += 1;
     }
     Ok(())
+}
+
+/// The SQL for one version step. The table length is checked against
+/// `SCHEMA_VERSION` at compile time (see `schema`), so a gap cannot reach a
+/// running binary; this lookup keeps the failure typed anyway instead of
+/// indexing a slice and panicking at open.
+pub(super) fn migration_step(version: i64) -> Result<&'static str> {
+    usize::try_from(version)
+        .ok()
+        .and_then(|index| MIGRATIONS.get(index).copied())
+        .ok_or(MetadataError::MissingMigration {
+            version,
+            steps: MIGRATIONS.len(),
+            supported: SCHEMA_VERSION,
+        })
 }

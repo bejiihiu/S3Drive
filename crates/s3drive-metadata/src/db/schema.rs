@@ -79,3 +79,12 @@ CREATE INDEX idx_journal_created ON journal_operations(created_at);
 ";
 
 pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+
+// The runner walks `MIGRATIONS` by version, so the table has to hold exactly
+// one step per version. Bumping `SCHEMA_VERSION` without appending its step is
+// a build error here rather than an out-of-bounds index the first time some
+// database is opened.
+const _: () = assert!(
+    MIGRATIONS.len() as i64 == SCHEMA_VERSION,
+    "MIGRATIONS must hold exactly SCHEMA_VERSION steps"
+);

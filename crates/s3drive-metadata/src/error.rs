@@ -79,6 +79,20 @@ pub enum MetadataError {
         /// Mode JSON the caller asked for.
         requested: String,
     },
+    /// `SCHEMA_VERSION` claims a step the migration table does not hold. The
+    /// two are asserted equal at compile time, so this is a last-resort answer
+    /// for a table built somewhere else, not a shape a shipped build reaches.
+    #[error(
+        "no migration step for schema version {version}: the table holds {steps} step(s) but the build claims {supported}"
+    )]
+    MissingMigration {
+        /// Version the runner asked for.
+        version: i64,
+        /// Number of steps actually in the table.
+        steps: usize,
+        /// Highest version this build claims to support.
+        supported: i64,
+    },
     /// The journal operation is for a different kind of work than the
     /// caller assumes (e.g. `commit_file` handed a delete operation).
     #[error("journal operation {id} has op type {op_type:?}; this operation requires {expected}")]
