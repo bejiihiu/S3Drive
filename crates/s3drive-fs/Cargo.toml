@@ -18,6 +18,7 @@ s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 s3drive-utils = { path = "../s3drive-utils" }
+futures-util = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }

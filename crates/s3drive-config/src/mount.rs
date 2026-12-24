@@ -13,6 +13,9 @@ use crate::error::ConfigError;
 pub const MIN_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 /// Largest multipart part size any provider accepts.
 pub const MAX_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Most parts of one commit that may be uploaded at once. A part is a buffer
+/// in memory before it is a request, so this is a RAM bound, not taste.
+pub const MAX_PART_CONCURRENCY: u32 = 16;
 /// Smallest volume size a mount may claim. Below this a virtual volume is
 /// useless enough that the number is almost certainly a typo.
 pub const MIN_VOLUME_SIZE_BYTES: u64 = 1024 * 1024;
@@ -93,6 +96,15 @@ impl MultipartConfig {
             return Err(ConfigError::invalid(
                 format!("{field_prefix}.max_concurrency"),
                 "must be at least 1",
+            ));
+        }
+        if self.max_concurrency > MAX_PART_CONCURRENCY {
+            return Err(ConfigError::invalid(
+                format!("{field_prefix}.max_concurrency"),
+                format!(
+                    "{} parts in flight exceeds the {MAX_PART_CONCURRENCY} sane maximum (each one is a buffer in memory)",
+                    self.max_concurrency
+                ),
             ));
         }
         Ok(())

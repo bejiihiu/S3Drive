@@ -2545,6 +2545,7 @@ name = "s3drive-fs"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "metrics",
  "metrics-util",
  "s3drive-cache",

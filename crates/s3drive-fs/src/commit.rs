@@ -16,8 +16,10 @@
 //! conflict. nothing is retried against a fresh base behind the user's back.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use s3drive_core::{
     CompletedPart, ObjectKey, PartNumber, Revision as StorageRevision, UploadId, WriteCondition,
 };
@@ -27,6 +29,7 @@ use s3drive_storage::{
     AbortMultipartRequest, CompleteMultipartRequest, CreateMultipartRequest, StorageError,
     UploadPartRequest,
 };
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::engine::{Inner, OpenState};
@@ -224,37 +227,61 @@ impl Inner {
         // that is neither completed nor aborted keeps invisible parts alive
         // until the provider's own orphan sweep, which is up to a day.
         let parts_result = async {
-            while offset < size {
-                let len = (size - offset).min(self.config.part_size);
-                let chunk_len = usize::try_from(len)
-                    .map_err(|_| FsError::InvalidConfig("part does not fit usize".to_owned()))?;
-                let data = self
-                    .read_range(entry, Some(&mut *staging), offset, chunk_len)
-                    .await?;
-                if data.len() != chunk_len {
-                    return Err(FsError::Unsupported(format!(
-                        "assembled {} bytes for a {chunk_len}-byte part",
-                        data.len()
-                    )));
+            // the window is the semaphore: a part is read out of staging only
+            // with a permit in hand, so `part_concurrency` bounds both the
+            // calls on the wire and the bytes in flight
+            let permits = Arc::new(Semaphore::new(self.config.part_concurrency.max(1)));
+            let limit = self.config.part_concurrency.max(1);
+            let mut uploading: FuturesUnordered<_> = FuturesUnordered::new();
+            loop {
+                while offset < size && uploading.len() < limit {
+                    let len = (size - offset).min(self.config.part_size);
+                    let chunk_len = usize::try_from(len).map_err(|_| {
+                        FsError::InvalidConfig("part does not fit usize".to_owned())
+                    })?;
+                    let data = self
+                        .read_range(entry, Some(&mut *staging), offset, chunk_len)
+                        .await?;
+                    if data.len() != chunk_len {
+                        return Err(FsError::Unsupported(format!(
+                            "assembled {} bytes for a {chunk_len}-byte part",
+                            data.len()
+                        )));
+                    }
+                    let part_number = PartNumber::new(number)?;
+                    let permit = Arc::clone(&permits).acquire_owned().await.map_err(|_| {
+                        FsError::Unsupported("the part semaphore was closed".to_owned())
+                    })?;
+                    let part_key = key.clone();
+                    let part_upload = upload_id.clone();
+                    uploading.push(async move {
+                        let result = self
+                            .bounded("upload_part", |cancel| {
+                                self.store.upload_part(
+                                    UploadPartRequest::new(
+                                        part_key,
+                                        part_upload,
+                                        part_number,
+                                        data,
+                                    ),
+                                    cancel,
+                                )
+                            })
+                            .await;
+                        drop(permit);
+                        result.map(|uploaded| CompletedPart::new(part_number, uploaded.etag))
+                    });
+                    offset += len;
+                    number += 1;
                 }
-                let part_number = PartNumber::new(number)?;
-                let uploaded = self
-                    .bounded("upload_part", |cancel| {
-                        self.store.upload_part(
-                            UploadPartRequest::new(
-                                key.clone(),
-                                upload_id.clone(),
-                                part_number,
-                                data,
-                            ),
-                            cancel,
-                        )
-                    })
-                    .await?;
-                parts.push(CompletedPart::new(part_number, uploaded.etag));
-                offset += len;
-                number += 1;
+                match uploading.next().await {
+                    // parts come back in whatever order the provider answered;
+                    // `complete` wants part order, so it is restored below
+                    Some(uploaded) => parts.push(uploaded?),
+                    None => break,
+                }
             }
+            parts.sort_by_key(|part| part.part_number.get());
             Ok::<_, FsError>(parts)
         }
         .await;

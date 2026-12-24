@@ -145,6 +145,58 @@ async fn a_single_put_sends_nothing_when_the_provider_never_confirmed() {
     assert_eq!(h.store.put_checksums(), vec![None]);
 }
 
+/// `multipart.max_concurrency` is the window: four parts under a limit of two
+/// are sent two at a time, never more, and the object still assembles in part
+/// order. The store's per-call delay is what makes the window observable at
+/// all -- without it a part finishes before the next one is read.
+#[tokio::test]
+async fn parts_upload_two_at_a_time() {
+    let part = 5 << 20; // the provider minimum for non-final parts
+    let payload_len = 3 * part + 1; // four parts, the last one a single byte
+    let h = Harness::tuned(|config| {
+        config
+            .with_part_size(part)
+            .with_part_concurrency(2)
+            .with_put_threshold(0)
+    })
+    .await;
+    let file = h.create_file("parts.bin").await;
+    let payload = vec![0x11u8; payload_len as usize];
+    let handle = h.engine.open("parts.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, &payload).await.unwrap();
+    h.store.set_delay(std::time::Duration::from_millis(20));
+    handle.close().await.unwrap();
+
+    assert_eq!(
+        h.object(&file).map(|bytes| bytes.len()),
+        Some(payload.len()),
+        "every part landed in order"
+    );
+    assert_eq!(h.store.part_count(), 4);
+    assert_eq!(
+        h.store.parts_peak(),
+        2,
+        "the configured window, and nothing beyond it"
+    );
+}
+
+/// A part the provider refuses takes the whole upload down: the error reaches
+/// the caller and the upload is aborted, so no invisible parts are left for the
+/// provider's own sweep to find a day later.
+#[tokio::test]
+async fn a_failed_part_aborts_the_upload() {
+    let h = Harness::tuned(|config| config.with_put_threshold(0)).await;
+    let file = h.create_file("boom.bin").await;
+    h.store.fail_part(1);
+    let handle = h.engine.open("boom.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, &[0x22u8; BLOCK as usize]).await.unwrap();
+    let error = handle.flush().await.unwrap_err();
+
+    assert!(matches!(error, FsError::Storage(_)), "got {error:?}");
+    assert_eq!(h.store.upload_count(), 0, "the upload was aborted");
+    assert!(h.object(&file).is_none(), "nothing landed");
+}
+
 /// The provider's etag becomes the entry's revision, whichever shape the
 /// commit took.
 #[tokio::test]

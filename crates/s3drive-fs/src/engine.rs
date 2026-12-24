@@ -48,6 +48,12 @@ pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 /// file a person would call "small" does not deserve that.
 pub const DEFAULT_PUT_THRESHOLD: u64 = 8 * 1024 * 1024;
 
+/// Most parts of one commit that may be on the wire at once. A part is read
+/// into memory before it is sent, so this number times the part size is the
+/// commit's RAM bill: sixteen parts of the default 32 MiB is already more
+/// parallelism than any link needs and still a bounded half gigabyte.
+pub const MAX_PART_CONCURRENCY: usize = 16;
+
 /// How the engine is wired.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -55,6 +61,11 @@ pub struct EngineConfig {
     pub staging_dir: PathBuf,
     /// Bytes per multipart part. must be at least [`MIN_PART_SIZE`].
     pub part_size: u64,
+    /// How many parts of one commit may be on the wire at once. This is also
+    /// the RAM bound on a commit's in-flight parts (`part_concurrency *
+    /// part_size`), because a part is read from staging only when a permit is
+    /// in hand.
+    pub part_concurrency: usize,
     /// Largest file that commits as a single conditional put; `0` sends every
     /// commit through multipart (an empty file still takes one put: providers
     /// reject an upload with no parts). Above the threshold the whole file is
@@ -81,6 +92,7 @@ impl EngineConfig {
         Self {
             staging_dir: staging_dir.into(),
             part_size: DEFAULT_PART_SIZE,
+            part_concurrency: 4,
             put_threshold: DEFAULT_PUT_THRESHOLD,
             unconditional_commits: false,
             store_timeout: None,
@@ -98,6 +110,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_part_size(mut self, part_size: u64) -> Self {
         self.part_size = part_size;
+        self
+    }
+
+    /// Override how many parts of one commit may be in flight.
+    #[must_use]
+    pub fn with_part_concurrency(mut self, concurrency: usize) -> Self {
+        self.part_concurrency = concurrency;
         self
     }
 
@@ -120,6 +139,17 @@ impl EngineConfig {
             return Err(FsError::InvalidConfig(format!(
                 "part_size {} is below the {MIN_PART_SIZE}-byte provider minimum for non-final parts",
                 self.part_size
+            )));
+        }
+        if self.part_concurrency == 0 {
+            return Err(FsError::InvalidConfig(
+                "part_concurrency must be at least 1".to_owned(),
+            ));
+        }
+        if self.part_concurrency > MAX_PART_CONCURRENCY {
+            return Err(FsError::InvalidConfig(format!(
+                "part_concurrency {} exceeds the sane maximum of {MAX_PART_CONCURRENCY} parts in flight",
+                self.part_concurrency
             )));
         }
         Ok(())

@@ -165,11 +165,14 @@ async fn open_cache(
     ))
 }
 
-/// The engine's own settings: staging, part size, and the ceiling on one store
-/// call.
+/// The engine's own settings: staging, part size, part concurrency, and the
+/// ceiling on one store call.
 fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConfig {
     EngineConfig::new(layout.staging(name))
         .with_part_size(mount.multipart.part_size.as_bytes())
+        .with_part_concurrency(
+            usize::try_from(mount.multipart.max_concurrency).unwrap_or(usize::MAX),
+        )
         // the commit class is the one that talks to the store for the longest,
         // so its deadline is the right ceiling for one store call
         .with_store_timeout(std::time::Duration::from_millis(mount.deadlines.commit_ms))
@@ -276,6 +279,10 @@ commit_ms = 900000
         assert_eq!(engine.part_size, 16 * 1024 * 1024);
         assert_eq!(engine.store_timeout, Some(Duration::from_secs(900)));
         assert!(!engine.unconditional_commits);
+        assert_eq!(
+            engine.part_concurrency, 4,
+            "multipart.max_concurrency reaches the engine"
+        );
         assert_eq!(
             live.engine.block_size(),
             1024 * 1024,
