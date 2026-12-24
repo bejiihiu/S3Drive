@@ -1,0 +1,186 @@
+# Providers
+
+A practical guide to the S3-compatible endpoints S3Drive targets: what
+to put in the mount configuration, what each provider has actually
+confirmed, and what to check before trusting one in production.
+
+The source of record for every provider claim here is the
+[provider capability matrix](research/provider-matrix.md) (checked
+2026-12-20, with per-claim sources); this page is the operating
+summary. Where a provider's documentation is silent, that is recorded
+as a finding: the engine treats anything unconfirmed as unavailable.
+
+## How the engine treats an unknown provider
+
+The adapter's `Capabilities` default to honest-unknown: conditional
+writes `Unknown` (treated as unavailable), multipart/copy/range reads
+off. A commit or delete that needs a write condition fails with a typed
+error (`FsError::ConditionalWritesUnavailable`, surfaced to
+applications as `STATUS_MEDIA_WRITE_PROTECTED`) unless the endpoint's
+capabilities say `Confirmed` — there is no silent fallback to
+unconditional writes. The only way to write without conditions is
+explicit configuration (`unconditional_commits` on the engine), which
+trades optimistic concurrency for the provider's last-writer-wins
+behaviour.
+
+So a provider with unproven conditional writes still mounts and works;
+what it does not get is the guarantee that two clients cannot silently
+overwrite each other. See
+[architecture/consistency-and-recovery.md](architecture/consistency-and-recovery.md)
+for what that guarantee protects.
+
+## Provider profiles
+
+### AWS S3
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `s3.<region>.amazonaws.com` (region endpoint) |
+| Region | a real region |
+| Addressing | virtual-hosted default; path-style allowed for general purpose buckets (directory buckets are virtual-host-only) |
+
+Conditional writes (`If-Match` / `If-None-Match`) are documented and
+atomic on `PutObject`, `CompleteMultipartUpload` and `CopyObject` —
+the reference model for S3Drive's optimistic concurrency. Two
+concurrent conditional creates: exactly one 200, the loser gets 412. A
+concurrent delete during a conditional write returns 409
+(`ConditionalRequestConflict`); a `PutObject` may be retried, a
+multipart upload must be re-initiated. An in-progress multipart upload
+is invisible to another client's conditional put — the later complete
+fails 412, which is why the engine's commit path aborts and stops on a
+conflict instead of retrying.
+
+Limits: 5 GB single request, parts 5 MiB – 5 GiB (last part free),
+10,000 parts, ~48.8 TiB per object (the limits page has historically
+quoted other figures for the same number — re-read it before
+hardcoding), keys up to 1,024 bytes. Unfinished multipart uploads are
+cleaned only by a configured lifecycle rule
+(`AbortIncompleteMultipartUpload`).
+
+### Cloudflare R2
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` |
+| Region | `auto` (empty or `us-east-1` alias to it) |
+| Addressing | both styles documented by example; no policy sentence — probe the account endpoint |
+
+Conditional `PutObject` and `CompleteMultipartUpload` are documented
+and atomic. Details that matter to the adapter: `If-Match` uses strong
+comparison, `If-None-Match` weak, ETags must be double-quoted;
+conditions on `CreateMultipartUpload` are checked once at initiation
+and *not* stored with the upload id, so create-only semantics must send
+the header on complete; a failed condition on complete **aborts the
+upload** and later calls for that upload id return
+`404 NoSuchUpload`. The engine's multipart flow accounts for both.
+
+Limits: 5 TiB objects (4.995 TiB effective), 5 GiB single request and
+per part, 10,000 parts, keys 1,024 bytes. R2 caps concurrent writes
+**per key** at 1/second — a 429 above that; the retry policy sees it as
+transient.
+
+### Backblaze B2 (S3 API)
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `s3.<region>.backblazeb2.com/<bucket>/<key>` (bucket in path) |
+| Region | the account's single region; buckets cannot leave it |
+| Addressing | path-style |
+
+Conditional writes are **not documented** — the S3 `PutObject` header
+table lists no conditional header, and one independent measurement
+(2026-12-04) reports `501 NotImplemented` for `If-None-Match: *` on
+`PUT`. Treat B2 as having no optimistic concurrency until a live probe
+disproves that: the engine will refuse conditional commits and ask for
+the explicit opt-in above. Every bucket is versioned by default, so a
+delete by name removes only the newest version.
+
+Limits: parts 5 MB – 5 GB (decimal MB, not MiB — the minimum differs
+from AWS's by 242,880 bytes), 10,000 parts, 10 TB large files; the
+single-`PutObject` ceiling on the S3 API itself is undocumented. The
+native model checksums parts with SHA-1; the S3-API checksum surface is
+undocumented. The S3 surface is otherwise the narrowest of the five
+(no IAM roles, no object tagging, only canned ACLs, HTTPS only).
+
+### MinIO (AIStor)
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | the deployment FQDN |
+| Region | not modelled; any string is accepted (`us-east-1` is the usual pick) |
+| Addressing | path-style by default; virtual-hosted only with `MINIO_DOMAIN` (wildcard DNS + TLS SAN). Use `force_path_style = true` |
+
+Conditional `PutObject` is documented (broader than AWS: `If-Match`
+also on `DeleteObject` and `CreateMultipartUpload`), **with a
+qualification**: `If-Match` against a *missing* key returned 200 and
+created the object on releases before the September 2025 fix — exactly
+the create-only case S3Drive depends on. Deployments older than that
+fix cannot be trusted with `If-Match` even though the feature is
+documented. Conditional `CompleteMultipartUpload` is **absent** from
+the compatibility table, so conditional completion is unproven here
+too.
+
+Limits: 5 TiB single PUT, ~48 PiB objects, parts 5 MiB – 5 TiB, keys
+1,024 bytes (safe mode), user metadata capped at 2 KiB. Quirks the
+engine cares about: `ListMultipartUploads` requires the exact object
+name as a prefix (which matches how recovery lists uploads for one
+key), and a key that is a prefix of another key makes `LIST` return an
+empty result set at the collision point. Stale uploads are swept
+server-wide every 24 h by default — shorter than most providers, which
+the recovery grace periods comfortably exceed.
+
+### Wasabi
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `s3.wasabisys.com` or the region URL |
+| Region | any string signs; `us-east-1` default |
+| Addressing | both styles; path-style recommended |
+
+Conditional writes are **not documented** — the API reference describes
+variations from AWS in other areas and never mentions conditional
+headers, and the error table has no `PreconditionFailed` entry. Probe
+before enabling. A trap to remember: a wrong region host lets **GET**
+succeed while **PUT/DELETE fail**, so a read-only smoke test will not
+catch a misconfigured endpoint. Wasabi rejects 4-byte UTF-8 characters
+(emoji) in file names with a 400 — for a drive mapping local filenames
+to keys that is a validation rule, not a cosmetic detail.
+
+Limits: 5 TB objects, 5 GB single PUT, parts 5 MB – 5 GB, 10,000 parts
+(inherits the AWS model). MD5 is applied to every upload by default;
+a precalculated checksum value is accepted only under 96 MB.
+Incomplete multipart uploads are swept automatically after ~31 days.
+
+## Conformance probe
+
+A capability flag is only ever flipped by a live probe against a
+scratch bucket, never by a doc quote. The full suite — twelve checks
+from addressing style through conditional-write races, multipart
+boundaries, checksum round-trips and stale-upload sweeps — is specified
+in
+[provider-matrix.md §10](research/provider-matrix.md#10-live-probe-suite-for-ci).
+
+There is no dedicated probe crate in the tree yet (`s3drive-probe` is
+a planned binary under the workspace's `tests/providers/` layout); until
+it lands, the checklist in §10 is the definition of "probed": run each
+item per endpoint, record status codes and raw error `<Code>` strings,
+and fail on any deviation. The two checks that decide the
+`conditional_writes` flag are §10.2 (eight parallel conditional creates
+on an absent key — one 200 and seven 412, any 200/200 pair means the
+header is ignored) and §10.5 (conditional complete on MinIO — do not
+flip the flag on a guess).
+
+## Before production
+
+| Check | Why |
+| --- | --- |
+| Run the §10 probe against this exact endpoint, record results | a doc quote is not a capability; account endpoints and custom domains behave differently |
+| Confirm conditional writes (§10.2–10.4) before `Confirmed` | silently ignoring `If-Match` loses other clients' writes — the failure the capability gate exists to prevent |
+| Confirm conditional multipart complete (§10.3, §10.5) | R2 aborts the upload on a failed condition; MinIO does not document it at all |
+| Verify addressing style and the region host | MinIO wants path-style; a wrong Wasabi region host passes reads and fails writes |
+| Verify multipart boundaries (§10.6) | B2's decimal 5 MB minimum is not AWS's 5 MiB; a part one byte over the maximum and 10,001 parts must produce the documented errors |
+| Verify ranged GET forms (§10.7) | one range per GET is documented; the suffix form `bytes=-N` is documented by none of the five |
+| Verify stale-upload cleanup interval (§10.12) | R2 7 days, MinIO 24 h, Wasabi ~31 days, AWS/B2 only with a lifecycle rule — the recovery grace must fit inside it |
+| Check the MinIO version | `If-Match` on absent keys was broken before the September 2025 fix |
+| Check name rules against your users' files | Wasabi rejects emoji in keys; MinIO breaks `LIST` at prefix collisions |
+| Decide the trade for unproven providers | mount without optimistic concurrency (explicit `unconditional_commits`), or choose a provider with confirmed conditional writes |
