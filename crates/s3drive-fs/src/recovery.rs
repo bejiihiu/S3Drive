@@ -94,7 +94,15 @@ impl FileEngine {
     /// collected into the report instead of aborting the scan -- one bad
     /// entry must not keep the volume from mounting.
     pub async fn recover(&self) -> Result<RecoveryReport> {
-        self.inner.recover().await
+        let report = match self.inner.recover().await {
+            Ok(report) => report,
+            Err(error) => {
+                crate::observe::error(&error);
+                return Err(error);
+            }
+        };
+        crate::observe::recovery(&report);
+        Ok(report)
     }
 }
 

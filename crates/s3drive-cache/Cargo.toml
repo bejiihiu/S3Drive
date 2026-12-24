@@ -15,7 +15,18 @@ bytes = { workspace = true }
 cachegirl = { version = "1.0.1", features = ["tokio"] }
 moka = { workspace = true }
 s3drive-core = { path = "../s3drive-core" }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
+
+[features]
+default = []
+# Mirror the counters into the process metric surface. Off by default: a plain
+# build pays nothing and assumes no recorder.
+metrics = ["dep:s3drive-telemetry"]

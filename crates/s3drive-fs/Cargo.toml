@@ -16,6 +16,7 @@ s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 tokio-util = { workspace = true }
@@ -24,6 +25,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
@@ -32,3 +35,9 @@ s3drive-storage = { path = "../s3drive-storage" }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+
+[features]
+default = []
+# Count opens, commits, conflicts, failures by class and recovery outcomes in
+# the process metric surface. Off by default.
+metrics = ["dep:s3drive-telemetry"]

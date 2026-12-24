@@ -9,6 +9,9 @@ use s3drive_metadata::{JournalOpType, JournalState, JournalStore, StagingStore};
 use s3drive_namespace::Revision;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
 use crate::support::{FakeStore, Fixture, advance, stale};
 
 fn manager(staged: StagedPolicy) -> RecoveryManager {
@@ -710,4 +713,92 @@ async fn discard_settles_an_upload_that_never_moved_the_object() {
     );
     assert!(!fx.exists(&path));
     assert!(fx.db.list_pending_journal().unwrap().is_empty());
+}
+
+/// A pass reports what it settled and what it deliberately left, once, through
+/// the process metric surface. Local recorder, so a test running next door is
+/// not counted.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn a_pass_reports_its_outcomes() {
+    let mut fx = Fixture::new("metric-outcomes");
+    let now = fx.now;
+    let (entry, path) = fx.staged("report.bin");
+    let op = fx
+        .db
+        .begin_journal(
+            entry,
+            JournalOpType::Put,
+            Revision::new(Some("base"), None),
+            Some(path.clone()),
+            stale(now),
+        )
+        .unwrap();
+    advance(&mut fx.db, op.id, JournalState::Staged, stale(now));
+    advance(&mut fx.db, op.id, JournalState::Uploading, stale(now));
+    // the upload is inside its grace, so the pass must leave it alone
+    let store = FakeStore::new();
+    store.add_upload(&op.object_key, "upload-young", Some("2001-02-03T04:05:06Z"));
+    // a grace longer than any age makes every dated upload "fresh"
+    let forever = RecoveryManager::new(RecoveryPolicy {
+        min_age: Duration::from_secs(600),
+        staged: StagedPolicy::Resume,
+        upload_grace: Duration::from_secs(u32::MAX.into()),
+    });
+
+    let recorder: &'static DebuggingRecorder = Box::leak(Box::new(DebuggingRecorder::new()));
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(recorder);
+
+    let report = forever
+        .recover(&mut fx.db, Some(&store), now, &token())
+        .await
+        .unwrap();
+    assert_eq!(report.actions().len(), 2, "{:?}", report.actions());
+    assert!(
+        report
+            .actions()
+            .iter()
+            .any(|action| matches!(action, RecoveryAction::ResumedUpload { .. }))
+    );
+    assert!(
+        report
+            .actions()
+            .iter()
+            .any(|action| matches!(action, RecoveryAction::RetainedFreshUpload { .. }))
+    );
+
+    let counters: Vec<(String, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .map(|(key, _, _, value)| {
+            let count = match value {
+                DebugValue::Counter(count) => count,
+                other => panic!("expected counters only, got {other:?}"),
+            };
+            let labels = key
+                .key()
+                .labels()
+                .map(|label| format!("{}={}", label.key(), label.value()))
+                .collect::<Vec<_>>()
+                .join(",");
+            (labels, count)
+        })
+        .collect();
+
+    let series = |labels: &str| {
+        counters
+            .iter()
+            .filter(|(series, _)| series == labels)
+            .map(|(_, value)| *value)
+            .sum::<u64>()
+    };
+    assert_eq!(series("outcome=recovered"), 1, "{counters:?}");
+    assert_eq!(series("outcome=skipped"), 1, "{counters:?}");
+    assert_eq!(series("outcome=failed"), 0, "{counters:?}");
+    assert!(
+        counters.iter().all(|(labels, _)| !labels.is_empty()),
+        "every sample here carries an outcome: {counters:?}"
+    );
 }

@@ -46,6 +46,7 @@ pub mod state;
 mod apply;
 mod check;
 mod manifest;
+mod observe;
 
 pub use asset::{AssetSpec, Digest};
 pub use config::UpdaterConfig;
@@ -139,7 +140,9 @@ impl Updater {
     /// `UpToDate` is an answer, not an error. A rate limit, a 404 or a missing
     /// digest are errors: "could not tell" must never read as "nothing new".
     pub fn check(&self) -> Result<CheckOutcome, UpdateError> {
-        check::run(self)
+        let result = check::run(self);
+        crate::observe::check(&result);
+        result
     }
 
     /// Run the full cycle for `plan`. With `dry_run` nothing is touched.
@@ -148,7 +151,12 @@ impl Updater {
     /// side effect: applying the same release twice would download it again and
     /// bounce the service for nothing.
     pub fn apply(&self, plan: &UpdatePlan, dry_run: bool) -> Result<ApplyReport, UpdateError> {
-        apply::run(self, plan, dry_run)
+        let result = apply::run(self, plan, dry_run);
+        // a dry run applies nothing, so it must not read as an applied update
+        if !dry_run {
+            crate::observe::apply(&result);
+        }
+        result
     }
 }
 

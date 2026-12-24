@@ -236,6 +236,21 @@ impl RecoveryManager {
         now: SystemTime,
         cancel: &CancellationToken,
     ) -> Result<RecoveryReport> {
+        let result = self.pass(db, store, now, cancel).await;
+        crate::observe::recovery(&result);
+        result
+    }
+
+    /// The pass itself. Broken out so [`RecoveryManager::recover`] can report
+    /// what it did (or that it failed) on every exit path without threading a
+    /// counter through the body.
+    async fn pass(
+        &self,
+        db: &mut MetadataDb,
+        store: Option<&dyn ObjectStore>,
+        now: SystemTime,
+        cancel: &CancellationToken,
+    ) -> Result<RecoveryReport> {
         let stale_before = now
             .checked_sub(self.policy.min_age)
             .unwrap_or(SystemTime::UNIX_EPOCH);

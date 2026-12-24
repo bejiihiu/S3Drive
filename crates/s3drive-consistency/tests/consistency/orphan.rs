@@ -9,6 +9,9 @@ use s3drive_metadata::{JournalOpType, JournalStore, StagingStore};
 use s3drive_namespace::Revision;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
 use crate::support::{FakeStore, Fixture, stale};
 
 fn token() -> CancellationToken {
@@ -86,6 +89,42 @@ async fn collect_removes_the_bytes_it_reported() {
         again.is_clean(),
         "a second sweep has nothing left: {again:?}"
     );
+}
+
+/// The sweep reports what it removed, not what it found: a dry run stays out of
+/// the counter.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn a_sweep_reports_what_it_removed() {
+    let mut fx = Fixture::new("orphan-metric");
+    let now = later(&fx);
+    loose(&fx, "one.tmp");
+    loose(&fx, "two.tmp");
+    let collector = immediate(&fx);
+
+    let recorder: &'static DebuggingRecorder = Box::leak(Box::new(DebuggingRecorder::new()));
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(recorder);
+
+    let scanned = collector.scan(&fx.db, None, now, &token()).await.unwrap();
+    assert_eq!(scanned.orphans().len(), 2);
+    let report = collector
+        .collect(&mut fx.db, None, now, &token())
+        .await
+        .unwrap();
+    assert_eq!(report.removed().len(), 2);
+
+    let removed: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "s3drive_consistency_orphans_removed_total")
+        .map(|(_, _, _, value)| match value {
+            DebugValue::Counter(count) => count,
+            other => panic!("expected a counter, got {other:?}"),
+        })
+        .sum();
+    assert_eq!(removed, 2, "only the collected ones count, not the scan");
 }
 
 #[tokio::test]

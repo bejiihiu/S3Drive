@@ -110,6 +110,16 @@ version bump and the tag ship together — see
   reads and writes plus the multipart commit. Development-only
   (`publish = false`, `criterion` in dev-dependencies, `harness =
   false`), never run in CI; see [docs/benchmarks.md](docs/benchmarks.md).
+- Metrics (`s3drive-telemetry`): a named counter surface over the
+  `metrics` facade — cache hits/misses/fetches/evictions/hash
+  failures, file-engine opens, commits, commit latency, conflicts,
+  failures by class, recovery outcomes, an in-flight gauge,
+  consistency recovery verdicts, removed orphans, and updater checks,
+  applies and rollbacks. Prometheus rendering (`render()`, real
+  histogram buckets) is a `prometheus` feature; the recording crates
+  each have a `metrics` feature. No listener, no thread, no timer:
+  off by default, local only; see
+  [docs/observability.md](docs/observability.md).
 
 ### Notes
 

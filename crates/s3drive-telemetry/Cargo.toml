@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Process-wide tracing setup: synchronous fmt subscriber, no background log thread"
+description = "Process-wide tracing setup and the metric surface: named counters through the metrics facade, Prometheus rendering on request"
 
 [lints]
 workspace = true
 
 [dependencies]
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[features]
+default = []
+# Render the scrape payload (`Prometheus::render`). Pulls in the exporter's
+# recorder only: no http listener, no background thread, no timer.
+prometheus = ["dep:metrics-exporter-prometheus"]
