@@ -12,6 +12,7 @@ pub mod config;
 pub mod dispatch;
 pub mod doctor;
 pub mod engine;
+pub mod engine_state;
 pub mod error;
 pub mod mount;
 pub mod paths;
