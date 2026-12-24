@@ -20,6 +20,9 @@ members = [
 ]
 
 [workspace.package]
+# the one version every crate inherits; the release workflow refuses a tag
+# that does not match it, so bump this line when a release is cut.
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "AGPL-3.0-only"

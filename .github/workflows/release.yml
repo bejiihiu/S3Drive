@@ -1,0 +1,234 @@
+name: Release
+
+# A tag is the release. Everything else here exists to turn that tag into a
+# GitHub Release whose assets the updater can verify: bare executables, one
+# sha256 digest each, uploaded through the API (docs/release.md).
+on:
+  push:
+    tags: ["v*"]
+  # Re-running a release means re-running this workflow on the tag, not on a
+  # branch: "Use workflow from" has to point at the tag.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The checked-in .cargo/config.toml sends local builds to an absolute
+  # directory; CI keeps its target inside the workspace so caching and the
+  # asset paths below stay relative.
+  CARGO_TARGET_DIR: target
+
+# Two runs for one tag would race on the same release; a second dispatch waits.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # generated notes are "commits since the previous tag", so the job
+          # needs the history and the tags, not a shallow tip.
+          fetch-depth: 0
+
+      - name: Read the tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            throw "No tag to release: '$tag'. Push a v* tag, or run this workflow from the tag."
+          }
+          $tagVersion = $tag.Substring(1)
+
+          # a semver pre-release (v1.0.0-beta.1) is a test build: the updater
+          # never offers it to installed machines, so it is marked as such.
+          $prerelease = $tagVersion.Contains("-")
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$tagVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_PRERELEASE=$($prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "Releasing $tag (version $tagVersion, prerelease: $prerelease)"
+
+      # The version is pinned in rust-toolchain.toml; the *host* is msvc on
+      # purpose. A gnu build cannot delay-load winfsp-x64.dll, so the resulting
+      # s3drive.exe would refuse to start on a machine without WinFsp even for
+      # `--version`. Same rustc, native linker, proven by the winfsp-live job.
+      - name: Install the pinned toolchain as an msvc host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # the channel is pinned in one place; whatever spelling it has (a bare
+          # version, a version with a triple), the release wants the msvc host
+          # of that same version, and the check below proves it got one.
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if (-not $channel) { throw "rust-toolchain.toml has no channel" }
+
+          $msvc = $channel -replace '-(x86_64|aarch64)-pc-windows-gnu(llvm)?$', '-x86_64-pc-windows-msvc'
+          rustup toolchain install $msvc --profile minimal --no-self-update
+
+          $hostLine = rustup run $msvc rustc -vV | Select-String '^host:'
+          if ("$hostLine" -notmatch 'host:\s*x86_64-pc-windows-msvc') {
+            throw "The release must be built with an msvc host; $msvc reports '$hostLine' (rust-toolchain.toml says '$channel')."
+          }
+          "RUSTUP_TOOLCHAIN=$msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          rustup run $msvc rustc --version
+          $hostLine
+
+      # cargo metadata is the same source the binaries take their version from,
+      # so this compares the tag with what would actually be built.
+      - name: Check the tag against the workspace version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $versions = @($metadata.packages.version | Sort-Object -Unique)
+          if ($versions.Count -ne 1) {
+            throw "Workspace crates disagree on the version: $($versions -join ', ')"
+          }
+          if ($versions[0] -ne $env:RELEASE_VERSION) {
+            throw "Tag $env:RELEASE_TAG says $env:RELEASE_VERSION but the workspace is at $($versions[0]). Bump [workspace.package] version or move the tag."
+          }
+          "Tag $env:RELEASE_TAG matches the workspace version $($versions[0])"
+
+      # vcvars: link.exe plus the INCLUDE/LIB paths bindgen needs to parse
+      # <windows.h> for winfsp-sys.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install LLVM (libclang for bindgen)
+        run: choco install llvm -y --no-progress
+
+      - name: Add libclang to PATH and LIBCLANG_PATH
+        run: |
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # The binary links the driver at runtime, and the smoke test below runs
+      # it: a release is only shippable if it starts where WinFsp is installed.
+      - name: Install WinFsp 2.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/$msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          $dll = "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
+          if (-not (Test-Path $dll)) { throw "WinFsp did not install ($dll is missing)" }
+          (Get-Item $dll).VersionInfo.FileVersion
+          "C:\Program Files (x86)\WinFsp\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: windows-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-cargo-release-
+
+      - name: Build the release binaries
+        run: cargo build --release --locked -p s3drive-cli -p s3drive-installer -p s3drive-updater --features s3drive-cli/winfsp-host
+
+      - name: Check that every binary starts and reports the tag version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $expected = $env:RELEASE_VERSION
+
+          foreach ($exe in @("s3drive.exe", "installer.exe", "updater.exe")) {
+            $built = Join-Path "target/release" $exe
+            if (-not (Test-Path -LiteralPath $built)) { throw "$exe was not built" }
+            $path = (Resolve-Path -LiteralPath $built).Path
+
+            $out = & $path --version
+            if ($LASTEXITCODE -ne 0) { throw "$exe --version exited $LASTEXITCODE" }
+            "$exe -> $out"
+
+            if (-not ("$out".Contains($expected))) {
+              throw "$exe reports '$out', the tag says $expected"
+            }
+          }
+
+      - name: Collect the assets and their checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          foreach ($exe in @("s3drive.exe", "installer.exe", "updater.exe")) {
+            Copy-Item -LiteralPath (Join-Path "target/release" $exe) -Destination $dist
+          }
+
+          # sha256sum format, so `sha256sum -c` also reads it where that tool
+          # exists: "<hex>  <name>", LF line endings, no BOM.
+          $lines = @(Get-ChildItem -LiteralPath $dist -File -Filter *.exe | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "{0}  {1}" -f $hash, $_.Name
+          })
+          (($lines -join "`n") + "`n") |
+            Out-File -FilePath (Join-Path $dist "SHA256SUMS.txt") -NoNewline -Encoding ascii
+          $lines
+
+      # gh create/upload goes through the REST API, which is what makes GitHub
+      # populate each asset's `digest`; a file dropped into the web UI carries
+      # `digest: null` and the updater refuses it.
+      - name: Create the release with its assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ghArgs = @($env:RELEASE_TAG, "--verify-tag", "--generate-notes", "--title", $env:RELEASE_TAG)
+          if ($env:RELEASE_PRERELEASE -eq "true") { $ghArgs += "--prerelease" }
+          $ghArgs += @(Get-ChildItem -LiteralPath "dist" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+
+          gh release create @ghArgs
+
+      # The updater fails closed on a missing digest, so a release that made it
+      # this far with a null digest would be silently uninstallable: check every
+      # asset against SHA256SUMS.txt and fail the run instead.
+      - name: Verify that every asset carries a sha256 digest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $expected = @{}
+          foreach ($line in Get-Content -LiteralPath "dist/SHA256SUMS.txt") {
+            if ($line -match '^([0-9a-f]{64})  (\S+)$') { $expected[$Matches[2]] = $Matches[1] }
+          }
+
+          $release = gh api "repos/${{ github.repository }}/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+          foreach ($asset in $release.assets) {
+            if ($asset.digest -notmatch '^sha256:([0-9a-f]{64})$') {
+              throw "$($asset.name) has no sha256 digest (got '$($asset.digest)'); the updater would refuse this release"
+            }
+            $published = $Matches[1]
+
+            if (-not $expected.ContainsKey($asset.name)) {
+              throw "unexpected asset $($asset.name) on the release"
+            }
+            if ($expected[$asset.name] -ne $published) {
+              throw "$($asset.name): GitHub says $published, the build says $($expected[$asset.name])"
+            }
+            "$($asset.name) $($asset.digest)"
+            $expected.Remove($asset.name)
+          }
+
+          if ($expected.Count -gt 0) {
+            throw "assets missing from the release: $($expected.Keys -join ', ')"
+          }
