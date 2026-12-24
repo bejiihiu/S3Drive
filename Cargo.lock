@@ -2526,6 +2526,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-credentials"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "s3drive-fault-tests"
 version = "0.1.0"
 dependencies = [
@@ -2568,6 +2576,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "s3drive-config",
+ "s3drive-credentials",
  "s3drive-service",
  "s3drive-utils",
  "serde",

@@ -1,0 +1,16 @@
+[package]
+name = "s3drive-credentials"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "S3 keys on disk as one DPAPI-encrypted file, shared by setup and mount"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }

@@ -139,9 +139,7 @@ mod tests {
             "the complete is not allowed to pretend"
         );
         // unconditional is always fine, whatever the endpoint says
-        assert!(
-            ignored_on_complete.supports_complete_condition(&WriteCondition::Unconditional)
-        );
+        assert!(ignored_on_complete.supports_complete_condition(&WriteCondition::Unconditional));
 
         let complete_only = Capabilities {
             conditional_writes: ConditionalWriteSupport::Unavailable,

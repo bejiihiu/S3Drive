@@ -51,6 +51,9 @@ pub enum InstallerError {
     #[error("stored credentials: {message}")]
     Credentials { message: String },
 
+    #[error(transparent)]
+    KeyFile(#[from] s3drive_credentials::CredentialsError),
+
     #[error("install manifest {path}: {message}")]
     Manifest { path: PathBuf, message: String },
 

@@ -95,64 +95,9 @@ impl fmt::Display for TelemetryLevel {
 }
 
 /// The S3 keys. They never reach the TOML document and never reach a log line:
-/// the `Debug` impl is redacted on purpose.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Credentials {
-    access_key: String,
-    secret_key: String,
-}
-
-impl Credentials {
-    pub fn new(access_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
-        Self {
-            access_key: access_key.into(),
-            secret_key: secret_key.into(),
-        }
-    }
-
-    pub fn access_key(&self) -> &str {
-        &self.access_key
-    }
-
-    pub fn secret_key(&self) -> &str {
-        &self.secret_key
-    }
-
-    /// Access key with everything after the first four characters hidden:
-    /// enough to tell two keys apart on screen, not enough to use one.
-    pub fn masked_access_key(&self) -> String {
-        let visible: String = self.access_key.chars().take(4).collect();
-        format!("{visible}\u{2026}")
-    }
-
-    pub fn validate(&self) -> Result<(), InstallerError> {
-        validate_credential_value("access key", &self.access_key)?;
-        validate_credential_value("secret key", &self.secret_key)?;
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Credentials")
-            .field("access_key", &self.masked_access_key())
-            .field("secret_key", &"<redacted>")
-            .finish()
-    }
-}
-
-fn validate_credential_value(what: &'static str, value: &str) -> Result<(), InstallerError> {
-    if value.trim().is_empty() {
-        return Err(InstallerError::invalid(what, "must not be empty"));
-    }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(InstallerError::invalid(
-            what,
-            "must not contain spaces or control characters",
-        ));
-    }
-    Ok(())
-}
+/// the `Debug` impl is redacted on purpose. Owned by `s3drive-credentials`, so
+/// the installer and the mount path agree on the file they exchange.
+pub use s3drive_credentials::Keys as Credentials;
 
 /// Everything the installer needs to know. Secrets are deliberately absent.
 #[derive(Debug, Clone, PartialEq, Eq)]

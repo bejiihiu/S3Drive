@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 s3drive-config = { path = "../s3drive-config" }
+s3drive-credentials = { path = "../s3drive-credentials" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-utils = { path = "../s3drive-utils" }
 serde = { workspace = true }
@@ -28,3 +29,4 @@ toml = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
+
