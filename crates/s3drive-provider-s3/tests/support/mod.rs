@@ -25,22 +25,32 @@
 //! and parallel tests cannot collide. Cleanup is best effort at the end of
 //! each test; a leftover is harmless and still under that prefix.
 
-#![allow(dead_code)]
+// dead_code: each scenario binary uses a different slice of this harness.
+// unused_imports: the `pub use` prelude below is deliberately wider than any
+// one binary needs, so a scenario file can start with `use support::*;`.
+#![allow(dead_code, unused_imports)]
 
 use std::sync::LazyLock;
 use std::sync::{Condvar, Mutex};
 
-use bytes::Bytes;
-use s3drive_core::{ChecksumAlgorithm, CompletedPart, ObjectKey, PartNumber, WriteCondition};
 use s3drive_provider_s3::{S3Store, S3StoreConfig};
-use s3drive_storage::{
-    AbortMultipartRequest, Capabilities, CompleteMultipartRequest, ConditionalWriteSupport,
-    CreateMultipartRequest, DeleteRequest, ListRequest, ListUploadsRequest, ObjectStore,
-    PutRequest, StorageError, UploadPartRequest,
-};
 use sha2::Digest as _;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+// Re-exported so every scenario file can start with a single `use support::*;`
+// instead of repeating (and drifting) a twenty-line import list.
+pub use bytes::Bytes;
+pub use s3drive_core::{
+    ByteRange, Checksum, ChecksumAlgorithm, CompletedPart, ObjectKey, PartNumber, ReadCondition,
+    WriteCondition,
+};
+pub use s3drive_storage::{
+    AbortMultipartRequest, Capabilities, CompleteMultipartRequest, ConditionalWriteSupport,
+    CopyRequest, CreateMultipartRequest, DeleteRequest, GetRangeRequest, HeadRequest,
+    ListPartsRequest, ListRequest, ListUploadsOutcome, ListUploadsRequest, ObjectStore, PutRequest,
+    StorageError, UploadPartRequest,
+};
+pub use tokio_util::sync::CancellationToken;
 
 /// Start of every key this run writes. One uuid per process, one directory
 /// per test on top of it.
