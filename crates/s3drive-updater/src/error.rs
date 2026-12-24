@@ -149,6 +149,9 @@ pub enum UpdateError {
 
     #[error("{program} did not answer within {timeout_ms} ms; the process was killed")]
     HealthTimeout { program: String, timeout_ms: u64 },
+
+    #[error("{what} runs on Windows only")]
+    Platform { what: &'static str },
 }
 
 impl UpdateError {
