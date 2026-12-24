@@ -331,14 +331,11 @@ drive_letter = "S:"
 
     #[test]
     fn a_closed_port_probes_as_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let probe = probe_endpoint(
-            &format!("http://127.0.0.1:{port}"),
-            Duration::from_millis(200),
-        );
-        assert!(!probe.ok);
+        // a port the OS just handed out can be handed to somebody else in the
+        // same breath; port 1 is privileged, so nothing on a normal machine
+        // listens there and the probe answers "closed" every time
+        let probe = probe_endpoint("http://127.0.0.1:1", Duration::from_millis(500));
+        assert!(!probe.ok, "{}", probe.detail);
         assert!(!probe.detail.is_empty());
     }
 }
