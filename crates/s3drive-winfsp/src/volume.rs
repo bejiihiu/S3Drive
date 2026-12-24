@@ -270,6 +270,10 @@ mod tests {
             deadlines: s3drive_config::DeadlineConfig::default(),
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
+            capabilities: s3drive_config::CapabilitiesConfig::default(),
+            unconditional_commits: false,
+            use_installer_credentials: true,
+            credentials_file: None,
         }
     }
 

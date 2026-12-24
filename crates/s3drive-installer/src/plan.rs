@@ -212,6 +212,14 @@ impl InstallPlan {
                 max_attempts: self.retry_attempts,
                 ..RetryConfig::default()
             },
+            // the wizard has no way to probe an endpoint yet, and guessing a
+            // capability is how a write silently loses data: the document says
+            // nothing, so the mount warns and the first commit refuses until a
+            // profile is stated (or a probe fills it in)
+            capabilities: s3drive_config::CapabilitiesConfig::default(),
+            unconditional_commits: false,
+            use_installer_credentials: true,
+            credentials_file: None,
         };
         let mut mounts = std::collections::BTreeMap::new();
         mounts.insert(self.mount_name.clone(), mount);

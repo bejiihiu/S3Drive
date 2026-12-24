@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use s3drive_core::ChecksumAlgorithm;
 use serde::{Deserialize, Serialize};
 
 use crate::byte_size::{ByteSize, parse_env};
+use crate::capability::{Addressing, CapabilityState, checksum_by_name};
 use crate::error::ConfigError;
 use crate::mount::MountConfig;
 
@@ -151,7 +153,15 @@ impl Config {
     /// Recognized names: `S3DRIVE_LOG_LEVEL`,
     /// `S3DRIVE_MAX_CONCURRENT_REQUESTS`, `S3DRIVE_CACHE_DIRECTORY`,
     /// `S3DRIVE_CACHE_MAX_SIZE`, `S3DRIVE_METADATA_CACHE_TTL_SECS`.
-    /// Anything else in the environment is ignored.
+    ///
+    /// Mount-level names apply to *every* mount of the document, because a
+    /// machine is normally set up against one provider family: an operator
+    /// patching a broken install from a script should not have to rewrite each
+    /// table. `S3DRIVE_CAP_CONDITIONAL_WRITES`,
+    /// `S3DRIVE_CAP_CONDITIONAL_COMPLETE`, `S3DRIVE_CAP_MULTIPART`,
+    /// `S3DRIVE_CAP_CHECKSUMS` (comma-separated names), `S3DRIVE_CAP_ADDRESSING`,
+    /// `S3DRIVE_UNCONDITIONAL_COMMITS`, `S3DRIVE_USE_INSTALLER_CREDENTIALS`,
+    /// `S3DRIVE_CREDENTIALS_FILE`. Anything else in the environment is ignored.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         if let Some(value) = env_var("S3DRIVE_LOG_LEVEL") {
             self.global.log_level = value;
@@ -170,7 +180,112 @@ impl Config {
             self.cache.metadata_cache_ttl_secs =
                 parse_env_u64("S3DRIVE_METADATA_CACHE_TTL_SECS", &value)?;
         }
+        self.apply_mount_overrides()?;
         self.validate()
+    }
+
+    /// The provider-profile and credential overrides, which every mount shares.
+    fn apply_mount_overrides(&mut self) -> Result<(), ConfigError> {
+        let conditional_writes = env_state("S3DRIVE_CAP_CONDITIONAL_WRITES")?;
+        let conditional_complete = env_state("S3DRIVE_CAP_CONDITIONAL_COMPLETE")?;
+        let multipart = env_state("S3DRIVE_CAP_MULTIPART")?;
+        let addressing = env_addressing("S3DRIVE_CAP_ADDRESSING")?;
+        let checksums = env_checksums("S3DRIVE_CAP_CHECKSUMS")?;
+        let unconditional_commits = env_bool("S3DRIVE_UNCONDITIONAL_COMMITS")?;
+        let use_installer_credentials = env_bool("S3DRIVE_USE_INSTALLER_CREDENTIALS")?;
+        let credentials_file = env_var("S3DRIVE_CREDENTIALS_FILE").map(PathBuf::from);
+
+        for mount in self.mounts.values_mut() {
+            if let Some(value) = conditional_writes {
+                mount.capabilities.conditional_writes = value;
+            }
+            if let Some(value) = conditional_complete {
+                mount.capabilities.conditional_complete = value;
+            }
+            if let Some(value) = multipart {
+                mount.capabilities.multipart = value;
+            }
+            if let Some(value) = addressing {
+                mount.capabilities.addressing = value;
+            }
+            if let Some(value) = &checksums {
+                mount.capabilities.checksums = value.clone();
+            }
+            if let Some(value) = unconditional_commits {
+                mount.unconditional_commits = value;
+            }
+            if let Some(value) = use_installer_credentials {
+                mount.use_installer_credentials = value;
+            }
+            if let Some(value) = &credentials_file {
+                mount.credentials_file = Some(value.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn env_state(name: &str) -> Result<Option<CapabilityState>, ConfigError> {
+    let Some(value) = env_var(name) else {
+        return Ok(None);
+    };
+    match CapabilityState::parse(&value) {
+        Some(state) => Ok(Some(state)),
+        None => Err(ConfigError::InvalidEnv {
+            name: name.to_owned(),
+            value,
+            message: "expected confirmed, unavailable or unknown".to_owned(),
+        }),
+    }
+}
+
+fn env_addressing(name: &str) -> Result<Option<Addressing>, ConfigError> {
+    let Some(value) = env_var(name) else {
+        return Ok(None);
+    };
+    match Addressing::parse(&value) {
+        Some(addressing) => Ok(Some(addressing)),
+        None => Err(ConfigError::InvalidEnv {
+            name: name.to_owned(),
+            value,
+            message: "expected auto or path".to_owned(),
+        }),
+    }
+}
+
+fn env_checksums(name: &str) -> Result<Option<Vec<ChecksumAlgorithm>>, ConfigError> {
+    let Some(value) = env_var(name) else {
+        return Ok(None);
+    };
+    let mut out: Vec<ChecksumAlgorithm> = Vec::new();
+    for word in value.split(',') {
+        let word = word.trim().to_owned();
+        let Some(algorithm) = checksum_by_name(&word) else {
+            return Err(ConfigError::InvalidEnv {
+                name: name.to_owned(),
+                value,
+                message: format!("{word:?} is not a checksum algorithm"),
+            });
+        };
+        if !out.contains(&algorithm) {
+            out.push(algorithm);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn env_bool(name: &str) -> Result<Option<bool>, ConfigError> {
+    let Some(value) = env_var(name) else {
+        return Ok(None);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(ConfigError::InvalidEnv {
+            name: name.to_owned(),
+            value,
+            message: "expected true or false".to_owned(),
+        }),
     }
 }
 
@@ -340,6 +455,80 @@ bucket = "b1"
         let mut config = Config::default();
         let result = config.apply_env_overrides();
         unsafe { std::env::remove_var("S3DRIVE_MAX_CONCURRENT_REQUESTS") };
+        assert!(matches!(result, Err(ConfigError::InvalidEnv { .. })));
+    }
+
+    /// The profile names apply to every mount, and a wrong word is an error
+    /// rather than a silently ignored variable.
+    #[test]
+    fn mount_overrides_apply_to_every_mount_and_refuse_nonsense() {
+        // single test touching these vars: env mutation is process-global
+        let names = [
+            "S3DRIVE_CAP_CONDITIONAL_WRITES",
+            "S3DRIVE_CAP_CONDITIONAL_COMPLETE",
+            "S3DRIVE_CAP_MULTIPART",
+            "S3DRIVE_CAP_CHECKSUMS",
+            "S3DRIVE_CAP_ADDRESSING",
+            "S3DRIVE_UNCONDITIONAL_COMMITS",
+            "S3DRIVE_USE_INSTALLER_CREDENTIALS",
+            "S3DRIVE_CREDENTIALS_FILE",
+        ];
+        let clear = || {
+            for name in names {
+                unsafe { std::env::remove_var(name) };
+            }
+        };
+        clear();
+
+        let two_mounts = r#"
+[mounts.one]
+endpoint = "https://s3.example.com"
+bucket = "b1"
+
+[mounts.two]
+endpoint = "https://s3.example.com"
+bucket = "b2"
+drive_letter = "T:"
+"#;
+        unsafe {
+            std::env::set_var("S3DRIVE_CAP_CONDITIONAL_WRITES", "confirmed");
+            std::env::set_var("S3DRIVE_CAP_MULTIPART", "confirmed");
+            std::env::set_var("S3DRIVE_CAP_CHECKSUMS", "sha256, sha256,crc32");
+            std::env::set_var("S3DRIVE_CAP_ADDRESSING", "path");
+            std::env::set_var("S3DRIVE_UNCONDITIONAL_COMMITS", "no");
+            std::env::set_var("S3DRIVE_USE_INSTALLER_CREDENTIALS", "false");
+        }
+        let mut config = Config::from_toml_str(two_mounts).unwrap();
+        let result = config.apply_env_overrides();
+        clear();
+        result.unwrap();
+        for name in ["one", "two"] {
+            let mount = &config.mounts[name];
+            assert_eq!(
+                mount.capabilities.conditional_writes,
+                CapabilityState::Confirmed
+            );
+            assert_eq!(mount.capabilities.multipart, CapabilityState::Confirmed);
+            assert_eq!(mount.capabilities.addressing, Addressing::Path);
+            // a repeated name collapses instead of becoming a validation error
+            assert_eq!(
+                mount.capabilities.checksums,
+                vec![ChecksumAlgorithm::Sha256, ChecksumAlgorithm::Crc32]
+            );
+            assert!(!mount.unconditional_commits);
+            assert!(!mount.use_installer_credentials);
+        }
+
+        unsafe { std::env::set_var("S3DRIVE_CAP_MULTIPART", "probably") };
+        let mut config = Config::from_toml_str(two_mounts).unwrap();
+        let result = config.apply_env_overrides();
+        clear();
+        assert!(matches!(result, Err(ConfigError::InvalidEnv { .. })));
+
+        unsafe { std::env::set_var("S3DRIVE_CAP_CHECKSUMS", "sha256,blake3") };
+        let mut config = Config::from_toml_str(two_mounts).unwrap();
+        let result = config.apply_env_overrides();
+        clear();
         assert!(matches!(result, Err(ConfigError::InvalidEnv { .. })));
     }
 }
