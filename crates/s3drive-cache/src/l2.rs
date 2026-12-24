@@ -43,7 +43,7 @@ impl L2 {
         config: &CacheConfig,
         metrics: Arc<CacheMetrics>,
     ) -> Self {
-        match DiskCache::open(root, config.l2_capacity_bytes, metrics).await {
+        match DiskCache::open(root, config.l2_capacity_bytes, config.block_size, metrics).await {
             Ok(disk) => Self {
                 disk: Some(Arc::new(disk)),
                 problem: None,

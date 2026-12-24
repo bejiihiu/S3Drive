@@ -61,6 +61,7 @@
 mod entry;
 mod evict;
 mod io;
+mod layout;
 mod resource;
 mod scan;
 
@@ -116,12 +117,21 @@ impl DiskCache {
     /// recovery with `OnStartup`: instance dirs whose lock names a dead
     /// process (or an aged lockless dir) are reclaimed; ours -- under the
     /// fixed [`INSTANCE_ID`] -- never is, so staged dirty data survives.
+    ///
+    /// `block_size` is part of the layout, not a runtime preference: block
+    /// files are named by index, so a directory written with another size
+    /// describes different offsets. Such a directory is dropped first (see the
+    /// `layout` module) -- its blocks are re-downloadable, and a wrong block is
+    /// not.
     pub(crate) async fn open(
         root: impl Into<PathBuf>,
         capacity_bytes: u64,
+        block_size: u64,
         metrics: Arc<CacheMetrics>,
     ) -> Result<Self, CacheError> {
-        let manager = resource::open_manager(root.into()).await?;
+        let root = root.into();
+        layout::prepare(&root, block_size).await?;
+        let manager = resource::open_manager(root).await?;
         let data_dir = manager.root().join(INSTANCE_ID).join(NAMESPACE);
         tokio::fs::create_dir_all(&data_dir).await?;
         let (namespace, registry) = resource::open_namespace(&manager).await?;

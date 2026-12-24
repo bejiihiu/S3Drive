@@ -111,10 +111,12 @@ impl CacheConfig {
                 ),
             ));
         }
-        if size % ALLOCATION_UNIT_BYTES != 0 {
+        if !size.is_multiple_of(ALLOCATION_UNIT_BYTES) {
             return Err(ConfigError::invalid(
                 "cache.block_size",
-                format!("block size {size} bytes is not a whole number of {ALLOCATION_UNIT_BYTES}-byte allocation units"),
+                format!(
+                    "block size {size} bytes is not a whole number of {ALLOCATION_UNIT_BYTES}-byte allocation units"
+                ),
             ));
         }
         Ok(())
