@@ -1,0 +1,142 @@
+//! The provider profile of one mount, and the sentence a mount owes the
+//! operator when the document states nothing.
+//!
+//! The adapter's defaults are honest-unknown, so an endpoint nobody confirmed
+//! refuses every condition a commit needs. That is the right default and a
+//! terrible surprise: the volume mounts, Explorer shows the bucket, and the
+//! first save fails. This module turns what the document says into what the
+//! adapter reads, and names the gap out loud at mount time.
+
+use s3drive_config::{CapabilitiesConfig, CapabilityState, MountConfig};
+use s3drive_storage::Capabilities;
+use s3drive_storage::capabilities::ConditionalWriteSupport;
+
+/// The capabilities an adapter for this mount reports.
+///
+/// Two of the fields are three-state and keep their state; a plain `bool`
+/// capability has nowhere to put "not probed", so `unknown` collapses to
+/// `false` -- exactly what the adapter's own default says.
+pub fn capabilities(config: &CapabilitiesConfig) -> Capabilities {
+    Capabilities {
+        conditional_writes: write_support(config.conditional_writes),
+        conditional_complete: write_support(config.conditional_complete),
+        multipart: config.multipart == CapabilityState::Confirmed,
+        checksums: config.checksums.clone(),
+        // `build()` mirrors this from `force_path_style`, which is a config
+        // fact rather than a probe result
+        path_style: config.addressing.is_path_style(),
+        // no document knob for these three, and nothing gates on them today:
+        // reported as "not stated" rather than claimed on the operator's behalf
+        versioning: false,
+        copy: false,
+        range_reads: false,
+    }
+}
+
+fn write_support(state: CapabilityState) -> ConditionalWriteSupport {
+    match state {
+        CapabilityState::Confirmed => ConditionalWriteSupport::Confirmed,
+        CapabilityState::Unavailable => ConditionalWriteSupport::Unavailable,
+        CapabilityState::Unknown => ConditionalWriteSupport::Unknown,
+    }
+}
+
+/// What a mount says when the document never confirmed a single capability.
+///
+/// `None` means the document stated something, so there is nothing to warn
+/// about; a profile that says `unavailable` is just as deliberate as one that
+/// says `confirmed`.
+pub fn unproven_notice(name: &str, mount: &MountConfig) -> Option<String> {
+    if !mount.capabilities.is_unproven() {
+        return None;
+    }
+    if mount.unconditional_commits {
+        // the operator already chose last-writer-wins; no need to explain it
+        // back to them
+        return None;
+    }
+    Some(format!(
+        "  note: [mounts.{name}] states no provider capabilities, so the volume will mount and \
+         refuse to write.\n        Probe the endpoint and record what it honours in \
+         [mounts.{name}.capabilities]\n        (conditional_writes, conditional_complete, \
+         multipart = \"confirmed\"), or set\n        `unconditional_commits = true` to accept \
+         last-writer-wins.\n"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use s3drive_core::ChecksumAlgorithm;
+
+    use super::*;
+
+    fn mount(profile: CapabilitiesConfig) -> MountConfig {
+        MountConfig {
+            endpoint: "https://s3.example.com".to_owned(),
+            region: "auto".to_owned(),
+            bucket: "b".to_owned(),
+            prefix: String::new(),
+            drive_letter: "S:".to_owned(),
+            volume_size: s3drive_config::mount::default_volume_size(),
+            namespace: s3drive_config::NamespaceMode::Managed,
+            consistency: s3drive_config::ConsistencyMode::Optimistic,
+            cache_mode: s3drive_config::CacheMode::Standard,
+            dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
+            deadlines: s3drive_config::DeadlineConfig::default(),
+            multipart: s3drive_config::MultipartConfig::default(),
+            retry: s3drive_config::RetryConfig::default(),
+            capabilities: profile,
+            unconditional_commits: false,
+            use_installer_credentials: false,
+            credentials_file: None,
+        }
+    }
+
+    #[test]
+    fn a_stated_profile_reaches_the_adapter() {
+        let profile = CapabilitiesConfig {
+            conditional_writes: CapabilityState::Confirmed,
+            conditional_complete: CapabilityState::Unavailable,
+            multipart: CapabilityState::Confirmed,
+            checksums: vec![ChecksumAlgorithm::Sha256],
+            addressing: s3drive_config::Addressing::Path,
+        };
+        let caps = capabilities(&profile);
+        assert_eq!(caps.conditional_writes, ConditionalWriteSupport::Confirmed);
+        assert_eq!(
+            caps.conditional_complete,
+            ConditionalWriteSupport::Unavailable
+        );
+        assert!(caps.multipart && caps.path_style);
+        assert_eq!(caps.checksums, vec![ChecksumAlgorithm::Sha256]);
+        assert!(!caps.copy && !caps.versioning && !caps.range_reads);
+    }
+
+    #[test]
+    fn an_empty_profile_keeps_the_honest_defaults() {
+        let caps = capabilities(&CapabilitiesConfig::default());
+        assert_eq!(caps, Capabilities::default());
+        assert!(!caps.supports_condition(&s3drive_core::WriteCondition::CreateNew));
+    }
+
+    #[test]
+    fn the_notice_names_the_table_and_the_way_out() {
+        let notice = unproven_notice("work", &mount(CapabilitiesConfig::default())).unwrap();
+        assert!(notice.contains("[mounts.work.capabilities]"), "{notice}");
+        assert!(notice.contains("unconditional_commits"), "{notice}");
+
+        // a stated profile says nothing
+        let stated = CapabilitiesConfig {
+            multipart: CapabilityState::Unavailable,
+            ..CapabilitiesConfig::default()
+        };
+        assert!(unproven_notice("work", &mount(stated)).is_none());
+
+        // and neither does an operator who already accepted the trade
+        let mut accepted = mount(CapabilitiesConfig::default());
+        accepted.unconditional_commits = true;
+        assert!(unproven_notice("work", &accepted).is_none());
+    }
+}

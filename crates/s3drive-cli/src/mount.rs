@@ -186,6 +186,9 @@ mod live {
             })?;
         let layout = Layout::machine();
         let engine = runtime.block_on(engine::open(name, config, mount, &layout))?;
+        if let Some(notice) = &engine.notice {
+            print_line(notice);
+        }
 
         let request = MountRequest {
             mount_name: name.to_owned(),

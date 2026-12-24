@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod credentials;
 pub mod dispatch;
 pub mod doctor;
 pub mod engine;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod metrics;
 pub mod mount;
 pub mod paths;
+pub mod provider;
 pub mod service;
 pub mod status;
 pub mod stop;

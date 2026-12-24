@@ -24,6 +24,7 @@ use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
+use crate::provider;
 
 /// Cache block size. matches the volume's allocation unit, so a cached block
 /// and an allocated cluster are the same 4 KiB and `allocation_size` stays
@@ -89,6 +90,9 @@ pub struct LiveEngine {
     pub cancel: CancellationToken,
     /// The root entry's creation time, which becomes the volume date.
     pub root_created: SystemTime,
+    /// Something the operator has to hear before using the volume (a provider
+    /// nobody confirmed, say). `None` when the document stated a profile.
+    pub notice: Option<String>,
 }
 
 /// Open the index, the bucket client, the cache and the engine for one mount.
@@ -114,7 +118,7 @@ pub async fn open(
         SystemTime::now(),
     )?);
 
-    let store = open_store(mount, config)?;
+    let store = open_store(name, mount, config)?;
     let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
     let cancel = CancellationToken::new();
 
@@ -135,24 +139,37 @@ pub async fn open(
         engine: Arc::new(engine),
         cancel,
         root_created,
+        notice: provider::unproven_notice(name, mount),
     })
 }
 
-/// The bucket client for one mount: endpoint, region, credentials from the SDK
-/// chain, one retry budget and the global concurrency cap.
-fn open_store(mount: &MountConfig, config: &Config) -> Result<Arc<dyn ObjectStore>, CliError> {
+/// The bucket client for one mount: endpoint, region, credentials, the stated
+/// provider profile, one retry budget and the global concurrency cap.
+///
+/// The profile is not a detail: an endpoint nobody confirmed refuses every
+/// write that needs a condition, so what the document says here decides
+/// whether the volume can write at all.
+fn open_store(
+    name: &str,
+    mount: &MountConfig,
+    config: &Config,
+) -> Result<Arc<dyn ObjectStore>, CliError> {
     let limit = usize::try_from(config.global.max_concurrent_requests).unwrap_or(usize::MAX);
-    let store = S3StoreConfig::new(&mount.bucket)
+    let mut builder = S3StoreConfig::new(&mount.bucket)
         .with_region(&mount.region)
         .with_endpoint_url(&mount.endpoint)
-        // no provider profile in the document: conditional writes stay
-        // unconfirmed, so a commit refuses instead of overwriting somebody
-        // else's version. that is the honest default until a conformance probe
-        // flips it.
+        .with_force_path_style(mount.capabilities.addressing.is_path_style())
+        .with_capabilities(provider::capabilities(&mount.capabilities))
         .with_max_concurrent_requests(limit.max(1))
-        .with_retry_policy(mount.retry.to_policy())
-        .build()?;
-    Ok(Arc::new(store))
+        .with_retry_policy(mount.retry.to_policy());
+    if mount.use_installer_credentials {
+        // the keys the install wrote; a missing file is an error, never a
+        // silent fall back to the SDK chain -- that would sign as a different
+        // identity than the machine was set up with
+        let keys = crate::credentials::load(name, mount)?;
+        builder = builder.with_static_credentials(keys.access_key(), keys.secret_key(), None);
+    }
+    Ok(Arc::new(builder.build()?))
 }
 
 /// The block cache for one mount, over the same index and store as the engine.
@@ -185,8 +202,9 @@ fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConf
         // the commit class is the one that talks to the store for the longest,
         // so its deadline is the right ceiling for one store call
         .with_store_timeout(std::time::Duration::from_millis(mount.deadlines.commit_ms))
-    // conditional writes stay on (the honest default); a provider that never
-    // confirmed them refuses the commit instead of overwriting
+        // documented escape hatch, off by default: writing without a condition
+        // on an endpoint that never confirmed one is last-writer-wins
+        .with_unconditional_commits(mount.unconditional_commits)
 }
 
 /// The RAM tier: a tenth of the disk budget, kept between the floor and the
@@ -228,131 +246,4 @@ pub(crate) fn namespace_mode(name: &str, mount: &MountConfig) -> Result<Namespac
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use std::time::Duration;
-
-    use super::*;
-
-    fn document(root: &std::path::Path) -> Config {
-        Config::from_toml_str(&format!(
-            r#"
-[global]
-max_concurrent_requests = 6
-
-[cache]
-directory = {}
-max_size = "2GiB"
-
-[mounts.work]
-endpoint = "https://s3.example.com"
-region = "auto"
-bucket = "my-projects"
-prefix = "workspace"
-drive_letter = "S:"
-cache_mode = "aggressive"
-
-[mounts.work.multipart]
-part_size = "16MiB"
-max_concurrency = 4
-
-[mounts.work.deadlines]
-metadata_ms = 5000
-io_ms = 60000
-commit_ms = 900000
-"#,
-            format_args!("{:?}", root.join("cache").to_string_lossy())
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn the_engine_gets_the_values_the_document_names() {
-        let root = std::env::temp_dir().join(format!("s3drive-cli-engine-{}", uuid_like()));
-        let config = document(&root);
-        let mount = config.mounts["work"].clone();
-        let layout = Layout::under(&root);
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let live = runtime
-            .block_on(open("work", &config, &mount, &layout))
-            .unwrap();
-
-        let engine = live.engine.config();
-        assert_eq!(engine.staging_dir, layout.staging("work"));
-        assert_eq!(engine.part_size, 16 * 1024 * 1024);
-        assert_eq!(engine.store_timeout, Some(Duration::from_secs(900)));
-        assert!(!engine.unconditional_commits);
-        assert!(layout.index("work").is_file(), "the index was not opened");
-
-        drop(live);
-        // the index and cache hold handles until they drop; a cleanup that
-        // races them is not what this test is about
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_cache_budgets_and_modes_come_from_the_document() {
-        let config = Config::from_toml_str(
-            "[cache]\nmax_size = \"2GiB\"\n\
-             [mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-             cache_mode = \"aggressive\"\n",
-        )
-        .unwrap();
-        let mount = &config.mounts["work"];
-        assert_eq!(
-            engine_cache_mode(mount.cache_mode),
-            EngineCacheMode::AggressivePrefetch
-        );
-        assert_eq!(
-            l1_budget(2 * 1024 * 1024 * 1024),
-            2 * 1024 * 1024 * 1024 / 10
-        );
-        assert_eq!(l1_budget(64 * 1024 * 1024), L1_FLOOR_BYTES);
-        assert_eq!(l1_budget(8 * 1024 * 1024 * 1024), L1_CEILING_BYTES);
-        assert_eq!(CACHE_BLOCK_BYTES, 4096);
-    }
-
-    #[test]
-    fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
-        // an empty prefix is fine for the file and meaningless as a service
-        // prefix; a doubled separator is fine for the file and not a native
-        // prefix either
-        let mut mount = Config::from_toml_str(
-            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"\"\n",
-        )
-        .unwrap()
-        .mounts
-        .remove("work")
-        .unwrap();
-        mount.namespace = s3drive_config::NamespaceMode::Managed;
-        let error = namespace_mode("work", &mount).unwrap_err();
-        assert!(error.to_string().contains("mounts.work"), "{error}");
-
-        let mut native = Config::from_toml_str(
-            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"a//b\"\n",
-        )
-        .unwrap()
-        .mounts
-        .remove("work")
-        .unwrap();
-        native.namespace = s3drive_config::NamespaceMode::Native;
-        let error = namespace_mode("work", &native).unwrap_err();
-        assert!(error.to_string().contains("native prefix"), "{error}");
-    }
-
-    /// No dependency for a unique temp name: the clock plus a counter is
-    /// enough for tests that only need different directories.
-    fn uuid_like() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        format!("{nanos}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
+mod tests;
