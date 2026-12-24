@@ -656,6 +656,179 @@ fn move_to_reparents_and_rejects_cycles() {
 }
 
 // ---------------------------------------------------------------------------
+// large-subtree rename (the fast path in managed mode)
+// ---------------------------------------------------------------------------
+
+/// The shape the criterion bench renames: 100 subdirectories of 100 files.
+/// In managed mode the object keys are id-shaped, so the key walk is skipped
+/// — these tests hold the correctness that walk used to imply.
+#[test]
+fn managed_large_subtree_rename_stays_correct() {
+    let mut idx = managed();
+    let root = idx.root_id();
+    let big = idx.create_dir(root, "big", t(1)).unwrap();
+
+    let mut sample = None;
+    for d in 0..100 {
+        let sub = idx.create_dir(big.id, &format!("sub{d:03}"), t(1)).unwrap();
+        for f in 0..100 {
+            let file = idx
+                .create_file(
+                    sub.id,
+                    &format!("file{f:04}.dat"),
+                    1,
+                    Revision::none(),
+                    t(1),
+                )
+                .unwrap();
+            if d == 42 && f == 7 {
+                sample = Some(file.id);
+            }
+        }
+    }
+    let sample = sample.unwrap();
+    let count_before = idx.entry_count();
+    let key_before = idx.get(sample).unwrap().object_key;
+
+    let renamed = idx.rename(big.id, "renamed", t(2)).unwrap();
+    assert_eq!(renamed.id, big.id);
+    assert_eq!(renamed.name, "renamed");
+    assert_eq!(idx.entry_count(), count_before);
+
+    // the sampled descendant keeps its id-shaped key byte-for-byte
+    assert_eq!(idx.get(sample).unwrap().object_key, key_before);
+
+    // and the path follows the new name all the way down
+    assert_eq!(
+        idx.path_of(sample).unwrap().to_posix(),
+        "renamed/sub042/file0007.dat"
+    );
+    assert_eq!(
+        idx.resolve_path_str("renamed/sub042/file0007.dat")
+            .unwrap()
+            .id,
+        sample
+    );
+    assert!(idx.resolve_path_str("big/sub042/file0007.dat").is_err());
+    assert!(idx.resolve_path_str("renamed/sub042").is_ok());
+}
+
+/// Contrast case: native keys are the path, so a rename must rewrite every
+/// descendant's key. The walk has to stay for this mode.
+#[test]
+fn native_large_subtree_rename_rewrites_every_descendant_key() {
+    let mut idx = native("ws");
+    let root = idx.root_id();
+    let big = idx.create_dir(root, "big", t(1)).unwrap();
+
+    let mut ids = Vec::new();
+    for d in 0..20 {
+        let sub = idx.create_dir(big.id, &format!("sub{d}"), t(1)).unwrap();
+        for f in 0..10 {
+            ids.push(
+                idx.create_file(sub.id, &format!("f{f}.txt"), 1, Revision::none(), t(1))
+                    .unwrap()
+                    .id,
+            );
+        }
+    }
+
+    idx.rename(big.id, "renamed", t(2)).unwrap();
+    for id in &ids {
+        let key = idx.get(*id).unwrap().object_key;
+        assert!(
+            key.starts_with("ws/renamed/sub"),
+            "key did not follow the path: {key}"
+        );
+    }
+    assert_eq!(idx.get(big.id).unwrap().object_key, "ws/renamed/");
+}
+
+#[test]
+fn managed_directory_rename_is_idempotent() {
+    let mut idx = managed();
+    let root = idx.root_id();
+    let dir = idx.create_dir(root, "data", t(1)).unwrap();
+    let file = idx
+        .create_file(dir.id, "a.bin", 1, Revision::none(), t(1))
+        .unwrap();
+    let key = file.object_key.clone();
+
+    // renaming to the current name is a no-op that succeeds
+    assert_eq!(idx.rename(dir.id, "data", t(2)).unwrap().name, "data");
+
+    // flipping the name back and forth keeps keys stable and paths consistent
+    for (round, name) in ["data2", "data", "data3", "data"].iter().enumerate() {
+        let rec = idx.rename(dir.id, name, t(3 + round as u64)).unwrap();
+        assert_eq!(rec.name, *name);
+        assert_eq!(idx.get(file.id).unwrap().object_key, key);
+        assert_eq!(
+            idx.path_of(file.id).unwrap().to_posix(),
+            format!("{name}/a.bin")
+        );
+        assert_eq!(
+            idx.resolve_path_str(&format!("{name}/a.bin")).unwrap().id,
+            file.id
+        );
+    }
+}
+
+#[test]
+fn managed_directory_rename_collision_leaves_the_tree_alone() {
+    let mut idx = managed();
+    let root = idx.root_id();
+    let a = idx.create_dir(root, "a", t(1)).unwrap();
+    let a_child = idx
+        .create_file(a.id, "x.txt", 1, Revision::none(), t(1))
+        .unwrap();
+    let b = idx.create_dir(root, "b", t(1)).unwrap();
+    let b_child = idx
+        .create_file(b.id, "y.txt", 1, Revision::none(), t(1))
+        .unwrap();
+    let key_before = a_child.object_key.clone();
+
+    // case-insensitive collision with the sibling directory
+    let err = idx.rename(a.id, "B", t(2)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IndexError::CaseCollision { .. } | IndexError::AlreadyExists { .. }
+        ),
+        "{err:?}"
+    );
+
+    // nothing moved: names, links and keys are as before
+    assert_eq!(idx.get(a.id).unwrap().name, "a");
+    assert_eq!(idx.get(b.id).unwrap().name, "b");
+    assert_eq!(idx.get(a_child.id).unwrap().object_key, key_before);
+    assert_eq!(idx.resolve_path_str("a/x.txt").unwrap().id, a_child.id);
+    assert_eq!(idx.resolve_path_str("b/y.txt").unwrap().id, b_child.id);
+}
+
+#[test]
+fn managed_large_directory_move_into_descendant_is_a_cycle() {
+    let mut idx = managed();
+    let root = idx.root_id();
+    let big = idx.create_dir(root, "big", t(1)).unwrap();
+    let big_id = big.id;
+    let mut deepest = big;
+    for d in 0..30 {
+        deepest = idx
+            .create_dir(deepest.id, &format!("sub{d}"), t(1))
+            .unwrap();
+    }
+    let path_before = idx.path_of(deepest.id).unwrap().to_posix();
+
+    // moving big under anything inside it is rejected before the key walk
+    let err = idx.move_to(big_id, deepest.id, "big", t(2)).unwrap_err();
+    assert!(matches!(err, IndexError::CyclicMove { .. }), "{err:?}");
+
+    // and the tree is untouched
+    assert_eq!(idx.resolve_path_str("big").unwrap().id, big_id);
+    assert_eq!(idx.path_of(deepest.id).unwrap().to_posix(), path_before);
+}
+
+// ---------------------------------------------------------------------------
 // delete-pending lifecycle
 // ---------------------------------------------------------------------------
 
