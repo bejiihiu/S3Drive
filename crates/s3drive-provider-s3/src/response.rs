@@ -117,6 +117,35 @@ pub(crate) fn check_range_response(
     Ok(None)
 }
 
+/// Cross-check a whole-object response -- one that carried no `Range` header.
+///
+/// `Content-Length` is the object's size, and that is the only honest source
+/// for it here: there is no `Content-Range` to read a total from. A body
+/// shorter than the announced length is a truncated stream, not a short
+/// object, so it is refused; when the provider announced no length at all the
+/// answer stays "unknown" instead of inventing a size from the bytes that
+/// happened to arrive. A `Content-Range` on a whole-object read means the
+/// provider answered a *partial* read, so its span cannot stand for the
+/// object.
+pub(crate) fn check_whole_object_response(
+    data_len: u64,
+    content_length: Option<u64>,
+    content_range: Option<ContentRange>,
+) -> Result<Option<u64>, StorageError> {
+    if let Some(cr) = content_range {
+        return Err(mismatch(format!(
+            "provider answered a whole-object read with a content-range of {}-{}",
+            cr.start, cr.end
+        )));
+    }
+    match content_length {
+        Some(announced) if announced != data_len => Err(mismatch(format!(
+            "provider announced {announced} bytes but the body carried {data_len}"
+        ))),
+        announced => Ok(announced),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -204,6 +233,32 @@ mod tests {
             matches!(err, StorageError::Provider { .. }),
             "expected a provider error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn whole_object_response_is_checked_against_its_content_length() {
+        // the empty object: nothing announced, nothing carried -> zero
+        assert_eq!(
+            check_whole_object_response(0, Some(0), None).unwrap(),
+            Some(0)
+        );
+        // non-empty: the announced length *is* the object size
+        assert_eq!(
+            check_whole_object_response(64, Some(64), None).unwrap(),
+            Some(64)
+        );
+        // a body shorter than the announced length is a truncated stream,
+        // not a small object
+        assert!(check_whole_object_response(10, Some(64), None).is_err());
+        // no announced length: honest "unknown", never an invented size
+        assert_eq!(check_whole_object_response(10, None, None).unwrap(), None);
+        // a content-range on a whole-object read means a partial answer
+        let partial = ContentRange {
+            start: 0,
+            end: 9,
+            total: Some(10),
+        };
+        assert!(check_whole_object_response(10, Some(10), Some(partial)).is_err());
     }
 
     #[test]
