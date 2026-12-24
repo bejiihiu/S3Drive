@@ -79,12 +79,13 @@ version bump and the tag ship together — see
 - Live mount tests (`s3drive-winfsp`): a compatibility harness that
   runs against a real WinFsp volume, environment-gated so plain test
   runs skip it; a CI job exercises it on a WinFsp runner.
-- Self-updater (`s3drive-updater`): a crate and an `updater` binary
-  that check GitHub Releases, verify a downloaded artifact, swap the
-  installed binary in place with a staging directory next to it and
-  roll back on failure.
+- Self-updater (`s3drive-updater`): a crate and an `update` verb in the
+  shipped executable that check GitHub Releases, verify a downloaded
+  artifact, swap the installed binary in place with a staging directory
+  next to it and roll back on failure.
 - Installer (`s3drive-installer`): wizard, unattended install, repair,
-  reconfigure and uninstall as a separate `installer` binary, with the
+  reconfigure and uninstall, reachable as `s3drive setup` in the shipped
+  executable (the `installer` crate binary remains for CI), with the
   collected plan validated against the configuration layer.
 - Release pipeline (`.github/workflows/release.yml`): a `v*` tag builds
   `s3drive-cli` on the msvc host (setup and update are default features, so the
