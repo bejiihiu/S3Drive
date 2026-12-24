@@ -125,6 +125,43 @@ fn transition_unknown_id_is_not_found() {
     cleanup(&path);
 }
 
+/// A clock that ran ahead and came back stamps a row in the future. Freshness
+/// is a guard against racing a live writer, and a writer on this clock cannot
+/// have touched a row stamped ahead of it, so the sweep has to take it: the
+/// alternative is parking a crashed write for the whole skew.
+#[test]
+fn recover_takes_an_operation_stamped_in_the_future() {
+    let (mut db, path) = test_db("recover-future");
+    let file_id = put_file(&mut db, "future.txt", ts(1));
+    let op = db
+        .begin_journal(
+            file_id,
+            JournalOpType::Put,
+            Revision::none(),
+            None,
+            ts(5000),
+        )
+        .unwrap();
+
+    // now is 2000, stale_before 500: the row is "fresh" by the old rule and
+    // its stamp is a whole day ahead of the sweep's clock
+    let recovered = db.recover_journal(ts(2000), ts(500)).unwrap();
+    let recovered_ids: Vec<_> = recovered.iter().map(|o| o.id).collect();
+    assert_eq!(
+        recovered_ids,
+        vec![op.id],
+        "a future stamp is visible to the sweep"
+    );
+    let after = db.get_journal(op.id).unwrap().unwrap();
+    assert_eq!(after.retry_count, 1);
+    assert_eq!(
+        after.updated_at,
+        ts(2000),
+        "the pass re-stamps with its own clock, which is what ends the skew"
+    );
+    cleanup(&path);
+}
+
 #[test]
 fn recover_bumps_retry_count_for_stale_ops_only() {
     let (mut db, path) = test_db("recover");

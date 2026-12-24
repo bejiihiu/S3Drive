@@ -619,15 +619,15 @@ async fn a_locked_metadata_database_is_a_typed_error_and_a_retry_works() {
 
 /// A journal operation stamped in the future -- exactly what a clock that was
 /// ahead when the write happened, or a clock that was set back afterwards,
-/// leaves behind. `recover_journal` only considers rows older than
-/// `now - min_age` (`s3drive-metadata/src/journal/queries.rs:47`), so a
-/// future-dated row is invisible to the mount-path recovery until wall clock
-/// passes it. Nothing is lost, but nothing is resumed either.
-///
-/// This is the shape of the bug, not a fix: the test pins the behaviour so a
-/// change to it is deliberate.
+/// leaves behind. `recover_journal` considers rows older than `now - min_age`
+/// (`s3drive-metadata/src/journal/queries.rs`), and a future-dated row is
+/// *never* older than that: the mount-path recovery used to be blind to it
+/// until wall clock caught up with the stamp, which can be days. Freshness is
+/// a guard against racing a live writer, and a writer reading this clock
+/// cannot have touched a row stamped ahead of it, so a future stamp is
+/// recovered like a stale one.
 #[tokio::test]
-async fn a_future_stamped_operation_is_invisible_to_the_mount_recovery() {
+async fn a_future_stamped_operation_is_still_recovered() {
     use s3drive_consistency::{RecoveryAction, RecoveryManager, RecoveryPolicy, StagedPolicy};
     use s3drive_metadata::{MetadataDb, StagingStore};
     use tokio_util::sync::CancellationToken;
@@ -672,49 +672,37 @@ async fn a_future_stamped_operation_is_invisible_to_the_mount_recovery() {
         )
         .await
         .unwrap();
-    assert!(
-        report.is_clean(),
-        "a future-dated operation is skipped: {:?}",
-        report.actions()
-    );
+    match report.actions() {
+        [RecoveryAction::ResumedUpload { entry: resumed, .. }] => assert_eq!(*resumed, entry.id),
+        other => panic!("a future stamp must not park the operation: {other:?}"),
+    }
     let still_open = db.list_pending_journal().unwrap();
     assert_eq!(
         still_open.len(),
         1,
-        "the work is still owed, it just is not seen"
+        "the work is still owed, and it was handed back rather than settled"
+    );
+    assert_eq!(
+        still_open[0].retry_count, 1,
+        "the pass really looked at the operation"
     );
     assert!(
-        world.store.object(&entry.object_key).is_none(),
-        "skipping recovery means the write never reaches the bucket"
-    );
-    assert!(
-        staged.exists(),
-        "and the staged bytes are still the only copy"
-    );
-
-    // once the clock is past the stamp, the same pass picks it up
-    let later = now + std::time::Duration::from_secs(2 * 24 * 60 * 60);
-    let report = manager
-        .recover(
-            &mut db,
-            Some(&*world.store as &dyn ObjectStore),
-            later,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    match report.actions() {
-        [RecoveryAction::ResumedUpload { entry: resumed, .. }] => assert_eq!(*resumed, entry.id),
-        other => panic!("expected the upload to be handed back for resuming: {other:?}"),
-    }
-    assert!(
-        db.staging_can_evict(&staged)
-            .map_or(true, |evictable| !evictable),
-        "a resumed upload is pinned, so eviction cannot eat it before the retry"
+        still_open[0].updated_at <= now,
+        "the pass re-stamped it with our clock: {:?}",
+        still_open[0].updated_at
     );
     assert!(
         world.store.object(&entry.object_key).is_none(),
         "resume hands the work back; it does not upload it"
+    );
+    assert!(
+        staged.exists(),
+        "the staged bytes are still the only copy and they stay pinned"
+    );
+    assert!(
+        db.staging_can_evict(&staged)
+            .map_or(true, |evictable| !evictable),
+        "a resumed upload is pinned, so eviction cannot eat it before the retry"
     );
 }
 
