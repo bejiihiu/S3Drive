@@ -70,6 +70,10 @@ user-facing guides.
 - [CLI reference](cli.md) — the command surface, flags and exit codes,
   with implementation status per command and the mount/unmount
   behaviour in a `winfsp-host` build.
+- [Testing the provider](testing-providers.md) — running
+  `crates/s3drive-provider-s3/tests/provider_it.rs` against a real
+  S3-compatible endpoint: how to get one, the `S3DRIVE_IT_*` variables,
+  what a SKIP means, and what each scenario pins down.
 - [FAQ](faq.md) — common questions about namespaces, caching,
   consistency and provider support.
 
