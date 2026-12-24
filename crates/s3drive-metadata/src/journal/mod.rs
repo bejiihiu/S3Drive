@@ -152,7 +152,10 @@ pub trait JournalStore {
     /// Recovery sweep: every non-`cleaned` operation untouched since
     /// `stale_before` gets `retry_count += 1` and `updated_at = now`, and
     /// is returned (oldest first) for the caller to resume. fresh and
-    /// cleaned operations are left alone.
+    /// cleaned operations are left alone. an operation stamped *in the
+    /// future* -- a clock that ran ahead and came back -- counts as stale:
+    /// it cannot be a live writer's recent touch, and leaving it invisible
+    /// would park the work until wall clock caught up with the stamp.
     ///
     /// # Errors
     ///

@@ -68,6 +68,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         FsError::Core(error) => core_status(error),
         FsError::Io(error) => io_status(error),
         FsError::Staging { source, .. } => io_status(source),
+        // the local copy lost bytes under us: the data on this disk is
+        // damaged, and windows has a status that says exactly that
+        FsError::StagingCorrupt { .. } => STATUS_CRC_ERROR,
         // configuration the engine cannot work with is a capability gap, not a
         // bug: the volume keeps working for everything else
         FsError::InvalidConfig(_) | FsError::Unsupported(_) => STATUS_NOT_SUPPORTED,
@@ -382,6 +385,18 @@ mod tests {
                 source: io(std::io::ErrorKind::PermissionDenied),
             }),
             STATUS_IO_DEVICE_ERROR
+        );
+    }
+
+    #[test]
+    fn a_damaged_staging_file_is_a_crc_error() {
+        assert_eq!(
+            status_for(&FsError::StagingCorrupt {
+                path: PathBuf::from("staging/1"),
+                expected: 64,
+                actual: 0,
+            }),
+            STATUS_CRC_ERROR
         );
     }
 

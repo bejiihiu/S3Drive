@@ -42,13 +42,20 @@ pub(super) fn recover_journal(
         .conn_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let pending = {
+        // freshness is a guard against racing a live writer: a row touched
+        // `min_age` ago or more is nobody's in-flight work. a stamp *ahead*
+        // of our clock is the opposite failure -- a clock that ran ahead and
+        // came back leaves operations that will never be "old enough", for as
+        // long as the skew lasts -- and a writer reading this clock cannot
+        // have touched such a row. so a future stamp is recovered too, on the
+        // same footing as a stale one.
         let sql = format!(
             "SELECT {JOURNAL_COLUMNS} FROM journal_operations \
-             WHERE state <> 'cleaned' AND updated_at < ?1 \
+             WHERE state <> 'cleaned' AND (updated_at < ?1 OR updated_at > ?2) \
              ORDER BY created_at ASC, id ASC"
         );
         let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map(params![stale_i64], raw_journal)?;
+        let rows = stmt.query_map(params![stale_i64, now_i64], raw_journal)?;
         let mut collected = Vec::new();
         for row in rows {
             collected.push(row?);

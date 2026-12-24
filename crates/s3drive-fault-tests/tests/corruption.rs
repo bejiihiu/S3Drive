@@ -22,7 +22,7 @@ use s3drive_cache::{CacheMode, inspect_cache_dir};
 use s3drive_fault_tests::support::{
     Injection, SplitMix64, TINY_BLOCK, World, cache_files, payload_of,
 };
-use s3drive_fs::FsError;
+use s3drive_fs::{Access, FsError};
 use s3drive_metadata::{
     JournalStore, MetadataDb, MetadataError, NamespaceStore, SCHEMA_VERSION, StagingStore,
 };
@@ -189,42 +189,34 @@ async fn a_truncated_block_file_is_dropped_at_open() {
 /// A 206 whose body stopped one byte early. The store contract says a read
 /// returns exactly the requested range (short only at EOF), so a provider
 /// that does this is broken -- but "the provider broke its contract" is
-/// exactly what a saboteur is supposed to act out, and the answer the engine
-/// gives today is **not** an error: the short body is cached under the right
-/// revision and the missing tail becomes zeros.
-///
-/// Pinned, not blessed: see the finding in the report.
+/// exactly what a saboteur is supposed to act out. The block must not be
+/// served and, above all, must not be cached under the file's revision: a
+/// short body that the object's own end does not explain is a typed read
+/// failure, never zeros in the middle of a file.
 #[tokio::test]
-async fn a_short_read_body_is_served_as_zeros_instead_of_erroring() {
+async fn a_short_read_body_is_a_typed_error_and_is_not_cached() {
     let world = World::new("short-read").with_block_size(TINY_BLOCK);
     let data = payload_of(15, 200);
     let session = world.mount().await;
     session.commit_write("a.bin", &data).await;
 
     world.store.arm(Injection::GetRangeShort);
-    let read = session.read_all("a.bin").await;
-    // `CacheEngine::fetch_and_store_once` rejects a body that is *too long*
-    // but has no check for one that is too short
-    // (crates/s3drive-cache/src/engine.rs:184), and `read_range`
-    // zero-fills whatever a block did not deliver
-    // (crates/s3drive-fs/src/io.rs:124).
-    assert_eq!(read.len(), data.len());
-    assert_eq!(read[0], data[0], "the bytes that arrived are the real ones");
-    assert_eq!(
-        read[TINY_BLOCK as usize - 1],
-        0,
-        "the last byte of the first block was never sent and came back as a zero"
-    );
-    assert_ne!(
-        data[TINY_BLOCK as usize - 1],
-        0,
-        "the payload has a non-zero byte there, so the zero above is invented"
+    let error = session
+        .try_read_all("a.bin")
+        .await
+        .expect_err("a block that arrived short must fail the read, not invent bytes");
+    assert!(
+        matches!(error, FsError::Cache(_)),
+        "a short body is a typed read failure: {error:?}"
     );
 
-    // and it is not a one-off: the short block was cached, so a second read
-    // inside the same session serves the same invented byte
-    let again = session.read_all("a.bin").await;
-    assert_eq!(again[TINY_BLOCK as usize - 1], 0);
+    // nothing was stored under the revision either: with the provider honest
+    // again the very same read is correct, and the invented byte never was
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "a refused fetch leaves no cached block behind"
+    );
 }
 
 /// Half a database file. Opening it must fail with a typed error (or open and
@@ -584,13 +576,14 @@ async fn seeded_database_damage_never_panics() {
 }
 
 /// The staging file truncated from outside (a cleaner, a disk that lost a
-/// block) while the registry still says it holds N bytes. Recovery adopts it
-/// by *setting* the length the registry remembers, which turns the missing
-/// tail into zeros, and uploads that as the user's content.
-///
-/// Pinned, not blessed: see the finding in the report.
+/// block) while the registry still says it holds N bytes. Adopting it by
+/// *setting* the length the registry remembers is how the missing tail turns
+/// into zeros that get uploaded as the user's content. Refusing is the only
+/// answer that neither invents bytes nor silently drops the only local copy:
+/// recovery reports the operation and leaves it open, and opening the file
+/// fails with the typed error.
 #[tokio::test]
-async fn a_truncated_staging_file_is_zero_filled_and_uploaded() {
+async fn a_truncated_staging_file_is_refused_not_zero_filled() {
     let world = World::new("staging-truncated");
     let data = payload_of(17, TINY_BLOCK * 2);
     let session = world.mount().await;
@@ -610,25 +603,40 @@ async fn a_truncated_staging_file_is_zero_filled_and_uploaded() {
 
     let recovered = world.mount().await;
     let report = recovered.engine.recover().await.unwrap();
-    assert_eq!(report.resumed, vec![entry.id], "{report:?}");
-
-    let uploaded = world
-        .store
-        .object(&entry.object_key)
-        .expect("recovery uploaded something");
+    assert!(
+        report.resumed.is_empty(),
+        "the truncated copy must not be resumed: {report:?}"
+    );
     assert_eq!(
-        uploaded.len(),
-        data.len(),
-        "the size came from the registry, which still remembers it"
+        report.failed.len(),
+        1,
+        "the damage has to be reported, not swallowed: {report:?}"
     );
     assert!(
-        uploaded.iter().all(|byte| *byte == 0),
-        "the bytes came from a file that no longer had them: `Staging::adopt` extends to the \
-         registry size (crates/s3drive-fs/src/staging.rs:105) and nothing compares that with the \
-         file's real length"
+        report.failed[0].reason.contains("staging"),
+        "the failure names the damaged file: {:?}",
+        report.failed[0].reason
     );
     assert!(
-        data.iter().any(|byte| *byte != 0),
-        "the payload had real content, so the zeros above are invented"
+        world.store.object(&entry.object_key).is_none(),
+        "nothing was uploaded out of a file that no longer holds the bytes"
+    );
+    assert!(
+        staged.exists(),
+        "the damaged file stays as evidence; deleting it would erase the only trace"
+    );
+    let after = recovered.engine.getattr_by_id(entry.id).await.unwrap();
+    assert_eq!(
+        after.size, 0,
+        "nothing was committed, so the entry keeps its size"
+    );
+
+    let error = match recovered.engine.open("big.bin", Access::Read).await {
+        Ok(_) => panic!("opening the entry cannot adopt a staging file that lost bytes"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, FsError::StagingCorrupt { .. }),
+        "a truncated staging file is a typed refusal: {error:?}"
     );
 }
