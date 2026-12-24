@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
+use futures_util::future::try_join_all;
 use s3drive_core::{ByteRange, FileId, Revision};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +74,11 @@ pub struct CacheEngine {
     fetcher: Arc<dyn BlockFetcher>,
     pub(crate) inflight: Mutex<Flights>,
     pub(crate) prefetch_semaphore: Arc<Semaphore>,
+    /// Permits for blocks of one range: a range is assembled from independent
+    /// blocks, and this is how many may be on the wire at once. Read-ahead runs
+    /// inside the permit its block already holds, so it never takes a second
+    /// one (a limit of 1 would deadlock on itself).
+    range_semaphore: Arc<Semaphore>,
     metrics: Arc<CacheMetrics>,
 }
 
@@ -100,6 +106,7 @@ impl CacheEngine {
             .max_capacity(config.effective_l1_capacity())
             .build();
         let permits = config.prefetch_concurrency.max(1);
+        let range_permits = config.fetch_concurrency.max(1);
         Ok(Self {
             config,
             l2,
@@ -107,6 +114,7 @@ impl CacheEngine {
             fetcher,
             inflight: Mutex::new(Flights::new()),
             prefetch_semaphore: Arc::new(Semaphore::new(permits)),
+            range_semaphore: Arc::new(Semaphore::new(range_permits)),
             metrics,
         })
     }
@@ -338,6 +346,13 @@ impl CacheEngine {
     /// Assemble an arbitrary bounded range from blocks. Open-ended ranges
     /// are rejected (assembly needs an end); bytes past EOF simply shorten
     /// the answer, like a read at EOF.
+    ///
+    /// The blocks are independent, so they are fetched concurrently -- up to
+    /// `fetch_concurrency` at a time, which is also the extra RAM the read can
+    /// hold. Every block goes through [`CacheEngine::get_block`], so hits, the
+    /// disk layer and single-flight behave exactly as they do for one block;
+    /// the results are collected in block order, which is what keeps the
+    /// assembled bytes deterministic and the first failure the caller's.
     pub async fn get_range(
         &self,
         file_id: FileId,
@@ -349,16 +364,26 @@ impl CacheEngine {
         let end = range.end_inclusive().ok_or_else(|| {
             CacheError::InvalidRequest("open-ended ranges cannot be assembled".into())
         })?;
-        let first = range.start() / self.config.block_size;
-        let last = end / self.config.block_size;
+        let block_size = self.config.block_size;
+        let first = range.start() / block_size;
+        let last = end / block_size;
+
+        let blocks = (first..=last).map(|index| async move {
+            let key = BlockKey::new(file_id, revision.clone(), index);
+            let _permit =
+                self.range_semaphore.acquire().await.map_err(|_| {
+                    CacheError::Internal("the range semaphore was closed".to_owned())
+                })?;
+            self.get_block(&key, token).await
+        });
+        let blocks = try_join_all(blocks).await?;
+
         let mut out = BytesMut::with_capacity(
             usize::try_from(range.len().unwrap_or(0)).unwrap_or(usize::MAX),
         );
-        let mut index = first;
-        loop {
-            let key = BlockKey::new(file_id, revision.clone(), index);
-            let block = self.get_block(&key, token).await?;
-            let block_start = index * self.config.block_size;
+        for (step, block) in blocks.iter().enumerate() {
+            let index = first + step as u64;
+            let block_start = index * block_size;
             let lo = range.start().max(block_start) - block_start;
             let hi = (end + 1).min(block_start + block.data.len() as u64) - block_start;
             if hi > lo {
@@ -366,10 +391,6 @@ impl CacheEngine {
                 let hi_usize = usize::try_from(hi).unwrap_or(usize::MAX);
                 out.extend_from_slice(&block.data[lo_usize..hi_usize]);
             }
-            if index == last {
-                break;
-            }
-            index += 1;
         }
         Ok(out.freeze())
     }
@@ -663,6 +684,104 @@ mod tests {
             BlockSource::Network
         );
 
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// A fetcher that answers only once `parties` calls are in flight at the
+    /// same time, and remembers the high-water mark. No sleeps: a wave is a
+    /// barrier, so "eight blocks in two waves of four" is a fact, not a race.
+    struct WaveFetcher {
+        block_size: u64,
+        barrier: tokio::sync::Barrier,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    impl WaveFetcher {
+        fn new(parties: usize, block_size: u64) -> Self {
+            Self {
+                block_size,
+                barrier: tokio::sync::Barrier::new(parties),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BlockFetcher for WaveFetcher {
+        fn fetch_block<'a>(
+            &'a self,
+            request: &'a FetchRequest,
+            _token: CancellationToken,
+        ) -> BoxFuture<'a, Result<Bytes, BlockFetchError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                self.barrier.wait().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                // every byte of a block says which block it is, so the
+                // assembled range proves the order too
+                Ok(Bytes::from(vec![
+                    request.block_index() as u8;
+                    self.block_size as usize
+                ]))
+            })
+        }
+    }
+
+    /// Eight blocks under a limit of four: two waves, in block order, and
+    /// nothing beyond the limit ever on the wire. The barrier makes the waves
+    /// real -- a serial range read would never release it, which the timeout
+    /// reports as a failure instead of a hung test.
+    #[tokio::test]
+    async fn a_range_fetches_its_blocks_in_parallel_waves() {
+        let block_size = 16u64;
+        let limit = 4usize;
+        let blocks = 8u64;
+        let fetcher = Arc::new(WaveFetcher::new(limit, block_size));
+        let root = std::env::temp_dir().join(format!("s3drive-range-test-{}", FileId::new_v7()));
+        let config = CacheConfig::new(
+            block_size,
+            64 * block_size,
+            64 * block_size,
+            CacheMode::Minimal,
+        )
+        .unwrap()
+        .with_fetch_concurrency(limit)
+        .unwrap();
+        let engine = CacheEngine::open(&root, config, Arc::clone(&fetcher) as _)
+            .await
+            .unwrap();
+        let range = ByteRange::new(0, blocks * block_size - 1).unwrap();
+
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.get_range(file(9), &rev("\"v1\""), range, &CancellationToken::new()),
+        )
+        .await
+        .expect("a range must fetch its blocks concurrently")
+        .unwrap();
+
+        assert_eq!(bytes.len() as u64, blocks * block_size);
+        for (index, chunk) in bytes.chunks(block_size as usize).enumerate() {
+            assert!(
+                chunk.iter().all(|byte| *byte == index as u8),
+                "block {index} is not in place"
+            );
+        }
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            blocks as usize,
+            "one fetch per block, single-flight intact"
+        );
+        assert_eq!(
+            fetcher.max_in_flight.load(Ordering::SeqCst),
+            limit,
+            "the semaphore is what bounds the wire"
+        );
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

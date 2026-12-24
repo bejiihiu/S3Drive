@@ -63,6 +63,12 @@ pub struct CacheConfig {
     pub read_ahead_blocks: u32,
     /// Max concurrent fetches inside one `prefetch` call (semaphore permits).
     pub prefetch_concurrency: usize,
+    /// Max block fetches in flight for one `get_range`. A range is assembled
+    /// from whole blocks, and the blocks are independent: this is how many of
+    /// them may be on the wire at once. It is also the RAM bound on a range
+    /// read's in-flight blocks (`fetch_concurrency * block_size`) on top of the
+    /// bytes the caller asked for.
+    pub fetch_concurrency: usize,
 }
 
 impl CacheConfig {
@@ -79,6 +85,7 @@ impl CacheConfig {
             mode,
             read_ahead_blocks: 2,
             prefetch_concurrency: 4,
+            fetch_concurrency: 4,
         };
         config.validate()?;
         Ok(config)
@@ -109,6 +116,9 @@ impl CacheConfig {
         }
         if self.prefetch_concurrency == 0 {
             return bad("prefetch_concurrency must be at least 1".into());
+        }
+        if self.fetch_concurrency == 0 {
+            return bad("fetch_concurrency must be at least 1".into());
         }
         if self.read_ahead_blocks > MAX_READ_AHEAD_BLOCKS {
             return bad(format!(
@@ -142,6 +152,13 @@ impl CacheConfig {
 
     pub fn with_prefetch_concurrency(mut self, concurrency: usize) -> Result<Self, CacheError> {
         self.prefetch_concurrency = concurrency;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Override how many block fetches of one range may be in flight.
+    pub fn with_fetch_concurrency(mut self, concurrency: usize) -> Result<Self, CacheError> {
+        self.fetch_concurrency = concurrency;
         self.validate()?;
         Ok(self)
     }
