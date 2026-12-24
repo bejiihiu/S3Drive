@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod doctor;
 pub mod engine;
 pub mod error;
+pub mod metrics;
 pub mod mount;
 pub mod paths;
 pub mod service;
@@ -20,7 +21,8 @@ pub mod status;
 pub mod stop;
 
 pub use cli::{
-    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ServiceCommand, StartMode,
+    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, ServiceCommand,
+    StartMode,
 };
 #[cfg(feature = "update")]
 pub use cli::{UpdateArgs, UpdateCommand};
@@ -53,6 +55,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status => run_status(&config_path),
         Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
         Cmd::Mount { name, all } => run_mount(name.as_deref(), all, &config_path),
         Cmd::Unmount { name, all } => run_unmount(name.as_deref(), all, &config_path),
@@ -175,6 +178,11 @@ fn run_service(command: ServiceCommand) -> Result<Outcome, CliError> {
 }
 
 fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
+    // a mount is the one long-running thing this binary does, so it is the one
+    // worth counting; the recorder goes up before the engine does, or the
+    // first samples have nowhere to go
+    #[cfg(feature = "metrics")]
+    metrics::start_best_effort();
     print!("{}", mount::mount(config_path, name, all)?);
     Ok(Outcome::DONE)
 }
