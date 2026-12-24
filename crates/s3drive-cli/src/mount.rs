@@ -23,6 +23,7 @@ use s3drive_service::{RunMode, require_interactive};
 use crate::config;
 use crate::doctor;
 use crate::error::CliError;
+use crate::recovery::Recovery;
 use crate::stop;
 
 /// How long unmount waits for the mounting process to release the letter.
@@ -34,8 +35,13 @@ pub const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
 const UNMOUNT_POLL: Duration = Duration::from_millis(100);
 
 /// Mount one configured mount.
-pub fn mount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
-    mount_in(config_path, name, all, RunMode::detect())
+pub fn mount(
+    config_path: &Path,
+    name: Option<&str>,
+    all: bool,
+    recovery: Recovery,
+) -> Result<String, CliError> {
+    mount_in(config_path, name, all, recovery, RunMode::detect())
 }
 
 /// Unmount one configured mount.
@@ -47,12 +53,13 @@ fn mount_in(
     config_path: &Path,
     name: Option<&str>,
     all: bool,
+    recovery: Recovery,
     mode: RunMode,
 ) -> Result<String, CliError> {
     let config = config::load(config_path)?;
     let name = resolve_name(&config, config_path, name, all)?;
     require_interactive(mode)?;
-    live::mount(&config, &name)
+    live::mount(&config, &name, recovery)
 }
 
 fn unmount_in(
@@ -160,9 +167,10 @@ mod live {
     use super::{doctor, print_line, stop, wait_for_stop};
     use crate::engine::{self, Layout};
     use crate::error::CliError;
+    use crate::recovery::Recovery;
 
-    /// Build, mount, wait, unmount.
-    pub fn mount(config: &Config, name: &str) -> Result<String, CliError> {
+    /// Build, settle, mount, wait, unmount.
+    pub fn mount(config: &Config, name: &str, recovery: Recovery) -> Result<String, CliError> {
         let mount = &config.mounts[name];
         let letter = mount.normalized_drive_letter();
 
@@ -185,18 +193,32 @@ mod live {
                 CliError::message(format!("the local runtime could not start: {error}"))
             })?;
         let layout = Layout::machine();
-        let engine = runtime.block_on(engine::open(name, config, mount, &layout))?;
-        if let Some(notice) = &engine.notice {
+
+        // recovery can take a while on a journal an earlier crash left full,
+        // and it all happens before the drive letter exists: say so instead of
+        // leaving a silent terminal
+        if recovery.settles() {
+            print_line(&format!(
+                "settling the work an earlier run left behind in {name} (Ctrl+C gives up)\n"
+            ));
+        }
+
+        // the volume appears only once `open` has settled the journal: a drive
+        // letter that shows a size nobody can back up is worse than a mount
+        // that took a second longer
+        let opened = runtime.block_on(engine::open(name, config, mount, &layout, recovery))?;
+        print_line(&opened.startup.render());
+        if let Some(notice) = &opened.live.notice {
             print_line(notice);
         }
 
         let request = MountRequest {
             mount_name: name.to_owned(),
             config: mount.clone(),
-            engine: engine.engine,
+            engine: opened.live.engine,
             limits: AdapterLimits::from_config(&config.global, mount),
-            root_created: engine.root_created,
-            cancel: engine.cancel,
+            root_created: opened.live.root_created,
+            cancel: opened.live.cancel,
             drain_budget: drain_budget(mount),
         };
         let limits = request.limits;
@@ -241,9 +263,10 @@ mod live {
     use s3drive_config::Config;
 
     use crate::error::CliError;
+    use crate::recovery::Recovery;
 
     /// This build has no host linked in, so there is nothing to mount with.
-    pub fn mount(config: &Config, name: &str) -> Result<String, CliError> {
+    pub fn mount(config: &Config, name: &str, _recovery: Recovery) -> Result<String, CliError> {
         let letter = config.mounts[name].normalized_drive_letter();
         Err(CliError::EngineNotLinked {
             mount: format!("{name} ({letter})"),
@@ -373,7 +396,8 @@ drive_letter = "S:"
     #[test]
     fn both_verbs_refuse_a_service_session() {
         let path = temp_config("session", ONE_MOUNT);
-        let mounting = mount_in(&path, None, false, RunMode::Service).unwrap_err();
+        let mounting =
+            mount_in(&path, None, false, Recovery::default(), RunMode::Service).unwrap_err();
         let unmounting = unmount_in(&path, None, false, RunMode::Service).unwrap_err();
         for error in [mounting, unmounting] {
             assert!(

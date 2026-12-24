@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod mount;
 pub mod paths;
 pub mod provider;
+pub mod recovery;
 pub mod service;
 pub mod status;
 pub mod stop;
@@ -37,6 +38,7 @@ use std::time::{Duration, SystemTime};
 use s3drive_service::{ServiceManager, ServiceStart};
 
 use cli::Command as Cmd;
+use recovery::Recovery;
 
 /// How long the doctor waits for an endpoint before calling it dead.
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -64,7 +66,17 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Doctor => run_doctor(&config_path),
         Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
-        Cmd::Mount { name, all } => run_mount(name.as_deref(), all, &config_path),
+        Cmd::Mount {
+            name,
+            all,
+            no_recover,
+            sweep,
+        } => run_mount(
+            name.as_deref(),
+            all,
+            Recovery::from_flags(no_recover, sweep),
+            &config_path,
+        ),
         Cmd::Unmount { name, all } => run_unmount(name.as_deref(), all, &config_path),
     }
 }
@@ -195,13 +207,18 @@ fn run_service(command: ServiceCommand) -> Result<Outcome, CliError> {
     Ok(Outcome::DONE)
 }
 
-fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
+fn run_mount(
+    name: Option<&str>,
+    all: bool,
+    recovery: Recovery,
+    config_path: &Path,
+) -> Result<Outcome, CliError> {
     // a mount is the one long-running thing this binary does, so it is the one
     // worth counting; the recorder goes up before the engine does, or the
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    print!("{}", mount::mount(config_path, name, all)?);
+    print!("{}", mount::mount(config_path, name, all, recovery)?);
     Ok(Outcome::DONE)
 }
 

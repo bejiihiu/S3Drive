@@ -86,6 +86,16 @@ version bump and the tag ship together — see
   (`metadata_ms`/`io_ms`/`commit_ms`, defaults 30000/120000/300000,
   bounded to 1 s..1 h, non-decreasing across classes); the process-wide
   `global.max_concurrent_requests` caps provider requests.
+- Mount recovery (`s3drive-cli`): `s3drive mount` settles what an earlier
+  crash left behind before the drive letter exists — the consistency pass
+  over the journal, an orphan sweep of the staging root, and the engine's
+  own scan that finishes the interrupted puts — and prints a line per
+  pass. `--sweep` turns the orphan report into a removal (nothing dirty or
+  pinned is touched), `--no-recover` mounts on top of the wreckage for
+  diagnostics and warns. A bucket that does not answer costs the remote
+  half of the passes, never the mount; see
+  [docs/cli.md](docs/cli.md) and
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md).
 - Live mount tests (`s3drive-winfsp`): a compatibility harness that
   runs against a real WinFsp volume, environment-gated so plain test
   runs skip it; a CI job exercises it on a WinFsp runner.

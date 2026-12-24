@@ -67,6 +67,15 @@ pub enum Command {
         /// Every configured mount.
         #[arg(long)]
         all: bool,
+        /// Mount without settling what a crash left behind. Diagnostics only:
+        /// a volume that comes up this way can show sizes older than the bytes
+        /// on disk.
+        #[arg(long, conflicts_with = "sweep")]
+        no_recover: bool,
+        /// Remove the staging leftovers and abandoned uploads the start-up
+        /// sweep finds instead of only counting them.
+        #[arg(long)]
+        sweep: bool,
     },
     /// Take a mounted drive down again.
     Unmount {
@@ -431,5 +440,55 @@ mod tests {
             }
             other => panic!("expected cache clear, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_mount_flags_say_what_the_start_up_does() {
+        let plain = Cli::try_parse_from(["s3drive", "mount", "work"]).unwrap();
+        match plain.command {
+            Command::Mount {
+                name,
+                all,
+                no_recover,
+                sweep,
+            } => {
+                assert_eq!(name.as_deref(), Some("work"));
+                assert!(!all, "one volume at a time stays the default");
+                assert!(!no_recover);
+                assert!(!sweep);
+            }
+            other => panic!("expected mount, got {other:?}"),
+        }
+
+        let sweeping = Cli::try_parse_from(["s3drive", "mount", "--sweep"]).unwrap();
+        assert!(matches!(
+            sweeping.command,
+            Command::Mount {
+                sweep: true,
+                no_recover: false,
+                ..
+            }
+        ));
+
+        let diagnostics = Cli::try_parse_from(["s3drive", "mount", "--no-recover"]).unwrap();
+        assert!(matches!(
+            diagnostics.command,
+            Command::Mount {
+                no_recover: true,
+                sweep: false,
+                ..
+            }
+        ));
+    }
+
+    /// Removing leftovers on top of a journal nobody settled is not a thing:
+    /// the sweep would act on work no pass has looked at. clap answers 2, the
+    /// same code every other malformed command line gets.
+    #[test]
+    fn sweep_without_recovery_is_a_usage_error() {
+        let error =
+            Cli::try_parse_from(["s3drive", "mount", "--no-recover", "--sweep"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(error.exit_code(), 2);
     }
 }

@@ -330,6 +330,19 @@ mod tests {
 
     use super::*;
 
+    /// [`Config::apply_env_overrides`] reads process-global variables and the
+    /// two tests that exercise it write them, so they take turns: cargo runs a
+    /// crate's tests in one process, in parallel, and a `S3DRIVE_CAP_*` value
+    /// set by one is a parse error in the other.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A test that panicked while holding the lock must not poison the rest.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     const EXAMPLE: &str = r#"
 [global]
 log_level = "info"
@@ -427,6 +440,7 @@ bucket = "b1"
 
     #[test]
     fn env_overrides_apply_and_validate() {
+        let _env = env_lock();
         // single test touching these vars: env mutation is process-global.
         let names = [
             "S3DRIVE_LOG_LEVEL",
@@ -462,6 +476,7 @@ bucket = "b1"
     /// rather than a silently ignored variable.
     #[test]
     fn mount_overrides_apply_to_every_mount_and_refuse_nonsense() {
+        let _env = env_lock();
         // single test touching these vars: env mutation is process-global
         let names = [
             "S3DRIVE_CAP_CONDITIONAL_WRITES",

@@ -59,6 +59,9 @@ pub enum CliError {
     #[error("metadata index error: {0}")]
     Metadata(#[from] s3drive_metadata::MetadataError),
 
+    #[error("consistency error: {0}")]
+    Consistency(#[from] s3drive_consistency::ConsistencyError),
+
     #[error("file engine error: {0}")]
     Engine(#[from] s3drive_fs::FsError),
 

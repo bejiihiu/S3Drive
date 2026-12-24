@@ -115,14 +115,46 @@ is no quiet fallback. Under the WinFsp adapter this surfaces as
 
 Recovery exists twice, by design:
 
-- **`FileEngine::recover`** (`s3drive-fs/src/recovery.rs`) — the
-  offline scan the mount performs with the engine's own machinery;
 - **`RecoveryManager`** (`s3drive-consistency/src/recovery.rs`) — the
   explicit pass over the journal, usable with or without a store handle.
+  This is the owner of a mount's first pass;
+- **`FileEngine::recover`** (`s3drive-fs/src/recovery.rs`) — the offline
+  scan with the engine's own machinery, which finishes the puts the pass
+  above handed back.
 
 They settle a committed operation identically (release the staging
 copy, close the journal, leave the entry's revision alone); they differ
 in what they can ask the bucket.
+
+### The mount sequence
+
+`s3drive mount` runs recovery on the way up, before the drive letter
+exists, so a volume can never appear on top of a half-settled journal:
+
+1. **`RecoveryManager::recover`** on the raw `MetadataDb`, before the
+   index is shared with the cache and the engine. Both halves of this
+   pass mutate the journal and the staging registry, and that is the only
+   moment a `&mut` handle exists. Policy is the default one (a minute of
+   freshness, resume staged bytes, a day of upload grace); the mount's
+   own age is irrelevant because nothing else is writing yet.
+2. **`OrphanCollector`** over the staging root — a dry run unless the
+   command line asked for `--sweep`.
+3. **`FileEngine::recover`**, once the engine exists: it re-uploads the
+   operations the first pass resumed, rolls back the ones whose bytes are
+   gone, and reports conflicts. This is the step that makes the size
+   Windows shows the size the user wrote.
+
+The bucket is optional for all three. A storage failure in steps 1 and 2
+costs the remote half (stale multipart uploads, the upload side of the
+orphan report) and not the mount, because an endpoint that does not
+answer is not a reason to keep a volume down. Only an unreadable index
+fails the mount: a volume built on a journal nobody can read would lie
+about what is durable.
+
+`--no-recover` skips all three passes and says so; `--sweep` turns the
+orphan pass from a report into a removal and nothing else. Both are CLI
+concerns (`crates/s3drive-cli/src/{recovery,mount,engine}.rs`); the two
+recovery implementations know nothing about a command line.
 
 ### The offline scan
 

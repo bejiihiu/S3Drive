@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
 use crate::provider;
+use crate::recovery::{Recovery, StartupReport};
 
 /// Cache block size. matches the volume's allocation unit, so a cached block
 /// and an allocated cluster are the same 4 KiB and `allocation_size` stays
@@ -95,32 +96,63 @@ pub struct LiveEngine {
     pub notice: Option<String>,
 }
 
+/// An engine and what the start-up passes did before it existed.
+pub struct Opened {
+    /// The engine the adapter drives.
+    pub live: LiveEngine,
+    /// What recovery found and settled, ready to be printed.
+    pub startup: StartupReport,
+}
+
 /// Open the index, the bucket client, the cache and the engine for one mount.
+///
+/// The order is the whole point: the journal an earlier process left open is
+/// settled on the raw index *before* the index is shared with the cache and
+/// the engine, and the engine's own scan runs once the engine exists. A volume
+/// therefore never appears on top of a half-settled journal, which is what
+/// makes the size Windows shows the size a user wrote.
 ///
 /// # Errors
 ///
 /// a directory that cannot be created, an index that cannot be opened or is
 /// from a newer schema, an unwritable cache directory, a provider configuration
-/// the store refuses, or an engine configuration the engine refuses.
+/// the store refuses, an engine configuration the engine refuses, or an index
+/// whose journal cannot be read (a mount would be a volume that lies about
+/// what is durable).
 pub async fn open(
     name: &str,
     config: &Config,
     mount: &MountConfig,
     layout: &Layout,
-) -> Result<LiveEngine, CliError> {
+    recovery: Recovery,
+) -> Result<Opened, CliError> {
     let mount_dir = layout.mount_dir(name);
     std::fs::create_dir_all(&mount_dir)?;
 
+    let now = SystemTime::now();
     let mode = namespace_mode(name, mount)?;
-    let index = shared_index(MetadataDb::open(
-        &layout.index(name),
-        mode,
-        SystemTime::now(),
-    )?);
+    let mut index = MetadataDb::open(&layout.index(name), mode, now)?;
 
+    // the store comes before the pass: settling a stale multipart upload and
+    // the upload half of the orphan report both need a bucket handle, and a
+    // bucket that does not answer degrades inside `settle` rather than here
     let store = open_store(name, mount, config)?;
-    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
     let cancel = CancellationToken::new();
+
+    // recovery is the owner of the raw index: it writes the journal and the
+    // staging registry, and this is the last moment a `&mut` handle exists
+    let startup = crate::recovery::settle(
+        &mut index,
+        Some(store.as_ref()),
+        &layout.staging(name),
+        recovery,
+        now,
+        &cancel,
+    )
+    .await?;
+
+    let index = shared_index(index);
+    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
 
     let engine = FileEngine::with_shared_index(
         index,
@@ -131,15 +163,27 @@ pub async fn open(
     )
     .await?;
 
+    // the engine's own scan finishes what the pass above handed back: a put
+    // whose bytes are still staged is uploaded here, so the size a user sees
+    // is the size they wrote. per-operation failures land in the report; only
+    // an unreadable journal fails the mount.
+    let mut startup = startup;
+    if recovery.settles() {
+        startup.record_scan(engine.recover().await?);
+    }
+
     // the volume date Windows shows is the root entry's creation time, which is
     // a real value and not a magic constant
     let root_created = engine.getattr_by_id(EntryId::root()).await?.created_at;
 
-    Ok(LiveEngine {
-        engine: Arc::new(engine),
-        cancel,
-        root_created,
-        notice: provider::unproven_notice(name, mount),
+    Ok(Opened {
+        live: LiveEngine {
+            engine: Arc::new(engine),
+            cancel,
+            root_created,
+            notice: provider::unproven_notice(name, mount),
+        },
+        startup,
     })
 }
 
