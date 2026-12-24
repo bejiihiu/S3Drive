@@ -15,6 +15,14 @@
 //! the same block coalesce onto one leader fetch; followers wait on a watch
 //! channel and get the same bytes or the same failure.
 //!
+//! L2 is an optimisation and no read depends on it. A cache root the host
+//! refuses opens the engine degraded -- L1 plus the network, one warn,
+//! [`CacheEngine::l2_available`] false -- a store that fails on the read path
+//! is counted as a write failure and the fetched bytes are served anyway, and
+//! a lookup that fails is a miss rather than an error. Only
+//! [`CacheEngine::put_block`], which exists to make staged bytes durable,
+//! refuses when there is no disk layer.
+//!
 //! # One retry budget, and it is not ours
 //!
 //! The fetcher is single-shot: one miss is one `fetch_block` call, with no
@@ -49,6 +57,7 @@ pub mod key;
 pub mod metrics;
 
 mod flight;
+mod l2;
 mod prefetch;
 
 pub use config::{CacheConfig, CacheMode};
@@ -233,7 +242,7 @@ mod tests {
                 .unwrap();
         }
 
-        let disk = &engine.disk;
+        let disk = engine.disk();
         // Hard budget: insert-driven eviction keeps the tracked size within
         // the limit, tolerating a single block that was already in flight.
         assert!(
@@ -286,16 +295,16 @@ mod tests {
 
         // Dirty and pinned survive even under budget pressure.
         assert!(
-            engine.disk.contains(&dirty),
+            engine.disk().contains(&dirty),
             "dirty block must not be evicted"
         );
         assert!(
-            engine.disk.contains(&pinned),
+            engine.disk().contains(&pinned),
             "pinned block must not be evicted"
         );
         // Clean blocks get evicted instead.
         assert!(
-            !engine.disk.contains(&clean),
+            !engine.disk().contains(&clean),
             "clean block should be evicted"
         );
     }
@@ -322,9 +331,9 @@ mod tests {
             0,
             "dirty blocks are not eviction candidates, so there is nothing to do"
         );
-        assert_eq!(engine.disk.entry_count(), 2);
+        assert_eq!(engine.disk().entry_count(), 2);
         assert_eq!(
-            engine.disk.total_bytes(),
+            engine.disk().total_bytes(),
             capacity * 2,
             "protected data is allowed to hold the cache over budget"
         );
@@ -345,7 +354,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(engine.evict_now().await.unwrap(), 0);
-        assert_eq!(engine.disk.entry_count(), 1);
+        assert_eq!(engine.disk().entry_count(), 1);
     }
 
     #[tokio::test]
@@ -386,7 +395,7 @@ mod tests {
         let block = engine.get_block(&key, &token).await.unwrap();
         assert_eq!(block.source, BlockSource::Memory);
         // Nothing landed on disk: read-through does not persist in minimal mode.
-        assert_eq!(engine.disk.entry_count(), 0);
+        assert_eq!(engine.disk().entry_count(), 0);
     }
 
     #[tokio::test]
@@ -397,7 +406,7 @@ mod tests {
         let token = CancellationToken::new();
 
         engine.get_block(&key, &token).await.unwrap();
-        assert_eq!(engine.disk.entry_count(), 1);
+        assert_eq!(engine.disk().entry_count(), 1);
         assert!(engine.contains_block(&key).await);
     }
 
@@ -415,7 +424,7 @@ mod tests {
         // Force the disk path on the next read so hash verification runs.
         engine.l1.invalidate(&key).await;
 
-        let data_path = engine.disk.data_path(&key);
+        let data_path = engine.disk().data_path(&key);
         tokio::fs::write(&data_path, b"corrupted-corrupted-")
             .await
             .unwrap();
@@ -426,7 +435,7 @@ mod tests {
         // and re-caches the fresh bytes.
         assert_eq!(block.source, BlockSource::Network);
         assert!(
-            engine.disk.contains(&key),
+            engine.disk().contains(&key),
             "block re-cached after corruption"
         );
         assert!(
@@ -473,5 +482,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data, Bytes::from(vec![1u8, 1, 2, 2, 2, 2]));
+    }
+
+    /// A block the L2 budget cannot hold is still a block the caller gets: the
+    /// read is served from the bytes just fetched, the refusal is counted as a
+    /// write failure, and nothing is left on disk pretending otherwise. A
+    /// `Standard` cache with a budget below one block is the deterministic
+    /// stand-in for a full cache volume.
+    #[tokio::test]
+    async fn a_block_over_the_l2_budget_is_served_and_not_persisted() {
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-budget-{}", FileId::new_v7()));
+        let config = CacheConfig::new(block_size, 64, block_size / 4, CacheMode::Standard).unwrap();
+        let fetcher = FakeFetcher::new(block_size);
+        let calls = Arc::clone(&fetcher);
+        let engine = CacheEngine::open(&root, config, fetcher).await.unwrap();
+        let key = test_key(0);
+        let token = CancellationToken::new();
+
+        let block = engine.get_block(&key, &token).await.unwrap();
+        assert_eq!(block.source, BlockSource::Network);
+        assert_eq!(block.data.len(), block_size as usize);
+        assert_eq!(
+            engine.disk().entry_count(),
+            0,
+            "a block the budget refused must not be left on disk"
+        );
+        assert_eq!(
+            engine.stats().await.write_failures,
+            1,
+            "the refused store has to be counted, not hidden"
+        );
+
+        // the bytes are in hand, so they reached L1: no second fetch
+        assert_eq!(
+            engine.get_block(&key, &token).await.unwrap().source,
+            BlockSource::Memory
+        );
+        assert_eq!(calls.calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A block directory that stops working after the mount costs the L2 and
+    /// nothing else: a block that was on disk is re-fetched instead of failing
+    /// the read, and a block that was never cached is served the same way.
+    #[tokio::test]
+    async fn a_broken_block_directory_costs_the_cache_not_the_read() {
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-broken-{}", FileId::new_v7()));
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
+            .await
+            .unwrap();
+
+        let cached = test_key(0);
+        engine
+            .put_block(&cached, Bytes::from(vec![7u8; block_size as usize]), false)
+            .await
+            .unwrap();
+        // force the next read through L2 instead of the L1 copy just written
+        engine.l1.invalidate(&cached).await;
+
+        // the shape a read-only or half-deleted cache directory has: the
+        // directory is gone and a file sits on its name
+        let blocks = engine
+            .disk()
+            .data_path(&cached)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::remove_dir_all(&blocks).unwrap();
+        std::fs::write(&blocks, b"not a directory").unwrap();
+
+        let token = CancellationToken::new();
+        let block = engine.get_block(&cached, &token).await.unwrap();
+        assert_eq!(
+            block.source,
+            BlockSource::Network,
+            "an unusable block directory means a miss, not a failed read"
+        );
+        assert_eq!(block.data, Bytes::from(vec![0x42u8; block_size as usize]));
+        assert!(
+            engine.stats().await.write_failures > 0,
+            "the store that could not land has to be counted"
+        );
+
+        assert_eq!(
+            engine.get_block(&test_key(1), &token).await.unwrap().source,
+            BlockSource::Network,
+            "a block that was never cached takes the same path"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cache root the host will not give us costs the L2, not the engine:
+    /// open succeeds degraded (L1 plus network), reads are served, and only the
+    /// call that exists for durability refuses -- typed -- because it has
+    /// nowhere durable to put the bytes.
+    #[tokio::test]
+    async fn a_cache_root_the_host_refuses_opens_degraded() {
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-blocked-{}", FileId::new_v7()));
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
+            .await
+            .expect("an unusable cache root must not fail the open");
+        assert!(
+            !engine.l2_available(),
+            "the engine has to report that it runs without its disk layer"
+        );
+
+        let key = test_key(0);
+        let block = engine
+            .get_block(&key, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(block.source, BlockSource::Network);
+
+        let refusal = engine
+            .put_block(&key, Bytes::from(vec![1u8; block_size as usize]), true)
+            .await
+            .expect_err("staged data cannot be made durable without a disk layer");
+        assert!(
+            matches!(refusal, CacheError::Internal(_)),
+            "got {refusal:?}"
+        );
+
+        assert_eq!(engine.evict_now().await.unwrap(), 0);
+        let stats = engine.stats().await;
+        assert!(!stats.l2_available);
+        assert_eq!(stats.l2_entries, 0);
+        assert_eq!(stats.l2_bytes, 0);
+        assert_eq!(
+            stats.write_failures, 0,
+            "a store into a layer that is not there is not attempted, so nothing is counted"
+        );
+
+        std::fs::remove_file(&root).unwrap();
     }
 }

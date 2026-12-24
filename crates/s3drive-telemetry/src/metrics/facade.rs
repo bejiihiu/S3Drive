@@ -186,6 +186,12 @@ impl Metrics {
         counter!(names::cache::HASH_FAILURES).increment(1);
     }
 
+    /// An L2 store the disk refused on the read path. The bytes were served
+    /// anyway; a climbing rate means the cache is not keeping what it reads.
+    pub fn cache_write_failure(&self) {
+        counter!(names::cache::WRITE_FAILURES).increment(1);
+    }
+
     // -- fs ---------------------------------------------------------------
 
     /// A successful open.
