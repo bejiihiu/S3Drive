@@ -29,11 +29,12 @@ In scope:
 
 Out of scope, on purpose:
 
-- the engine's own semantics (staging, commit, journal, recovery) — those live
+- the engine's own semantics (staging, commit, journal, recovery) - those live
   in `s3drive-fs`. On a mount, recovery is driven by
-  `s3drive_consistency::RecoveryManager`; the engine's own `recover` is the
-  offline path, and both settle a `committed` operation the same way: release
-  the staging copy, close the journal, leave the entry's revision alone;
+  `s3drive_consistency::RecoveryManager`, and the engine's own `recover` runs
+  right after it to finish the puts that pass handed back; both settle a
+  `committed` operation the same way: release the staging copy, close the
+  journal, leave the entry's revision alone;
 - the Windows service lifecycle (`s3drive-service`) and the CLI (`s3drive-cli`);
 - alternate data streams, extended attributes, reparse points, sparse,
   compressed and encrypted files, hard links, quotas and change notifications.

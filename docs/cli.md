@@ -53,7 +53,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |
 | `s3drive service autostart enable\|disable\|status` | Control the per-user logon task | the logon task is the only mode that can mount a drive letter; session 0 has none |
-| `s3drive mount [NAME] [--all]` | Bring a configured mount online | a foreground process that owns the volume until it stops; needs the `winfsp-host` feature, see [Mounting a drive](#mounting-a-drive) |
+| `s3drive mount [NAME] [--sweep] [--no-recover]` | Bring a configured mount online | a foreground process that owns the volume until it stops; settles what an earlier crash left behind before the volume appears, see [Mounting a drive](#mounting-a-drive); needs the `winfsp-host` feature |
 | `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; same feature requirement as `mount` |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
 
@@ -76,9 +76,44 @@ Prerequisites:
 
 ```console
 s3drive mount production
+settling the work an earlier run left behind in production (Ctrl+C gives up)
+recovery: 4 recovered, 0 failed, 1 skipped
+orphans: 2 files (8.0 KiB) (dry run; pass `s3drive mount --sweep` to remove them)
+interrupted writes: 2 examined, 1 resumed, 0 rolled back, 1 cleaned, 0 conflicts, 0 failed
 mounted production on S: (8 dispatcher threads, 64 concurrent operations)
   waiting for `s3drive unmount production` or Ctrl+C
 ```
+
+### What a mount settles first
+
+A crash leaves journal operations open and staging files with nobody's
+name on them. A volume that came up on top of that would show sizes older
+than the bytes on disk, so `s3drive mount` clears the wreckage before the
+drive letter exists, in this order:
+
+1. the consistency pass settles the journal by policy — staged bytes are
+   resumed (and pinned) or discarded, a `committed` operation releases its
+   local copy, a multipart upload past its grace is aborted;
+2. the orphan sweep counts what nothing claims — staging files no
+   operation references, and uploads no operation owns;
+3. the engine's own scan finishes the puts the first pass handed back, so
+   the size Windows shows is the size that was written.
+
+The mount prints one line per pass (see the sample above: the three lines
+after `settling` are exactly those steps — or a warning when recovery is
+off).
+
+| flag | what it changes |
+| --- | --- |
+| (none) | settle the journal, count the leftovers, finish the interrupted writes |
+| `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
+| `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
+
+The bucket is optional throughout: everything except aborting remote
+uploads is local work, so a mount whose endpoint is unreachable still
+settles the journal, counts what is on this disk, and comes up. When the
+bucket does not answer, the orphan line says the upload half was not
+checked rather than failing the mount.
 
 One volume at a time: `--all` is refused — pass the mount name instead.
 With a single configured mount the name may be omitted. An endpoint that
