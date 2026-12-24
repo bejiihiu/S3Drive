@@ -83,7 +83,7 @@ fn check_config(ctx: &Context, report: &mut Report) -> Result<(), InstallerError
             report.push(
                 State::Failed,
                 "config",
-                format!("{error}; run `installer reconfigure` to write it again"),
+                format!("{error}; run `s3drive setup reconfigure` to write it again"),
             );
             Ok(())
         }
@@ -100,7 +100,7 @@ fn check_credentials(ctx: &Context, report: &mut Report) -> Result<(), Installer
             report.push(
                 State::Failed,
                 "credentials",
-                format!("{error}; run `installer reconfigure` to store the keys again"),
+                format!("{error}; run `s3drive setup reconfigure` to store the keys again"),
             );
             Ok(())
         }

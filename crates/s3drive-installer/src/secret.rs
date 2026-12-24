@@ -73,7 +73,7 @@ pub fn read(layout: &Layout) -> Result<Credentials, InstallerError> {
     if !path.is_file() {
         return Err(InstallerError::Credentials {
             message: format!(
-                "{} is missing; run `installer reconfigure` to store the keys again",
+                "{} is missing; run `s3drive setup reconfigure` to store the keys again",
                 path.display()
             ),
         });

@@ -96,7 +96,7 @@ pub enum UpdateError {
 
     #[error(
         "the update to {version} is on disk but could not be recorded: {detail}. The next check \
-         will offer it again; fix the state file or run `installer repair`"
+         will offer it again; fix the state file or run `s3drive setup repair`"
     )]
     StateNotRecorded { version: String, detail: String },
 
@@ -130,7 +130,7 @@ pub enum UpdateError {
 
     #[error(
         "the update failed and the rollback did not complete: {detail}. The installation needs \
-         attention: run `installer repair`, then start the service again"
+         attention: run `s3drive setup repair`, then start the service again"
     )]
     RollbackFailed { detail: String },
 

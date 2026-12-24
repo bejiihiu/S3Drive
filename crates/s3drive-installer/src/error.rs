@@ -27,19 +27,19 @@ pub enum InstallerError {
     Service(#[from] s3drive_service::ServiceError),
 
     #[error(
-        "installing the background service needs an elevated console: right-click the installer \
+        "installing the background service needs an elevated console: right-click `s3drive.exe` \
          and pick \"Run as administrator\", or choose the logon-task mode, which runs per user \
          and needs no elevation"
     )]
     AdminRequired,
 
     #[error(
-        "{path} already holds a working configuration; run `installer reconfigure` to change it \
-         (add --replace to overwrite it from a fresh install)"
+        "{path} already holds a working configuration; run `s3drive setup reconfigure` to change \
+         it (add --replace to overwrite it from a fresh install)"
     )]
     AlreadyConfigured { path: PathBuf },
 
-    #[error("S3Drive is not installed under {path}; run `installer install` first")]
+    #[error("S3Drive is not installed under {path}; run `s3drive setup install` first")]
     NotInstalled { path: PathBuf },
 
     #[error(
