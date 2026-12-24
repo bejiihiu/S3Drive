@@ -2614,6 +2614,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
