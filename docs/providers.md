@@ -18,10 +18,11 @@ off. A commit or delete that needs a write condition fails with a typed
 error (`FsError::ConditionalWritesUnavailable`, surfaced to
 applications as `STATUS_MEDIA_WRITE_PROTECTED`) unless the endpoint's
 capabilities say `Confirmed` — there is no silent fallback to
-unconditional writes. The only way to write without conditions is
-explicit configuration (`unconditional_commits` on the engine), which
-trades optimistic concurrency for the provider's last-writer-wins
-behaviour.
+unconditional writes. The way to state them is
+`[mounts.<name>.capabilities]` (below). The only way to write without
+conditions is explicit configuration (`unconditional_commits = true` on
+the mount), which trades optimistic concurrency for the provider's
+last-writer-wins behaviour.
 
 So a provider with unproven conditional writes still mounts and works;
 what it does not get is the guarantee that two clients cannot silently
