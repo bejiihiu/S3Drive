@@ -23,6 +23,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
+pub mod soak;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -739,6 +741,11 @@ pub struct World {
     /// reports `SQLITE_BUSY`. production default (5s) is the right shape for
     /// a mount; a test that locks the database on purpose wants less.
     pub busy_timeout: std::time::Duration,
+    /// How hard sqlite is told to sync. `Full` is the production default and
+    /// stays that way here; a long soak may ask for `Normal` because every
+    /// simulated crash is a *process* death (the OS keeps the page cache), so
+    /// the ordering being tested is the journal's, not the platter's.
+    pub synchronous: s3drive_metadata::Synchronous,
     /// Where the sqlite file lives. siblings share it; a copy has its own.
     pub db_path: PathBuf,
 }
@@ -770,6 +777,7 @@ impl World {
             l1_capacity: None,
             l2_capacity: None,
             busy_timeout: std::time::Duration::from_secs(5),
+            synchronous: s3drive_metadata::Synchronous::Full,
             db_path: db_path.into(),
         }
     }
@@ -803,6 +811,13 @@ impl World {
     /// Shorter or longer metadata busy timeout.
     pub fn with_busy_timeout(mut self, limit: std::time::Duration) -> Self {
         self.busy_timeout = limit;
+        self
+    }
+
+    /// How hard sqlite syncs on commit. see the field docs: a soak that
+    /// simulates process death, not power loss, can turn the fsyncs down.
+    pub fn with_synchronous(mut self, synchronous: s3drive_metadata::Synchronous) -> Self {
+        self.synchronous = synchronous;
         self
     }
 
@@ -858,7 +873,7 @@ impl World {
             SystemTime::now(),
             s3drive_metadata::OpenOptions {
                 busy_timeout: self.busy_timeout,
-                ..s3drive_metadata::OpenOptions::default()
+                synchronous: self.synchronous,
             },
         )
         .map_err(MountFailure::Metadata)?;
