@@ -329,3 +329,119 @@ fn entry_id_semantics_match() {
     assert_eq!(idx.root_id(), EntryId::root());
     cleanup(&path);
 }
+
+// ---------------------------------------------------------------------------
+// object keys across a directory rename
+// ---------------------------------------------------------------------------
+
+const RENAMED_PATHS: [&str; 5] = [
+    "renamed",
+    "renamed/q",
+    "renamed/q/f.txt",
+    "renamed/q/sub",
+    "renamed/g.txt",
+];
+
+fn keys_at(db: &MetadataDb, idx: &InMemoryIndex) -> Vec<(String, String)> {
+    RENAMED_PATHS
+        .iter()
+        .map(|path| {
+            (
+                db.resolve_path_str(path).unwrap().object_key,
+                idx.resolve_path_str(path).unwrap().object_key,
+            )
+        })
+        .collect()
+}
+
+/// Rename a two-level directory in both indexes and compare what each one
+/// believes the object keys are now.
+///
+/// ids differ between the implementations, so per-key equality is not the
+/// assertion for managed mode; the assertion is that each key is the one its
+/// own mapper derives from (path, kind, id) — which for managed means the
+/// key did not move, and for native means it followed the rename. Either way
+/// both indexes must agree on *shape*, and the sqlite store must not be
+/// leaving descendants behind under the old path name.
+fn object_key_parity(mode: NamespaceMode) {
+    let (mut db, mut idx, path) = open_both(mode.clone());
+    let mapper = s3drive_namespace::NamespaceMapper::from_mode(&mode);
+    let n = now();
+
+    let db_p = db.create_dir(db.root_id(), "p", n).unwrap();
+    let idx_p = idx.create_dir(idx.root_id(), "p", n).unwrap();
+    let db_q = db.create_dir(db_p.id, "q", n).unwrap();
+    let idx_q = idx.create_dir(idx_p.id, "q", n).unwrap();
+    let _ = db
+        .create_file(db_q.id, "f.txt", 5, Revision::none(), n)
+        .unwrap();
+    let _ = idx
+        .create_file(idx_q.id, "f.txt", 5, Revision::none(), n)
+        .unwrap();
+    let _ = db.create_dir(db_q.id, "sub", n).unwrap();
+    let _ = idx.create_dir(idx_q.id, "sub", n).unwrap();
+    let _ = db
+        .create_file(db_p.id, "g.txt", 7, Revision::none(), n)
+        .unwrap();
+    let _ = idx
+        .create_file(idx_p.id, "g.txt", 7, Revision::none(), n)
+        .unwrap();
+
+    let before: Vec<(String, String)> = ["p", "p/q", "p/q/f.txt", "p/q/sub", "p/g.txt"]
+        .iter()
+        .map(|path| {
+            (
+                db.resolve_path_str(path).unwrap().object_key,
+                idx.resolve_path_str(path).unwrap().object_key,
+            )
+        })
+        .collect();
+
+    let _ = db.rename(db_p.id, "renamed", n).unwrap();
+    let _ = idx.rename(idx_p.id, "renamed", n).unwrap();
+
+    let after = keys_at(&db, &idx);
+    for ((db_key, idx_key), path) in after.iter().zip(RENAMED_PATHS.iter()) {
+        let db_rec = db.resolve_path_str(path).unwrap();
+        let idx_rec = idx.resolve_path_str(path).unwrap();
+        let db_expected = mapper
+            .entry_key(&db.path_of(db_rec.id).unwrap(), db_rec.kind, db_rec.id)
+            .unwrap();
+        let idx_expected = mapper
+            .entry_key(&idx.path_of(idx_rec.id).unwrap(), idx_rec.kind, idx_rec.id)
+            .unwrap();
+        assert_eq!(db_key, &db_expected, "sqlite key for {path}");
+        assert_eq!(idx_key, &idx_expected, "in-memory key for {path}");
+        // same shape in both: data key, directory-index key, or a path
+        assert_eq!(
+            db_key.rsplit('/').next().map(str::len),
+            idx_key.rsplit('/').next().map(str::len),
+            "key tails should look alike for {path}"
+        );
+    }
+
+    if mode.is_managed() {
+        // invariant to the rename: exactly the keys from before
+        assert_eq!(after, before);
+    } else {
+        // the walk still had to run: every descendant key now names the new path
+        assert_ne!(after, before);
+        for (db_key, _) in &after {
+            assert!(db_key.starts_with("ws/renamed"), "{db_key}");
+        }
+    }
+
+    cleanup(&path);
+}
+
+#[test]
+fn object_keys_after_rename_managed() {
+    object_key_parity(NamespaceMode::Managed(Default::default()));
+}
+
+#[test]
+fn object_keys_after_rename_native() {
+    object_key_parity(NamespaceMode::Native(
+        s3drive_namespace::NativeConfig::new("ws").unwrap(),
+    ));
+}

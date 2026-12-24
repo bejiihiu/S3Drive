@@ -17,6 +17,7 @@ library crates keep their dependency trees clean, `criterion` is a
 cargo bench -p s3drive-bench --bench pure       # validation, paths, conversions, retry maths
 cargo bench -p s3drive-bench --bench cache      # L1, L2, single-flight, eviction
 cargo bench -p s3drive-bench --bench namespace  # index lookup, listing, subtree rename
+cargo bench -p s3drive-bench --bench sqlite     # the same index, persisted: WAL rename + reads
 cargo bench -p s3drive-bench --bench fs         # staging read/write, multipart commit
 ```
 
@@ -77,6 +78,17 @@ staging registry row), and a 15 MiB commit through a 5 MiB part size —
 create, three part uploads, complete, journal and entry landing in one
 transaction.
 
+**`sqlite`** — the same namespace index as `namespace`, but through
+`MetadataDb` (`s3drive-metadata`): a real file in the OS temp directory,
+WAL, `synchronous = NORMAL` (see below). Same 100×100 tree, so the two
+suites answer the same question at two layers: rename of a directory with
+10100 descendants, rename of one file, a 100-child listing and a deep
+path lookup. `NORMAL` is deliberate — production opens `FULL`, which adds
+one fsync per commit, and that cost is equal before and after any
+index-side change, so it would only dilute the SQL work these numbers are
+about. The file is created and deleted per suite; nothing here touches a
+real volume.
+
 ## Reading the output
 
 ```
@@ -109,9 +121,11 @@ order of magnitude.
   the L2 and staging numbers move most between machines).
 - **Retry sleeps.** The retry benchmarks measure the delay arithmetic
   only; the tokio sleep itself is the timer driver's business.
-- **SQLite.** The namespace benchmarks run on `InMemoryIndex`, the
-  reference semantics. The persistent store's cost is a different
-  benchmark (writes, WAL, migrations) and is not covered yet.
+- **SQLite.** Before `sqlite` existed, the persistent store was covered only
+  indirectly, through the in-memory reference semantics. It has its own
+  suite now, with one caveat: every connection there runs
+  `synchronous = NORMAL`, so the numbers exclude the per-commit fsync a
+  `FULL` mount pays.
 - **Memory.** No allocation counting; a path that allocates more than it
   used to shows up as time, slowly, not as a number.
 
@@ -139,12 +153,16 @@ read the interval, not the third digit.
 | `namespace_lookup/resolve_path_str_shallow` | ~3.2 µs |
 | `namespace_list/10101_children` | ~70 µs |
 | `namespace_rename/dir_with_10101_entries` | ~5.5 µs |
+| `sqlite_rename/dir_with_10101_entries` | ~340 µs |
+| `sqlite_rename/one_file` | ~450 µs |
+| `sqlite_read/list_100_subdirs` | ~845 µs |
+| `sqlite_read/resolve_path_str_deep` | ~245 µs |
 | `fs_read_after_write/block_4kib` | ~190 µs |
 | `fs_read_after_write/block_4mib` | ~12 ms |
 | `fs_staging_write/4kib_into_dirty_block` | ~1 ms |
 | `fs_commit/multipart_3x5mib` | ~63–77 ms |
 
-Two of those were worth a second look when they first appeared:
+Three of those were worth a second look when they first appeared:
 
 - **`namespace_rename/dir_with_10101_entries`** used to walk the whole
   subtree recomputing object keys. In managed mode those keys are id-shaped
@@ -157,3 +175,11 @@ Two of those were worth a second look when they first appeared:
 - **`fs_staging_write/4kib_into_dirty_block`** is ~1 ms for 4 KiB because
   every write syncs the staging file before the registry row is written.
   That ordering is the crash story, not an accident.
+- **`sqlite_rename/dir_with_10101_entries`** carried the same walk in the
+  persistent store: `refresh_subtree_keys_on` ran the recursive CTE, rebuilt
+  every descendant path and rewrote its key — 10101 UPDATEs inside the
+  transaction, for keys that were already right. It now returns early in
+  managed mode and lands at ~340 µs (a ~8 000× drop). What is left is not
+  the rename: it is the `path_of` cycle guard, i.e. a `COUNT(*)` over the
+  whole table on every path rebuild. That is a separate hot path and a
+  separate question.

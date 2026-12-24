@@ -12,8 +12,8 @@ use std::time::SystemTime;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use s3drive_namespace::{
-    EntryId, EntryKind, EntryRecord, EntryState, IndexError, LogicalPath, NamespaceMode, Revision,
-    validate_segment,
+    EntryId, EntryKind, EntryRecord, EntryState, IndexError, LogicalPath, NamespaceMapper,
+    NamespaceMode, Revision, validate_segment,
 };
 
 use crate::db::{
@@ -290,13 +290,29 @@ fn is_ancestor_on(conn: &Connection, ancestor: EntryId, mut node: EntryId) -> Re
 /// Recompute object keys for a whole subtree on `conn` (which may be a
 /// transaction). free function, not a method: callers hold the connection
 /// borrowed by their transaction while this runs.
+///
+/// managed keys are id-shaped (`.s3drive/data/<id>`), so a path change does
+/// not move them: walking the subtree would rewrite every descendant row to
+/// the string it already holds. skip it — a managed rename is O(1) in rows by
+/// design. the renamed entry's own new path is validated for the
+/// service-prefix reservation in `rename`/`move_to`, and `check_user_path`
+/// only looks at leading segments, which descendants share.
+///
+/// native keys *are* the path, so every descendant's key follows the rename —
+/// that walk stays, and it is the honest signal the caller owes s3 copies.
 fn refresh_subtree_keys_on(
     conn: &Connection,
-    mapper: &s3drive_namespace::NamespaceMapper,
+    mapper: &NamespaceMapper,
     root_id: EntryId,
     id: EntryId,
-    bound: usize,
 ) -> Result<()> {
+    if matches!(mapper, NamespaceMapper::Managed(_)) {
+        return Ok(());
+    }
+    // cycle guard for the parent walk below; only the native path needs it,
+    // and counting the whole table is not free — do it after the early exit.
+    let bound: i64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
+    let bound = usize::try_from(bound).unwrap_or(usize::MAX);
     let policy = mapper.case_policy();
     for node in subtree_ids_on(conn, id)? {
         let path = path_of_on(conn, root_id, node, bound)?;
@@ -572,7 +588,6 @@ impl NamespaceStore for MetadataDb {
             .entry_key(&new_path, rec.kind, id)
             .map_err(|e| MetadataError::Index(IndexError::from(e)))?;
 
-        let bound = self.entry_count()?;
         let fold = self.fold(new_name);
         let mapper = self.mapper().clone();
         let root_id = self.root_id();
@@ -583,7 +598,7 @@ impl NamespaceStore for MetadataDb {
             "UPDATE entries SET name = ?2, name_fold = ?3, modified_at = ?4 WHERE id = ?1",
             params![id.to_string(), new_name, fold, ts_to_i64(now)?],
         )?;
-        refresh_subtree_keys_on(&tx, &mapper, root_id, id, bound)?;
+        refresh_subtree_keys_on(&tx, &mapper, root_id, id)?;
         tx.commit()?;
         self.get_required(id)
     }
@@ -616,7 +631,6 @@ impl NamespaceStore for MetadataDb {
             .entry_key(&new_path, rec.kind, id)
             .map_err(|e| MetadataError::Index(IndexError::from(e)))?;
 
-        let bound = self.entry_count()?;
         let fold = self.fold(new_name);
         let mapper = self.mapper().clone();
         let root_id = self.root_id();
@@ -634,7 +648,7 @@ impl NamespaceStore for MetadataDb {
                 ts_to_i64(now)?
             ],
         )?;
-        refresh_subtree_keys_on(&tx, &mapper, root_id, id, bound)?;
+        refresh_subtree_keys_on(&tx, &mapper, root_id, id)?;
         tx.commit()?;
         self.get_required(id)
     }
