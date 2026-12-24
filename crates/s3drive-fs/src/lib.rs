@@ -35,6 +35,14 @@
 //! - nothing in the cache is invalidated on commit because nothing in the
 //!   cache was ever written: the new revision is a new key, and the old key
 //!   names bytes that are still what they say they are.
+//! - a staging file that lost bytes from outside (a cleaner, a bad sector) is
+//!   refused, never repaired: its real length is compared with the registry's
+//!   and a short file is [`FsError::StagingCorrupt`]. stretching it back to
+//!   the recorded size would upload the gap as zeros, and a silent rollback
+//!   would erase the only local copy while hiding that anything went wrong.
+//!   recovery therefore reports the operation as failed and leaves it open;
+//!   the row is still dirty, so the eviction and orphan sweeps leave the file
+//!   alone and the damage is still there for a person to look at.
 //!
 //! so the worst-case crash loses writes nobody was told were durable, and
 //! never corrupts a committed object or serves stale bytes as current.

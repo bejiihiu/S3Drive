@@ -14,6 +14,12 @@
 //! let a crash leave a "dirty" range full of holes, which recovery would
 //! happily upload as the user's data. the reverse (bytes synced, ranges not
 //! recorded) just loses a write nobody was told about.
+//!
+//! the registry is not trusted blindly in the other direction either: a file
+//! that is *shorter* than its row says lost bytes it once had, and `adopt`
+//! refuses it rather than stretching it back. the size in the row was true
+//! when it was written; a file that disagrees now was damaged from outside,
+//! and filling the gap with zeros would hand the bucket invented content.
 
 use std::path::{Path, PathBuf};
 
@@ -98,11 +104,39 @@ impl Staging {
     /// Take over a staging file left by an earlier run: size and dirty
     /// ranges come from the registry, which recorded them only after
     /// syncing, so they describe bytes that are really there.
+    ///
+    /// "really there" is checked against the file itself: a file that lost
+    /// bytes since (a cleaner, a bad sector) is refused with
+    /// [`FsError::StagingCorrupt`] instead of being stretched back to the
+    /// recorded size. stretching it would turn the gap into zeros, and those
+    /// zeros would be uploaded as the user's content. stray bytes *past* the
+    /// recorded size are the other, harmless direction -- a crash between
+    /// `set_len` and the registry write -- so they are cut off.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::StagingCorrupt`] when the file is shorter than the
+    /// registry says, [`FsError::Staging`] for io failures.
     pub(crate) async fn adopt(path: PathBuf, size: u64, dirty: Vec<ByteRange>) -> Result<Self> {
         let file = open_rw(&path).await?;
-        // the row is the truth: a crash between `set_len` and the registry
-        // write can leave stray bytes past the recorded size.
-        file.set_len(size).await.map_err(|e| staging_io(&path, e))?;
+        let actual = file
+            .metadata()
+            .await
+            .map_err(|e| staging_io(&path, e))?
+            .len();
+        if actual < size {
+            return Err(FsError::StagingCorrupt {
+                path,
+                expected: size,
+                actual,
+            });
+        }
+        if actual > size {
+            // the row is the truth about what this file is *supposed* to
+            // hold: a crash between `set_len` and the registry write leaves
+            // stray bytes past the recorded size, and they are not content.
+            file.set_len(size).await.map_err(|e| staging_io(&path, e))?;
+        }
         Ok(Self {
             path,
             file,
@@ -275,6 +309,66 @@ mod tests {
         staging.set_len(32).await.unwrap();
         assert_eq!(staging.size, 32);
         staging.sync().await.unwrap();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// A file that lost bytes after the registry recorded its size is not
+    /// "the row plus zeros": it is refused, and the file is left untouched.
+    #[tokio::test]
+    async fn adopt_refuses_a_file_that_lost_bytes() {
+        let path = temp_path("adopt-short");
+        {
+            let mut staging = Staging::create(path.clone(), 32).await.unwrap();
+            staging.write_at(0, b"0123456789abcdef").await.unwrap();
+            staging.sync().await.unwrap();
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+
+        let error = Staging::adopt(path.clone(), 32, Vec::new())
+            .await
+            .err()
+            .expect("a file shorter than the registry cannot be adopted");
+        assert!(
+            matches!(
+                error,
+                FsError::StagingCorrupt {
+                    expected: 32,
+                    actual: 4,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4,
+            "a refused file is not stretched to the recorded size"
+        );
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// The harmless direction: stray bytes past the recorded size (a crash
+    /// between `set_len` and the registry write) are cut off.
+    #[tokio::test]
+    async fn adopt_trims_bytes_past_the_recorded_size() {
+        let path = temp_path("adopt-long");
+        {
+            let mut staging = Staging::create(path.clone(), 32).await.unwrap();
+            staging.write_at(0, b"0123456789abcdef").await.unwrap();
+            staging.sync().await.unwrap();
+        }
+        let mut adopted = Staging::adopt(path.clone(), 8, Vec::new()).await.unwrap();
+        assert_eq!(adopted.size, 8);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8);
+        assert_eq!(
+            adopted.read_block(0, 8).await.unwrap().as_ref(),
+            b"01234567"
+        );
         let _ = tokio::fs::remove_file(&path).await;
     }
 

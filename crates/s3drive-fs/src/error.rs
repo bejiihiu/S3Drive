@@ -46,6 +46,22 @@ pub enum FsError {
         #[source]
         source: std::io::Error,
     },
+    /// A staging file no longer holds the bytes its registry row claims: it
+    /// was truncated from outside (a cleaner, a bad sector). adopting it
+    /// would stretch the file back to the recorded size and upload the gap as
+    /// zeros, so the file is refused instead and left where it is.
+    #[error(
+        "staging file {path:?} holds {actual} bytes but the registry says {expected}: \
+         the local copy lost bytes and is not used"
+    )]
+    StagingCorrupt {
+        /// Staging path that lost bytes.
+        path: PathBuf,
+        /// Size the registry recorded after the last sync.
+        expected: u64,
+        /// Size the file really has now.
+        actual: u64,
+    },
     /// The engine configuration cannot be used as given.
     #[error("invalid engine configuration: {0}")]
     InvalidConfig(String),
