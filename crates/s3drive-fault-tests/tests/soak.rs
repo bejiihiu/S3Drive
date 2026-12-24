@@ -169,23 +169,23 @@ async fn a_crash_every_k_steps_leaves_a_world_that_agrees_with_itself() {
     }
 }
 
-/// A characterization test for the one thing in this file that surprised the
-/// soak, and the reason [`Soak`] settles a crash the way it does.
+/// A crash can leave a write with nothing but its staging: bytes on disk and
+/// *no* journal row (`recover` reports `examined=0`, there is no operation to
+/// settle). Those bytes are unconfirmed -- a writer staged them and never
+/// published them -- so the volume has to keep them out of everybody else's
+/// view until a writer or recovery takes them over.
 ///
-/// A write that never got flushed leaves its bytes in staging and *no* journal
-/// row -- `recover` reports `examined=0`, there is no operation to settle. The
-/// next mount adopts that staging the first time the file is opened (so the
-/// bytes are not lost), and the last close commits whatever is staged. A
-/// **read-only** handle is enough for both halves: the read serves the adopted
-/// bytes, and its close publishes them -- new size, new revision -- with
-/// nobody asking for a write.
+/// This test pins the three doors of that rule. A **read-only** open does not
+/// adopt the staging (its read serves the committed revision, at the committed
+/// size) and its close publishes nothing: no size, no revision, no upload. The
+/// bytes are still the writer's: a write-access open later adopts them, reads
+/// them, and its close commits them.
 ///
-/// That is the documented shape of "staging is the only copy of dirty bytes"
-/// plus "the last close commits", pinned here so a change to either rule turns
-/// into a red test instead of a surprise. It also means a soak cannot check a
-/// crashed file by reading it: reading is a write.
+/// The rule it replaces said the opposite -- a read was a write, and the
+/// reader's close was the commit -- which meant reading a crashed file could
+/// move its revision and hand the reader a conflict.
 #[tokio::test]
-async fn a_read_after_a_crash_adopts_the_staged_bytes_and_its_close_commits_them() {
+async fn a_read_after_a_crash_serves_the_committed_bytes_and_its_close_commits_nothing() {
     let world = soak_world("adopt-on-read");
     let session = world.mount().await;
     let old = payload_of(9_001, 16);
@@ -218,25 +218,76 @@ async fn a_read_after_a_crash_adopts_the_staged_bytes_and_its_close_commits_them
         "the index still describes the committed file, not the staged one"
     );
     assert_eq!(attrs.revision, revision_before);
+    assert!(
+        session.staging_path(entry.id).exists(),
+        "the dead writer's bytes are still on disk"
+    );
 
-    // a read-only open adopts the staging: the bytes were never lost
+    // a read-only open reads the committed revision: the staged bytes are the
+    // writer's, and nothing confirmed them
     let served = read_file(&session.engine, "doc.bin").await.unwrap();
     assert_eq!(
         served.as_ref(),
-        &staged[..old.len()],
-        "the read serves the adopted bytes, cut to the size the index still claims"
+        old.as_slice(),
+        "a read-only handle must not serve bytes the writer never confirmed"
     );
 
-    // and its close was the last close, so the staged file landed
+    // and its close was the last close, which used to be the commit
     let after = session.engine.getattr("doc.bin").await.unwrap();
     assert_eq!(
         after.size,
+        old.len() as u64,
+        "closing a read-only handle published nothing, so the size cannot move"
+    );
+    assert_eq!(
+        after.revision, revision_before,
+        "and the revision stays where the committed write left it"
+    );
+    assert_eq!(
+        read_file(&session.engine, "doc.bin")
+            .await
+            .unwrap()
+            .as_ref(),
+        old.as_slice(),
+        "reading twice is still the committed file"
+    );
+    assert!(
+        session.staging_path(entry.id).exists(),
+        "the unconfirmed bytes stay staged, for a writer or for recovery"
+    );
+
+    // a writer still owns them: write access adopts the staging, the read
+    // serves it, and that handle's close is what publishes it
+    let writer = session
+        .engine
+        .open("doc.bin", Access::ReadWrite)
+        .await
+        .unwrap();
+    assert_eq!(
+        writer
+            .read_at(0, staged.len() as usize)
+            .await
+            .unwrap()
+            .as_ref(),
+        staged.as_slice(),
+        "a write-access handle sees the bytes the crashed writer staged"
+    );
+    assert_eq!(
+        session.engine.getattr("doc.bin").await.unwrap().size,
         staged.len() as u64,
-        "one read was enough to commit the {} staged bytes",
+        "and the pending size is that writer's view while it is open"
+    );
+    writer.close().await.unwrap();
+
+    let committed = session.engine.getattr("doc.bin").await.unwrap();
+    assert_eq!(
+        committed.size,
+        staged.len() as u64,
+        "the writer's close published the {} staged bytes",
         staged.len()
     );
     assert_ne!(
-        after.revision, revision_before,
+        committed.revision, revision_before,
         "publishing the staged bytes moves the revision"
     );
     assert_eq!(
@@ -245,5 +296,9 @@ async fn a_read_after_a_crash_adopts_the_staged_bytes_and_its_close_commits_them
             .unwrap()
             .as_ref(),
         staged.as_slice()
+    );
+    assert!(
+        !session.staging_path(entry.id).exists(),
+        "the committed staging copy is gone"
     );
 }
