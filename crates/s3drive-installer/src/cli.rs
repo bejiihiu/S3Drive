@@ -92,9 +92,10 @@ pub struct InstallerCli {
 
 /// Run setup and report how many steps failed.
 ///
-/// `0` is "everything done", anything else means the run finished but that many
-/// report lines are failures -- the same exit-code contract the standalone
-/// installer always had.
+/// `0` is "everything done"; any other count means the run finished but that
+/// many report lines are failures. The caller turns a non-zero count into its
+/// own exit code (`s3drive` answers `4`), which is why this returns the count
+/// instead of a code.
 pub fn run(args: &SetupArgs) -> Result<usize, InstallerError> {
     let layout = args.layout();
     if args.dry_run {

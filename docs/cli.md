@@ -14,11 +14,21 @@ same file serves the interactive commands.
 | Interactive installer wizard | `s3drive setup` runs the wizard from the `s3drive-installer` crate (install, reconfigure, repair, uninstall, unattended install). It is hidden from `s3drive --help` because setup is the thing a new user runs, and a copy of the exe named `installer.exe` reaches the same code |
 | Updating | `s3drive update check` / `s3drive update apply` from the `s3drive-updater` crate: exit 10 when a newer release exists |
 
-Exit codes are part of the contract: 0 success, 1 plain failure
-(configuration, I/O, doctor findings), 3 "engine not linked" — only
-reachable in a build compiled without the WinFsp host, so a wrapper
-script can tell "not supported in this build" apart from "the mount
-broke".
+Exit codes are part of the contract, because scripts and scheduled tasks
+branch on them:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | success |
+| `1` | plain failure: configuration, I/O, a refused operation, `doctor` findings |
+| `2` | the command line did not parse (clap prints its own usage error) |
+| `3` | "engine not linked" — the mount needs a build with `winfsp-host`; only reachable in a build without it |
+| `4` | `s3drive setup` ran and finished, but some steps did not reach their target (the report lines above say which) |
+| `10` | `s3drive update check` found a newer release |
+
+`2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
+from "it ran and something failed". `setup` uses `0` for "everything done" and
+`4` for a run that finished with failed steps; it never answers `2` itself.
 
 ## Commands
 

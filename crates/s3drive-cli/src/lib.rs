@@ -37,8 +37,12 @@ use cli::Command as Cmd;
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Exit code for "the run finished, but some steps did not reach their target".
-/// The same number the standalone installer always used.
-pub const EXIT_INCOMPLETE_STEPS: u8 = 2;
+///
+/// Deliberately not `2`: that is what clap answers a command line it could not
+/// parse, and a wrapper script (or a person reading `$LASTEXITCODE`) has to be
+/// able to tell "you typed it wrong" apart from "it ran and something failed".
+/// `3` is the "engine not linked" code. See the exit-code table in `docs/cli.md`.
+pub const EXIT_INCOMPLETE_STEPS: u8 = 4;
 
 /// Run one parsed command. Output goes to stdout; a failure comes back as
 /// [`CliError`] and the binary turns its exit code into its own.
@@ -59,8 +63,8 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
     }
 }
 
-/// The setup wizard, which keeps its own exit codes: 0 done, 2 finished with
-/// failures.
+/// The setup wizard, which keeps its own exit codes: 0 done, 4 finished with
+/// failed steps.
 #[cfg(feature = "setup")]
 fn run_setup(args: &s3drive_installer::cli::SetupArgs) -> Result<Outcome, CliError> {
     let failed = s3drive_installer::cli::run(args)?;
@@ -232,6 +236,41 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// Every exit code this binary can answer has to stay distinguishable: a
+    /// wrapper branches on the number, so "a bad command line" (clap's 2),
+    /// "not supported in this build" (3) and "ran with failed steps" (4) cannot
+    /// share a value with each other or with the plain failure (1).
+    #[test]
+    fn exit_codes_stay_apart() {
+        let mut seen = std::collections::HashSet::new();
+        for code in [
+            EXIT_FAILURE,
+            2,
+            EXIT_ENGINE_NOT_LINKED,
+            EXIT_INCOMPLETE_STEPS,
+        ] {
+            assert!(seen.insert(code), "{code} is claimed by two outcomes");
+            assert_ne!(code, 0, "{code} would read as success");
+        }
+        assert_eq!(Outcome::new(EXIT_INCOMPLETE_STEPS).code(), 4);
+    }
+
+    /// The updater's "a newer release exists" rides through untouched, so it
+    /// has to stay clear of the codes above as well.
+    #[cfg(feature = "update")]
+    #[test]
+    fn the_update_available_code_is_its_own() {
+        let available = s3drive_updater::cli::EXIT_UPDATE_AVAILABLE;
+        for code in [
+            EXIT_FAILURE,
+            2,
+            EXIT_ENGINE_NOT_LINKED,
+            EXIT_INCOMPLETE_STEPS,
+        ] {
+            assert_ne!(available, code, "update check and {code} collide");
+        }
+    }
 
     /// `main` routes this verb to the dispatcher; a caller who reaches it
     /// through the CLI gets a sentence, not a panic.
