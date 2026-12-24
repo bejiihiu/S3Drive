@@ -123,6 +123,14 @@ version bump and the tag ship together — see
   each have a `metrics` feature. No listener, no thread, no timer:
   off by default, local only; see
   [docs/observability.md](docs/observability.md).
+- `s3drive metrics` (`s3drive-cli`, behind the new `metrics` feature):
+  prints this process's Prometheus scrape text, or serves it at `/metrics`
+  with `--serve ADDR`. The endpoint binds loopback unless `--allow-remote` is
+  passed, answers one request at a time from the command's own thread, and is
+  gone when the command exits; `mount` installs the recorder but serves
+  nothing. A build without the feature prints "metrics are not enabled in this
+  build" and exits 0. See [docs/cli.md](docs/cli.md#reading-metrics) and
+  [docs/observability.md](docs/observability.md).
 - Architecture and provider documentation: the storage and cache
   layers, the consistency and recovery story, the Windows
   compatibility matrix of the mounted volume, and a practical provider
@@ -166,9 +174,10 @@ version bump and the tag ship together — see
   `update` (check and apply). The crate binaries remain for CI and debugging,
   and a copy named `installer.exe` or `updater.exe` still answers as those
   verbs. No release has been published yet.
-- Metrics are a library surface: the facade and instrumentation compile behind
-  per-crate `metrics` features, and Prometheus export is an opt-in
-  `prometheus` feature. The shipped binary does not install a recorder.
+- Metrics are a library surface plus an opt-in `s3drive metrics` verb: the
+  facade and instrumentation compile behind per-crate `metrics` features and
+  Prometheus export is a `prometheus` feature. A default build installs no
+  recorder and serves nothing.
 - Fault injection found four defects, now fixed and pinned by tests: an
   interrupted part upload left a multipart behind, a short 206 body was
   cached and zero-filled, a staging file that lost bytes was extended

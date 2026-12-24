@@ -32,11 +32,21 @@ library and from a test.
 
 ## Turning it on
 
-Two steps, both explicit.
+Two steps, both explicit, plus one optional third for reading it from
+another process.
 
 ### 1. Build the counting crates with their feature
 
-The features are per crate, so the process that wants metrics asks for them:
+The features are per crate, so the process that wants metrics asks for them.
+For the shipped command line that is one feature, named after what it does:
+
+```console
+cargo build -p s3drive-cli --features metrics
+```
+
+which turns on `prometheus` in `s3drive-telemetry` and `metrics` in
+`s3drive-cache`, `s3drive-fs` and `s3drive-updater` — the counting crates
+this binary actually links. An embedding application asks for them itself:
 
 ```toml
 # in the crate that owns the process (the service, or a test harness)
@@ -60,8 +70,15 @@ let metrics = s3drive_telemetry::metrics::Prometheus::install()?;
 ```
 
 `install()` registers the recorder with `metrics::set_global_recorder` exactly
-once. A second call returns `PrometheusError::AlreadyInstalled` — that is a
-startup ordering bug, not something to retry.
+once. At the crate level a second call returns
+`PrometheusError::AlreadyInstalled` — that is a startup ordering bug in an
+embedding application, not something to retry. The `s3drive` binary keeps the
+handle in one process-wide slot and hands out clones, so its own commands can
+install without stepping on each other.
+
+In the shipped CLI the commands that do work install it: `s3drive mount`
+before it opens the engine, and `s3drive metrics` before it renders. Both only
+in a `metrics` build — the default build never installs anything.
 
 From then on `metrics.render()` returns the Prometheus text payload:
 
@@ -77,35 +94,59 @@ s3drive_fs_commit_seconds_bucket{le="0.1"} 39
 s3drive_fs_in_flight_ops 0
 ```
 
-A scraper then needs one thing: an endpoint that returns that string. In 0.1.0
-nothing installs the recorder inside the shipped `s3drive.exe` — no crate enables
-the `metrics` feature there and no CLI verb serves `render()` — so the example
-below describes an embedded caller, not the daemon as shipped. Exposing the
-endpoint and a `metrics` CLI verb is a separate change; until then `render()` is
-reachable programmatically, which is all a test or an embedding application
-needs.
+### 3. Read it out (optional)
+
+A scraper needs one thing: an endpoint that returns that string. The CLI can
+be one, on request:
+
+```console
+> s3drive metrics
+# TYPE s3drive_cli_scrapes_total counter
+s3drive_cli_scrapes_total 1
+
+> s3drive metrics --serve 127.0.0.1:9099
+serving metrics on http://127.0.0.1:9099/metrics (Ctrl+C to stop)
+```
+
+`metrics` without a flag renders once and exits. `--serve` answers `GET
+/metrics` (200, `text/plain; version=0.0.4`) and everything else with 404,
+binds loopback unless `--allow-remote` says otherwise, and stops on Ctrl+C.
+There is no authentication: the flag exists for an operator who wants the
+endpoint on a real interface, not for making the endpoint safe. What it can
+leak is bounded by the cardinality rules below — counters and fixed label
+values, never a path, a key or a credential.
 
 ```yaml
-# prometheus.yml — scrape the local daemon, nothing leaves the machine
+# prometheus.yml — scrape the local endpoint, nothing leaves the machine
 scrape_configs:
   - job_name: s3drive
     static_configs:
       - targets: ["127.0.0.1:9099"]
 ```
 
+The endpoint belongs to the process that runs it: a registry is memory, not a
+file. `s3drive mount` records while it runs but serves nothing, so scraping a
+mounted volume's counters needs an endpoint inside the mounting process — not
+in this build. Until then `--serve` is for a process that is itself worth
+watching, and `render()` stays available programmatically, which is all a test
+or an embedding application needs.
+
 ### What is deliberately not here
 
-- **No HTTP listener.** `metrics-exporter-prometheus` can spawn one
+- **No exporter listener.** `metrics-exporter-prometheus` can spawn one
   (`with_http_listener`, its `http-listener` feature). That is a server plus a
-  runtime to drive it: a background thread, which the workspace budget does not
-  pay for by default. The workspace dependency is declared
-  `default-features = false` so the listener cannot sneak in through a feature
-  union; a process that decides it wants one pays for it explicitly.
+  runtime to drive it, an accept loop the crate owns and nobody can bound. The
+  workspace dependency is declared `default-features = false` so the listener
+  cannot sneak in through a feature union. The one endpoint that does exist —
+  `s3drive metrics --serve` — is written here: a current-thread runtime and an
+  accept loop that answers one request at a time, alive only while the flag is
+  given, gone when the command exits.
 - **No upkeep timer.** Histogram buckets and idle series are only expired when
   someone calls `Prometheus::upkeep()`. Rendering needs no upkeep; a process with
-  a long-running histogram calls it from a loop it already runs.
-- **No thread, no timer, no wakeup** anywhere in this path. An idle process
-  records nothing and wakes for nothing.
+  a long-running histogram calls it from a loop it already runs. The CLI
+  endpoint does not arm one either: a scrape renders, it does not sweep.
+- **No thread, no timer, no wakeup** anywhere else in this path. `mount` gains
+  no thread either: it installs a recorder and goes on mounting.
 
 ## The metric catalogue
 
@@ -181,6 +222,18 @@ A check that could not tell (`rate limit`, `404`, missing digest) counts as a
 check and not as available: "could not tell" must never read as "nothing new". A
 `--dry-run` apply counts as neither applied nor rolled back.
 
+### Command line (`s3drive-cli`)
+
+| Name | Type | Meaning |
+| --- | --- | --- |
+| `s3drive_cli_scrapes_total` | counter | scrape payloads handed out: one per `s3drive metrics`, one per answered `/metrics` request |
+
+It exists so a freshly started process renders something meaningful: samples
+recorded before the recorder was installed are dropped, and this one is
+recorded by the act of rendering. A scrape that shows it climbing is reaching a
+live endpoint with an empty history; one that does not find it is reaching
+something else.
+
 ## Cardinality rules
 
 Every label value here comes from a fixed list, and that is the only reason this
@@ -201,6 +254,10 @@ surface is safe to leave on:
   and recovery passes are not hot paths.
 - With the `prometheus` feature on: one registry in memory, plus one lock-free
   push per sample. Still no background work.
+- With `metrics --serve` running: one runtime and one accept loop on the
+  command's own thread, alive only while the flag is given. It answers one
+  request at a time and waits on the socket otherwise; no timer runs between
+  requests.
 - The in-flight gauge is an RAII guard: it goes up when a read or a write starts
   and comes down when that call's future is dropped, including on cancel and on
   early return.
@@ -212,6 +269,12 @@ surface is safe to leave on:
   gauges returning to zero, histogram values, label values.
 - `prometheus` feature: a local recorder built the same way `install()` builds it
   renders the text payload, and `install()` refuses a second recorder.
+- The CLI (`s3drive-cli` tests, run with `--features metrics` in CI): the verb
+  renders a payload that carries `s3drive_cli_scrapes_total` and the count grows
+  from one scrape to the next; a second caller gets a handle instead of an
+  `AlreadyInstalled` failure; the endpoint on an ephemeral loopback port answers
+  `GET /metrics` with 200, the exposition content type and the whole body, and
+  404 for another path; a wildcard address is refused without `--allow-remote`.
 - Each counting crate has one test with the feature on that drives its real path
   (cache counters, an actual commit through the engine harness, a recovery pass,
   an apply cycle) and asserts the sample, so a hook that stops firing fails a
