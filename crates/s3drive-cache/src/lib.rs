@@ -19,9 +19,12 @@
 //! refuses opens the engine degraded -- L1 plus the network, one warn,
 //! [`CacheEngine::l2_available`] false -- a store that fails on the read path
 //! is counted as a write failure and the fetched bytes are served anyway, and
-//! a lookup that fails is a miss rather than an error. Only
-//! [`CacheEngine::put_block`], which exists to make staged bytes durable,
-//! refuses when there is no disk layer.
+//! a lookup that fails is a miss rather than an error. Only the calls that
+//! need a disk to mean anything refuse there: [`CacheEngine::put_block`]
+//! (durability), and the flag pair [`CacheEngine::mark_dirty`] /
+//! [`CacheEngine::mark_clean`] plus [`CacheEngine::pin`] / [`CacheEngine::unpin`]
+//! (dirty and protection bookkeeping), because in a degraded cache a `false`
+//! answer would be indistinguishable from "the block is not here".
 //!
 //! # One retry budget, and it is not ours
 //!
@@ -621,6 +624,44 @@ mod tests {
             stats.write_failures, 0,
             "a store into a layer that is not there is not attempted, so nothing is counted"
         );
+
+        std::fs::remove_file(&root).unwrap();
+    }
+
+    /// One meaning for the whole flag family on a degraded cache: a dirty or
+    /// pinned flag only exists on disk, so with no disk layer `mark_clean` and
+    /// `unpin` refuse exactly like `mark_dirty` and `pin` do. `Ok(false)` keeps
+    /// a single meaning -- the block is not in the disk layer -- instead of
+    /// doubling as "there is no disk layer".
+    #[tokio::test]
+    async fn a_degraded_cache_refuses_every_flag_change() {
+        let block_size = 16;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-flags-{}", FileId::new_v7()));
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
+            .await
+            .expect("an unusable cache root must not fail the open");
+        assert!(!engine.l2_available());
+
+        let key = test_key(0);
+        let refusals = [
+            ("mark_dirty", engine.mark_dirty(&key).await),
+            ("mark_clean", engine.mark_clean(&key).await),
+            ("pin", engine.pin(&key).await),
+            ("unpin", engine.unpin(&key).await),
+        ];
+        for (name, result) in refusals {
+            let refusal = result.expect_err("a flag cannot be tracked without a disk layer");
+            match refusal {
+                CacheError::Internal(message) => assert!(
+                    message.contains("no disk layer"),
+                    "{name}: the refusal has to name the cause, got {message}"
+                ),
+                other => panic!("{name}: expected the no-disk refusal, got {other:?}"),
+            }
+        }
 
         std::fs::remove_file(&root).unwrap();
     }

@@ -73,12 +73,14 @@ impl L2 {
         self.disk.is_some()
     }
 
-    /// The refusal for an operation that exists *for* durability: with no disk
-    /// layer there is nowhere durable to put the bytes, and a silent success
-    /// would be a lie about a crash.
+    /// The refusal for an operation that needs the disk layer to mean
+    /// anything: with no layer there is nowhere durable to put staged bytes
+    /// and no flag to set or clear, so a silent `Ok(false)` would read as
+    /// "nothing to do" when the truth is "there is no disk to do it on".
     pub(crate) fn unavailable(&self) -> CacheError {
         CacheError::Internal(format!(
-            "the cache has no disk layer ({}): staged blocks cannot be made durable",
+            "the cache has no disk layer ({}): blocks cannot be stored, flagged or \
+             protected on disk",
             self.problem.as_deref().unwrap_or("not opened")
         ))
     }
