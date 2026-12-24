@@ -80,13 +80,30 @@ impl Inner {
         if entry.kind != EntryKind::File || entry.is_delete_pending() {
             return Ok(entry.clone());
         }
+        // a flush of a clean file is not a commit: counting it would make the
+        // commit rate read like the flush rate, which is a different number
+        let has_work = state
+            .staging
+            .as_ref()
+            .is_some_and(|staging| !staging.is_pristine(entry.size));
+        if !has_work {
+            return Ok(entry.clone());
+        }
+        let started = std::time::Instant::now();
+        let result = self.commit_staged(entry, state).await;
+        crate::observe::commit(started, result)
+    }
+
+    /// The commit itself, for a caller that already knows there is staged work.
+    async fn commit_staged(
+        &self,
+        entry: &EntryRecord,
+        state: &mut OpenState,
+    ) -> Result<EntryRecord> {
         let upload = {
             let Some(staging) = state.staging.as_mut() else {
                 return Ok(entry.clone());
             };
-            if staging.is_pristine(entry.size) {
-                return Ok(entry.clone());
-            }
             self.stage_upload(entry, staging).await?
         };
 

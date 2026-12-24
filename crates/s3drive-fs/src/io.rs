@@ -84,6 +84,7 @@ impl Inner {
         offset: u64,
         len: usize,
     ) -> Result<Bytes> {
+        let _inflight = crate::observe::inflight();
         let size = staging.as_ref().map_or(entry.size, |s| s.size);
         if len == 0 || offset >= size {
             return Ok(Bytes::new());
@@ -191,6 +192,7 @@ impl Inner {
         offset: u64,
         data: &[u8],
     ) -> Result<usize> {
+        let _inflight = crate::observe::inflight();
         if entry.kind != EntryKind::File {
             return Err(FsError::NotAFile { id: entry.id });
         }

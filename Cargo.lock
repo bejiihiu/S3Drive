@@ -2544,11 +2544,14 @@ name = "s3drive-fs"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "metrics",
+ "metrics-util",
  "s3drive-cache",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-storage",
+ "s3drive-telemetry",
  "thiserror",
  "tokio",
  "tokio-util",

@@ -82,6 +82,7 @@ pub mod fetcher;
 pub mod handle;
 mod io;
 pub mod metadata;
+mod observe;
 pub mod recovery;
 mod rename;
 mod staging;

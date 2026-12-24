@@ -271,9 +271,9 @@ impl FileEngine {
     /// the entry is marked for deletion.
     pub async fn open_entry(&self, entry: EntryRecord, access: Access) -> Result<FileHandle> {
         if entry.kind != EntryKind::File {
-            return Err(FsError::NotAFile { id: entry.id });
+            return crate::observe::open(Err(FsError::NotAFile { id: entry.id }));
         }
-        let open = self.inner.open_entry(entry.id).await?;
+        let open = crate::observe::open(self.inner.open_entry(entry.id).await)?;
         Ok(FileHandle::new(
             Arc::clone(&self.inner),
             open,
@@ -374,7 +374,7 @@ impl FileEngine {
     /// second delete; conflict errors as [`crate::error::classify_commit`].
     pub async fn remove(&self, path: &str) -> Result<()> {
         let entry = self.inner.resolve(path).await?;
-        self.inner.delete_entry(entry).await
+        crate::observe::write(self.inner.delete_entry(entry).await)
     }
 
     /// Mark an entry delete-pending (windows `set_delete`): the name stays
@@ -400,7 +400,7 @@ impl FileEngine {
     /// [`FsError::Index`] when the entry is not delete-pending,
     /// [`FsError::Conflict`] when the object moved under the base revision.
     pub async fn finish_defer(&self, id: EntryId) -> Result<DeleteOutcome> {
-        self.inner.finish_defer(id).await
+        crate::observe::write(self.inner.finish_defer(id).await)
     }
 
     /// Take a delete marking back: the entry is active and its name usable
