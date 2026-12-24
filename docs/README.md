@@ -46,6 +46,12 @@ user-facing guides.
   run and compare a run, how to read the output, and what the numbers
   deliberately leave out (network, WinFsp, real disks).
 
+## Operations
+
+- [Observability](observability.md) - the metric surface: every name and
+  type, how to turn Prometheus rendering on, what it costs, and why
+  nothing here leaves the machine.
+
 ## Guides
 
 - [Getting started](getting-started.md) — prerequisites, first run and
