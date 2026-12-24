@@ -2500,10 +2500,13 @@ dependencies = [
 name = "s3drive-consistency"
 version = "0.1.0"
 dependencies = [
+ "metrics",
+ "metrics-util",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-storage",
+ "s3drive-telemetry",
  "serde",
  "serde_json",
  "thiserror",

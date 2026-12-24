@@ -14,9 +14,20 @@ s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
+
+[features]
+default = []
+# Count recovery outcomes and removed orphans in the process metric surface.
+# Off by default.
+metrics = ["dep:s3drive-telemetry"]

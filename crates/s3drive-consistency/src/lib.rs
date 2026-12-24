@@ -46,6 +46,7 @@
 
 pub mod conflict;
 pub mod error;
+mod observe;
 pub mod orphan;
 mod time;
 

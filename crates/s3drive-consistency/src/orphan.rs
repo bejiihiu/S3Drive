@@ -188,7 +188,9 @@ impl OrphanCollector {
                 removed.push(orphan.clone());
             }
         }
-        Ok(OrphanReport { orphans, removed })
+        let report = OrphanReport { orphans, removed };
+        crate::observe::orphans(&report);
+        Ok(report)
     }
 
     async fn find(
