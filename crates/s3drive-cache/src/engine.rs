@@ -14,8 +14,10 @@
 //!
 //! The disk layer is an optimisation, so no read depends on it: a block
 //! directory the host refuses costs the L2 (see the `l2` module), a store that
-//! fails costs a cached copy, and a lookup that fails is a miss. The one
-//! exception is `put_block`, which exists for durability and says so.
+//! fails costs a cached copy, and a lookup that fails is a miss. The exception
+//! is the group of calls that needs a disk to mean anything -- `put_block` for
+//! durability, and the dirty/pinned flags -- which refuse typed instead of
+//! answering `false` that a caller would read as "not here".
 //!
 //! Read-ahead in aggressive mode is inline (awaited before the fetching
 //! call returns) rather than a detached warm-up task -- deterministic and
@@ -421,13 +423,15 @@ impl CacheEngine {
     }
 
     /// Clear the dirty flag (the block was uploaded/flushed). The block
-    /// becomes evictable again; it is not removed here. A cache with no disk
-    /// layer tracks nothing on disk, so there is no flag to clear.
+    /// becomes evictable again; it is not removed here.
+    ///
+    /// Like [`CacheEngine::mark_dirty`], this refuses with the cache's own
+    /// "no disk layer" error when the engine opened degraded: a flag lives on
+    /// disk, so `Ok(false)` from here means exactly one thing -- the block is
+    /// not in the disk layer -- and never "the disk is missing".
     pub async fn mark_clean(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        match self.l2.disk() {
-            Some(disk) => disk.set_flags(key, Some(false), None).await,
-            None => Ok(false),
-        }
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        disk.set_flags(key, Some(false), None).await
     }
 
     /// Pin a block: eviction never touches it, even under budget pressure.
@@ -448,11 +452,13 @@ impl CacheEngine {
     }
 
     /// Remove the pin. The block becomes evictable again.
+    ///
+    /// Refuses like [`CacheEngine::pin`] when there is no disk layer, so the
+    /// pair agrees: `Ok(false)` is "no such block on disk", and a degraded
+    /// cache says so with an error instead of a quiet "nothing to do".
     pub async fn unpin(&self, key: &BlockKey) -> Result<bool, CacheError> {
-        match self.l2.disk() {
-            Some(disk) => disk.set_flags(key, None, Some(false)).await,
-            None => Ok(false),
-        }
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        disk.set_flags(key, None, Some(false)).await
     }
 
     pub fn is_dirty(&self, key: &BlockKey) -> bool {

@@ -182,7 +182,6 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
-    #[cfg(feature = "setup")]
     use clap::error::ErrorKind;
 
     #[test]
@@ -258,6 +257,27 @@ mod tests {
         let error = Cli::try_parse_from(["s3drive", "setup", "frobnicate"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
         assert_eq!(error.exit_code(), 2);
+    }
+
+    /// The release smoke also runs `update --version` on the shipped file, so
+    /// the answer is pinned here as well: a copy named `updater.exe` reaches
+    /// the same verb, and `--version` has to print and exit 0, not be taken for
+    /// a misspelled subcommand.
+    #[cfg(feature = "update")]
+    #[test]
+    fn update_version_is_a_clean_exit() {
+        let error = Cli::try_parse_from(["s3drive", "update", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(error.exit_code(), 0);
+    }
+
+    /// The version flag is a root-level flag and also answers under the hidden
+    /// verbs: the same file is checked both ways on a release.
+    #[test]
+    fn the_bare_binary_answers_version() {
+        let error = Cli::try_parse_from(["s3drive", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(error.exit_code(), 0);
     }
 
     #[cfg(feature = "update")]

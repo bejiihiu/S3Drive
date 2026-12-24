@@ -89,6 +89,7 @@ mod tests {
             cache::FETCHES,
             cache::EVICTIONS,
             cache::HASH_FAILURES,
+            cache::WRITE_FAILURES,
             fs::OPENS,
             fs::COMMITS,
             fs::CONFLICTS,
@@ -125,5 +126,17 @@ mod tests {
                 "{name} is not named like a counter"
             );
         }
+    }
+
+    /// The counter a degraded L2 raises on the read path: it has to be inside
+    /// the closed contract, or a name that ships is never checked by the two
+    /// tests above.
+    #[test]
+    fn the_write_failure_counter_is_in_the_contract() {
+        assert!(
+            all_names().contains(&cache::WRITE_FAILURES),
+            "{} is declared but not listed in all_names()",
+            cache::WRITE_FAILURES
+        );
     }
 }

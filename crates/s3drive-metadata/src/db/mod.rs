@@ -431,6 +431,44 @@ mod tests {
         cleanup(&path);
     }
 
+    /// Bumping `SCHEMA_VERSION` without appending its step is a compile error
+    /// (const assertion in `schema`); this is the same invariant as a test, so
+    /// a drift also fails a named test with a sentence instead of an
+    /// out-of-bounds index at open.
+    #[test]
+    fn migration_table_matches_the_schema_version() {
+        assert_eq!(
+            crate::db::schema::MIGRATIONS.len() as i64,
+            SCHEMA_VERSION,
+            "every schema version needs exactly one migration step"
+        );
+    }
+
+    /// And if a table ever reaches the runner one step short, the run answers
+    /// with a typed error instead of indexing past the end.
+    #[test]
+    fn a_version_past_the_table_is_a_typed_error() {
+        let error = crate::db::migrations::migration_step(SCHEMA_VERSION)
+            .expect_err("SCHEMA_VERSION is one past the last step");
+        assert!(
+            matches!(
+                error,
+                MetadataError::MissingMigration {
+                    version,
+                    steps,
+                    supported,
+                } if version == SCHEMA_VERSION
+                    && steps == crate::db::schema::MIGRATIONS.len()
+                    && supported == SCHEMA_VERSION
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            crate::db::migrations::migration_step(SCHEMA_VERSION - 1).is_ok(),
+            "the last real step is still served"
+        );
+    }
+
     #[test]
     fn too_new_schema_is_refused() {
         let path = unique_temp_db("toonew");

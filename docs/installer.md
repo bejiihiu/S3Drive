@@ -248,9 +248,18 @@ s3drive setup [install|reconfigure|repair|uninstall]
 | `--data-dir <path>` | install root instead of `%ProgramData%\S3Drive` |
 | `--exe <path>` | binary to install; default is the `s3drive.exe` next to setup, else the file setup is running from |
 
-Exit codes: `0` — everything done; `1` — setup refused, or a step failed;
-`2` — the run finished but some steps failed (see the report lines), or the
-command line did not parse.
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | everything done |
+| `1` | setup refused, or a step failed in a way that stopped the run |
+| `2` | the command line did not parse |
+| `4` | the run finished but some steps failed (see the report lines) |
+
+`4` rather than `2` on purpose: `2` is clap's answer to a command line it could
+not parse, and a script has to be able to tell a typo from a partly failed
+install. The other codes are in the [CLI reference](cli.md#implementation-status).
 
 The same grammar answers to `installer.exe`: a copy of `s3drive.exe` under that
 name inserts `setup` in front of whatever follows, so

@@ -221,9 +221,13 @@ are. So the cache treats its own directory as a resource it may not get:
   `cache_write_failures` and logged once; the fetched bytes are served
   from L1 regardless. A lookup that fails is a miss, not an error, and
   the read goes to the network.
-- **on the durability path**: `put_block` exists to make staged bytes
-  survive a crash, so with no disk layer it refuses, typed — a silent
-  success there would claim bytes a crash would lose.
+- **on the durability and flag paths**: `put_block` exists to make staged
+  bytes survive a crash, and `mark_dirty` / `mark_clean` / `pin` / `unpin`
+  exist to track state that only lives on disk. With no disk layer all five
+  refuse, typed — a silent success for `put_block` would claim bytes a crash
+  would lose, and a silent `false` for the flags would read as "the block is
+  not here" when the truth is "there is no disk". A `false` from a flag
+  therefore keeps one meaning: the block is not in the disk layer.
 
 The boundary is pinned from both sides in
 `crates/s3drive-fault-tests/tests/resources.rs`: the ACL, quota and

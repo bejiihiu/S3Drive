@@ -217,6 +217,7 @@ fn metadata_status(error: &MetadataError) -> NTSTATUS {
         | MetadataError::SchemaTooNew { .. }
         | MetadataError::SchemaTooOld { .. }
         | MetadataError::ModeMismatch { .. }
+        | MetadataError::MissingMigration { .. }
         | MetadataError::CorruptRow { .. } => STATUS_IO_DEVICE_ERROR,
         // these are our own invariants, not the caller's doing
         MetadataError::JournalNotFound { .. }
@@ -639,6 +640,15 @@ mod tests {
                 supported: 3,
             })),
             STATUS_IO_DEVICE_ERROR
+        );
+        assert_eq!(
+            status_for(&FsError::Metadata(MetadataError::MissingMigration {
+                version: 3,
+                steps: 2,
+                supported: 3,
+            })),
+            STATUS_IO_DEVICE_ERROR,
+            "a build whose migration table is short cannot trust the index either"
         );
         assert_eq!(
             status_for(&FsError::Metadata(MetadataError::TimestampOutOfRange {
