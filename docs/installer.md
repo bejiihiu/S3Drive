@@ -187,6 +187,17 @@ Consequences worth knowing:
 - setup never prints a secret. The confirmation screen shows the access key as
   `AKIA…`; the secret is typed with echo off.
 
+The mount path reads exactly this file: `s3drive mount` opens
+`%ProgramData%\S3Drive\credentials.dpapi` (or the path a mount names as
+`credentials_file`) and signs with those keys, so a mounted volume runs as
+the identity the machine was set up with. Both sides go through
+`s3drive-credentials`, so there is one blob format and one DPAPI call
+between writing and reading. A mount whose key file is missing stops with a
+named error instead of falling back to the SDK's credential chain; set
+`use_installer_credentials = false` in that mount to sign with the chain
+(environment, shared config/SSO) instead. See
+[Provider capabilities and keys](cli.md#provider-capabilities-and-keys).
+
 ## Unattended file format
 
 ```toml

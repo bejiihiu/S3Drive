@@ -220,6 +220,11 @@ impl Inner {
             return Ok(outcome.revision);
         }
 
+        // refuse before a single part is uploaded: a complete that would drop
+        // the condition makes the whole transfer a last-writer-wins overwrite,
+        // and finding that out after the bytes went up costs the operator a
+        // slow upload for nothing
+        let condition = self.resolve_complete_condition(condition, "complete_multipart")?;
         let upload_id = self
             .bounded("create_multipart", |cancel| {
                 self.store
@@ -350,6 +355,34 @@ impl Inner {
             tracing::warn!(
                 operation,
                 "writing unconditionally: the provider never confirmed conditional writes"
+            );
+            return Ok(WriteCondition::Unconditional);
+        }
+        Err(FsError::ConditionalWritesUnavailable { operation })
+    }
+
+    /// The same decision for a multipart complete, which the endpoint may
+    /// answer differently from a put (see
+    /// [`Capabilities::conditional_complete`]). A condition the complete would
+    /// drop is worse than none: the transfer looks guarded and is not.
+    ///
+    /// [`Capabilities::conditional_complete`]: s3drive_storage::Capabilities
+    pub(crate) fn resolve_complete_condition(
+        &self,
+        condition: WriteCondition,
+        operation: &'static str,
+    ) -> Result<WriteCondition> {
+        if self
+            .store
+            .capabilities()
+            .supports_complete_condition(&condition)
+        {
+            return Ok(condition);
+        }
+        if self.config.unconditional_commits {
+            tracing::warn!(
+                operation,
+                "completing unconditionally: the provider never confirmed conditional completes"
             );
             return Ok(WriteCondition::Unconditional);
         }

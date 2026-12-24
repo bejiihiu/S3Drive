@@ -1,11 +1,10 @@
-//! S3 keys on disk: DPAPI-encrypted, in their own file, with a tight ACL.
+//! S3 keys on disk: the installer's side of the shared key file.
 //!
-//! The TOML document is shown, edited and printed by tools that have no reason
-//! to see a secret, so the keys never go in there. They live in
-//! `credentials.dpapi` next to the config, encrypted with DPAPI so the blob is
-//! useless on another machine or to another account, and the file ACL is cut
-//! down to SYSTEM, Administrators and -- in logon-task mode -- the user whose
-//! session does the mounting.
+//! The blob format and the DPAPI calls live in `s3drive-credentials`, because
+//! `s3drive mount` has to read exactly what this writes. What stays here is
+//! what only an install does: write the file atomically into the data
+//! directory and cut its ACL down to SYSTEM, Administrators and -- in
+//! logon-task mode -- the user whose session does the mounting.
 //!
 //! Scope follows the autostart mode: the service runs as LocalSystem, which
 //! cannot open a `CurrentUser` blob, so a service install uses the machine
@@ -21,33 +20,15 @@ use crate::fsutil;
 use crate::layout::Layout;
 use crate::plan::{AutostartMode, Credentials};
 
-/// Which DPAPI scope a blob is bound to. Mirrors the autostart mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// Only the account that wrote it can decrypt it.
-    CurrentUser,
-    /// Any account on this machine can decrypt it, so the ACL is the only gate.
-    LocalMachine,
-}
+pub use s3drive_credentials::Scope;
 
-impl Scope {
-    pub const fn for_autostart(mode: AutostartMode) -> Self {
-        match mode {
-            AutostartMode::Service => Self::LocalMachine,
-            AutostartMode::LogonTask => Self::CurrentUser,
-        }
-    }
-
-    const fn protect_flag(self) -> u32 {
-        match self {
-            Self::CurrentUser => 0,
-            Self::LocalMachine => CRYPTPROTECT_LOCAL_MACHINE,
-        }
+/// Which scope a blob gets for a given autostart mode.
+pub const fn scope_for(mode: AutostartMode) -> Scope {
+    match mode {
+        AutostartMode::Service => Scope::LocalMachine,
+        AutostartMode::LogonTask => Scope::CurrentUser,
     }
 }
-
-const CRYPTPROTECT_LOCAL_MACHINE: u32 = 4;
-const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
 
 /// Write the keys encrypted and lock the file down. Idempotent: the file is
 /// replaced whole, and the ACL is re-applied each time.
@@ -57,9 +38,7 @@ pub fn write(
     scope: Scope,
     runner: &dyn CommandRunner,
 ) -> Result<(), InstallerError> {
-    credentials.validate()?;
-    let payload = payload_of(credentials);
-    let blob = protect(&payload, scope)?;
+    let blob = s3drive_credentials::encrypt(credentials, scope)?;
     let path = layout.credentials();
     fsutil::write_atomic(&path, &blob)?;
     apply_acl(&path, scope, runner)
@@ -70,20 +49,15 @@ pub fn write(
 /// user" or "copied from another machine".
 pub fn read(layout: &Layout) -> Result<Credentials, InstallerError> {
     let path = layout.credentials();
-    if !path.is_file() {
-        return Err(InstallerError::Credentials {
+    s3drive_credentials::read_file(&path).map_err(|error| match error {
+        s3drive_credentials::CredentialsError::Missing { .. } => InstallerError::Credentials {
             message: format!(
                 "{} is missing; run `s3drive setup reconfigure` to store the keys again",
                 path.display()
             ),
-        });
-    }
-    let blob = std::fs::read(&path).map_err(|e| InstallerError::io("could not read", &path, e))?;
-    let plain = unprotect(&blob)?;
-    let text = String::from_utf8(plain).map_err(|_| InstallerError::Credentials {
-        message: "the decrypted blob is not text".to_owned(),
-    })?;
-    from_payload(&text)
+        },
+        other => InstallerError::from(other),
+    })
 }
 
 /// Remove the key file. Missing counts as success (the desired end state
@@ -95,26 +69,6 @@ pub fn remove(layout: &Layout) -> Result<bool, InstallerError> {
     }
     std::fs::remove_file(&path).map_err(|e| InstallerError::io("could not remove", &path, e))?;
     Ok(true)
-}
-
-/// One line per value, so the opaque blob needs no format crate.
-fn payload_of(credentials: &Credentials) -> Vec<u8> {
-    format!(
-        "{}\n{}\n",
-        credentials.access_key(),
-        credentials.secret_key()
-    )
-    .into_bytes()
-}
-
-fn from_payload(text: &str) -> Result<Credentials, InstallerError> {
-    let mut lines = text.lines();
-    let (Some(access), Some(secret)) = (lines.next(), lines.next()) else {
-        return Err(InstallerError::Credentials {
-            message: "the decrypted blob does not hold an access key and a secret".to_owned(),
-        });
-    };
-    Ok(Credentials::new(access, secret))
 }
 
 /// `icacls` arguments that leave only SYSTEM, Administrators -- and the calling
@@ -178,93 +132,6 @@ fn describe(output: &CommandOutput) -> String {
         format!("exit code {:?}", output.exit_code)
     } else {
         stderr.to_owned()
-    }
-}
-
-#[cfg(windows)]
-fn protect(plain: &[u8], scope: Scope) -> Result<Vec<u8>, InstallerError> {
-    blob_call(
-        plain,
-        scope.protect_flag() | CRYPTPROTECT_UI_FORBIDDEN,
-        true,
-    )
-}
-
-#[cfg(windows)]
-fn unprotect(blob: &[u8]) -> Result<Vec<u8>, InstallerError> {
-    // the scope is recorded inside the blob; only the UI flag matters here
-    blob_call(blob, CRYPTPROTECT_UI_FORBIDDEN, false)
-}
-
-/// One `CryptProtectData`/`CryptUnprotectData` call. `input` stays borrowed for
-/// the whole call; DPAPI hands back a `LocalAlloc`ed buffer that has to be
-/// freed with `LocalFree` after copying it out.
-#[cfg(windows)]
-fn blob_call(input: &[u8], flags: u32, encrypt: bool) -> Result<Vec<u8>, InstallerError> {
-    #![allow(unsafe_code)]
-
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
-    };
-    use windows::core::PCWSTR;
-
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(input.len()).map_err(|_| InstallerError::Credentials {
-            message: "the credential blob is larger than DPAPI accepts".to_owned(),
-        })?,
-        pbData: input.as_ptr().cast_mut(),
-    };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-
-    // SAFETY: both blobs point at live buffers for the duration of the call and
-    // DPAPI only writes the out-parameters it is given.
-    let result = unsafe {
-        if encrypt {
-            CryptProtectData(&in_blob, PCWSTR::null(), None, None, None, flags, &mut out)
-        } else {
-            CryptUnprotectData(&in_blob, None, None, None, None, flags, &mut out)
-        }
-    };
-    result.map_err(|source| InstallerError::Credentials {
-        message: if encrypt {
-            format!("DPAPI could not encrypt the keys: {source}")
-        } else {
-            format!(
-                "DPAPI could not decrypt the keys ({source}); they were written by another \
-                 account or on another machine"
-            )
-        },
-    })?;
-
-    if out.pbData.is_null() {
-        return Err(InstallerError::Credentials {
-            message: "DPAPI returned an empty blob".to_owned(),
-        });
-    }
-    // SAFETY: DPAPI guarantees a readable buffer of cbData bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-    // SAFETY: the buffer came from DPAPI's LocalAlloc, so it belongs to LocalFree.
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
-    }
-    Ok(bytes)
-}
-
-#[cfg(not(windows))]
-fn protect(_plain: &[u8], _scope: Scope) -> Result<Vec<u8>, InstallerError> {
-    Err(no_dpapi())
-}
-
-#[cfg(not(windows))]
-fn unprotect(_blob: &[u8]) -> Result<Vec<u8>, InstallerError> {
-    Err(no_dpapi())
-}
-
-#[cfg(not(windows))]
-fn no_dpapi() -> InstallerError {
-    InstallerError::Credentials {
-        message: "DPAPI is a Windows API; credentials cannot be stored on this platform".to_owned(),
     }
 }
 
@@ -334,11 +201,9 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_round_trips_through_its_line_format() {
-        let credentials = Credentials::new("AKIAEXAMPLE", "s3cr3t-with/slash+==");
-        let payload = String::from_utf8(payload_of(&credentials)).unwrap();
-        assert_eq!(from_payload(&payload).unwrap(), credentials);
-        assert!(from_payload("only-one-line").is_err());
+    fn the_scope_follows_the_autostart_mode() {
+        assert_eq!(scope_for(AutostartMode::Service), Scope::LocalMachine);
+        assert_eq!(scope_for(AutostartMode::LogonTask), Scope::CurrentUser);
     }
 
     #[test]
@@ -363,10 +228,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The blob this writes is the blob the mount path decrypts: both sides go
+    /// through `s3drive-credentials`, and this is the cross-crate proof of it.
     #[cfg(windows)]
     #[test]
-    fn dpapi_round_trips_the_keys() {
-        let dir = std::env::temp_dir().join("s3drive-installer-dpapi");
+    fn what_the_installer_writes_the_shared_reader_opens() {
+        let dir = std::env::temp_dir().join("s3drive-installer-shared-blob");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let layout = Layout::rooted(&dir);
@@ -380,6 +247,10 @@ mod tests {
             "the blob looks like plaintext"
         );
         assert_eq!(read(&layout).unwrap(), credentials);
+        assert_eq!(
+            s3drive_credentials::read_file(&layout.credentials()).unwrap(),
+            credentials
+        );
         assert!(remove(&layout).unwrap());
         assert!(!remove(&layout).unwrap());
         assert!(read(&layout).is_err());

@@ -1,11 +1,13 @@
 //! Per-mount configuration: one bucket, one drive letter, namespace and
 //! consistency modes, plus the multipart and retry sub-sections.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::byte_size::ByteSize;
+use crate::capability::CapabilitiesConfig;
 use crate::error::ConfigError;
 
 /// Smallest multipart part size any provider accepts (AWS: 5 MiB; the last
@@ -168,7 +170,6 @@ impl RetryConfig {
 fn default_metadata_deadline_ms() -> u64 {
     30_000
 }
-
 fn default_io_deadline_ms() -> u64 {
     120_000
 }
@@ -263,6 +264,10 @@ fn default_drive_letter() -> String {
     "S:".to_owned()
 }
 
+fn default_use_installer_credentials() -> bool {
+    true
+}
+
 /// Size a mount reports to the OS when the document does not say otherwise.
 ///
 /// Public because the installer writes whole documents and must fill the field
@@ -310,6 +315,28 @@ pub struct MountConfig {
     pub multipart: MultipartConfig,
     #[serde(default)]
     pub retry: RetryConfig,
+    /// What this endpoint was confirmed to support. Empty means "nobody
+    /// checked", which the engine treats as "no conditional writes" -- so a
+    /// mount warns, and the first commit refuses with the reason.
+    #[serde(default)]
+    pub capabilities: CapabilitiesConfig,
+    /// Commit without a write condition on an endpoint that never confirmed
+    /// one. Documented escape hatch, off by default: it trades optimistic
+    /// concurrency (two clients cannot silently overwrite each other) for the
+    /// provider's last-writer-wins behaviour.
+    #[serde(default)]
+    pub unconditional_commits: bool,
+    /// Read the keys from the DPAPI file the installer wrote. Off means "use
+    /// whatever the SDK's default chain finds" (environment, shared config,
+    /// IMDS), which is how a hand-configured machine or a dev box signs
+    /// requests.
+    #[serde(default = "default_use_installer_credentials")]
+    pub use_installer_credentials: bool,
+    /// Where that DPAPI file is. `None` is the machine default
+    /// (`%ProgramData%\S3Drive\credentials.dpapi`), resolved by the CLI
+    /// because this layer has no business inventing a platform path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_file: Option<PathBuf>,
 }
 
 impl MountConfig {
@@ -368,12 +395,48 @@ impl MountConfig {
         self.multipart.validate(&field("multipart"))?;
         self.retry.validate(&field("retry"))?;
         self.deadlines.validate(&field("deadlines"))?;
+        self.capabilities.validate(&field("capabilities"))?;
         if !(1..=MAX_DISPATCHER_THREADS).contains(&self.dispatcher_threads) {
             return Err(ConfigError::invalid(
                 field("dispatcher_threads"),
                 format!(
                     "{} is outside 1..={MAX_DISPATCHER_THREADS}",
                     self.dispatcher_threads
+                ),
+            ));
+        }
+        self.validate_credentials(&field)?;
+        Ok(())
+    }
+
+    /// The key file only exists on the path that reads it. A `credentials_file`
+    /// next to `use_installer_credentials = false` is a document that argues
+    /// with itself, and a relative path would resolve against whatever
+    /// directory the service happened to start in.
+    fn validate_credentials(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        let Some(path) = &self.credentials_file else {
+            return Ok(());
+        };
+        if !self.use_installer_credentials {
+            return Err(ConfigError::invalid(
+                field("credentials_file"),
+                "only applies when use_installer_credentials is true; set that to true or drop \
+                 the path",
+            ));
+        }
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::invalid(
+                field("credentials_file"),
+                "path is empty",
+            ));
+        }
+        if !path.is_absolute() {
+            return Err(ConfigError::invalid(
+                field("credentials_file"),
+                format!(
+                    "{:?} must be a full path such as \
+                     C:\\ProgramData\\S3Drive\\credentials.dpapi",
+                    path.display()
                 ),
             ));
         }
@@ -421,6 +484,10 @@ mod tests {
             deadlines: DeadlineConfig::default(),
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
+            capabilities: CapabilitiesConfig::default(),
+            unconditional_commits: false,
+            use_installer_credentials: true,
+            credentials_file: None,
         }
     }
 
@@ -551,6 +618,74 @@ mod tests {
         mount.dispatcher_threads = MAX_DISPATCHER_THREADS + 1;
         assert!(mount.validate("m").is_err());
         mount.dispatcher_threads = 1;
+        assert!(mount.validate("m").is_ok());
+    }
+
+    #[test]
+    fn a_capability_profile_parses_from_its_own_table() {
+        let mount: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             [capabilities]\n\
+             conditional_writes = \"confirmed\"\n\
+             conditional_complete = \"unavailable\"\n\
+             multipart = \"confirmed\"\n\
+             checksums = [\"sha256\", \"crc32\"]\n\
+             addressing = \"path\"\n",
+        )
+        .unwrap();
+        assert!(mount.validate("m").is_ok());
+        assert_eq!(
+            mount.capabilities.conditional_writes,
+            crate::capability::CapabilityState::Confirmed
+        );
+        assert_eq!(
+            mount.capabilities.conditional_complete,
+            crate::capability::CapabilityState::Unavailable
+        );
+        assert_eq!(
+            mount.capabilities.addressing,
+            crate::capability::Addressing::Path
+        );
+        assert_eq!(mount.capabilities.checksums.len(), 2);
+        assert!(!mount.capabilities.is_unproven());
+
+        // the defaults are the honest ones: nothing confirmed, nothing claimed
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert!(bare.capabilities.is_unproven());
+        assert!(!bare.unconditional_commits);
+        assert!(bare.use_installer_credentials);
+        assert_eq!(bare.credentials_file, None);
+    }
+
+    #[test]
+    fn tomorrows_wording_of_a_capability_is_a_parse_error() {
+        let parsed: Result<MountConfig, _> = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             [capabilities]\nconditional_writes = \"probably\"\n",
+        );
+        assert!(parsed.is_err(), "a fourth state is not a state");
+    }
+
+    #[test]
+    fn a_credentials_path_is_absolute_and_belongs_to_the_installer_file() {
+        let mut mount = valid_mount();
+        mount.credentials_file = Some(PathBuf::from("relative/credentials.dpapi"));
+        assert!(mount.validate("m").is_err());
+
+        mount.credentials_file = Some(PathBuf::from("C:/ProgramData/S3Drive/keys.dpapi"));
+        assert!(mount.validate("m").is_ok());
+
+        // the file is only read when the installer path is on
+        mount.use_installer_credentials = false;
+        let error = mount.validate("m").unwrap_err();
+        assert!(
+            error.to_string().contains("use_installer_credentials"),
+            "{error}"
+        );
+
+        // and no path at all is fine on either path
+        mount.credentials_file = None;
         assert!(mount.validate("m").is_ok());
     }
 }

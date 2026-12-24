@@ -173,6 +173,9 @@ impl ProviderEnv {
     pub fn store(&self, conditional: ConditionalWriteSupport) -> S3Store {
         let capabilities = Capabilities {
             conditional_writes: conditional,
+            // probed together with the put gate: the live suite fails a
+            // complete that ignores its condition, which is the whole point
+            conditional_complete: conditional,
             multipart: true,
             checksums: vec![ChecksumAlgorithm::Sha256],
             path_style: true,

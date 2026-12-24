@@ -26,9 +26,19 @@ version bump and the tag ship together — see
   centralized retry policy (exponential backoff, equal jitter, cap,
   cancellation-aware).
 - Configuration (`s3drive-config`): TOML configuration with global,
-  cache and per-mount sections (multipart, retry, volume size),
-  validation and `S3DRIVE_*` environment overrides; credentials are
-  never stored in the file.
+  cache and per-mount sections (multipart, retry, volume size,
+  `capabilities`), validation and `S3DRIVE_*` environment overrides;
+  credentials are never stored in the file, only the path of the key
+  file.
+- Credentials (`s3drive-credentials`): the DPAPI-sealed key file as one
+  shared payload plus one `CryptProtectData`/`CryptUnprotectData` pair,
+  written by `s3drive setup` and read by `s3drive mount`. A mount whose
+  key file is missing stops instead of falling back to the SDK chain.
+- Mount capabilities (`s3drive-cli`): `[mounts.<name>.capabilities]`
+  reaches the adapter, so a confirmed endpoint can commit;
+  `conditional_complete` gates the multipart complete separately from
+  the put, and `unconditional_commits` is the documented escape hatch.
+  A mount whose document states no profile says so before serving.
 - Telemetry (`s3drive-telemetry`): one-shot `tracing` initialization
   with `EnvFilter` and optional JSON output.
 - Namespace core (`s3drive-namespace`): Windows-safe path validation

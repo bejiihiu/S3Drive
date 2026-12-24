@@ -18,16 +18,65 @@ off. A commit or delete that needs a write condition fails with a typed
 error (`FsError::ConditionalWritesUnavailable`, surfaced to
 applications as `STATUS_MEDIA_WRITE_PROTECTED`) unless the endpoint's
 capabilities say `Confirmed` — there is no silent fallback to
-unconditional writes. The only way to write without conditions is
-explicit configuration (`unconditional_commits` on the engine), which
-trades optimistic concurrency for the provider's last-writer-wins
-behaviour.
+unconditional writes. The way to state them is
+`[mounts.<name>.capabilities]` (below). The only way to write without
+conditions is explicit configuration (`unconditional_commits = true` on
+the mount), which trades optimistic concurrency for the provider's
+last-writer-wins behaviour.
 
 So a provider with unproven conditional writes still mounts and works;
 what it does not get is the guarantee that two clients cannot silently
 overwrite each other. See
 [architecture/consistency-and-recovery.md](architecture/consistency-and-recovery.md)
 for what that guarantee protects.
+
+## The mount's capability profile
+
+The engine's defaults describe an endpoint nobody checked. Saying what the
+endpoint actually honours is part of the mount document, because the
+alternative — a volume that mounts and then refuses every save — is a bad
+way to learn it:
+
+```toml
+[mounts.production.capabilities]
+conditional_writes = "confirmed"    # If-Match / If-None-Match on put, delete, copy
+conditional_complete = "confirmed"  # the same on CompleteMultipartUpload
+multipart = "confirmed"             # multipart at all
+checksums = ["sha256"]              # checksums the endpoint accepts
+addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style)
+```
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `conditional_writes` | `confirmed` / `unavailable` / `unknown` | probed and honoured / probed and ignored / not probed (the default) |
+| `conditional_complete` | the same three | a multipart complete may answer differently from a put; `unknown` follows `conditional_writes` |
+| `multipart` | the same three | without it a non-empty file cannot commit at all |
+| `checksums` | list of algorithm names | what `put` / `upload-part` / `complete` may carry; an empty list claims nothing |
+| `addressing` | `auto` / `path` | not a probe result: `path` forces `endpoint/bucket/key`, which MinIO and most S3 clones need |
+
+`confirmed` is a claim, not a wish: fill it in from the §10 probe run
+against this exact endpoint (see the matrix and
+[testing-providers.md](testing-providers.md)). A mount that states nothing
+about the three write capabilities prints a note when it starts and refuses
+every commit; `s3drive config validate` accepts such a document, because a
+mount that can only read is a legitimate shape.
+
+### When to use `unconditional_commits`
+
+`unconditional_commits = true` on the mount commits without a write
+condition. Use it when all three hold:
+
+1. the endpoint is confirmed to ignore conditions (so no profile is
+   available), and
+2. this volume is the only writer of its keys — no other client, no second
+   mount, no sync tool, and
+3. losing a concurrent write is acceptable, because the provider's
+   behaviour is now last-writer-wins.
+
+Everywhere else the answer is a provider with confirmed conditional writes.
+The flag is deliberately not switched on by a probe failure or by a missing
+profile: an engine that silently drops the guarantee is worse than one that
+refuses the write.
 
 An empty object is a readable object. A whole-object read (offset `0`,
 open-ended) goes out as a plain `GET` with no `Range` header — the only

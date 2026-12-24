@@ -5,6 +5,7 @@ members = [
     "crates/s3drive-storage",
     "crates/s3drive-utils",
     "crates/s3drive-config",
+    "crates/s3drive-credentials",
     "crates/s3drive-telemetry",
     "crates/s3drive-namespace",
     "crates/s3drive-provider-s3",
@@ -62,7 +63,6 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell",
 ] }
 windows-service = "0.8.1"
-keyring = "4.2.0"
 
 # async plumbing
 bytes = "1.12.2"

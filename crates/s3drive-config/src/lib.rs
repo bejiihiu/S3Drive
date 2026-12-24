@@ -1,18 +1,20 @@
 //! S3Drive configuration: `[global]`, `[cache]` and one `[mounts.<name>]`
-//! table per mount, each mount carrying its own `[mounts.<name>.multipart]`
-//! and `[mounts.<name>.retry]` sections.
+//! table per mount, each mount carrying its own `[mounts.<name>.multipart]`,
+//! `[mounts.<name>.retry]` and `[mounts.<name>.capabilities]` sections.
 //!
 //! Layering is defaults -> file -> environment -> CLI overrides applied by
 //! the caller; this crate owns the first three steps. Secrets never live in
 //! the TOML file -- credentials come from the OS credential store / DPAPI
-//! at runtime, so there is deliberately no credential field anywhere here.
+//! at runtime, so the only thing here is the *path* of the key file.
 
 pub mod byte_size;
+pub mod capability;
 pub mod error;
 pub mod mount;
 pub mod root;
 
 pub use byte_size::ByteSize;
+pub use capability::{Addressing, CapabilitiesConfig, CapabilityState, checksum_by_name};
 pub use error::ConfigError;
 pub use mount::{
     CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,

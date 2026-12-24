@@ -13,7 +13,8 @@ nothing here is shaped for them.
 | `s3drive-core` | Validated value types: `ObjectKey`, `FileId`, `Revision`/`Etag`, byte ranges, conditional reads/writes, checksums, multipart part types, object metadata and listing outcomes | `serde`, `thiserror`, `uuid` |
 | `s3drive-utils` | The two utilities more than one crate needs: human byte-size parsing and the single centralized retry policy (exponential backoff, equal jitter, cap, cancellation-aware) | `tokio`, `tokio-util`, `rand`, `thiserror` |
 | `s3drive-storage` | The `ObjectStore` trait and its request/outcome types: ranged get, conditional put, head, list page, delete, copy, and the multipart lifecycle (create / upload-part / complete / abort / list-parts). Every call carries a `CancellationToken`; byte-range, `if_match`/`if_none_match` and expected-checksum verification are expressed in the request types. No provider SDK types appear here | `s3drive-core`, `bytes`, `tokio-util`, `thiserror` |
-| `s3drive-config` | TOML configuration: `[global]`, `[cache]`, `[mounts.<name>]` with `deadlines`, `multipart` and `retry` sub-sections, validation, and `S3DRIVE_*` environment overrides. Secrets are never in the file by design | `s3drive-utils`, `serde`, `toml`, `thiserror` |
+| `s3drive-config` | TOML configuration: `[global]`, `[cache]`, `[mounts.<name>]` with `deadlines`, `multipart`, `retry` and `capabilities` sub-sections, validation, and `S3DRIVE_*` environment overrides. Secrets are never in the file by design — only the path of the key file | `s3drive-core`, `s3drive-utils`, `serde`, `toml`, `thiserror` |
+| `s3drive-credentials` | The DPAPI-sealed key file: one payload format and one `CryptProtectData`/`CryptUnprotectData` pair, shared by `s3drive setup` (writes) and `s3drive mount` (reads) | `thiserror`, `windows` |
 | `s3drive-telemetry` | One-shot `tracing` initialization at process start: synchronous `fmt` subscriber with an `EnvFilter` directive and optional JSON lines. The `non_blocking` writer is deliberately not used (background thread + unbounded queue versus zero idle cost). Also owns the metric surface: every metric name and the `Metrics` handle over the `metrics` facade, with Prometheus rendering behind the `prometheus` feature (recorder only — no listener, no upkeep thread); counting crates opt in through their own `metrics` feature | `tracing-subscriber`, `metrics`, `metrics-exporter-prometheus` (optional), `thiserror` |
 
 Dependency direction is strictly one-way, innermost first:
@@ -155,6 +156,29 @@ max_concurrency = 8
 max_attempts = 5
 initial_backoff_ms = 250
 max_backoff_ms = 30000
+
+# What the endpoint was confirmed to honour. An empty table (the default)
+# means "nobody checked": the volume mounts, warns, and refuses writes
+# that need a condition. See docs/providers.md for the meaning of each
+# value and when unconditional_commits is the right trade.
+[mounts.production.capabilities]
+conditional_writes = "unknown"      # confirmed / unavailable / unknown
+conditional_complete = "unknown"    # unknown follows conditional_writes
+multipart = "unknown"
+checksums = []
+addressing = "auto"                 # auto / path
+```
+
+Three more keys live on `[mounts.<name>]` itself rather than in the
+capabilities table, because they decide what the volume may do rather than
+what the endpoint is:
+
+```toml
+[mounts.production]
+# (the keys above)
+unconditional_commits = false       # the documented escape hatch
+use_installer_credentials = true    # read the DPAPI file setup wrote
+# credentials_file = "D:/s3drive/credentials.dpapi"   # default: ProgramData
 ```
 
 A deadline that expires fails the adapter operation with

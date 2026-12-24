@@ -22,6 +22,23 @@ pub(crate) fn require_write_condition(
     }
 }
 
+/// The same gate for a multipart complete, which has its own capability: an
+/// endpoint may honour the condition on a put and ignore it here.
+pub(crate) fn require_complete_condition(
+    caps: &Capabilities,
+    condition: &s3drive_core::WriteCondition,
+    what: &str,
+) -> Result<(), StorageError> {
+    if caps.supports_complete_condition(condition) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{what} carries a write condition but conditional completes are not \
+             confirmed for this endpoint (capabilities.conditional_complete is not Confirmed)"
+        )))
+    }
+}
+
 pub(crate) fn require_read_condition(
     caps: &Capabilities,
     condition: &s3drive_core::ReadCondition,
@@ -71,5 +88,32 @@ mod tests {
         let read = s3drive_core::ReadCondition::new(Some(Etag::new("\"a\"").unwrap()), None);
         assert!(require_read_condition(&unknown, &read, "head").is_err());
         assert!(require_read_condition(&confirmed, &read, "head").is_ok());
+    }
+
+    #[test]
+    fn a_complete_carries_its_own_answer() {
+        let create_new = s3drive_core::WriteCondition::CreateNew;
+        let inherited = caps_confirmed();
+        assert!(require_complete_condition(&inherited, &create_new, "complete_multipart").is_ok());
+
+        let ignored = Capabilities {
+            conditional_complete: ConditionalWriteSupport::Unavailable,
+            ..caps_confirmed()
+        };
+        let error = require_complete_condition(&ignored, &create_new, "complete_multipart")
+            .expect_err("an endpoint that drops the condition on complete must be refused");
+        assert!(
+            error.to_string().contains("conditional_complete"),
+            "{error}"
+        );
+        // unconditional never needs the capability at all
+        assert!(
+            require_complete_condition(
+                &ignored,
+                &s3drive_core::WriteCondition::Unconditional,
+                "complete_multipart"
+            )
+            .is_ok()
+        );
     }
 }

@@ -334,6 +334,67 @@ running mount needs an endpoint inside the mounting process, which this
 build does not have — see
 [observability](observability.md#turning-it-on) for where the pieces sit.
 
+## Provider capabilities and keys
+
+A volume that mounts is not yet a volume that can write. Commits carry a
+write condition (`If-Match` on a known revision, `If-None-Match` on a
+create), and the adapter only sends one when the endpoint was confirmed
+to honour it — a condition a provider silently ignores is a silent
+overwrite of somebody else's object, which is exactly what it was meant
+to prevent. Until the endpoint is confirmed, the first save fails with
+`the provider never confirmed them`.
+
+So each mount states what its provider honours:
+
+```toml
+[mounts.production]
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+bucket = "my-projects"
+drive_letter = "S:"
+
+[mounts.production.capabilities]
+# confirmed = probed and honoured, unavailable = probed and ignored,
+# unknown (the default) = nobody checked
+conditional_writes = "confirmed"    # If-Match / If-None-Match on put, delete, copy
+conditional_complete = "confirmed"  # the same on CompleteMultipartUpload
+multipart = "confirmed"             # without it a non-empty file cannot commit
+checksums = ["sha256"]              # algorithms the endpoint accepts
+addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style)
+```
+
+`conditional_complete` left at `unknown` follows `conditional_writes`, so
+a profile that only answers the put question keeps working. A mount whose
+document states nothing about the three write capabilities prints a note
+before it starts serving, and every commit refuses until the profile or
+the escape hatch below says otherwise.
+
+`unconditional_commits = true` is the documented escape hatch: it commits
+without a condition and accepts the provider's last-writer-wins
+behaviour. It is off by default and it is not a fallback — nothing turns
+it on for you.
+
+Keys come from the file `s3drive setup` wrote, by default
+`%ProgramData%\S3Drive\credentials.dpapi`:
+
+```toml
+use_installer_credentials = true                              # the default
+credentials_file = "D:\\s3drive\\credentials.dpapi"          # if not the default path
+```
+
+A mount reads that file and signs with those keys. A *missing* file is a
+named error, never a quiet fall back to the SDK's default chain: signing
+as a different identity than the machine was set up with is a data-loss
+bug, not a convenience. Set `use_installer_credentials = false` to sign
+with the SDK chain instead (environment variables, shared config/SSO, web
+identity, ECS, IMDS) — that is the hand-configured and dev-machine path.
+
+`S3DRIVE_CAP_CONDITIONAL_WRITES`, `S3DRIVE_CAP_CONDITIONAL_COMPLETE`,
+`S3DRIVE_CAP_MULTIPART`, `S3DRIVE_CAP_CHECKSUMS` (comma-separated),
+`S3DRIVE_CAP_ADDRESSING`, `S3DRIVE_UNCONDITIONAL_COMMITS`,
+`S3DRIVE_USE_INSTALLER_CREDENTIALS` and `S3DRIVE_CREDENTIALS_FILE`
+override these for *every* mount of the document, which is what a script
+patching one broken install wants.
+
 ## Service and sessions
 
 Drive letters live in a user's session; the service runs in session 0
@@ -354,8 +415,10 @@ Effective settings resolve in this order, later winning:
 4. Command-line flags
 
 Credentials are never read from the configuration file; they come from
-the OS credential store (session processes) or DPAPI-sealed blobs (the
-service account) at startup.
+the DPAPI file `s3drive setup` wrote (see
+[Provider capabilities and keys](#provider-capabilities-and-keys)), and
+a mount only falls back to the SDK's own credential chain when its
+`use_installer_credentials` says so.
 
 ## Planned (not implemented)
 

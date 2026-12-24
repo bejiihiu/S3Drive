@@ -18,7 +18,7 @@ use crate::layout::Layout;
 use crate::manifest::Manifest;
 use crate::plan::{AutostartMode, Credentials, InstallPlan};
 use crate::report::{Report, State};
-use crate::secret::{self, Scope};
+use crate::secret;
 
 /// Arguments the SCM hands the binary when it starts the service. The CLI
 /// recognises the same two words and enters the dispatcher.
@@ -84,7 +84,7 @@ pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, Instal
     secret::write(
         &ctx.layout,
         &request.credentials,
-        Scope::for_autostart(plan.autostart),
+        secret::scope_for(plan.autostart),
         ctx.runner.as_ref(),
     )?;
     report.push(

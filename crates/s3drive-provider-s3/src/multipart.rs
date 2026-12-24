@@ -13,7 +13,7 @@ use s3drive_storage::{
 use tokio_util::sync::CancellationToken;
 
 use crate::checksum::{apply_checksum, reported_checksum};
-use crate::conditions::require_write_condition;
+use crate::conditions::require_complete_condition;
 use crate::convert::{
     etag_from_provider, provider_unexpected, revision_from_provider, sdk_checksum_algorithm,
     write_condition_headers,
@@ -142,7 +142,7 @@ pub(crate) fn complete_multipart<'a>(
         // an unconfirmed condition are caller/config errors, not
         // provider round trips.
         request.validate()?;
-        require_write_condition(
+        require_complete_condition(
             &store.capabilities,
             &request.condition,
             "complete_multipart",

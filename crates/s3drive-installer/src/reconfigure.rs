@@ -13,7 +13,7 @@ use crate::install::{Context, InstallRequest, start_logon_task, start_service, w
 use crate::manifest::Manifest;
 use crate::plan::AutostartMode;
 use crate::report::{Report, State};
-use crate::secret::{self, Scope};
+use crate::secret;
 
 pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, InstallerError> {
     if !ctx.layout.config().is_file() && !ctx.layout.manifest().is_file() {
@@ -38,7 +38,7 @@ pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, In
     secret::write(
         &ctx.layout,
         &request.credentials,
-        Scope::for_autostart(plan.autostart),
+        secret::scope_for(plan.autostart),
         ctx.runner.as_ref(),
     )?;
     report.push(
