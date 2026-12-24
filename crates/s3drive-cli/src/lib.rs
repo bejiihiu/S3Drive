@@ -52,7 +52,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Update(args) => run_update(args.command),
         Cmd::Config(command) => run_config(command, &config_path),
         Cmd::Cache(command) => run_cache(command, &config_path),
-        Cmd::Status => run_status(&config_path),
+        Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor => run_doctor(&config_path),
         Cmd::Service(command) => run_service(command),
         Cmd::Mount { name, all } => run_mount(name.as_deref(), all, &config_path),
@@ -109,10 +109,17 @@ fn run_cache(command: CacheCommand, config_path: &Path) -> Result<Outcome, CliEr
     Ok(Outcome::DONE)
 }
 
-fn run_status(config_path: &Path) -> Result<Outcome, CliError> {
+/// Both `status` shapes: the engine block comes from the on-disk state, so a
+/// mount that nobody is running still answers "what did it leave behind".
+fn run_status(config_path: &Path, name: Option<&str>, json: bool) -> Result<Outcome, CliError> {
+    let layout = engine::Layout::machine();
     let service = service_manager()?;
-    let cache = cache_root(None, config_path)?;
-    print!("{}", status::report(config_path, &cache, &service));
+    let text = if json {
+        status::report_json(config_path, &layout, &service, name)?
+    } else {
+        status::report(config_path, &layout, &service, name)?
+    };
+    print!("{text}");
     Ok(Outcome::DONE)
 }
 

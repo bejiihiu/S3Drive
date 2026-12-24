@@ -44,9 +44,15 @@ pub enum Command {
     /// Look at or trim the on-disk block cache.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Config, service and cache on one screen.
-    Status,
-    /// Pre-flight: config, drive letters, endpoints.
+    /// Config, service, cache and engine state on one screen.
+    Status {
+        /// Mount to look at; every configured one by default.
+        name: Option<String>,
+        /// Print the report as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pre-flight: config, drive letters, endpoints, on-disk engine state.
     Doctor,
     /// Install, remove and drive the Windows service.
     #[command(subcommand)]
@@ -297,6 +303,26 @@ mod tests {
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("setup"), "{help}");
         assert!(!help.contains("update"), "{help}");
+    }
+
+    #[test]
+    fn status_takes_a_mount_name_and_a_json_flag() {
+        let plain = Cli::try_parse_from(["s3drive", "status"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::Status {
+                name: None,
+                json: false
+            }
+        ));
+        let one = Cli::try_parse_from(["s3drive", "status", "production", "--json"]).unwrap();
+        match one.command {
+            Command::Status { name, json } => {
+                assert_eq!(name.as_deref(), Some("production"));
+                assert!(json);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
     }
 
     #[test]
