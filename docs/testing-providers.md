@@ -1,0 +1,228 @@
+# Testing the provider against a real endpoint
+
+`crates/s3drive-provider-s3` has two layers of tests. Unit tests and the fake
+store in `s3drive-fault-tests` answer "does our code do what we meant". They
+cannot answer "does this bucket honour `If-None-Match: *`", "does a ranged GET
+return the slice we asked for", or "is the multipart upload visible in
+`list_uploads`". Those are wire facts about a provider, and the only honest way
+to learn them is to talk to one.
+
+`crates/s3drive-provider-s3/tests/provider_it.rs` is that suite. It uses the
+public `ObjectStore` interface only, so it survives refactoring inside the
+adapter, and every scenario runs against a bucket you point it at. It runs
+against local MinIO, a Cloudflare R2 bucket, a Backblaze B2 bucket -- the code
+does not know which.
+
+## Environment
+
+| variable | required | meaning |
+| --- | --- | --- |
+| `S3DRIVE_IT_ENDPOINT` | yes | base URL, e.g. `http://127.0.0.1:9000`. **Unset means the whole suite skips.** |
+| `S3DRIVE_IT_BUCKET` | yes | a bucket that already exists and that the credentials may write to |
+| `S3DRIVE_IT_KEY` | yes | access key id |
+| `S3DRIVE_IT_SECRET` | yes | secret access key |
+| `S3DRIVE_IT_REGION` | no | signing region, default `us-east-1` (`auto` on R2) |
+| `S3DRIVE_IT_PROVIDER` | no | label used in the printed report, e.g. `minio`, `r2`, `b2`; default `unknown` |
+
+Path-style addressing is forced: MinIO and B2 answer nothing else, Wasabi
+recommends it, and R2 accepts it.
+
+The suite never creates the bucket. That keeps a typo from writing into a
+bucket nobody meant to touch, and creating a bucket is a one-liner for every
+provider anyway.
+
+## Getting an endpoint
+
+### MinIO
+
+MinIO stopped shipping pre-compiled community binaries: as of 2026-12-24
+`https://dl.min.io/server/minio/release/windows-amd64/minio.exe` answers
+`410 Gone`, the GitHub releases carry no assets, and the Docker Hub repository
+`minio/minio` answers `404`, so the familiar
+`docker run -p 9000:9000 minio/minio server /data` no longer pulls. The
+downloads that remain are AIStor builds, which start but deny every S3
+operation without a licence:
+
+```
+WARN: No valid license found, running in offline mode. All S3 operations are
+denied. Please install a valid license using 'mc license update' to restore
+service.
+```
+
+So there are three ways to get a real endpoint:
+
+1. **Build the community server from source** (Go 1.24+):
+
+   ```powershell
+   go install github.com/minio/minio@latest
+   # or: git clone https://github.com/minio/minio && cd minio && go build -o minio.exe
+   $env:MINIO_ROOT_USER="minioadmin"; $env:MINIO_ROOT_PASSWORD="minioadmin"
+   minio.exe server C:\temp\minio-data --address 127.0.0.1:9000
+   ```
+
+   Not verified on this workstation (no Go toolchain here); it is the
+   documented build path, not a tested recipe.
+
+2. **AIStor with a licence.** Same server, same API, plus a licence file
+   (`mc license update <file>`). Until the licence is installed every S3 call
+   is denied, which shows up as failures across the suite (and, for the
+   conditional scenarios, as a SKIP whose stated reason is the denial code) --
+   no licence, no verification.
+
+3. **Any other S3-compatible server.** The suite is not MinIO-specific. What
+   the author of this suite actually ran it against was SeaweedFS, which is a
+   real object store with a real S3 front end:
+
+   ```powershell
+   # windows_amd64.zip from https://github.com/seaweedfs/seaweedfs/releases
+   weed.exe server -dir=C:\temp\weed-data -s3 -s3.port=8333 `
+       -master.port=9333 -volume.port=8080 -filer.port=8888 -ip=127.0.0.1
+   mc alias set local http://127.0.0.1:8333 minioadmin minioadmin
+   mc mb local/s3drive-it
+   ```
+
+Create the bucket once, then run the suite:
+
+```powershell
+$env:S3DRIVE_IT_ENDPOINT="http://127.0.0.1:8333"
+$env:S3DRIVE_IT_BUCKET="s3drive-it"
+$env:S3DRIVE_IT_KEY="minioadmin"
+$env:S3DRIVE_IT_SECRET="minioadmin"
+$env:S3DRIVE_IT_REGION="us-east-1"
+$env:S3DRIVE_IT_PROVIDER="seaweedfs"
+
+cargo test -p s3drive-provider-s3 --test provider_it -- --nocapture
+```
+
+`--nocapture` is what shows the `PROBE` and `SKIP` lines; without it they are
+swallowed unless the test fails. The suite is split by responsibility -- 
+`provider_it.rs` (the capability probe and the conditional-write scenarios),
+`provider_it_objects.rs` (bytes in and out at the edges), `provider_it_listing.rs`
+(pagination) and `provider_it_multipart.rs` (the upload lifecycle) -- so
+`--tests` runs all four. Tests keep their own
+`it/<run-uuid>/<test-name>/` prefix, so they are isolated from each other and a
+parallel run cannot collide. Load is capped separately: the suite holds a
+global gate that lets **one** test talk to the endpoint at a time by default,
+because a single-node server answers `SlowDown: Too many simultaneous request
+count` once `cargo test` fans every test thread at it -- and a suite that fails
+on its own parallelism measures the endpoint's thread budget, not the contract.
+Raise it for a cloud bucket with `S3DRIVE_IT_CONCURRENCY=8`.
+
+An endpoint that accepts a request and never answers will hang the test that
+made it: the adapter deliberately has no request timeout of its own (deadlines
+belong to the layer above), so give a CI job that runs this suite a job
+timeout.
+
+Without the environment the suite is green and says nothing was verified:
+
+```
+SKIP provider_it: S3DRIVE_IT_ENDPOINT is not set -- no S3-compatible endpoint
+configured, so nothing in this suite touched a real provider.
+```
+
+## What a SKIP means
+
+Three different things, and it matters which one you got:
+
+- **`SKIP provider_it: S3DRIVE_IT_ENDPOINT is not set`** -- no endpoint, no
+  verification. A green CI run of this suite proves nothing unless that line is
+  absent.
+- **`SKIP <test>: unsupported (code ...)`** -- the endpoint was reached and
+  answered, and the answer was "I do not honour this header". The scenario is
+  skipped *because a probe said so*, and the engine's obligation for such a
+  profile (refuse conditional writes instead of sending a header that would be
+  ignored) is asserted in the same run. This is the expected path on B2 and
+  Wasabi.
+- **A half-configured run panics** rather than skipping: endpoint set, key or
+  bucket or credential missing. Silently skipping that would report green for
+  a suite that never touched the network.
+
+A failure is never turned into a skip. If a provider ignores a conditional
+header the probe did not cover -- say `CompleteMultipartUpload` -- the scenario
+fails loudly, because the adapter claimed a capability it does not have.
+
+## What the scenarios prove
+
+| test | what it pins down |
+| --- | --- |
+| `probe_reports_conditional_support_and_the_gate_agrees` | prints per-endpoint `If-None-Match` support for put and for multipart complete; proves a profile that failed the probe is *refused before the request* and writes nothing |
+| `conditional_create_wins_then_fails_with_precondition_failed` | two `If-None-Match: *` writes on one key: 200 then 412, and the loser did not overwrite the winner |
+| `conditional_overwrite_accepts_current_etag_and_rejects_stale_one` | `If-Match` with the current etag overwrites; with the superseded etag it is 412 and the newer bytes stay |
+| `conditional_copy_refuses_an_existing_destination` | create-only copy onto an existing destination is 412 and the destination keeps its bytes |
+| `conditional_multipart_complete_refuses_an_existing_key` | conditional complete is 412 and the existing object is untouched; probed separately from put, because a provider can honour one and not the other |
+| `conditional_get_honours_the_etag_it_is_guarded_by` | a read guarded by a superseded etag is 412, by the current one it returns the current bytes |
+| `empty_object_roundtrips_as_zero_bytes` | a zero-byte object writes, heads as zero and reads back as zero bytes |
+| `single_byte_object_roundtrips` | one byte is not a special case of zero or of many |
+| `eight_mebibyte_object_roundtrips_byte_for_byte` | 8 MiB through one put and one read, compared by SHA-256 (a shifted or zeroed body keeps its length, a hash does not) |
+| `range_get_returns_exactly_the_requested_span` | middle slice, offset-to-EOF, and the last 64 bytes; the middle read also reports the whole object size |
+| `head_reports_size_key_and_the_written_etag` | head agrees with the write: same size, same revision, same key |
+| `missing_object_is_not_found` | `get` and `head` on an absent key are `NotFound` carrying the key, not provider-code soup |
+| `delete_removes_only_the_named_object` | the named object is gone, its neighbour is not |
+| `copy_duplicates_the_bytes` | the copy hashes equal to the source and outlives the source's deletion |
+| `read_verifies_an_expected_checksum` | a matching expected checksum is verified and echoed; a wrong one is `ChecksumMismatch` and no bytes are handed out |
+| `listing_walks_every_page_of_two` | five objects, `max_keys=2`: pages of 2/2/1, every key exactly once, truncation flag and continuation token agree with the walk and the walk terminates |
+| `multipart_two_parts_assemble_into_the_same_bytes` | two 5 MiB parts complete into a 10 MiB object whose hash is the concatenation of the parts |
+| `aborted_multipart_disappears_from_list_uploads` | `list_uploads` sees the upload before the abort, not after, and `list_parts` answers `NoSuchUpload` -- the path recovery uses after a crashed writer |
+
+## Where this has been run
+
+| endpoint | version | date | result |
+| --- | --- | --- | --- |
+| SeaweedFS, `weed server -s3` on 127.0.0.1:8333 (path-style, static keys) | 4.59 | 2026-12-24 | 17 passed, 1 failed: `empty_object_roundtrips_as_zero_bytes` (see below). Both conditional probes came back `confirmed` |
+| MinIO AIStor, local binary | `RELEASE.2026-09-19T17-05-25Z` | 2026-12-24 | unusable without a licence: every S3 operation denied at the gateway |
+| No endpoint configured | -- | 2026-12-24 | 18 tests green through the skip path, 0.01 s |
+
+A "last run against X" line is worth keeping current: the capability matrix
+(`research/provider-matrix.md`) is documentation, this table is evidence.
+
+### Known finding: a zero-byte object cannot be read back
+
+On SeaweedFS 4.59 the empty-object scenario fails, and it fails in the
+adapter, not in the test:
+
+```
+read the empty object back: Provider { code: Some("InvalidRange"),
+  message: "The requested range is not satisfiable" }
+```
+
+`get_range` always sends a `Range` header, and for a zero-byte object the only
+expressible request is `bytes=0-`, which is unsatisfiable by definition: a
+0-byte representation has no byte 0. A strict endpoint answers `416`
+(SeaweedFS does; AWS tolerates the request and returns 200 with an empty body,
+which is why this never showed up on S3). The trait has no "give me the whole
+object" form, so a caller that must read an empty file -- which a filesystem
+mapping has to do -- has no request that a strict provider will accept.
+
+The test stays red until that is fixed; it is not a provider quirk to be
+skipped, because the same adapter is supposed to work everywhere. Do not
+weaken the assertion.
+
+
+## What it deliberately does not cover
+
+- **Write-time checksums.** `PutRequest.checksum` must carry the provider's own
+  encoding (base64 for S3 native algorithms). Sending the wrong encoding buys a
+  `BadDigest` from the provider, which tests the caller's encoding, not the
+  adapter. Read-side verification is covered because it is computed locally.
+- **The wire suffix range** (`bytes=-N`). `ByteRange` is start-based, so the
+  trait cannot express it; the tail case is asked for as an explicit
+  `[size-N, size-1]` span. Whether a provider implements the suffix form at all
+  is open in the capability matrix.
+- **Conditional delete with `if_none_match`.** The SDK has no such builder
+  field and the adapter refuses the request pre-flight; the unit tests cover
+  the refusal, and there is nothing on the wire to check.
+- **Versioned buckets.** `Capabilities::versioning` is false in the harness, so
+  `Revision.version_id` stays empty. Delete markers and version ids need their
+  own suite with a versioned bucket.
+- **Key-name edges and rate limits** (1,024-byte keys, emoji keys, 429/503
+  behaviour, part-size boundaries). These are rows 1, 6, 9 and 11 of the live
+  probe suite in `research/provider-matrix.md` §10 and need a deliberate,
+  provider-specific profile -- they are not part of this contract suite.
+
+## Cleanup
+
+Every test removes its objects and aborts its uploads under
+`it/<run-uuid>/<test-name>/` at the end. Cleanup is best effort: a leftover
+after a failed assertion is harmless and stays inside that prefix, so a later
+run cannot collide with it. A tidy probe bucket is a nicer probe bucket, not a
+correctness requirement.
