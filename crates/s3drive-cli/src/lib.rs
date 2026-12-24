@@ -28,7 +28,7 @@ pub use cli::{UpdateArgs, UpdateCommand};
 pub use error::{CliError, EXIT_ENGINE_NOT_LINKED, EXIT_FAILURE, Outcome};
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use s3drive_service::{ServiceManager, ServiceStart};
 
@@ -124,11 +124,15 @@ fn run_status(config_path: &Path, name: Option<&str>, json: bool) -> Result<Outc
 }
 
 fn run_doctor(config_path: &Path) -> Result<Outcome, CliError> {
+    let layout = engine::Layout::machine();
     let report = doctor::run(
         config_path,
         &doctor::Probes {
             drive_letter_free: &|letter| !doctor::drive_letter_in_use(letter),
             probe_endpoint: &|endpoint| doctor::probe_endpoint(endpoint, ENDPOINT_TIMEOUT),
+            engine_state: &|name, mount, cache_root| {
+                engine_state::collect(name, mount, &layout, cache_root, SystemTime::now())
+            },
         },
     );
     print!("{}", report.render());
