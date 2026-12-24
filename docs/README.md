@@ -40,6 +40,12 @@ user-facing guides.
   updating from GitHub Releases, the decision to keep a thin own module,
   and what remained unverified when it was written.
 
+## Performance
+
+- [Benchmarks](benchmarks.md) - what is measured on the hot paths, how to
+  run and compare a run, how to read the output, and what the numbers
+  deliberately leave out (network, WinFsp, real disks).
+
 ## Guides
 
 - [Getting started](getting-started.md) — prerequisites, first run and

@@ -1,0 +1,44 @@
+[package]
+name = "s3drive-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Criterion benchmarks for the S3Drive hot paths; nothing in here ships"
+publish = false
+
+[lints]
+workspace = true
+
+# what the shared harness (`src/fake.rs`) needs
+[dependencies]
+bytes = { workspace = true }
+s3drive-cache = { path = "../s3drive-cache" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-storage = { path = "../s3drive-storage" }
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = { workspace = true }
+
+# what the bench targets need on top
+[dev-dependencies]
+criterion = "0.8.2"
+s3drive-fs = { path = "../s3drive-fs" }
+s3drive-metadata = { path = "../s3drive-metadata" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-utils = { path = "../s3drive-utils" }
+
+[[bench]]
+name = "pure"
+harness = false
+
+[[bench]]
+name = "cache"
+harness = false
+
+[[bench]]
+name = "namespace"
+harness = false
+
+[[bench]]
+name = "fs"
+harness = false

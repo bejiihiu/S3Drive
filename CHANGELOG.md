@@ -103,6 +103,13 @@ version bump and the tag ship together — see
 - Project files: AGPL-3.0 license, README, issue and pull request
   templates, contribution guide, code of conduct, security policy,
   changelog and CI workflow.
+- Benchmarks (`s3drive-bench`): Criterion suites over the hot paths —
+  key and path validation, case folding, conversions, the config size
+  parser and retry maths; the cache's L1, L2, single-flight and
+  eviction paths; index lookup, listing and subtree rename; staging
+  reads and writes plus the multipart commit. Development-only
+  (`publish = false`, `criterion` in dev-dependencies, `harness =
+  false`), never run in CI; see [docs/benchmarks.md](docs/benchmarks.md).
 
 ### Notes
 
