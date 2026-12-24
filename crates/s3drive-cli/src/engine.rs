@@ -24,6 +24,7 @@ use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
+use crate::recovery::{Recovery, StartupReport};
 
 /// Cache block size. matches the volume's allocation unit, so a cached block
 /// and an allocated cluster are the same 4 KiB and `allocation_size` stays
@@ -84,32 +85,60 @@ pub struct LiveEngine {
     pub root_created: SystemTime,
 }
 
+/// An engine and what the start-up passes did before it existed.
+pub struct Opened {
+    /// The engine the adapter drives.
+    pub live: LiveEngine,
+    /// What recovery found and settled, ready to be printed.
+    pub startup: StartupReport,
+}
+
 /// Open the index, the bucket client, the cache and the engine for one mount.
+///
+/// The order is the whole point: the journal an earlier process left open is
+/// settled on the raw index *before* the index is shared with the cache and
+/// the engine, and the engine's own scan runs once the engine exists. A volume
+/// therefore never appears on top of a half-settled journal, which is what
+/// makes the size Windows shows the size a user wrote.
 ///
 /// # Errors
 ///
 /// a directory that cannot be created, an index that cannot be opened or is
 /// from a newer schema, an unwritable cache directory, a provider configuration
-/// the store refuses, or an engine configuration the engine refuses.
+/// the store refuses, an engine configuration the engine refuses, or an index
+/// whose journal cannot be read (a mount would be a volume that lies about
+/// what is durable).
 pub async fn open(
     name: &str,
     config: &Config,
     mount: &MountConfig,
     layout: &Layout,
-) -> Result<LiveEngine, CliError> {
+    recovery: Recovery,
+) -> Result<Opened, CliError> {
     let mount_dir = layout.mount_dir(name);
     std::fs::create_dir_all(&mount_dir)?;
 
+    let now = SystemTime::now();
     let mode = namespace_mode(name, mount)?;
-    let index = shared_index(MetadataDb::open(
-        &layout.index(name),
-        mode,
-        SystemTime::now(),
-    )?);
+    let mut index = MetadataDb::open(&layout.index(name), mode, now)?;
 
     let store = open_store(mount, config)?;
-    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
     let cancel = CancellationToken::new();
+
+    // recovery is the owner of the raw index: it writes the journal and the
+    // staging registry, and this is the last moment a `&mut` handle exists
+    let startup = crate::recovery::settle(
+        &mut index,
+        Some(store.as_ref()),
+        &layout.staging(name),
+        recovery,
+        now,
+        &cancel,
+    )
+    .await?;
+
+    let index = shared_index(index);
+    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
 
     let engine = FileEngine::with_shared_index(
         index,
@@ -120,14 +149,26 @@ pub async fn open(
     )
     .await?;
 
+    // the engine's own scan finishes what the pass above handed back: a put
+    // whose bytes are still staged is uploaded here, so the size a user sees
+    // is the size they wrote. per-operation failures land in the report; only
+    // an unreadable journal fails the mount.
+    let mut startup = startup;
+    if recovery.settles() {
+        startup.record_scan(engine.recover().await?);
+    }
+
     // the volume date Windows shows is the root entry's creation time, which is
     // a real value and not a magic constant
     let root_created = engine.getattr_by_id(EntryId::root()).await?.created_at;
 
-    Ok(LiveEngine {
-        engine: Arc::new(engine),
-        cancel,
-        root_created,
+    Ok(Opened {
+        live: LiveEngine {
+            engine: Arc::new(engine),
+            cancel,
+            root_created,
+        },
+        startup,
     })
 }
 
@@ -224,7 +265,13 @@ fn namespace_mode(name: &str, mount: &MountConfig) -> Result<NamespaceMode, CliE
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::path::PathBuf;
     use std::time::Duration;
+
+    use s3drive_metadata::{
+        JournalOpType, JournalState, JournalStore, NamespaceStore, StagingStore,
+    };
+    use s3drive_namespace::Revision;
 
     use super::*;
 
@@ -271,18 +318,18 @@ commit_ms = 900000
             .enable_all()
             .build()
             .unwrap();
-        let live = runtime
-            .block_on(open("work", &config, &mount, &layout))
+        let opened = runtime
+            .block_on(open("work", &config, &mount, &layout, Recovery::default()))
             .unwrap();
 
-        let engine = live.engine.config();
+        let engine = opened.live.engine.config();
         assert_eq!(engine.staging_dir, layout.staging("work"));
         assert_eq!(engine.part_size, 16 * 1024 * 1024);
         assert_eq!(engine.store_timeout, Some(Duration::from_secs(900)));
         assert!(!engine.unconditional_commits);
         assert!(layout.index("work").is_file(), "the index was not opened");
 
-        drop(live);
+        drop(opened);
         // the index and cache hold handles until they drop; a cleanup that
         // races them is not what this test is about
         let _ = std::fs::remove_dir_all(&root);
@@ -336,6 +383,217 @@ commit_ms = 900000
         native.namespace = s3drive_config::NamespaceMode::Native;
         let error = namespace_mode("work", &native).unwrap_err();
         assert!(error.to_string().contains("native prefix"), "{error}");
+    }
+
+    /// One mount's index + staging root, seeded with the wreckage a crash
+    /// leaves: an operation with nothing staged, one whose staged bytes are
+    /// gone, and one the bucket already accepted.
+    struct Crash {
+        root: PathBuf,
+        committed: PathBuf,
+        open_before: usize,
+    }
+
+    impl Crash {
+        fn seed(tag: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("s3drive-cli-mount-{tag}-{}", uuid_like()));
+            let config = document(&root);
+            let mount = config.mounts["work"].clone();
+            let layout = Layout::under(&root);
+            std::fs::create_dir_all(layout.staging("work")).unwrap();
+
+            let now = SystemTime::now();
+            let mode = namespace_mode("work", &mount).unwrap();
+            let mut db = MetadataDb::open(&layout.index("work"), mode, now).unwrap();
+            let root_id = db.root_id();
+            // a crash is not fresh: the pass only settles operations nobody
+            // has touched for a minute
+            let then = now - Duration::from_secs(600);
+
+            let pending = db
+                .create_file(root_id, "pending.bin", 0, Revision::none(), now)
+                .unwrap()
+                .id;
+            db.begin_journal(pending, JournalOpType::Put, Revision::none(), None, then)
+                .unwrap();
+
+            let gone = layout.staging("work").join("gone.bin");
+            let staged = db
+                .create_file(root_id, "staged.bin", 0, Revision::none(), now)
+                .unwrap()
+                .id;
+            let op = db
+                .begin_journal(
+                    staged,
+                    JournalOpType::Put,
+                    Revision::none(),
+                    Some(gone.clone()),
+                    then,
+                )
+                .unwrap();
+            db.transition_journal(op.id, JournalState::Staged, then)
+                .unwrap();
+
+            let committed = layout.staging("work").join("committed.bin");
+            std::fs::write(&committed, vec![1u8; 64]).unwrap();
+            let done = db
+                .create_file(root_id, "committed.bin", 0, Revision::none(), now)
+                .unwrap()
+                .id;
+            db.register_staging(&committed, Some(done), 64, now)
+                .unwrap();
+            let op = db
+                .begin_journal(
+                    done,
+                    JournalOpType::Put,
+                    Revision::none(),
+                    Some(committed.clone()),
+                    then,
+                )
+                .unwrap();
+            for next in [
+                JournalState::Staged,
+                JournalState::Uploading,
+                JournalState::Committed,
+            ] {
+                db.transition_journal(op.id, next, then).unwrap();
+            }
+            let open_before = db.list_pending_journal().unwrap().len();
+            drop(db);
+            Self {
+                root,
+                committed,
+                open_before,
+            }
+        }
+    }
+
+    impl Drop for Crash {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A mount settles the journal *before* the engine exists: by the time
+    /// `open` hands the engine out there is nothing left for the engine's own
+    /// scan to examine. That counter is the order the volume depends on.
+    #[test]
+    fn the_mount_path_settles_the_journal_before_the_engine_takes_the_index() {
+        let crash = Crash::seed("settles");
+        let config = document(&crash.root);
+        let mount = config.mounts["work"].clone();
+        let layout = Layout::under(&crash.root);
+        assert_eq!(crash.open_before, 3);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let opened = runtime
+            .block_on(open("work", &config, &mount, &layout, Recovery::default()))
+            .unwrap();
+
+        let journal = opened.startup.journal().expect("the journal pass ran");
+        assert_eq!(journal.len(), 3, "{:?}", journal.actions());
+        assert_eq!(
+            opened.startup.puts().expect("the scan ran").examined,
+            0,
+            "the engine's scan found nothing, because the pass above settled it first"
+        );
+        let text = opened.startup.render();
+        assert!(text.contains("3 recovered"), "{text}");
+        assert!(
+            !crash.committed.exists(),
+            "a committed operation releases its staging copy: {text}"
+        );
+        drop(opened);
+
+        // and the index really is clean, not just the report
+        let mode = namespace_mode("work", &mount).unwrap();
+        let db = MetadataDb::open(&layout.index("work"), mode, SystemTime::now()).unwrap();
+        assert!(db.list_pending_journal().unwrap().is_empty());
+    }
+
+    /// `--no-recover` is a real "touch nothing": no journal row moves, no
+    /// staging file goes, and the report says the mount is on its own.
+    #[test]
+    fn mounting_without_recovery_leaves_every_journal_row_open() {
+        let crash = Crash::seed("no-recover");
+        let config = document(&crash.root);
+        let mount = config.mounts["work"].clone();
+        let layout = Layout::under(&crash.root);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let opened = runtime
+            .block_on(open("work", &config, &mount, &layout, Recovery::Off))
+            .unwrap();
+
+        assert!(opened.startup.journal().is_none());
+        assert!(opened.startup.orphans().is_none());
+        assert!(opened.startup.puts().is_none());
+        let text = opened.startup.render();
+        assert!(text.contains("--no-recover"), "{text}");
+        assert!(
+            crash.committed.exists(),
+            "no pass ran, so the staging copy stays"
+        );
+        drop(opened);
+
+        let mode = namespace_mode("work", &mount).unwrap();
+        let db = MetadataDb::open(&layout.index("work"), mode, SystemTime::now()).unwrap();
+        assert_eq!(
+            db.list_pending_journal().unwrap().len(),
+            3,
+            "every operation is exactly where the crash left it"
+        );
+    }
+
+    /// `--sweep` removes what nothing owns at mount time; without it the same
+    /// file is only counted.
+    #[test]
+    fn a_sweep_at_mount_removes_what_no_longer_belongs() {
+        for sweep in [false, true] {
+            let crash = Crash::seed(&format!("sweep-{sweep}"));
+            let config = document(&crash.root);
+            let mount = config.mounts["work"].clone();
+            let layout = Layout::under(&crash.root);
+            let orphan = layout.staging("work").join("nobody.bin");
+            std::fs::write(&orphan, vec![3u8; 1024]).unwrap();
+            // the sweep only looks at leftovers older than its grace
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&orphan)
+                .unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+                .unwrap();
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let opened = runtime
+                .block_on(open(
+                    "work",
+                    &config,
+                    &mount,
+                    &layout,
+                    Recovery::On { sweep },
+                ))
+                .unwrap();
+
+            let text = opened.startup.render();
+            assert_eq!(orphan.exists(), !sweep, "{text}");
+            if sweep {
+                assert!(text.contains("removed 1 file (1.0 KiB)"), "{text}");
+            } else {
+                assert!(text.contains("1 file (1.0 KiB) (dry run"), "{text}");
+            }
+            drop(opened);
+        }
     }
 
     /// No dependency for a unique temp name: the clock plus a counter is

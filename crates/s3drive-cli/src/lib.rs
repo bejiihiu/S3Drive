@@ -15,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod mount;
 pub mod paths;
+pub mod recovery;
 pub mod service;
 pub mod status;
 pub mod stop;
@@ -32,6 +33,7 @@ use std::time::Duration;
 use s3drive_service::{ServiceManager, ServiceStart};
 
 use cli::Command as Cmd;
+use recovery::Recovery;
 
 /// How long the doctor waits for an endpoint before calling it dead.
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -58,7 +60,17 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Status => run_status(&config_path),
         Cmd::Doctor => run_doctor(&config_path),
         Cmd::Service(command) => run_service(command),
-        Cmd::Mount { name, all } => run_mount(name.as_deref(), all, &config_path),
+        Cmd::Mount {
+            name,
+            all,
+            no_recover,
+            sweep,
+        } => run_mount(
+            name.as_deref(),
+            all,
+            Recovery::from_flags(no_recover, sweep),
+            &config_path,
+        ),
         Cmd::Unmount { name, all } => run_unmount(name.as_deref(), all, &config_path),
     }
 }
@@ -178,8 +190,13 @@ fn run_service(command: ServiceCommand) -> Result<Outcome, CliError> {
     Ok(Outcome::DONE)
 }
 
-fn run_mount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
-    print!("{}", mount::mount(config_path, name, all)?);
+fn run_mount(
+    name: Option<&str>,
+    all: bool,
+    recovery: Recovery,
+    config_path: &Path,
+) -> Result<Outcome, CliError> {
+    print!("{}", mount::mount(config_path, name, all, recovery)?);
     Ok(Outcome::DONE)
 }
 

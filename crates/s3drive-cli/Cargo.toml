@@ -21,6 +21,7 @@ path = "src/main.rs"
 clap = { workspace = true }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-config = { path = "../s3drive-config" }
+s3drive-consistency = { path = "../s3drive-consistency" }
 s3drive-fs = { path = "../s3drive-fs" }
 s3drive-installer = { path = "../s3drive-installer", optional = true }
 s3drive-metadata = { path = "../s3drive-metadata" }
@@ -52,4 +53,7 @@ update = ["dep:s3drive-updater"]
 winfsp-host = ["dep:s3drive-winfsp", "s3drive-winfsp/winfsp-host"]
 
 [dev-dependencies]
+# the start-up passes are tested against a bucket that answers from a script
+# instead of the network
+s3drive-core = { path = "../s3drive-core" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
