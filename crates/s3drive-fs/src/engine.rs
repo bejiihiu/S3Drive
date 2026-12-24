@@ -251,6 +251,14 @@ impl FileEngine {
         &self.inner.config
     }
 
+    /// Bytes per cached block. Everything the engine reads, writes and
+    /// localises is a whole number of these, and the number comes from the
+    /// cache it was wired over.
+    #[must_use]
+    pub fn block_size(&self) -> u64 {
+        self.inner.block_size
+    }
+
     /// Open a file by logical path.
     ///
     /// # Errors

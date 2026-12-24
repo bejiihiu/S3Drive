@@ -42,6 +42,13 @@ pub enum CacheMode {
 pub struct CacheConfig {
     /// Block size in bytes. A block's byte range is
     /// `[index * block_size, (index + 1) * block_size)`.
+    ///
+    /// This is the unit of a fetch, an eviction and a dirty range. The value
+    /// here only has to make the arithmetic work (non-zero, one block fits
+    /// moka's `u32` weight); the *product* range a person may configure --
+    /// 64 KiB to 4 MiB, a whole number of 4 KiB allocation units -- belongs
+    /// to the configuration layer that owns the document, which is where it
+    /// is validated and documented.
     pub block_size: u64,
     /// L1 (RAM) capacity in bytes. The effective moka capacity is 80% of
     /// this (see [`CacheConfig::effective_l1_capacity`]).
@@ -121,6 +128,14 @@ impl CacheConfig {
 
     pub fn with_read_ahead(mut self, blocks: u32) -> Result<Self, CacheError> {
         self.read_ahead_blocks = blocks;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Override the block size. See the field docs for who owns the product
+    /// range.
+    pub fn with_block_size(mut self, block_size: u64) -> Result<Self, CacheError> {
+        self.block_size = block_size;
         self.validate()?;
         Ok(self)
     }

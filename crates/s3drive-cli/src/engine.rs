@@ -25,11 +25,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
 
-/// Cache block size. matches the volume's allocation unit, so a cached block
-/// and an allocated cluster are the same 4 KiB and `allocation_size` stays
-/// meaningful.
-pub const CACHE_BLOCK_BYTES: u64 = 4096;
-
 /// How much of the disk budget the RAM tier gets: a tenth, bounded so a small
 /// cache still has a usable L1 and a large one does not hold a gigabyte of RAM
 /// for one volume.
@@ -158,7 +153,7 @@ async fn open_cache(
 ) -> Result<Arc<CacheEngine>, CliError> {
     let disk_budget = config.cache.max_size.as_bytes();
     let cache_config = CacheConfig::new(
-        CACHE_BLOCK_BYTES,
+        config.cache.block_size.as_bytes(),
         l1_budget(disk_budget),
         disk_budget,
         engine_cache_mode(mount.cache_mode),
@@ -237,6 +232,7 @@ max_concurrent_requests = 6
 [cache]
 directory = {}
 max_size = "2GiB"
+block_size = "1MiB"
 
 [mounts.work]
 endpoint = "https://s3.example.com"
@@ -280,6 +276,11 @@ commit_ms = 900000
         assert_eq!(engine.part_size, 16 * 1024 * 1024);
         assert_eq!(engine.store_timeout, Some(Duration::from_secs(900)));
         assert!(!engine.unconditional_commits);
+        assert_eq!(
+            live.engine.block_size(),
+            1024 * 1024,
+            "the cache block size comes from the document, not a constant"
+        );
         assert!(layout.index("work").is_file(), "the index was not opened");
 
         drop(live);
@@ -307,7 +308,6 @@ commit_ms = 900000
         );
         assert_eq!(l1_budget(64 * 1024 * 1024), L1_FLOOR_BYTES);
         assert_eq!(l1_budget(8 * 1024 * 1024 * 1024), L1_CEILING_BYTES);
-        assert_eq!(CACHE_BLOCK_BYTES, 4096);
     }
 
     #[test]
