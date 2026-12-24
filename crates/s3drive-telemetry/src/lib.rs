@@ -1,4 +1,4 @@
-//! Process-wide `tracing` setup.
+//! Process-wide `tracing` setup and the metric surface.
 //!
 //! One call site: the application entry point calls [`init`] (or
 //! [`init_from_env`]) once at startup. The subscriber is the synchronous
@@ -9,9 +9,18 @@
 //! and idle wakeups, in exchange for smoothing log bursts we do not have.
 //! If log volume ever demands it, it must come back with a drops-on-full
 //! bounded channel policy, not a bare queue.
+//!
+//! Metrics are the second half: [`metrics`] owns every metric name and the
+//! counters that go with them, recorded through the `metrics` facade. No
+//! recorder installed means no-op, which is why library crates can emit
+//! unconditionally behind their own `metrics` feature. Rendering a Prometheus
+//! scrape needs the `prometheus` feature and is still pull-only: see
+//! [`metrics::prometheus`].
 
 use thiserror::Error;
 use tracing_subscriber::filter::EnvFilter;
+
+pub mod metrics;
 
 /// Why telemetry setup failed.
 #[derive(Debug, Error)]
