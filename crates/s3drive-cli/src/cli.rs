@@ -11,7 +11,10 @@ use clap::{Args, Parser, Subcommand};
     name = "s3drive",
     version,
     about = "Mount S3 buckets as Windows drives",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    // `s3drive setup --version` has to answer: a release check runs it, and a
+    // copy named installer.exe reaches setup through the same subcommand
+    propagate_version = true
 )]
 pub struct Cli {
     /// Configuration file to use instead of the machine-wide default.
@@ -236,6 +239,16 @@ mod tests {
     fn setup_help_is_a_clean_exit() {
         let error = Cli::try_parse_from(["s3drive", "setup", "--help"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+        assert_eq!(error.exit_code(), 0);
+    }
+
+    /// A release check runs `--version` on the shipped file, so a copy named
+    /// `installer.exe` has to answer it from inside the setup subcommand.
+    #[cfg(feature = "setup")]
+    #[test]
+    fn setup_version_is_a_clean_exit() {
+        let error = Cli::try_parse_from(["s3drive", "setup", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
         assert_eq!(error.exit_code(), 0);
     }
 
