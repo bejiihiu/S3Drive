@@ -131,6 +131,13 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- S3 provider (`s3drive-provider-s3`): an empty object is readable. A
+  whole-object read goes out as a plain `GET`; a `Range` header is sent
+  only for a non-empty span, because `bytes=0-` on a zero-byte object is
+  unsatisfiable and a strict endpoint answers 416 `InvalidRange` (AWS
+  tolerates it). A 416 on a non-empty span stays an error, and the
+  whole-object size comes from `Content-Length`, so a truncated body is
+  still refused. See [docs/providers.md](docs/providers.md).
 - Block cache (`s3drive-cache`): a resource fault on the disk layer no
   longer reaches the reader or the mount. A cache root the host refuses
   (no rights, a file where the directory belongs) opens the engine

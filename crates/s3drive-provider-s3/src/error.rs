@@ -260,6 +260,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unsatisfiable_range_stays_a_permanent_error() {
+        // a strict endpoint answers 416 InvalidRange when a range cannot be
+        // satisfied (e.g. a non-empty span asked of a zero-byte object).
+        // nothing here may turn that into "the object is empty": only a
+        // whole-object GET is allowed to claim zero bytes.
+        let err = classify_code(
+            Some("InvalidRange"),
+            "The requested range is not satisfiable",
+            Some(&key()),
+            None,
+        );
+        assert!(
+            matches!(err, StorageError::Provider { code: Some(ref c), .. } if c == "InvalidRange"),
+            "{err:?}"
+        );
+        assert!(!err.is_retryable());
+        assert!(!should_retry(&err, true));
+    }
+
+    #[test]
     fn credential_failure_is_terminal() {
         // an empty chain is not a transport blip: retrying repeats the same
         // resolution and delays the honest failure.

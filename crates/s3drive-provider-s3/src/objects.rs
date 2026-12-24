@@ -6,6 +6,7 @@
 
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::BytesMut;
+use s3drive_core::ByteRange;
 use s3drive_storage::{
     BoxFuture, StorageError,
     objects::{
@@ -22,8 +23,27 @@ use crate::convert::{
     revision_from_provider, sdk_i64, write_condition_headers,
 };
 use crate::error::{CODE_SDK_STREAM, classify_sdk, should_retry};
-use crate::response::{check_range_response, parse_content_range};
+use crate::response::{check_range_response, check_whole_object_response, parse_content_range};
 use crate::store::S3Store;
+
+/// The wire `Range` header for a read, or `None` when the read has to go out
+/// as a plain GET.
+///
+/// `bytes=0-` looks like a no-op -- it names the whole object -- but it is
+/// still a *range* claim, and a range on a zero-byte object is unsatisfiable:
+/// a strict endpoint answers 416 `InvalidRange` (AWS happens to tolerate it).
+/// Reading an empty file is an ordinary filesystem operation, so the
+/// whole-object read carries no header and the provider returns the body it
+/// has, zero bytes included. Every other range keeps its header, including
+/// `bytes=<n>-` with `n > 0`: that one is a genuine slice and may still be a
+/// 416, which is an error the caller has to see.
+fn wire_range(range: ByteRange) -> Option<String> {
+    if range.start() == 0 && range.is_open_ended() {
+        None
+    } else {
+        Some(range.to_header_value())
+    }
+}
 
 pub(crate) fn get_range<'a>(
     store: &'a S3Store,
@@ -47,7 +67,8 @@ pub(crate) fn get_range<'a>(
         }
 
         let key = request.key.clone();
-        let range_header = request.range.to_header_value();
+        let range_header = wire_range(request.range);
+        let whole_object = range_header.is_none();
         let requested_start = request.range.start();
         let requested_len = request.range.len();
         let expected_checksum = request.expected_checksum.clone();
@@ -70,8 +91,10 @@ pub(crate) fn get_range<'a>(
                             .client
                             .get_object()
                             .bucket(&store.bucket)
-                            .key(key.as_str())
-                            .range(&range_header);
+                            .key(key.as_str());
+                        if let Some(header) = range_header {
+                            builder = builder.range(header);
+                        }
                         if let Some(etag) = if_match {
                             builder = builder.if_match(etag);
                         }
@@ -101,13 +124,17 @@ pub(crate) fn get_range<'a>(
                             Some(raw) => Some(parse_content_range(raw)?),
                             None => None,
                         };
+                        let content_length = resp
+                            .content_length
+                            .map(|v| core_u64(v, "content_length"))
+                            .transpose()?;
 
-                        // The wire body is streamed chunk by chunk into a buffer
-                        // sized by the *requested range* (the Range header above
-                        // is what keeps a closed-range read from pulling the
-                        // whole object). The trait outcome is `Bytes`, so the
-                        // range itself is necessarily materialised -- but it is
-                        // never more than the range asked for.
+                        // The wire body is streamed chunk by chunk into a
+                        // buffer: a ranged read stays bounded by the requested
+                        // span because that is what the provider was asked
+                        // for, and a whole-object read is the object by
+                        // definition. The trait outcome is `Bytes`, so the
+                        // body is necessarily materialised.
                         let mut stream = resp.body;
                         let mut buf = BytesMut::new();
                         while let Some(chunk) = stream.next().await {
@@ -121,12 +148,25 @@ pub(crate) fn get_range<'a>(
                         }
                         let data = buf.freeze();
 
-                        let total_size = check_range_response(
-                            requested_start,
-                            requested_len,
-                            data.len() as u64,
-                            content_range,
-                        )?;
+                        // A whole-object read carries no `Range` header, so
+                        // there is no `Content-Range` to cross-check: the
+                        // object's size is the length the provider announced.
+                        // A ranged read is checked against the span it was
+                        // asked for, as before.
+                        let total_size = if whole_object {
+                            check_whole_object_response(
+                                data.len() as u64,
+                                content_length,
+                                content_range,
+                            )?
+                        } else {
+                            check_range_response(
+                                requested_start,
+                                requested_len,
+                                data.len() as u64,
+                                content_range,
+                            )?
+                        };
 
                         // Only a checksum we verified over *these returned
                         // bytes* is reported. The provider's checksum headers
@@ -441,4 +481,42 @@ pub(crate) fn copy<'a>(
 
         Ok(result)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn whole_object_reads_go_out_without_a_range_header() {
+        // `bytes=0-` *looks* like a no-op, but it is a range claim, and a
+        // strict endpoint answers 416 InvalidRange when the object is zero
+        // bytes. reading an empty file is an ordinary operation.
+        assert_eq!(wire_range(ByteRange::open_ended(0)), None);
+    }
+
+    #[test]
+    fn non_empty_spans_keep_their_range_header() {
+        // offset 0 with a length: still a range, must stay on the wire
+        assert_eq!(
+            wire_range(ByteRange::from_start_len(0, 1).unwrap()).as_deref(),
+            Some("bytes=0-0")
+        );
+        assert_eq!(
+            wire_range(ByteRange::from_start_len(0, 65_536).unwrap()).as_deref(),
+            Some("bytes=0-65535")
+        );
+        assert_eq!(
+            wire_range(ByteRange::new(1000, 1499).unwrap()).as_deref(),
+            Some("bytes=1000-1499")
+        );
+        // open-ended past zero is a real range: dropping it would hand the
+        // caller the whole object instead of the tail it asked for
+        assert_eq!(
+            wire_range(ByteRange::open_ended(7)).as_deref(),
+            Some("bytes=7-")
+        );
+    }
 }

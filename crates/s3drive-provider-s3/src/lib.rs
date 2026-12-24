@@ -61,16 +61,20 @@
 //!
 //! # Ranges, checksums, cancellation
 //!
-//! - `get_range` sends a `Range` header and streams the wire body into a
-//!   buffer bounded by the requested range; a closed range never pulls
-//!   the whole object. (The trait outcome is `Bytes`, so the range itself
-//!   is materialised -- that bound comes from the caller's range, and an
-//!   open-ended range from 0 is the whole object by definition of the
-//!   request.) The response is cross-checked against the request
-//!   (`Content-Range` start/span, byte count) in the `response` module: a
-//!   provider that ignores `Range`, claims an inverted span or one past the
-//!   object it reports gets a typed refusal instead of wrong bytes or an
-//!   arithmetic panic.
+//! - `get_range` sends a `Range` header only for a non-empty span and
+//!   streams the wire body into a buffer bounded by the requested range; a
+//!   closed range never pulls the whole object. A whole-object read (offset
+//!   0, open-ended) goes out as a plain `GET`: `bytes=0-` is still a range
+//!   claim, and a strict endpoint answers 416 `InvalidRange` when the object
+//!   is zero bytes, which would make an empty file unreadable. (The trait
+//!   outcome is `Bytes`, so the range itself is materialised -- that bound
+//!   comes from the caller's range, and an open-ended range from 0 is the
+//!   whole object by definition of the request.) The response is
+//!   cross-checked against the request (`Content-Range` start/span, byte
+//!   count; `Content-Length` for a whole-object read) in the `response`
+//!   module: a provider that ignores `Range`, claims an inverted span or one
+//!   past the object it reports, or announces more bytes than it sends gets a
+//!   typed refusal instead of wrong bytes or an arithmetic panic.
 //! - Checksums are sent verbatim (provider encoding, i.e. base64 for S3
 //!   native algorithms) on put/upload-part/complete for every algorithm
 //!   the SDK builders expose. Requested checksums are *not* gated on the

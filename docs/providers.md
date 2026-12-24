@@ -29,6 +29,15 @@ overwrite each other. See
 [architecture/consistency-and-recovery.md](architecture/consistency-and-recovery.md)
 for what that guarantee protects.
 
+An empty object is a readable object. A whole-object read (offset `0`,
+open-ended) goes out as a plain `GET` with no `Range` header — the only
+form every endpoint answers for a zero-byte object; a `Range` header is
+sent only for a non-empty span. `bytes=0-` looks equivalent but is still
+a range claim, and a strict endpoint answers `416 InvalidRange` when the
+object is empty (AWS tolerates it, SeaweedFS 4.59 does not). A 416 on a
+non-empty span remains an error: only a whole-object read may claim zero
+bytes.
+
 ## Provider profiles
 
 ### AWS S3
