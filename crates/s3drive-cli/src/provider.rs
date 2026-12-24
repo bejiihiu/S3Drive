@@ -115,6 +115,22 @@ mod tests {
     }
 
     #[test]
+    fn an_explicitly_absent_capability_is_an_answer_not_a_gap() {
+        let profile = CapabilitiesConfig {
+            conditional_writes: CapabilityState::Unavailable,
+            ..CapabilitiesConfig::default()
+        };
+        let caps = capabilities(&profile);
+        assert_eq!(
+            caps.conditional_writes,
+            ConditionalWriteSupport::Unavailable
+        );
+        assert!(!caps.supports_condition(&s3drive_core::WriteCondition::CreateNew));
+        // the document said something, so the mount does not lecture about it
+        assert!(unproven_notice("work", &mount(profile)).is_none());
+    }
+
+    #[test]
     fn an_empty_profile_keeps_the_honest_defaults() {
         let caps = capabilities(&CapabilitiesConfig::default());
         assert_eq!(caps, Capabilities::default());
