@@ -203,6 +203,33 @@ That revision guard is why reads are allowed to be unconditional —
 comparing revisions after the fact gives the same guarantee at zero
 capability cost.
 
+### When the cache directory is not there
+
+L2 has one job — keep blocks across restarts — and it is never the layer
+that decides whether a byte can be served: the bucket and the network
+are. So the cache treats its own directory as a resource it may not get:
+
+- **at open**: a cache root the host refuses (no rights, a file where the
+  directory belongs, a volume that is gone) costs the L2, not the mount.
+  The engine comes up with L1 and the network, logs one `warn`, and
+  reports it through `CacheEngine::l2_available()` and
+  `CacheStats::l2_available`. This holds in every mode, including
+  `Minimal`, where read-through is not persisted anyway.
+- **on the read path**: a store that fails (`BlockTooLarge` under a budget
+  smaller than the block, `Internal` from a directory that stopped taking
+  writes, `Io` from a full volume) is counted as
+  `cache_write_failures` and logged once; the fetched bytes are served
+  from L1 regardless. A lookup that fails is a miss, not an error, and
+  the read goes to the network.
+- **on the durability path**: `put_block` exists to make staged bytes
+  survive a crash, so with no disk layer it refuses, typed — a silent
+  success there would claim bytes a crash would lose.
+
+The boundary is pinned from both sides in
+`crates/s3drive-fault-tests/tests/resources.rs`: the ACL, quota and
+broken-directory tests assert that reads and mounts survive, and the
+staging tests assert that a refusal which really matters is still typed.
+
 ### Modes
 
 `CacheMode` decides what a read-through fetch stores:
