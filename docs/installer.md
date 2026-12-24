@@ -1,17 +1,29 @@
 # Installer
 
-S3Drive ships as one program, `installer.exe`, that turns a clean Windows
+S3Drive ships as one program, `s3drive.exe`, that turns a clean Windows
 machine into a bucket mounted on a drive letter that comes back after every
-reboot — and can take it all down again. It is a console program: run it, and
-a full-screen wizard draws in the cmd window.
+reboot — and can take it all down again. One file does everything: the setup
+wizard, the service, the mount and the update. The program decides what to be
+from the first word on the command line, and from its own file name.
 
 ```
-installer
+s3drive setup
 ```
 
 No arguments means the menu: install, change the configuration, repair,
 uninstall, install from a file, or quit. Every other mode is a subcommand or a
 flag for scripted use.
+
+| You typed | It does |
+| --- | --- |
+| `s3drive setup` | the setup program: the menu or one scenario |
+| `s3drive` | the day-to-day CLI: config, cache, status, doctor, service, mount |
+| `s3drive update check\|apply` | ask GitHub for a newer release and install it |
+
+A copy of the same file named `installer.exe` or `updater.exe` behaves like the
+old per-program binaries, so shortcuts, scheduled tasks and scripts written
+before the merge keep working. That is a compatibility path, not the way to
+install: download `s3drive.exe` and run `s3drive setup`.
 
 The screens themselves — every question, the summary, the reports — are in
 [Installer screen preview](installer-preview.md), captured from the program's
@@ -24,11 +36,19 @@ Installing puts four things on the machine and then one autostart entry:
 
 | Where | What |
 | --- | --- |
-| `%ProgramData%\S3Drive\bin\s3drive.exe` | the installed binary, what the service and the logon task run |
+| `%ProgramData%\S3Drive\bin\s3drive.exe` | the installed binary — the only one; the service and the logon task run it |
 | `%ProgramData%\S3Drive\config.toml` | the configuration the service reads, same format as the `s3drive` CLI |
 | `%ProgramData%\S3Drive\credentials.dpapi` | the S3 keys, DPAPI-encrypted, never inside the TOML |
 | `%ProgramData%\S3Drive\install-manifest.toml` | what setup put here, so repair and uninstall do not guess |
 | service `S3Drive` or task `S3Drive-Mount` | who brings the mount back after a reboot |
+
+Whatever file setup runs from — `s3drive.exe` in Downloads, a copy named
+`installer.exe`, the installed binary itself — the copy that lands in `bin\` is
+always `s3drive.exe`, and it is the only file there. That name is what the SCM
+registration, the logon task and the manifest all point at, so upgrade, repair
+and update agree about which file is the program. A machine installed by an
+older release also has `bin\installer.exe` and `bin\updater.exe`; setup and
+uninstall remove those leftovers, because one exe is the whole program now.
 
 `--data-dir <path>` puts the same tree somewhere else, which is useful for a
 portable test. Everything below uses `%ProgramData%\S3Drive`.
@@ -88,11 +108,22 @@ cache pointed at `D:\` is not setup's to delete.
 ### Unattended
 
 ```powershell
-installer --unattended C:\setup\s3drive-unattended.toml
+s3drive setup --unattended C:\setup\s3drive-unattended.toml
 ```
 
 Nothing is asked. The file is read, validated and installed; a typo is an
 error, not a default.
+
+Add `--dry-run` to read the file, validate it and print the plan — the summary
+screen and the paths — without creating, writing or registering anything. That
+is the shape a fleet pipeline uses to check a file before it runs it:
+
+```powershell
+s3drive setup --unattended C:\setup\s3drive-unattended.toml --dry-run
+```
+
+A dry run needs the file: it has nobody to answer the questions, so
+`--dry-run` without `--unattended` is refused.
 
 ## Autostart: service or logon task
 
@@ -152,7 +183,7 @@ Consequences worth knowing:
 
 - copying `credentials.dpapi` to another machine does not work, by design;
 - an install made by one account cannot be read by another in logon-task mode
-  — rerun `installer reconfigure` as the account that will use it;
+  — rerun `s3drive setup reconfigure` as the account that will use it;
 - setup never prints a secret. The confirmation screen shows the access key as
   `AKIA…`; the secret is typed with echo off.
 
@@ -203,20 +234,44 @@ after the install).
 ## Command line
 
 ```
-installer [install|reconfigure|repair|uninstall]
-          [--unattended <path>] [--yes] [--data-dir <path>] [--exe <path>]
+s3drive setup [install|reconfigure|repair|uninstall]
+              [--unattended <path>] [--dry-run] [--yes]
+              [--data-dir <path>] [--exe <path>]
 ```
 
 | Flag | Effect |
 | --- | --- |
 | (no subcommand) | the full-screen menu |
 | `--unattended <path>` | install from a file, asking nothing; only valid with `install` |
+| `--dry-run` | read and validate the unattended file, print the plan, touch nothing |
 | `--yes` | skip the final confirmation, keep the questions |
 | `--data-dir <path>` | install root instead of `%ProgramData%\S3Drive` |
-| `--exe <path>` | binary to install; default is the `s3drive.exe` next to the installer |
+| `--exe <path>` | binary to install; default is the `s3drive.exe` next to setup, else the file setup is running from |
 
 Exit codes: `0` — everything done; `1` — setup refused, or a step failed;
-`2` — the run finished but some steps failed (see the report lines).
+`2` — the run finished but some steps failed (see the report lines), or the
+command line did not parse.
+
+The same grammar answers to `installer.exe`: a copy of `s3drive.exe` under that
+name inserts `setup` in front of whatever follows, so
+`installer.exe repair` and `s3drive setup repair` are the same run.
+
+## Updating
+
+```powershell
+s3drive update check          # exit 10 means a newer release is out
+s3drive update apply --dry-run
+s3drive update apply
+```
+
+It asks GitHub for the newest release, verifies the published digest, stops the
+service, swaps `bin\s3drive.exe`, starts the service again and proves the new
+build answers `doctor`; a build that fails comes back out and the previous one
+is put back. Applying needs an elevated console. The full contract — the config
+file, the exit codes, what is verified — is in [Auto-update](updater.md).
+
+A copy named `updater.exe` answers to `updater check` / `updater apply` the
+same way.
 
 ## Non-interactive sessions
 
@@ -236,11 +291,11 @@ on-logon tasks for a standard user, or the task would run elevated. Rerun as
 administrator.
 
 **"DPAPI could not decrypt the keys"** — the blob was written by another account
-or on another machine. Rerun `installer reconfigure` as the account that runs
+or on another machine. Rerun `s3drive setup reconfigure` as the account that runs
 the mount and retype the keys.
 
 **"already holds a working configuration"** — `install` will not overwrite a
-configuration it did not get confirmation for; use `installer reconfigure`.
+configuration it did not get confirmation for; use `s3drive setup reconfigure`.
 
 **The drive does not appear after signing in** — check `s3drive doctor` first
 (config, drive letter, endpoint), then `s3drive service status` or
@@ -248,12 +303,9 @@ configuration it did not get confirmation for; use `installer reconfigure`.
 
 ## Not in this version
 
-- **Auto-update.** Updating means running a newer installer; the manifest
-  records the version setup wrote, and repair points at a stale one.
-- **A single multi-call exe.** Today the release ships `installer.exe` next to
-  `s3drive.exe` and the installer copies the latter. Both binaries already
-  dispatch on their arguments, so folding them into one file is a packaging
-  change, not a redesign.
+- **Nothing scheduled.** There is no timer anywhere: `s3drive update check` runs
+  when a person, a task or the service asks for it (`0` current, `10` newer
+  release), and nothing checks on its own.
 - **Mounting.** The installer prepares everything the mount needs; the mount
   itself is still the engine's job (`s3drive mount` answers
   `EngineNotLinked` until the WinFsp adapter is wired up).

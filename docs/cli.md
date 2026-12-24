@@ -11,7 +11,8 @@ same file serves the interactive commands.
 | --- | --- |
 | Config, cache, status, doctor, service commands | implemented and tested |
 | `mount` / `unmount` | implemented. Real mounting needs a build with the `winfsp-host` feature and WinFsp 2.2 installed; a build without the feature ends the command with the "engine not linked" exit code (3) and a hint to rebuild |
-| Interactive installer wizard | the `s3drive-installer` crate (wizard, unattended install, repair, uninstall) is built and tested as a separate `installer` binary; it is not wired into the `s3drive` command surface yet |
+| Interactive installer wizard | `s3drive setup` runs the wizard from the `s3drive-installer` crate (install, reconfigure, repair, uninstall, unattended install). It is hidden from `s3drive --help` because setup is the thing a new user runs, and a copy of the exe named `installer.exe` reaches the same code |
+| Updating | `s3drive update check` / `s3drive update apply` from the `s3drive-updater` crate: exit 10 when a newer release exists |
 
 Exit codes are part of the contract: 0 success, 1 plain failure
 (configuration, I/O, doctor findings), 3 "engine not linked" — only
@@ -112,10 +113,6 @@ service account) at startup.
 
 ## Planned (not implemented)
 
-- The wizard as an `s3drive install` subcommand — the installer logic
-  exists in the separate `installer` binary, the main command surface
-  does not host it yet.
 - Shell completion generation.
-- `argv[0]` dispatch (`s3drive-service.exe` and friends entering their
-  role directly), as described in the
-  [binary layout](architecture/workspace.md#binary-layout-one-multi-call-executable).
+- A scheduled update check: today `s3drive update check` runs on an explicit
+  event, never on a timer.

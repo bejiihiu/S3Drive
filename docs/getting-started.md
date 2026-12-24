@@ -62,8 +62,11 @@ Without the `winfsp-host` feature the same command exits with code 3
 and a hint to rebuild — nothing is broken, that build simply has no
 mount host in it.
 
-The interactive installer wizard (`s3drive install`) does not exist
-yet — until then, the configuration file is written by hand.
+The setup wizard is part of the same executable: `s3drive setup` asks for the
+bucket, the drive letter, the cache and the autostart, stores the keys with
+DPAPI and registers the service or the logon task. Doing it by hand is still
+possible — the configuration file is TOML and the [installer
+page](installer.md) documents every field — but it is the long way round.
 
 ## Building from source
 

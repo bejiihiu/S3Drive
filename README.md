@@ -14,9 +14,10 @@ whose config, cache, status, doctor and service commands work. The
 WinFsp adapter is complete enough to mount: a build with the
 `winfsp-host` feature mounts a configured bucket as a drive letter, and
 the mount lifecycle is exercised by live tests against a real volume.
-A self-updater crate ships alongside. The installer wizard is built as
-a separate binary but not yet wired into the main one, and no release
-has been published; see the [roadmap](#roadmap) for the exact state.
+A self-updater ships in the same binary. One `s3drive.exe` is the whole
+product: the CLI, the service entry point, the setup wizard (`s3drive setup`)
+and the updater (`s3drive update`), and no release has been published yet;
+see the [roadmap](#roadmap) for the exact state.
 
 ## Features (design targets)
 
@@ -49,9 +50,9 @@ design goals from the architecture docs.
   spaces, case rules and path limits are validated explicitly — names
   are never silently renamed or truncated *(landed)*
 - A single multi-call `s3drive.exe`: CLI subcommands, the Windows
-  service entry point and the installer wizard are one binary *(CLI
-  and service landed in one binary; the installer wizard is a separate
-  `installer` binary, not wired into `s3drive` yet)*
+  service entry point, the setup wizard and the updater are one binary,
+  and a copy named `installer.exe` or `updater.exe` still enters its
+  own role *(landed)*
 - Config file (`TOML`), `S3DRIVE_*` environment overrides and CLI
   flags, layered in that order; credentials never live in the config
   file — they come from the OS credential store or DPAPI-sealed blobs
@@ -172,10 +173,9 @@ annotated example lives in
    service installs, starts and stops through the SCM; the logon-task
    autostart is installed by `service install --autostart`.
 4. **Installer and distribution**: the wizard, unattended install,
-   repair and uninstall are built (the `installer` binary) and the
-   self-updater is built (the `updater` binary); what remains is
-   wiring the wizard into the main command surface, publishing the
-   first release and proving the update path on a real one.
+   repair, uninstall and the self-updater all run from the one shipped
+   `s3drive.exe` (`s3drive setup`, `s3drive update`); what remains is
+   publishing the first release and proving the update path on a real one.
 5. **Later**: chunk-based storage and multi-bucket federation are
    deliberately out of scope until the core ships.
 
