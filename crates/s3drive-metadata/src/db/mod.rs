@@ -1,4 +1,9 @@
-//! Database opening, pragmas, migrations, and row mapping.
+//! Database opening, pragmas, and the store facade.
+//!
+//! the pieces live in `schema` (the DDL and the version it adds up to),
+//! `migrations` (the `user_version` runner) and `rows` (timestamps, row
+//! mapping, and the entry statements); this module opens the connection,
+//! sets the pragmas every connection needs, and is the facade.
 //!
 //! opening a database is the caller's job, on the caller's thread: this
 //! crate spawns nothing and owns no pool. one [`MetadataDb`] = one sqlite
@@ -7,6 +12,10 @@
 //! readers open their own read-only connections (WAL lets them read while
 //! the writer works). that matches the workspace resource budget: zero
 //! idle threads, bounded page cache, no connection pool machinery.
+
+mod schema;
+
+pub use schema::SCHEMA_VERSION;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -17,83 +26,8 @@ use s3drive_namespace::{
     EntryId, EntryKind, EntryRecord, EntryState, NamespaceMapper, NamespaceMode, Revision,
 };
 
+use self::schema::MIGRATIONS;
 use crate::error::{MetadataError, Result};
-
-/// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 2;
-
-// v1: the whole schema. entries mirrors the namespace crate's EntryRecord
-// field for field (plus the case-fold key the unique index needs), journal
-// is the crash-recovery source of truth, staging tracks pin/dirty state so
-// eviction can never eat un-uploaded bytes. file *contents* never land
-// here — no blobs, metadata only.
-const MIGRATION_V1: &str = "
-CREATE TABLE entries (
-    id          TEXT PRIMARY KEY,
-    parent_id   TEXT REFERENCES entries(id) ON DELETE RESTRICT,
-    name        TEXT NOT NULL,
-    name_fold   TEXT NOT NULL,
-    kind        TEXT NOT NULL CHECK (kind IN ('file', 'directory')),
-    size        INTEGER NOT NULL CHECK (size >= 0),
-    created_at  INTEGER NOT NULL,
-    accessed_at INTEGER NOT NULL,
-    modified_at INTEGER NOT NULL,
-    etag        TEXT,
-    version_id  TEXT,
-    object_key  TEXT NOT NULL,
-    state       TEXT NOT NULL CHECK (state IN ('active', 'delete-pending'))
-);
-CREATE INDEX idx_entries_parent_name_fold ON entries(parent_id, name_fold);
-CREATE UNIQUE INDEX idx_entries_surrogate
-    ON entries(parent_id, name_fold) WHERE parent_id IS NOT NULL;
-CREATE INDEX idx_entries_state ON entries(state);
-CREATE INDEX idx_entries_parent ON entries(parent_id);
-
-CREATE TABLE journal_operations (
-    id            TEXT PRIMARY KEY,
-    entry_id      TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-    object_key    TEXT NOT NULL,
-    op_type       TEXT NOT NULL CHECK (op_type IN ('put', 'delete')),
-    base_etag     TEXT,
-    base_version_id TEXT,
-    local_etag    TEXT,
-    local_version_id TEXT,
-    staging_path  TEXT,
-    state         TEXT NOT NULL CHECK (state IN ('pending', 'staged', 'uploading', 'committed', 'cleaned')),
-    retry_count   INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
-);
-CREATE INDEX idx_journal_state ON journal_operations(state);
-CREATE INDEX idx_journal_entry ON journal_operations(entry_id);
-CREATE INDEX idx_journal_state_updated ON journal_operations(state, updated_at);
-
-CREATE TABLE staging_files (
-    path         TEXT PRIMARY KEY,
-    entry_id     TEXT REFERENCES entries(id) ON DELETE SET NULL,
-    size         INTEGER NOT NULL CHECK (size >= 0),
-    dirty        INTEGER NOT NULL DEFAULT 1 CHECK (dirty IN (0, 1)),
-    dirty_ranges TEXT NOT NULL DEFAULT '[]',
-    pinned       INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
-    updated_at   INTEGER NOT NULL
-);
-CREATE INDEX idx_staging_dirty ON staging_files(dirty);
-CREATE INDEX idx_staging_pinned ON staging_files(pinned);
-CREATE INDEX idx_staging_entry ON staging_files(entry_id);
-
-CREATE TABLE meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-";
-
-// v2: journal lookups by age (recovery scans) got their own index. small,
-// boring, and exactly the kind of step the runner exists to prove works.
-const MIGRATION_V2: &str = "
-CREATE INDEX idx_journal_created ON journal_operations(created_at);
-";
-
-const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
 
 /// How eagerly sqlite flushes commits to disk. see the crate-level doc for
 /// why `FULL` is the default for a crash-recovery journal.
@@ -644,6 +578,7 @@ pub(crate) fn update_entry_on(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::db::schema::MIGRATION_V1;
     use crate::namespace_store::NamespaceStore;
 
     fn unique_temp_db(tag: &str) -> PathBuf {

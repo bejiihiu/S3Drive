@@ -1,0 +1,81 @@
+//! The SQL schema: every table, index and column this crate understands.
+//!
+//! one step per version, in order; the migration runner walks [`MIGRATIONS`]
+//! from whatever `PRAGMA user_version` says up to [`SCHEMA_VERSION`], so a
+//! step that is inserted in the middle moves every later version with it.
+
+/// Highest schema version this build understands.
+pub const SCHEMA_VERSION: i64 = 2;
+
+// v1: the whole schema. entries mirrors the namespace crate's EntryRecord
+// field for field (plus the case-fold key the unique index needs), journal
+// is the crash-recovery source of truth, staging tracks pin/dirty state so
+// eviction can never eat un-uploaded bytes. file *contents* never land
+// here — no blobs, metadata only.
+pub(crate) const MIGRATION_V1: &str = "
+CREATE TABLE entries (
+    id          TEXT PRIMARY KEY,
+    parent_id   TEXT REFERENCES entries(id) ON DELETE RESTRICT,
+    name        TEXT NOT NULL,
+    name_fold   TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('file', 'directory')),
+    size        INTEGER NOT NULL CHECK (size >= 0),
+    created_at  INTEGER NOT NULL,
+    accessed_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    etag        TEXT,
+    version_id  TEXT,
+    object_key  TEXT NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('active', 'delete-pending'))
+);
+CREATE INDEX idx_entries_parent_name_fold ON entries(parent_id, name_fold);
+CREATE UNIQUE INDEX idx_entries_surrogate
+    ON entries(parent_id, name_fold) WHERE parent_id IS NOT NULL;
+CREATE INDEX idx_entries_state ON entries(state);
+CREATE INDEX idx_entries_parent ON entries(parent_id);
+
+CREATE TABLE journal_operations (
+    id            TEXT PRIMARY KEY,
+    entry_id      TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    object_key    TEXT NOT NULL,
+    op_type       TEXT NOT NULL CHECK (op_type IN ('put', 'delete')),
+    base_etag     TEXT,
+    base_version_id TEXT,
+    local_etag    TEXT,
+    local_version_id TEXT,
+    staging_path  TEXT,
+    state         TEXT NOT NULL CHECK (state IN ('pending', 'staged', 'uploading', 'committed', 'cleaned')),
+    retry_count   INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX idx_journal_state ON journal_operations(state);
+CREATE INDEX idx_journal_entry ON journal_operations(entry_id);
+CREATE INDEX idx_journal_state_updated ON journal_operations(state, updated_at);
+
+CREATE TABLE staging_files (
+    path         TEXT PRIMARY KEY,
+    entry_id     TEXT REFERENCES entries(id) ON DELETE SET NULL,
+    size         INTEGER NOT NULL CHECK (size >= 0),
+    dirty        INTEGER NOT NULL DEFAULT 1 CHECK (dirty IN (0, 1)),
+    dirty_ranges TEXT NOT NULL DEFAULT '[]',
+    pinned       INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_staging_dirty ON staging_files(dirty);
+CREATE INDEX idx_staging_pinned ON staging_files(pinned);
+CREATE INDEX idx_staging_entry ON staging_files(entry_id);
+
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+// v2: journal lookups by age (recovery scans) got their own index. small,
+// boring, and exactly the kind of step the runner exists to prove works.
+pub(crate) const MIGRATION_V2: &str = "
+CREATE INDEX idx_journal_created ON journal_operations(created_at);
+";
+
+pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
