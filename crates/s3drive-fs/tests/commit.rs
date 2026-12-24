@@ -1,0 +1,164 @@
+//! The shape of a commit: one conditional put for a small file, the multipart
+//! lifecycle for a large one. What matters is not which calls happen but what
+//! they guarantee -- the write condition is evaluated either way, a failed
+//! upload leaves nothing behind, and a provider that verifies checksums gets
+//! one to verify.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use bytes::Bytes;
+use s3drive_core::ChecksumAlgorithm;
+use s3drive_fs::{Access, FsError};
+use support::{BLOCK, FakeStore, Harness};
+
+/// A file a person would call small: one `PutObject`, no multipart call, and
+/// the bytes land.
+#[tokio::test]
+async fn a_small_file_commits_as_one_put() {
+    let h = Harness::new().await;
+    let file = h.create_file("small.bin").await;
+    let handle = h.engine.open("small.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, b"tiny").await.unwrap();
+    handle.close().await.unwrap();
+
+    assert_eq!(h.object(&file).as_deref(), Some(&b"tiny"[..]));
+    assert_eq!(h.store.put_count(), 1, "one put");
+    assert_eq!(h.store.multipart_count(), 0, "no multipart was started");
+    assert_eq!(h.store.upload_count(), 0, "nothing to sweep");
+}
+
+/// The threshold is a number, not a hope: past it the same bytes take the
+/// multipart lifecycle.
+#[tokio::test]
+async fn a_file_past_the_threshold_goes_multipart() {
+    let h = Harness::tuned(|config| config.with_put_threshold(0)).await;
+    let file = h.create_file("big.bin").await;
+    let payload = vec![0x7eu8; BLOCK as usize];
+    let handle = h.engine.open("big.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, &payload).await.unwrap();
+    handle.close().await.unwrap();
+
+    assert_eq!(h.object(&file), Some(Bytes::from(payload)));
+    assert_eq!(h.store.put_count(), 0, "no single put");
+    assert_eq!(h.store.multipart_count(), 1, "one upload");
+    assert_eq!(h.store.part_count(), 1, "one part carried the file");
+}
+
+/// An empty file is always one put, threshold or not: a multipart upload with
+/// no parts is rejected by every provider, so `0` cannot mean "always
+/// multipart" for a file that ends up with no bytes.
+#[tokio::test]
+async fn an_empty_file_is_one_put_even_with_no_threshold() {
+    let h = Harness::tuned(|config| config.with_put_threshold(0)).await;
+    let file = h.create_file("empty.bin").await;
+    let handle = h.engine.open("empty.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, b"x").await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(h.object(&file).as_deref(), Some(&b"x"[..]), "first commit");
+    assert_eq!(
+        h.store.multipart_count(),
+        1,
+        "with no threshold the one-byte commit goes multipart"
+    );
+    // truncating back to nothing is a commit of zero bytes: no parts to send,
+    // so this one is a put whatever the threshold says
+    let shrink = h.engine.open("empty.bin", Access::ReadWrite).await.unwrap();
+    shrink.truncate(0).await.unwrap();
+    shrink.close().await.unwrap();
+
+    assert_eq!(h.object(&file), Some(Bytes::new()));
+    assert_eq!(h.store.put_count(), 1, "the zero-byte commit is one put");
+    assert_eq!(h.store.multipart_count(), 1, "and no second multipart");
+}
+
+/// The condition travels with the single put exactly as it did with the
+/// complete: somebody else's newer revision is a conflict, not an overwrite.
+#[tokio::test]
+async fn a_single_put_still_refuses_a_moved_object() {
+    let h = Harness::new().await;
+    let file = h.create_file("moved.txt").await;
+    let first = h.engine.open("moved.txt", Access::ReadWrite).await.unwrap();
+    first.write_at(0, b"ours").await.unwrap();
+    first.close().await.unwrap();
+
+    h.store.external_put(&file.object_key, b"theirs");
+    let writer = h.engine.open("moved.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"local").await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+
+    assert!(
+        matches!(error, FsError::Conflict { .. }),
+        "expected a conflict, got {error:?}"
+    );
+    assert_eq!(
+        h.object(&file).as_deref(),
+        Some(&b"theirs"[..]),
+        "the other writer's bytes are untouched"
+    );
+    assert_eq!(
+        h.store.multipart_count(),
+        0,
+        "a small commit never went multipart"
+    );
+}
+
+/// A provider that confirmed SHA-256 gets one, computed over the bytes being
+/// sent: an endpoint that verifies the body has something to verify against.
+#[tokio::test]
+async fn a_single_put_sends_the_sha256_a_provider_advertises() {
+    let store = std::sync::Arc::new(FakeStore::with_checksums(vec![ChecksumAlgorithm::Sha256]));
+    let h = Harness::with_store(std::sync::Arc::clone(&store)).await;
+    h.create_file("summed.txt").await;
+    let handle = h
+        .engine
+        .open("summed.txt", Access::ReadWrite)
+        .await
+        .unwrap();
+    handle.write_at(0, b"hello world").await.unwrap();
+    handle.close().await.unwrap();
+
+    let sent = store.put_checksums();
+    assert_eq!(sent.len(), 1, "one put, one checksum");
+    let checksum = sent[0]
+        .clone()
+        .expect("a confirmed provider gets a checksum");
+    assert_eq!(checksum.clone().algorithm(), ChecksumAlgorithm::Sha256);
+    // sha256("hello world") in the provider's own spelling
+    assert_eq!(
+        checksum.value(),
+        "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    );
+}
+
+/// A provider that never confirmed checksums gets none: sending a value it
+/// silently ignores is worse than sending nothing.
+#[tokio::test]
+async fn a_single_put_sends_nothing_when_the_provider_never_confirmed() {
+    let h = Harness::new().await;
+    h.create_file("plain.txt").await;
+    let handle = h.engine.open("plain.txt", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, b"hello world").await.unwrap();
+    handle.close().await.unwrap();
+
+    assert_eq!(h.store.put_checksums(), vec![None]);
+}
+
+/// The provider's etag becomes the entry's revision, whichever shape the
+/// commit took.
+#[tokio::test]
+async fn the_put_revision_lands_on_the_entry() {
+    let h = Harness::new().await;
+    let file = h.create_file("rev.txt").await;
+    let handle = h.engine.open("rev.txt", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, b"bytes").await.unwrap();
+    handle.close().await.unwrap();
+
+    let committed = h.engine.getattr_by_id(file.id).await.unwrap();
+    assert!(
+        committed.revision.etag.is_some(),
+        "the put's etag is the entry's revision"
+    );
+    assert_eq!(committed.size, 5);
+}

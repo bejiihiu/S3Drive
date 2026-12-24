@@ -2553,6 +2553,8 @@ dependencies = [
  "s3drive-namespace",
  "s3drive-storage",
  "s3drive-telemetry",
+ "s3drive-utils",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-util",

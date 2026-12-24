@@ -42,6 +42,12 @@ pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// small enough to keep memory bounded while streaming.
 pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 
+/// Largest commit that goes out as one conditional `PutObject` unless the
+/// configuration says otherwise. A multipart round trip is three calls
+/// (create, part, complete) and an in-progress upload to sweep if it dies; a
+/// file a person would call "small" does not deserve that.
+pub const DEFAULT_PUT_THRESHOLD: u64 = 8 * 1024 * 1024;
+
 /// How the engine is wired.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -49,6 +55,11 @@ pub struct EngineConfig {
     pub staging_dir: PathBuf,
     /// Bytes per multipart part. must be at least [`MIN_PART_SIZE`].
     pub part_size: u64,
+    /// Largest file that commits as a single conditional put; `0` sends every
+    /// commit through multipart (an empty file still takes one put: providers
+    /// reject an upload with no parts). Above the threshold the whole file is
+    /// read into memory, so this number is a RAM bound as well as a shape.
+    pub put_threshold: u64,
     /// Write without a condition when the provider never confirmed
     /// conditional writes. off by default: an unconfirmed `If-Match` that
     /// the provider ignores is exactly the silent overwrite the condition
@@ -70,6 +81,7 @@ impl EngineConfig {
         Self {
             staging_dir: staging_dir.into(),
             part_size: DEFAULT_PART_SIZE,
+            put_threshold: DEFAULT_PUT_THRESHOLD,
             unconditional_commits: false,
             store_timeout: None,
         }
@@ -86,6 +98,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_part_size(mut self, part_size: u64) -> Self {
         self.part_size = part_size;
+        self
+    }
+
+    /// Override the single-put threshold (`0` = always multipart).
+    #[must_use]
+    pub fn with_put_threshold(mut self, bytes: u64) -> Self {
+        self.put_threshold = bytes;
         self
     }
 

@@ -18,15 +18,14 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use bytes::Bytes;
 use s3drive_core::{
     CompletedPart, ObjectKey, PartNumber, Revision as StorageRevision, UploadId, WriteCondition,
 };
 use s3drive_metadata::{JournalOpType, JournalState};
 use s3drive_namespace::{EntryId, EntryKind, EntryRecord, Revision};
 use s3drive_storage::{
-    AbortMultipartRequest, CompleteMultipartRequest, CreateMultipartRequest, PutRequest,
-    StorageError, UploadPartRequest,
+    AbortMultipartRequest, CompleteMultipartRequest, CreateMultipartRequest, StorageError,
+    UploadPartRequest,
 };
 use uuid::Uuid;
 
@@ -191,8 +190,9 @@ impl Inner {
     }
 
     /// Stream the file's logical content into the bucket and return the new
-    /// revision. empty files take a single conditional put: providers reject
-    /// a multipart upload with no parts.
+    /// revision. A file at or below the single-put threshold (and every empty
+    /// file -- providers reject a multipart upload with no parts) goes out as
+    /// one conditional put; anything larger takes the multipart lifecycle.
     pub(crate) async fn upload_content(
         &self,
         entry: &EntryRecord,
@@ -202,22 +202,10 @@ impl Inner {
         let condition = self.commit_condition(base, "commit")?;
         let key = ObjectKey::new(entry.object_key.clone())?;
         let size = staging.size;
-        if size == 0 {
-            let outcome = self
-                .bounded("put", |cancel| {
-                    self.store.put(
-                        PutRequest {
-                            key,
-                            data: Bytes::new(),
-                            condition,
-                            checksum: None,
-                            content_type: None,
-                        },
-                        cancel,
-                    )
-                })
-                .await?;
-            return Ok(outcome.revision);
+        if self.fits_one_put(size) {
+            return self
+                .upload_single(entry, staging, key, condition, size)
+                .await;
         }
 
         let upload_id = self

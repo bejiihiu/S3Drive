@@ -6,9 +6,9 @@
 //!
 //! - **open state** ([`FileHandle`]): a cursor, an access mode, and the
 //!   per-entry staging that all handles on the same file share;
-//! - **the commit path** (`commit` module): staged bytes -> multipart upload
-//!   under the base revision's write condition -> one sqlite transaction that
-//!   lands the journal and the entry together;
+//! - **the commit path** (`commit` module): staged bytes -> one conditional
+//!   put for a small file, a multipart upload otherwise -> one sqlite
+//!   transaction that lands the journal and the entry together;
 //! - **recovery** ([`FileEngine::recover`]): whatever a crash left open in
 //!   the journal gets finished, resumed or rolled back -- never guessed. on a
 //!   mount, `s3drive_consistency::RecoveryManager` is the entry point and this
@@ -85,10 +85,13 @@ pub mod metadata;
 mod observe;
 pub mod recovery;
 mod rename;
+mod single;
 mod staging;
 
 pub use delete::DeleteOutcome;
-pub use engine::{DEFAULT_PART_SIZE, EngineConfig, FileEngine, MIN_PART_SIZE, SetTimes};
+pub use engine::{
+    DEFAULT_PART_SIZE, DEFAULT_PUT_THRESHOLD, EngineConfig, FileEngine, MIN_PART_SIZE, SetTimes,
+};
 pub use error::{FsError, Result};
 pub use fetcher::{StoreBlockFetcher, block_fetcher};
 pub use handle::{Access, FileHandle};
