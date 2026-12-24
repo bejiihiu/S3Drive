@@ -2652,6 +2652,9 @@ name = "s3drive-updater"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "metrics",
+ "metrics-util",
+ "s3drive-telemetry",
  "semver",
  "serde",
  "serde_json",

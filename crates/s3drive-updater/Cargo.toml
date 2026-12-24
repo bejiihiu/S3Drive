@@ -23,9 +23,20 @@ semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
+
+[dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
+
+[features]
+default = []
+# Count checks, found releases, applied updates and rollbacks in the process
+# metric surface. Off by default.
+metrics = ["dep:s3drive-telemetry"]
 
 # the replacement primitive and the SCM live in Win32 only; nothing else from
 # the windows crate is pulled in here on purpose
