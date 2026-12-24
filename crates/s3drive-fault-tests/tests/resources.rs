@@ -498,6 +498,14 @@ fn skip(reason: &str) {
 
 /// A deny-write ACE on `dir`, removed again on drop -- including when the test
 /// panics, so a failing run does not leave a directory nobody can write to.
+///
+/// The mask is spelled out as `(WD,AD,WEA,WA)` rather than the obvious `(W)`
+/// on purpose: `(W)` maps to `FILE_GENERIC_WRITE`, which *includes*
+/// `SYNCHRONIZE`, and a deny-first ACE on `SYNCHRONIZE` makes the files
+/// unopenable for reading too. That is not a read-only directory, it is a dead
+/// one, and it would quietly turn every "the cache should still serve reads"
+/// assertion into a tautology. These four rights block creating, writing,
+/// appending and deleting while leaving open-for-read intact.
 struct DenyWrite {
     dir: PathBuf,
     user: String,
@@ -518,7 +526,7 @@ impl DenyWrite {
         let status = std::process::Command::new("icacls")
             .arg(dir)
             .arg("/deny")
-            .arg(format!("{}:(OI)(CI)(W)", guard.user))
+            .arg(format!("{}:(OI)(CI)(WD,AD,WEA,WA)", guard.user))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -602,6 +610,80 @@ async fn an_acl_denied_cache_directory_refuses_the_mount_typed() {
         session.read_all("a.bin").await.as_ref(),
         &data[..],
         "the blocks written before the ACL went on are still good"
+    );
+}
+
+/// The read-only cache case the field actually has: the engine is up, the
+/// block directory stops taking new files, and the volume has to keep serving
+/// what is already cached.
+///
+/// Blocks that are on disk are still served (the read path only ever reads
+/// them), a read that needs a *new* block fails typed, the engine itself stays
+/// usable, and the same read goes through once the directory takes writes
+/// again. That last part is the finding pinned by
+/// `a_read_whose_block_...`: the bytes were fetched and are thrown away
+/// because the L2 could not keep them.
+#[tokio::test]
+async fn an_acl_denied_block_directory_keeps_serving_cached_blocks() {
+    if !acl_gate() {
+        skip("S3DRIVE_FAULT_ACL is not set: needs icacls deny on the block directory");
+        return;
+    }
+    let world = standard_world("res-acl-blocks");
+    let session = world.mount().await;
+    let cached = payload_of(115, DATA as u64);
+    session.commit_write("a.bin", &cached).await;
+    session.read_all("a.bin").await;
+    let fresh = payload_of(116, 40);
+    session.commit_write("b.bin", &fresh).await;
+    assert!(
+        !cache_files(&world.cache_dir()).is_empty(),
+        "a.bin has to be on disk in L2 before the ACL goes on"
+    );
+    // a new engine, so the answer can only come from the disk layer
+    drop(session);
+    let session = world.mount().await;
+
+    let blocks = world.cache_dir().join("s3drive-cache-v1").join("blocks");
+    let mut denied = match DenyWrite::apply(&blocks) {
+        Some(guard) => guard,
+        None => {
+            skip("icacls deny had no effect on this host");
+            return;
+        }
+    };
+
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &cached[..],
+        "a block already on disk is served from a directory that takes no writes"
+    );
+
+    let failure = session
+        .try_read_all("b.bin")
+        .await
+        .expect_err("a block that cannot be registered fails the read today");
+    assert!(
+        matches!(failure, FsError::Cache(CacheError::Internal(_))),
+        "got {failure:?}"
+    );
+
+    // the engine is not poisoned: metadata still answers, and the failure repeats
+    assert_eq!(
+        session.engine.getattr("b.bin").await.unwrap().size,
+        40,
+        "the engine keeps answering while the cache refuses writes"
+    );
+    assert!(
+        session.try_read_all("b.bin").await.is_err(),
+        "the same read fails the same way, not sometimes"
+    );
+
+    denied.release();
+    assert_eq!(
+        session.read_all("b.bin").await.as_ref(),
+        &fresh[..],
+        "the same read goes through once the directory takes writes again"
     );
 }
 
