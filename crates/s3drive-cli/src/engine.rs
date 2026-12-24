@@ -72,6 +72,13 @@ impl Layout {
     pub fn staging(&self, name: &str) -> PathBuf {
         self.mount_dir(name).join("staging")
     }
+
+    /// Where conflict records and their preserved copies live for one mount.
+    /// `s3drive status` and `doctor` read it; the resolver writes it.
+    #[must_use]
+    pub fn conflicts(&self, name: &str) -> PathBuf {
+        self.mount_dir(name).join("conflicts")
+    }
 }
 
 /// A live engine, plus the token that takes it down.
@@ -201,7 +208,7 @@ pub fn engine_cache_mode(mode: CacheMode) -> EngineCacheMode {
 }
 
 /// The namespace mode from the document, with this mount's prefix.
-fn namespace_mode(name: &str, mount: &MountConfig) -> Result<NamespaceMode, CliError> {
+pub(crate) fn namespace_mode(name: &str, mount: &MountConfig) -> Result<NamespaceMode, CliError> {
     match mount.namespace {
         s3drive_config::NamespaceMode::Native => NativeConfig::new(&mount.prefix)
             .map(NamespaceMode::Native)

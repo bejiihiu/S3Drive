@@ -1,160 +1,478 @@
-//! `s3drive status` -- one screen that answers "is this machine set up and is
-//! the thing running". Everything it cannot learn is printed as unknown
-//! rather than guessed at.
+//! `s3drive status` -- one screen that answers "is this machine set up, is the
+//! thing running, and what did the engine leave unfinished".
+//!
+//! The first three lines are the probes this command always had: the
+//! configuration document, the service, the cache directory. The `engine`
+//! block is what a mount leaves on disk -- journal, staging, conflicts, cache
+//! shard -- read without opening an engine (see [`crate::engine_state`]).
+//! Everything a probe cannot learn is printed as unknown rather than guessed
+//! at, and every failure of the engine block is reported in place: only an
+//! invalid configuration document or an unusable name argument makes `status`
+//! itself fail, with exit 1.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use s3drive_cache::inspect_cache_dir;
+use s3drive_config::Config;
 use s3drive_service::{ServiceManager, ServiceStatus};
+use serde::Serialize;
 
-use crate::cache::human_bytes;
+use crate::cache::{human_bytes, resolve_root};
 use crate::config;
+use crate::engine::Layout;
+use crate::engine_state::{self, STATUS_SCHEMA};
+use crate::error::CliError;
 
-/// Collect and render the status block. Failures of the individual probes are
-/// rendered inline: `status` itself only fails if it cannot print.
-pub fn report(config_path: &Path, cache_root: &Path, service: &ServiceManager) -> String {
+/// The whole document `status --json` prints.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    /// Version of this schema.
+    pub schema: u32,
+    /// The configuration document.
+    pub config: ConfigLine,
+    /// The service as the SCM reports it.
+    pub service: ServiceLine,
+    /// The machine-wide cache root, before the per-mount shards.
+    pub cache: CacheLine,
+    /// One block per mount, sorted by name.
+    pub engine: Vec<engine_state::MountState>,
+}
+
+/// How the configuration document read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigState {
+    /// Read and valid.
+    Ok,
+    /// Not created on this machine yet.
+    Missing,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigLine {
+    pub path: String,
+    pub state: ConfigState,
+    pub problem: Option<String>,
+    pub mounts: Vec<MountLine>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MountLine {
+    pub name: String,
+    pub endpoint: String,
+    pub bucket: String,
+    pub drive_letter: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceLine {
+    /// One of `running`, `stopped`, `start_pending`, `stop_pending`, `paused`,
+    /// `not_installed`, `unknown`.
+    pub state: String,
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheLine {
+    pub root: String,
+    pub present: bool,
+    pub entries: usize,
+    pub total_bytes: u64,
+    pub problem: Option<String>,
+}
+
+/// Build the report. Fails on an invalid configuration document and on a name
+/// no mount answers to; everything else is reported inline.
+///
+/// # Errors
+///
+/// [`CliError::Config`] when the document exists and does not parse,
+/// [`CliError::Message`] for an unknown mount name.
+pub fn collect(
+    config_path: &Path,
+    layout: &Layout,
+    service: &ServiceManager,
+    only: Option<&str>,
+) -> Result<StatusReport, CliError> {
+    let config = match config::load(config_path) {
+        Ok(config) => config,
+        Err(CliError::ConfigMissing { .. }) => {
+            return Ok(StatusReport {
+                schema: STATUS_SCHEMA,
+                config: ConfigLine {
+                    path: config_path.display().to_string(),
+                    state: ConfigState::Missing,
+                    problem: None,
+                    mounts: Vec::new(),
+                },
+                service: service_line(service),
+                cache: cache_line(&resolve_root(None, None)),
+                engine: Vec::new(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+
+    Ok(StatusReport {
+        schema: STATUS_SCHEMA,
+        config: config_line(config_path, &config),
+        service: service_line(service),
+        cache: cache_line(&resolve_root(None, Some(&config.cache.directory))),
+        engine: engine_states(&config, layout, only)?,
+    })
+}
+
+/// The text screen.
+///
+/// # Errors
+///
+/// as [`collect`].
+pub fn report(
+    config_path: &Path,
+    layout: &Layout,
+    service: &ServiceManager,
+    only: Option<&str>,
+) -> Result<String, CliError> {
+    Ok(render(&collect(config_path, layout, service, only)?))
+}
+
+/// The same report as JSON, on one stable schema.
+///
+/// # Errors
+///
+/// as [`collect`], plus a serialization failure (which would be a bug).
+pub fn report_json(
+    config_path: &Path,
+    layout: &Layout,
+    service: &ServiceManager,
+    only: Option<&str>,
+) -> Result<String, CliError> {
+    let report = collect(config_path, layout, service, only)?;
+    let mut text = serde_json::to_string_pretty(&report)
+        .map_err(|error| CliError::message(error.to_string()))?;
+    text.push('\n');
+    Ok(text)
+}
+
+fn engine_states(
+    config: &Config,
+    layout: &Layout,
+    only: Option<&str>,
+) -> Result<Vec<engine_state::MountState>, CliError> {
+    let names: Vec<String> = match only {
+        Some(name) => {
+            if !config.mounts.contains_key(name) {
+                let configured: Vec<&str> = config.mounts.keys().map(String::as_str).collect();
+                return Err(CliError::message(format!(
+                    "no mount named {name:?}; configured: {}",
+                    if configured.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        configured.join(", ")
+                    }
+                )));
+            }
+            vec![name.to_owned()]
+        }
+        None => config.mounts.keys().cloned().collect(),
+    };
+
+    let cache_root = resolve_root(None, Some(&config.cache.directory));
+    let now = SystemTime::now();
+    let mut states = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(mount) = config.mounts.get(&name) {
+            states.push(engine_state::collect(
+                &name,
+                mount,
+                layout,
+                &cache_root,
+                now,
+            ));
+        }
+    }
+    Ok(states)
+}
+
+fn config_line(config_path: &Path, config: &Config) -> ConfigLine {
+    ConfigLine {
+        path: config_path.display().to_string(),
+        state: ConfigState::Ok,
+        problem: None,
+        mounts: config
+            .mounts
+            .iter()
+            .map(|(name, mount)| MountLine {
+                name: name.clone(),
+                endpoint: mount.endpoint.clone(),
+                bucket: mount.bucket.clone(),
+                drive_letter: mount.normalized_drive_letter(),
+            })
+            .collect(),
+    }
+}
+
+fn service_line(service: &ServiceManager) -> ServiceLine {
+    match service.status() {
+        Ok(status) => ServiceLine {
+            state: slug(&status),
+            problem: None,
+        },
+        Err(error) => ServiceLine {
+            state: "unknown".to_owned(),
+            problem: Some(error.to_string()),
+        },
+    }
+}
+
+fn slug(status: &ServiceStatus) -> String {
+    match status {
+        ServiceStatus::NotInstalled => "not_installed",
+        ServiceStatus::Stopped => "stopped",
+        ServiceStatus::StartPending => "start_pending",
+        ServiceStatus::StopPending => "stop_pending",
+        ServiceStatus::Running => "running",
+        ServiceStatus::Paused => "paused",
+        ServiceStatus::Other(_) => "other",
+    }
+    .to_owned()
+}
+
+fn cache_line(root: &Path) -> CacheLine {
+    let mut line = CacheLine {
+        root: root.display().to_string(),
+        present: false,
+        entries: 0,
+        total_bytes: 0,
+        problem: None,
+    };
+    match inspect_cache_dir(root) {
+        Ok(report) => {
+            line.present = report.exists;
+            line.entries = report.entries;
+            line.total_bytes = report.total_bytes;
+        }
+        Err(error) => line.problem = Some(error.to_string()),
+    }
+    line
+}
+
+/// The text screen, line by line. Each mount gets its own engine block.
+pub fn render(report: &StatusReport) -> String {
     let mut out = String::new();
-
-    match config::load(config_path) {
-        Ok(config) => {
+    match report.config.state {
+        ConfigState::Missing => out.push_str(&format!(
+            "config:   {} (not created yet)\n",
+            report.config.path
+        )),
+        ConfigState::Ok => {
             out.push_str(&format!(
                 "config:   {} ({} mounts)\n",
-                config_path.display(),
-                config.mounts.len()
+                report.config.path,
+                report.config.mounts.len()
             ));
-            for (name, mount) in &config.mounts {
+            for mount in &report.config.mounts {
                 out.push_str(&format!(
-                    "          {name}: {} -> {}\n",
-                    mount.endpoint,
-                    mount.normalized_drive_letter()
+                    "          {name}: {endpoint} -> {letter}\n",
+                    name = mount.name,
+                    endpoint = mount.endpoint,
+                    letter = mount.drive_letter
                 ));
             }
         }
-        Err(crate::CliError::ConfigMissing { .. }) => {
-            out.push_str(&format!(
-                "config:   {} (not created yet)\n",
-                config_path.display()
-            ));
-        }
-        Err(error) => {
-            out.push_str(&format!("config:   {} is invalid\n", config_path.display()));
-            out.push_str(&format!("          {error}\n"));
-        }
     }
 
-    match service.status() {
-        Ok(status) => out.push_str(&format!("service:  {}\n", describe(&status))),
-        Err(error) => out.push_str(&format!("service:  unknown ({error})\n")),
-    }
-
-    match inspect_cache_dir(cache_root) {
-        Ok(report) if !report.exists => {
-            out.push_str(&format!("cache:    {} (empty)\n", cache_root.display()));
-        }
-        Ok(report) => out.push_str(&format!(
-            "cache:    {} ({} blocks, {})\n",
-            cache_root.display(),
-            report.entries,
-            human_bytes(report.total_bytes)
+    match &report.service.problem {
+        Some(problem) => out.push_str(&format!("service:  unknown ({problem})\n")),
+        None => out.push_str(&format!(
+            "service:  {}\n",
+            report.service.state.replace('_', " ")
         )),
-        Err(error) => out.push_str(&format!("cache:    unknown ({error})\n")),
     }
 
+    out.push_str(&format!("cache:    {}\n", cache_text(&report.cache)));
+
+    for state in &report.engine {
+        out.push_str(&format!("engine:   {}\n", state.mount));
+        out.push_str(&format!("          index:     {}\n", index_text(state)));
+        out.push_str(&format!("          journal:   {}\n", journal_text(state)));
+        out.push_str(&format!("          staging:   {}\n", staging_text(state)));
+        out.push_str(&format!("          conflicts: {}\n", conflict_text(state)));
+        out.push_str(&format!("          cache:     {}\n", shard_text(state)));
+        out.push_str(&format!("          recovery:  {}\n", recovery_text(state)));
+    }
     out
 }
 
-fn describe(status: &ServiceStatus) -> String {
-    match status {
-        ServiceStatus::NotInstalled => "not installed".to_owned(),
-        other => other.to_string(),
+fn cache_text(line: &CacheLine) -> String {
+    if let Some(problem) = &line.problem {
+        return format!("{} (unknown: {problem})", line.root);
     }
+    if !line.present {
+        return format!("{} (empty)", line.root);
+    }
+    format!(
+        "{} ({} blocks, {})",
+        line.root,
+        line.entries,
+        human_bytes(line.total_bytes)
+    )
+}
+
+fn index_text(state: &engine_state::MountState) -> String {
+    if let Some(problem) = &state.index.problem {
+        return format!("{} (unreadable: {problem})", state.index.path);
+    }
+    if !state.index.present {
+        return format!("{} (not created yet)", state.index.path);
+    }
+    match state.index.entries {
+        Some(entries) => format!("{} ({entries} entries)", state.index.path),
+        None => state.index.path.clone(),
+    }
+}
+
+fn journal_text(state: &engine_state::MountState) -> String {
+    let journal = &state.journal;
+    if let Some(problem) = &journal.problem {
+        return format!("unknown ({problem})");
+    }
+    if !state.index.present {
+        return "no journal (this mount has never run)".to_owned();
+    }
+    if journal.open == 0 {
+        return "no open operations".to_owned();
+    }
+    let mut parts = vec![format!("{} open", journal.open)];
+    let by_state = [
+        (journal.pending, "pending"),
+        (journal.staged, "staged"),
+        (journal.uploading, "uploading"),
+        (journal.committed, "committed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, name)| format!("{count} {name}"))
+    .collect::<Vec<_>>();
+    if !by_state.is_empty() {
+        parts.push(by_state.join(", "));
+    }
+    if let Some(age) = journal.oldest_age_seconds {
+        parts.push(format!("oldest {}", engine_state::human_age(age)));
+    }
+    parts.join(", ")
+}
+
+fn staging_text(state: &engine_state::MountState) -> String {
+    let staging = &state.staging;
+    if let Some(problem) = &staging.problem {
+        return format!("unknown ({problem})");
+    }
+    let mut parts = Vec::new();
+    if staging.dirty_files > 0 {
+        parts.push(format!(
+            "{} dirty {}, {}",
+            staging.dirty_files,
+            plural(staging.dirty_files, "file", "files"),
+            human_bytes(staging.dirty_bytes)
+        ));
+    }
+    if staging.pinned_files > 0 {
+        parts.push(format!("{} pinned", staging.pinned_files));
+    }
+    if let Some(age) = staging.oldest_dirty_age_seconds {
+        parts.push(format!("oldest {}", engine_state::human_age(age)));
+    }
+    if staging.corrupt > 0 {
+        parts.push(format!(
+            "{} corrupt ({})",
+            staging.corrupt,
+            staging.corrupt_examples.join("; ")
+        ));
+    }
+    if parts.is_empty() {
+        return "nothing staged".to_owned();
+    }
+    parts.join(", ")
+}
+
+fn conflict_text(state: &engine_state::MountState) -> String {
+    let conflicts = &state.conflicts;
+    if let Some(problem) = &conflicts.problem {
+        return format!("unknown ({problem})");
+    }
+    let mut parts = Vec::new();
+    if conflicts.open > 0 {
+        parts.push(format!("{} open", conflicts.open));
+        if let Some(age) = conflicts.oldest_open_age_seconds {
+            parts.push(format!("oldest {}", engine_state::human_age(age)));
+        }
+    } else {
+        parts.push("no open conflicts".to_owned());
+    }
+    if conflicts.total > conflicts.open {
+        parts.push(format!("{} decided", conflicts.total - conflicts.open));
+    }
+    if conflicts.corrupt > 0 {
+        parts.push(format!("{} unreadable", conflicts.corrupt));
+    }
+    parts.join(", ")
+}
+
+fn shard_text(state: &engine_state::MountState) -> String {
+    let cache = &state.cache;
+    if let Some(problem) = &cache.problem {
+        return format!(
+            "degraded ({problem}): reads run from L1 and the network, \
+             nothing read-through is persisted"
+        );
+    }
+    if !cache.present {
+        return "no block cache yet".to_owned();
+    }
+    let mut text = format!(
+        "disk layer ok ({} blocks, {})",
+        cache.entries,
+        human_bytes(cache.total_bytes)
+    );
+    if cache.dirty_entries > 0 || cache.pinned_entries > 0 {
+        text.push_str(&format!(
+            ", {} dirty, {} pinned",
+            cache.dirty_entries, cache.pinned_entries
+        ));
+    }
+    if cache.malformed_entries > 0 || cache.orphan_data_files > 0 {
+        text.push_str(&format!(
+            ", {} malformed, {} orphaned data files",
+            cache.malformed_entries, cache.orphan_data_files
+        ));
+    }
+    text
+}
+
+fn recovery_text(state: &engine_state::MountState) -> String {
+    let recovery = &state.recovery;
+    if !state.index.present || recovery.retried == 0 {
+        return "no recovery pass recorded".to_owned();
+    }
+    let mut text = format!(
+        "{} {} retried by a pass",
+        recovery.retried,
+        plural(recovery.retried, "operation", "operations")
+    );
+    if recovery.max_retries > 1 {
+        text.push_str(&format!(" (up to {} passes)", recovery.max_retries));
+    }
+    if let Some(age) = recovery.newest_retry_age_seconds {
+        text.push_str(&format!(", last {}", engine_state::human_age(age)));
+    }
+    text
+}
+
+fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
+    if count == 1 { one } else { many }
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use s3drive_service::{CommandOutput, CommandRunner, ServiceError};
-    use std::sync::Arc;
-
-    struct Fixed(CommandOutput);
-
-    impl CommandRunner for Fixed {
-        fn run(&self, _program: &str, _raw_args: &[String]) -> Result<CommandOutput, ServiceError> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn running() -> ServiceManager {
-        ServiceManager::new(
-            "S3Drive",
-            Arc::new(Fixed(CommandOutput {
-                success: true,
-                exit_code: Some(0),
-                stdout: "STATE              : 4  RUNNING".to_owned(),
-                stderr: String::new(),
-            })),
-        )
-    }
-
-    fn not_installed() -> ServiceManager {
-        ServiceManager::new(
-            "S3Drive",
-            Arc::new(Fixed(CommandOutput {
-                success: false,
-                exit_code: Some(1060),
-                stdout: String::new(),
-                stderr: "[SC] OpenService FAILED 1060:".to_owned(),
-            })),
-        )
-    }
-
-    fn temp_config(name: &str, text: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("s3drive-cli-status-{name}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
-    fn empty_cache() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join("s3drive-cli-status-cache-none");
-        let _ = std::fs::remove_dir_all(&path);
-        path
-    }
-
-    #[test]
-    fn reports_config_mounts_service_and_cache() {
-        let path = temp_config(
-            "good",
-            "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
-        );
-        let text = report(&path, &empty_cache(), &running());
-        assert!(text.contains("1 mounts"), "{text}");
-        assert!(text.contains("production"), "{text}");
-        assert!(text.contains("service:  running"), "{text}");
-        assert!(text.contains("(empty)"), "{text}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn missing_config_and_missing_service_are_reported_not_fatal() {
-        let text = report(
-            Path::new("D:/definitely/absent/config.toml"),
-            &empty_cache(),
-            &not_installed(),
-        );
-        assert!(text.contains("not created yet"), "{text}");
-        assert!(text.contains("service:  not installed"), "{text}");
-    }
-
-    #[test]
-    fn invalid_config_is_shown_with_its_reason() {
-        let path = temp_config("bad", "[mounts.bad]\nendpoint = \"nope\"\nbucket = \"b\"\n");
-        let text = report(&path, &empty_cache(), &running());
-        assert!(text.contains("is invalid"), "{text}");
-        assert!(text.contains("endpoint"), "{text}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-}
+mod tests;

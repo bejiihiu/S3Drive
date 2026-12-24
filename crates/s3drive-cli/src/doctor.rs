@@ -8,19 +8,65 @@
 //! port with a timeout. A full `HEAD` would need an HTTP client and a TLS
 //! stack in the CLI crate, i.e. the provider's dependency tree in a `--help`
 //! program; reachability is what this check can honestly answer today.
+//!
+//! The engine checks are the state probes from [`crate::engine_state`], each
+//! turned into one line: pending journal operations, staged bytes nobody has
+//! touched in a day, staging files that lost bytes, a degraded block cache, and
+//! conflicts waiting for a decision. A warning means "this mount is telling you
+//! something"; a failure means something is damaged or unreadable, and that is
+//! the only thing that makes the command exit 1.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use s3drive_config::Config;
+use s3drive_config::{Config, MountConfig};
+
+use crate::engine_state::{self, MountState, STALE_STAGING};
+
+/// How serious one finding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Nothing to do.
+    Pass,
+    /// Worth knowing, the mount still works.
+    Warn,
+    /// Something is damaged or unreadable.
+    Fail,
+}
 
 /// One line of the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
     pub detail: String,
-    pub ok: bool,
+    pub level: Level,
+}
+
+impl Check {
+    fn pass(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            detail: detail.into(),
+            level: Level::Pass,
+        }
+    }
+
+    fn warn(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            detail: detail.into(),
+            level: Level::Warn,
+        }
+    }
+
+    fn fail(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            detail: detail.into(),
+            level: Level::Fail,
+        }
+    }
 }
 
 /// What a connectivity probe found.
@@ -37,9 +83,21 @@ pub struct Report {
 
 impl Report {
     pub fn failures(&self) -> usize {
-        self.checks.iter().filter(|check| !check.ok).count()
+        self.checks
+            .iter()
+            .filter(|check| check.level == Level::Fail)
+            .count()
     }
 
+    pub fn warnings(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| check.level == Level::Warn)
+            .count()
+    }
+
+    /// Nothing failed. Warnings do not fail a run: a staged file waiting for
+    /// its upload is normal on a machine somebody just used.
     pub fn all_ok(&self) -> bool {
         self.failures() == 0
     }
@@ -47,13 +105,18 @@ impl Report {
     pub fn render(&self) -> String {
         let mut out = String::new();
         for check in &self.checks {
-            let mark = if check.ok { "ok  " } else { "FAIL" };
+            let mark = match check.level {
+                Level::Pass => "ok  ",
+                Level::Warn => "warn",
+                Level::Fail => "FAIL",
+            };
             out.push_str(&format!("{mark} {}: {}\n", check.name, check.detail));
         }
         out.push_str(&format!(
-            "{} checks, {} failed\n",
+            "{} checks, {} failed, {} warnings\n",
             self.checks.len(),
-            self.failures()
+            self.failures(),
+            self.warnings()
         ));
         out
     }
@@ -65,31 +128,28 @@ pub struct Probes<'a> {
     pub drive_letter_free: &'a dyn Fn(&str) -> bool,
     /// Reach out to an endpoint and say what happened.
     pub probe_endpoint: &'a dyn Fn(&str) -> EndpointProbe,
+    /// What one mount left on disk, read without opening an engine. The third
+    /// argument is the machine-wide cache directory from the document.
+    pub engine_state: &'a dyn Fn(&str, &MountConfig, &Path) -> MountState,
 }
 
 pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     let mut checks = Vec::new();
-    checks.push(Check {
-        name: "version".to_owned(),
-        detail: env!("CARGO_PKG_VERSION").to_owned(),
-        ok: true,
-    });
+    checks.push(Check::pass("version", env!("CARGO_PKG_VERSION")));
 
     let config = match Config::load(config_path) {
         Ok(config) => {
-            checks.push(Check {
-                name: "config".to_owned(),
-                detail: format!("{} ({} mounts)", config_path.display(), config.mounts.len()),
-                ok: true,
-            });
+            checks.push(Check::pass(
+                "config",
+                format!("{} ({} mounts)", config_path.display(), config.mounts.len()),
+            ));
             Some(config)
         }
         Err(error) => {
-            checks.push(Check {
-                name: "config".to_owned(),
-                detail: format!("{}: {error}", config_path.display()),
-                ok: false,
-            });
+            checks.push(Check::fail(
+                "config",
+                format!("{}: {error}", config_path.display()),
+            ));
             None
         }
     };
@@ -101,27 +161,186 @@ pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     for (name, mount) in &config.mounts {
         let letter = mount.normalized_drive_letter();
         let free = (probes.drive_letter_free)(&letter);
-        checks.push(Check {
-            name: format!("drive letter {letter} ({name})"),
-            detail: if free {
-                "free".to_owned()
-            } else {
-                "already in use on this machine".to_owned()
-            },
-            ok: free,
-        });
+        let check = if free {
+            Check::pass(format!("drive letter {letter} ({name})"), "free")
+        } else {
+            Check::fail(
+                format!("drive letter {letter} ({name})"),
+                "already in use on this machine",
+            )
+        };
+        checks.push(check);
     }
 
     for (name, mount) in &config.mounts {
         let probe = (probes.probe_endpoint)(&mount.endpoint);
-        checks.push(Check {
-            name: format!("endpoint ({name})"),
-            detail: format!("{}: {}", mount.endpoint, probe.detail),
-            ok: probe.ok,
+        let detail = format!("{}: {}", mount.endpoint, probe.detail);
+        let label = format!("endpoint ({name})");
+        checks.push(if probe.ok {
+            Check::pass(label, detail)
+        } else {
+            Check::fail(label, detail)
         });
     }
 
+    for (name, mount) in &config.mounts {
+        let state = (probes.engine_state)(name, mount, &config.cache.directory);
+        checks.extend(engine_checks(name, &state));
+    }
+
     Report { checks }
+}
+
+/// The five state probes, as PASS/WARN/FAIL lines.
+fn engine_checks(name: &str, state: &MountState) -> Vec<Check> {
+    vec![
+        journal_check(name, state),
+        staging_age_check(name, state),
+        staging_integrity_check(name, state),
+        cache_check(name, state),
+        conflict_check(name, state),
+    ]
+}
+
+fn journal_check(name: &str, state: &MountState) -> Check {
+    let label = format!("journal ({name})");
+    if let Some(problem) = &state.index.problem {
+        return Check::fail(
+            label,
+            format!("{} is unreadable: {problem}", state.index.path),
+        );
+    }
+    if !state.index.present {
+        return Check::pass(label, "no index yet, this mount has never run");
+    }
+    let journal = &state.journal;
+    if let Some(problem) = &journal.problem {
+        return Check::fail(label, format!("the journal cannot be read: {problem}"));
+    }
+    if journal.open == 0 {
+        return Check::pass(label, "no open operations");
+    }
+    let mut detail = format!(
+        "{} open ({} pending, {} staged, {} uploading, {} committed)",
+        journal.open, journal.pending, journal.staged, journal.uploading, journal.committed
+    );
+    if let Some(age) = journal.oldest_age_seconds {
+        detail.push_str(&format!(", oldest {}", engine_state::human_age(age)));
+    }
+    if state.recovery.retried > 0 {
+        detail.push_str(&format!(
+            "; a recovery pass has retried {} of them, and none finished",
+            state.recovery.retried
+        ));
+    }
+    Check::warn(label, detail)
+}
+
+fn staging_age_check(name: &str, state: &MountState) -> Check {
+    let label = format!("staging age ({name})");
+    let staging = &state.staging;
+    if staging.problem.is_some() {
+        // the integrity check owns the message
+        return Check::pass(label, "registry unreadable, see the integrity check");
+    }
+    if staging.dirty_files == 0 {
+        return Check::pass(label, "nothing staged");
+    }
+    let oldest = staging.oldest_dirty_age_seconds.unwrap_or(0);
+    let detail = format!(
+        "{} dirty files hold {} (oldest {})",
+        staging.dirty_files,
+        crate::cache::human_bytes(staging.dirty_bytes),
+        engine_state::human_age(oldest)
+    );
+    if Duration::from_secs(oldest) >= STALE_STAGING {
+        Check::warn(
+            label,
+            format!(
+                "{detail}: nobody has touched these in over {}",
+                engine_state::human_age(STALE_STAGING.as_secs())
+            ),
+        )
+    } else {
+        Check::pass(label, detail)
+    }
+}
+
+fn staging_integrity_check(name: &str, state: &MountState) -> Check {
+    let label = format!("staging integrity ({name})");
+    let staging = &state.staging;
+    if let Some(problem) = &staging.problem {
+        return Check::fail(label, format!("the registry cannot be read: {problem}"));
+    }
+    if staging.corrupt == 0 {
+        return Check::pass(label, "every registered staging file matches its row");
+    }
+    Check::fail(
+        label,
+        format!(
+            "{} staging files lost bytes: {}",
+            staging.corrupt,
+            staging.corrupt_examples.join("; ")
+        ),
+    )
+}
+
+fn cache_check(name: &str, state: &MountState) -> Check {
+    let label = format!("block cache ({name})");
+    let cache = &state.cache;
+    if let Some(problem) = &cache.problem {
+        return Check::warn(
+            label,
+            format!(
+                "degraded, the block directory is unusable ({problem}); reads run from \
+                 L1 and the network and nothing read-through is persisted"
+            ),
+        );
+    }
+    if !cache.present {
+        return Check::pass(label, "no block cache yet");
+    }
+    let detail = format!(
+        "{} blocks, {}",
+        cache.entries,
+        crate::cache::human_bytes(cache.total_bytes)
+    );
+    if cache.malformed_entries > 0 || cache.orphan_data_files > 0 {
+        return Check::warn(
+            label,
+            format!(
+                "{detail}; {} malformed entries and {} orphaned data files need a look",
+                cache.malformed_entries, cache.orphan_data_files
+            ),
+        );
+    }
+    Check::pass(label, detail)
+}
+
+fn conflict_check(name: &str, state: &MountState) -> Check {
+    let label = format!("conflicts ({name})");
+    let conflicts = &state.conflicts;
+    if let Some(problem) = &conflicts.problem {
+        return Check::fail(
+            label,
+            format!("{} cannot be read: {problem}", conflicts.area),
+        );
+    }
+    if conflicts.open == 0 && conflicts.corrupt == 0 {
+        return Check::pass(label, "no open conflicts");
+    }
+    if conflicts.open == 0 {
+        return Check::warn(
+            label,
+            format!("{} conflict records are unreadable", conflicts.corrupt),
+        );
+    }
+    let mut detail = format!("{} waiting for a decision", conflicts.open);
+    if let Some(age) = conflicts.oldest_open_age_seconds {
+        detail.push_str(&format!(", oldest {}", engine_state::human_age(age)));
+    }
+    detail.push_str(&format!("; the copies are in {}", conflicts.area));
+    Check::warn(label, detail)
 }
 
 /// Default drive-letter probe: a drive root that resolves is a letter in use.
@@ -197,145 +416,4 @@ pub fn host_port(endpoint: &str) -> Option<(String, u16)> {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::*;
-    use std::path::PathBuf;
-
-    fn temp_config(name: &str, text: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("s3drive-cli-doctor-{name}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
-    const ONE_MOUNT: &str = r#"
-[mounts.production]
-endpoint = "https://s3.example.com"
-bucket = "b"
-drive_letter = "S:"
-"#;
-
-    fn free_letters(_: &str) -> bool {
-        true
-    }
-
-    fn taken_letters(_: &str) -> bool {
-        false
-    }
-
-    fn reachable(_: &str) -> EndpointProbe {
-        EndpointProbe {
-            ok: true,
-            detail: "reachable".to_owned(),
-        }
-    }
-
-    fn unreachable(_: &str) -> EndpointProbe {
-        EndpointProbe {
-            ok: false,
-            detail: "timed out".to_owned(),
-        }
-    }
-
-    #[test]
-    fn a_healthy_machine_passes_every_check() {
-        let path = temp_config("healthy", ONE_MOUNT);
-        let report = run(
-            &path,
-            &Probes {
-                drive_letter_free: &free_letters,
-                probe_endpoint: &reachable,
-            },
-        );
-        assert!(report.all_ok(), "{}", report.render());
-        assert_eq!(report.checks.len(), 4);
-        assert!(
-            report
-                .render()
-                .contains("drive letter S: (production): free")
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn a_taken_letter_and_a_dead_endpoint_are_both_reported() {
-        let path = temp_config("taken", ONE_MOUNT);
-        let report = run(
-            &path,
-            &Probes {
-                drive_letter_free: &taken_letters,
-                probe_endpoint: &unreachable,
-            },
-        );
-        assert!(!report.all_ok());
-        assert_eq!(report.failures(), 2);
-        let text = report.render();
-        assert!(text.contains("FAIL drive letter S:"), "{text}");
-        assert!(text.contains("timed out"), "{text}");
-        assert!(text.contains("4 checks, 2 failed"), "{text}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn a_broken_config_stops_before_the_mount_checks() {
-        let path = temp_config(
-            "broken",
-            "[mounts.bad]\nendpoint = \"ftp://x\"\nbucket = \"b\"\n",
-        );
-        let report = run(
-            &path,
-            &Probes {
-                drive_letter_free: &free_letters,
-                probe_endpoint: &reachable,
-            },
-        );
-        assert!(!report.all_ok());
-        assert_eq!(report.failures(), 1);
-        assert_eq!(report.checks.len(), 2);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn host_and_port_come_out_of_http_and_https() {
-        assert_eq!(
-            host_port("https://s3.example.com"),
-            Some(("s3.example.com".to_owned(), 443))
-        );
-        assert_eq!(
-            host_port("http://127.0.0.1:9000/base"),
-            Some(("127.0.0.1".to_owned(), 9000))
-        );
-        assert_eq!(
-            host_port("https://minio.local:8443"),
-            Some(("minio.local".to_owned(), 8443))
-        );
-        assert_eq!(host_port("ftp://x"), None);
-        assert_eq!(host_port("https://"), None);
-    }
-
-    #[test]
-    fn a_loopback_listener_probes_as_reachable() {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let probe = probe_endpoint(
-            &format!("http://127.0.0.1:{port}"),
-            Duration::from_millis(500),
-        );
-        assert!(probe.ok, "{}", probe.detail);
-        assert!(probe.detail.contains("reachable"), "{}", probe.detail);
-    }
-
-    #[test]
-    fn a_closed_port_probes_as_unreachable() {
-        // a port the OS just handed out can be handed to somebody else in the
-        // same breath; port 1 is privileged, so nothing on a normal machine
-        // listens there and the probe answers "closed" every time
-        let probe = probe_endpoint("http://127.0.0.1:1", Duration::from_millis(500));
-        assert!(!probe.ok, "{}", probe.detail);
-        assert!(!probe.detail.is_empty());
-    }
-}
+mod tests;
