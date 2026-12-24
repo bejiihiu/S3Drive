@@ -133,6 +133,39 @@ async fn commit_is_refused_when_the_provider_never_confirmed_conditions() {
 }
 
 #[tokio::test]
+async fn a_multipart_commit_refuses_when_the_complete_drops_its_condition() {
+    // the endpoint takes the condition on a put but ignores it on complete:
+    // the upload must stop before it overwrites somebody else's object
+    let h = Harness::with_store(Arc::new(FakeStore::confirms_put_only())).await;
+    h.create_file("m.txt").await;
+
+    let writer = h.engine.open("m.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"three").await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FsError::ConditionalWritesUnavailable {
+                operation: "complete_multipart"
+            }
+        ),
+        "got {error:?}"
+    );
+    assert_eq!(h.store.upload_count(), 0, "the upload was aborted");
+
+    // the documented escape hatch: an operator who says so gets the write
+    let h = Harness::with_store_tuned(Arc::new(FakeStore::confirms_put_only()), |config| {
+        config.with_unconditional_commits(true)
+    })
+    .await;
+    let file = h.create_file("m.txt").await;
+    let writer = h.engine.open("m.txt", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, b"three").await.unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(h.object(&file).unwrap(), Bytes::from_static(b"three"));
+}
+
+#[tokio::test]
 async fn recovery_accepts_an_upload_whose_response_was_lost() {
     let h = Harness::new().await;
     let file = h.create_file("r.txt").await;

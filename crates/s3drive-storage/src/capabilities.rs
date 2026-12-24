@@ -28,6 +28,16 @@ impl ConditionalWriteSupport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     pub conditional_writes: ConditionalWriteSupport,
+    /// Whether `CompleteMultipartUpload` honours the same condition headers a
+    /// plain put does. Some endpoints accept `If-None-Match` on `PutObject`
+    /// and quietly ignore it on complete -- that combination is worse than no
+    /// condition at all, because the commit looks guarded and is not.
+    ///
+    /// `Unknown` inherits [`Self::conditional_writes`]: an endpoint that was
+    /// not probed for this separately is assumed to behave like its puts, so a
+    /// profile that only states conditional writes keeps working. Only an
+    /// explicit `Unavailable` takes the condition away from multipart.
+    pub conditional_complete: ConditionalWriteSupport,
     /// Multipart upload lifecycle is supported at all.
     pub multipart: bool,
     /// Checksum algorithms the provider accepts on put/upload-part/complete.
@@ -46,6 +56,7 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             conditional_writes: ConditionalWriteSupport::Unknown,
+            conditional_complete: ConditionalWriteSupport::Unknown,
             multipart: false,
             checksums: Vec::new(),
             path_style: false,
@@ -67,6 +78,19 @@ impl Capabilities {
         self.conditional_writes.is_confirmed()
     }
 
+    /// The same question for a multipart complete, which has its own answer:
+    /// see [`Self::conditional_complete`] for the inheritance rule.
+    pub fn supports_complete_condition(&self, condition: &s3drive_core::WriteCondition) -> bool {
+        if matches!(condition, s3drive_core::WriteCondition::Unconditional) {
+            return true;
+        }
+        match self.conditional_complete {
+            ConditionalWriteSupport::Confirmed => true,
+            ConditionalWriteSupport::Unavailable => false,
+            ConditionalWriteSupport::Unknown => self.conditional_writes.is_confirmed(),
+        }
+    }
+
     pub fn supports_checksum(&self, algorithm: ChecksumAlgorithm) -> bool {
         self.checksums.contains(&algorithm)
     }
@@ -82,6 +106,50 @@ mod tests {
         assert!(!Capabilities::default().conditional_writes.is_confirmed());
         assert!(!Capabilities::default().supports_condition(&WriteCondition::CreateNew));
         assert!(Capabilities::default().supports_condition(&WriteCondition::Unconditional));
+    }
+
+    #[test]
+    fn an_unstated_complete_inherits_the_put_answer() {
+        // the common profile: writes confirmed, complete never probed apart
+        let inherited = Capabilities {
+            conditional_writes: ConditionalWriteSupport::Confirmed,
+            ..Capabilities::default()
+        };
+        assert!(
+            inherited.supports_complete_condition(&WriteCondition::CreateNew),
+            "an unprobed complete follows the put"
+        );
+        // and the same inheritance works the other way round
+        assert!(!Capabilities::default().supports_complete_condition(&WriteCondition::CreateNew));
+    }
+
+    #[test]
+    fn an_explicit_complete_answer_beats_the_put() {
+        let ignored_on_complete = Capabilities {
+            conditional_writes: ConditionalWriteSupport::Confirmed,
+            conditional_complete: ConditionalWriteSupport::Unavailable,
+            ..Capabilities::default()
+        };
+        assert!(
+            ignored_on_complete.supports_condition(&WriteCondition::CreateNew),
+            "a plain put still carries the condition"
+        );
+        assert!(
+            !ignored_on_complete.supports_complete_condition(&WriteCondition::CreateNew),
+            "the complete is not allowed to pretend"
+        );
+        // unconditional is always fine, whatever the endpoint says
+        assert!(
+            ignored_on_complete.supports_complete_condition(&WriteCondition::Unconditional)
+        );
+
+        let complete_only = Capabilities {
+            conditional_writes: ConditionalWriteSupport::Unavailable,
+            conditional_complete: ConditionalWriteSupport::Confirmed,
+            ..Capabilities::default()
+        };
+        assert!(complete_only.supports_complete_condition(&WriteCondition::CreateNew));
+        assert!(!complete_only.supports_condition(&WriteCondition::CreateNew));
     }
 
     #[test]

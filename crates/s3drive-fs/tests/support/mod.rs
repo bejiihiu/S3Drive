@@ -113,6 +113,15 @@ impl FakeStore {
         store
     }
 
+    /// Confirms the condition on a plain put and drops it on a multipart
+    /// complete: the combination that would make a big upload look guarded
+    /// while overwriting whatever is there.
+    pub fn confirms_put_only() -> Self {
+        let mut store = Self::new();
+        store.caps.conditional_complete = ConditionalWriteSupport::Unavailable;
+        store
+    }
+
     pub fn set_fault(&self, fault: CompleteFault) {
         let code = match fault {
             CompleteFault::None => 0,
@@ -464,13 +473,22 @@ impl Harness {
     /// Like [`Harness::new`] but over a store the test prepared (a provider
     /// with unconfirmed conditional writes, say).
     pub async fn with_store(store: Arc<FakeStore>) -> Self {
+        Self::with_store_tuned(store, |config| config).await
+    }
+
+    /// [`Harness::with_store`] with a say in the engine configuration (the
+    /// unconditional-commit cases).
+    pub async fn with_store_tuned(
+        store: Arc<FakeStore>,
+        tune: impl FnOnce(EngineConfig) -> EngineConfig,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
         let db = MetadataDb::open_in_memory(
             NamespaceMode::Managed(ManagedConfig::default()),
             SystemTime::now(),
         )
         .unwrap();
-        Self::over(shared_index(db), store, dir).await
+        Self::over_tuned(shared_index(db), store, dir, tune).await
     }
 
     /// A fresh engine whose index runs in `mode` (the native-mode cases: same
