@@ -3,6 +3,8 @@
 //! One program that takes a machine from "nothing installed" to "a mounted
 //! bucket that comes back after a reboot", and back down again. The pieces:
 //!
+//! - [`cli`] is the program's command line, kept here so `s3drive setup` and a
+//!   copy named `installer.exe` run one grammar.
 //! - [`plan`] is the whole configuration the wizard collects, validated in one
 //!   place and turned into the TOML document the service already reads.
 //! - [`unattended`] reads the same plan out of a file, for imaging and fleet
@@ -16,6 +18,7 @@
 //!   written without ever leaving a half file behind.
 //! - [`report`] is what a scenario hands back: one line per step.
 
+pub mod cli;
 pub mod console;
 pub mod error;
 pub mod fsutil;

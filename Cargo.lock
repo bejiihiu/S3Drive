@@ -2566,7 +2566,6 @@ dependencies = [
 name = "s3drive-installer"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "s3drive-config",
  "s3drive-service",
