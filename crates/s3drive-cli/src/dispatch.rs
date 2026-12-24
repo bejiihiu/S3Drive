@@ -75,6 +75,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    #[cfg(any(feature = "setup", feature = "update"))]
     use clap::Parser;
 
     fn prog(name: &str) -> Prog {

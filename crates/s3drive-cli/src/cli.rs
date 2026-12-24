@@ -179,6 +179,7 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+    #[cfg(feature = "setup")]
     use clap::error::ErrorKind;
 
     #[test]
