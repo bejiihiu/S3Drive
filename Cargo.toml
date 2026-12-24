@@ -17,6 +17,7 @@ members = [
     "crates/s3drive-winfsp",
     "crates/s3drive-installer",
     "crates/s3drive-updater",
+    "crates/s3drive-fault-tests",
 ]
 
 [workspace.package]

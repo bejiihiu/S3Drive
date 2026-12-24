@@ -1,0 +1,31 @@
+[package]
+name = "s3drive-fault-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fault injection, crash-window and corruption tests for the S3Drive storage core"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+s3drive-cache = { path = "../s3drive-cache" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-fs = { path = "../s3drive-fs" }
+s3drive-metadata = { path = "../s3drive-metadata" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-storage = { path = "../s3drive-storage" }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+# recovery over the mount path (recovery manager, staged policy) and sqlite
+# surgery on rows no public API can reach: both are test-only shapes.
+s3drive-consistency = { path = "../s3drive-consistency" }
+# corrupting a database row that no public API can reach is exactly the point
+# of the corruption tests; sqlite is already in the build through the
+# metadata crate, so this costs a link, not a compile.
+rusqlite = { workspace = true }
