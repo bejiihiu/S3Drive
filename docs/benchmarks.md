@@ -176,7 +176,7 @@ read the interval, not the third digit.
 | `fs_read_after_write/block_4kib` | ~190 µs |
 | `fs_read_after_write/block_4mib` | ~12 ms |
 | `fs_staging_write/4kib_into_dirty_block` | ~1 ms |
-| `fs_commit/multipart_3x5mib` | ~63–77 ms |
+| `fs_commit/multipart_3x5mib` | ~25–28 ms (parts overlap since the concurrency work) |
 
 Four of those were worth a second look when they first appeared:
 
