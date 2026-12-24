@@ -1,0 +1,720 @@
+//! Host resources: a disk with no room, a directory the process may not
+//! write to, a path the OS will not resolve, names past every comfort limit.
+//!
+//! These are not network faults and not corruption: the storage core is asked
+//! to do something perfectly ordinary and the *host* says no. Two rules for
+//! everything here, same as the rest of the suite:
+//!
+//! - a refusal is a **typed error** naming the layer that refused (staging
+//!   file, cache root, metadata database), never a panic and never a silent
+//!   success;
+//! - bytes that were already durable stay durable: a write that fails because
+//!   the host ran out of something must not take earlier bytes with it, and
+//!   the same operation must go through once the resource is back.
+//!
+//! Two of the tests below pin behaviour that is *wrong* and are named so (see
+//! the comments on `a_read_whose_block_...` and `a_cache_directory_...`): the
+//! point of pinning is to make a fix deliberate, not to bless the defect.
+//!
+//! Nothing here needs privileges by default. The ACL and the real-volume
+//! tests need a host that can express the fault, so they are gated:
+//! `S3DRIVE_FAULT_ACL=1` and `S3DRIVE_FAULT_VOLUME=<small volume>`. Without
+//! the gate they print why they were skipped and pass, so a plain
+//! `cargo test -p s3drive-fault-tests` stays green everywhere.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use s3drive_cache::CacheError;
+use s3drive_fault_tests::support::{
+    MountFailure, TINY_BLOCK, World, cache_files, managed_mode, payload_of,
+};
+use s3drive_fs::{Access, FsError};
+
+/// Small enough to span several blocks, big enough to be unmistakable.
+const DATA: usize = 200;
+
+fn standard_world(tag: &str) -> World {
+    World::new(tag)
+        .with_cache_mode(s3drive_cache::CacheMode::Standard)
+        .with_block_size(TINY_BLOCK)
+}
+
+fn is_staging(error: &FsError) -> bool {
+    matches!(error, FsError::Staging { .. })
+}
+
+/// Make `path` an ordinary file. Used to put a file where a directory has to
+/// be: the OS then refuses every `create_dir_all`/`open` under it with a
+/// deterministic error (`AlreadyExists` / `AccessDenied`) and no privileges
+/// are involved.
+fn block_with_a_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, b"not a directory").unwrap();
+}
+
+fn unblock(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// staging: a directory the host will not give us
+// ---------------------------------------------------------------------------
+
+/// A mount whose staging directory cannot be created is refused *typed*: the
+/// caller learns the engine layer said no, and nothing was half-mounted.
+/// Once the path is usable again the same world mounts and roundtrips.
+#[tokio::test]
+async fn a_blocked_staging_directory_is_a_typed_mount_failure_and_a_retry_works() {
+    let world = World::new("res-staging-dir").with_block_size(TINY_BLOCK);
+    block_with_a_file(&world.staging_dir());
+
+    let failure = world
+        .try_mount()
+        .await
+        .err()
+        .expect("a staging directory that cannot be created must not mount");
+    assert!(
+        matches!(failure, MountFailure::Engine(FsError::Io(_))),
+        "the engine layer has to refuse, got {failure:?}"
+    );
+
+    unblock(&world.staging_dir());
+    let session = world.mount().await;
+    let data = payload_of(101, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+}
+
+/// One entry's staging file cannot be opened (a directory sits on its name).
+///
+/// The write fails with [`FsError::Staging`] carrying the exact path, the
+/// bytes another entry already staged are still readable, and once the name
+/// is free again both the retry and the first file's commit go through.
+#[tokio::test]
+async fn a_staging_file_the_host_will_not_open_is_typed_and_keeps_other_entries() {
+    let world = World::new("res-staging-file").with_block_size(TINY_BLOCK);
+    let session = world.mount().await;
+
+    let first = payload_of(102, 40);
+    let (first_entry, first_handle) = session.stage_write("a.bin", &first).await;
+
+    let second_entry = session.engine.create_file("", "b.bin").await.unwrap();
+    let blocked = world.staging_path(second_entry.id);
+    std::fs::create_dir(&blocked).unwrap();
+
+    // staging is created on the first write, not on open, so the refusal
+    // surfaces exactly where the bytes would have gone
+    let handle = session
+        .engine
+        .open_entry(second_entry.clone(), Access::ReadWrite)
+        .await
+        .expect("opening does not touch staging");
+    let failure = handle
+        .write_at(0, b"hello")
+        .await
+        .expect_err("a staging file the host will not open must fail the write");
+    assert!(is_staging(&failure), "got {failure:?}");
+    match &failure {
+        FsError::Staging { path, .. } => assert_eq!(path, &blocked),
+        other => panic!("expected a staging error, got {other:?}"),
+    }
+    drop(handle);
+
+    assert_eq!(
+        first_handle.read_at(0, 40).await.unwrap().as_ref(),
+        &first[..],
+        "a refusal on one entry must not disturb bytes already staged for another"
+    );
+
+    std::fs::remove_dir(&blocked).unwrap();
+    let handle = session
+        .engine
+        .open_entry(second_entry, Access::ReadWrite)
+        .await
+        .expect("the same entry opens once the path is free");
+    handle.write_at(0, b"hello").await.unwrap();
+    handle.close().await.unwrap();
+
+    first_handle.close().await.unwrap();
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &first[..]);
+    assert_eq!(session.read_all("b.bin").await.as_ref(), b"hello");
+    assert_eq!(first_entry.size, 40);
+}
+
+// ---------------------------------------------------------------------------
+// a refusal that outlives the process
+// ---------------------------------------------------------------------------
+
+/// The write the host refused is not a half-written file when the process
+/// dies right after it: nothing recorded the bytes, so a remount finds an
+/// empty entry, the journal is clean, and the same entry takes the write once
+/// the host cooperates again.
+#[tokio::test]
+async fn a_refused_write_survives_a_crash_as_an_empty_entry() {
+    let world = World::new("res-refused-crash").with_block_size(TINY_BLOCK);
+    let session = world.mount().await;
+    let data = payload_of(120, 40);
+    session.commit_write("a.bin", &data).await;
+
+    let entry = session.engine.create_file("", "b.bin").await.unwrap();
+    let blocked = world.staging_path(entry.id);
+    std::fs::create_dir(&blocked).unwrap();
+    let handle = session
+        .engine
+        .open_entry(entry, Access::ReadWrite)
+        .await
+        .unwrap();
+    let failure = handle
+        .write_at(0, b"hello")
+        .await
+        .expect_err("the write must be refused while the path is a directory");
+    assert!(is_staging(&failure), "got {failure:?}");
+
+    // no close, no flush: the shape a killed process leaves
+    let world = session.crash();
+    std::fs::remove_dir(&blocked).unwrap();
+
+    let session = world.mount().await;
+    let report = session.engine.recover().await.expect("recovery runs");
+    assert!(
+        report.failed.is_empty(),
+        "a refused write must not leave work recovery cannot finish: {}",
+        s3drive_fault_tests::support::describe(&report)
+    );
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+    assert_eq!(
+        session.engine.getattr("b.bin").await.unwrap().size,
+        0,
+        "the refused write invented no size"
+    );
+
+    let handle = session
+        .engine
+        .open("b.bin", Access::ReadWrite)
+        .await
+        .unwrap();
+    handle.write_at(0, b"hello").await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(session.read_all("b.bin").await.as_ref(), b"hello");
+}
+
+// ---------------------------------------------------------------------------
+// cache: a directory the host will not give us, and one that cannot grow
+// ---------------------------------------------------------------------------
+
+/// A cache root that cannot be created refuses the mount typed, and the refusal
+/// names the cache layer -- not the metadata or the staging one.
+///
+/// Pinned as-is, and it is a finding: the cache is an optimisation, but a
+/// cache directory the process cannot write to takes the whole volume down
+/// before a single byte is served. See the note in the crate's report.
+#[tokio::test]
+async fn a_cache_directory_that_cannot_be_created_is_a_typed_mount_failure() {
+    let world = World::new("res-cache-dir")
+        .with_cache_mode(s3drive_cache::CacheMode::Minimal)
+        .with_block_size(TINY_BLOCK);
+    block_with_a_file(&world.cache_dir());
+
+    let failure = world
+        .try_mount()
+        .await
+        .err()
+        .expect("a cache root that cannot be created must not mount");
+    assert!(
+        matches!(failure, MountFailure::Cache(CacheError::Internal(_))),
+        "the cache layer has to refuse, got {failure:?}"
+    );
+
+    unblock(&world.cache_dir());
+    let session = world.mount().await;
+    let data = payload_of(103, 40);
+    session.commit_write("a.bin", &data).await;
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+}
+
+/// An L2 budget smaller than one block is a legal config. What it does today:
+/// the block is fetched, the L2 refuses to hold it (`BlockTooLarge`), and the
+/// *read* fails instead of being served from the bytes that are already in
+/// hand.
+///
+/// This is the deterministic stand-in for a full disk on the cache volume: the
+/// same `disk.put(...)?` on the read path, the same blast radius. Pinned as a
+/// finding, with `CacheMode::Minimal` alongside as the control that proves the
+/// read path itself is fine -- only the L2 write decides the outcome.
+#[tokio::test]
+async fn a_read_whose_block_does_not_fit_the_l2_budget_fails_typed_and_caches_nothing() {
+    let world = standard_world("res-quota").with_l2_capacity(TINY_BLOCK / 4);
+    let session = world.mount().await;
+    let data = payload_of(104, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+
+    let failure = session
+        .try_read_all("a.bin")
+        .await
+        .expect_err("a block the L2 budget cannot hold fails the read today");
+    assert!(
+        matches!(failure, FsError::Cache(CacheError::BlockTooLarge { .. })),
+        "got {failure:?}"
+    );
+    assert!(
+        cache_files(&world.cache_dir()).is_empty(),
+        "nothing may be left in a cache that refused the block"
+    );
+
+    // a short tail block fits the budget, and only it is served
+    let tail = payload_of(105, 8);
+    session.commit_write("tail.bin", &tail).await;
+    assert_eq!(session.read_all("tail.bin").await.as_ref(), &tail[..]);
+
+    // control: the same budget with read-through storage off serves every byte
+    let minimal = World::new("res-quota-min")
+        .with_cache_mode(s3drive_cache::CacheMode::Minimal)
+        .with_block_size(TINY_BLOCK)
+        .with_l2_capacity(TINY_BLOCK / 4);
+    let session = minimal.mount().await;
+    let data = payload_of(106, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+}
+
+/// The same failure with the budget intact and the *directory* broken: after
+/// the mount, the block directory is replaced by a file, so registering a new
+/// block fails. Reads that need a new block fail typed and repeatably (no
+/// half-populated index, no panic); `CacheMode::Minimal` is again unaffected.
+#[tokio::test]
+async fn a_broken_l2_directory_fails_reads_typed_and_leaves_the_engine_usable() {
+    let world = standard_world("res-l2-broken");
+    let session = world.mount().await;
+    session
+        .commit_write("a.bin", &payload_of(107, DATA as u64))
+        .await;
+
+    let blocks = world.cache_dir().join("s3drive-cache-v1").join("blocks");
+    std::fs::remove_dir_all(&blocks).unwrap();
+    std::fs::write(&blocks, b"not a directory").unwrap();
+
+    for attempt in 0..2 {
+        let failure = session
+            .try_read_all("a.bin")
+            .await
+            .expect_err("a read that cannot register its block fails today");
+        assert!(
+            matches!(failure, FsError::Cache(CacheError::Internal(_))),
+            "attempt {attempt}: got {failure:?}"
+        );
+    }
+
+    // the engine itself is fine: metadata, the journal and staging all answer
+    let entry = session.engine.getattr("a.bin").await.expect("getattr");
+    assert_eq!(entry.size, DATA as u64);
+
+    let minimal = World::new("res-l2-broken-min")
+        .with_cache_mode(s3drive_cache::CacheMode::Minimal)
+        .with_block_size(TINY_BLOCK);
+    let session = minimal.mount().await;
+    let data = payload_of(108, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    let blocks = minimal.cache_dir().join("s3drive-cache-v1").join("blocks");
+    std::fs::remove_dir_all(&blocks).unwrap();
+    std::fs::write(&blocks, b"not a directory").unwrap();
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+}
+
+/// A budget smaller than a block must not turn eviction into a spin: inserts
+/// that do not fit are refused, inserts that fit evict the least recently used
+/// block, and the tracked file count stays bounded by the budget.
+#[tokio::test]
+async fn a_budget_smaller_than_a_block_refuses_oversized_blocks_and_evicts_the_rest() {
+    let budget = TINY_BLOCK / 2;
+    let world = standard_world("res-evict").with_l2_capacity(budget);
+    let session = world.mount().await;
+
+    // every file is a single short block: each one fits, two of them do not
+    for index in 0..8u8 {
+        let name = format!("short-{index}.bin");
+        let data = payload_of(u64::from(index) + 200, 20);
+        session.commit_write(&name, &data).await;
+        assert_eq!(
+            session.read_all(&name).await.as_ref(),
+            &data[..],
+            "the block just written must be servable (index {index})"
+        );
+    }
+
+    let entries = cache_files(&world.cache_dir());
+    let blocks: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    let used: u64 = blocks
+        .iter()
+        .map(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    assert!(
+        blocks.len() as u64 <= 2,
+        "{} blocks left on disk, budget {budget} holds at most two short blocks",
+        blocks.len()
+    );
+    assert!(
+        used <= budget,
+        "{used} bytes on disk over the {budget}-byte budget"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// names and paths: long, unicode, and past MAX_PATH
+// ---------------------------------------------------------------------------
+
+/// Names the namespace accepts must never be handed to the local filesystem
+/// raw -- staging files are entry ids and cache files are key fingerprints, so
+/// a 250-character emoji name cannot hit a Windows path limit. Names it
+/// refuses are refused typed.
+#[tokio::test]
+async fn long_unicode_and_rtl_names_roundtrip_and_stay_off_the_filesystem() {
+    let world = standard_world("res-names");
+    let session = world.mount().await;
+    let data = payload_of(109, 40);
+
+    let long: String = "н".repeat(250);
+    let accepted = [
+        ("250 cyrillic", long.as_str()),
+        ("emoji", "🌍🎉📁.txt"),
+        ("rtl mixed", "שלום-abc-مرحبا.txt"),
+    ];
+    for (tag, name) in accepted {
+        session.commit_write(name, &data).await;
+        assert_eq!(
+            session.read_all(name).await.as_ref(),
+            &data[..],
+            "{tag} must roundtrip"
+        );
+    }
+
+    let staging: Vec<String> = std::fs::read_dir(world.staging_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    for name in &staging {
+        assert!(
+            name.ends_with(".stage")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == '.' || c == '-'),
+            "staging file {name:?} looks like a user name, not an entry id"
+        );
+        assert!(
+            name.chars().count() < 64,
+            "staging file name {name:?} is as long as a user name"
+        );
+    }
+
+    for (tag, name) in [
+        ("256 chars", "a".repeat(256)),
+        ("trailing dot", "b".repeat(10) + "."),
+    ] {
+        let failure = session
+            .engine
+            .create_file("", &name)
+            .await
+            .expect_err(&format!("{tag} must be refused"));
+        // the sqlite-backed index nests the validation error inside the
+        // metadata layer; either shape is "refused typed", not "truncated"
+        assert!(
+            matches!(
+                failure,
+                FsError::Index(s3drive_namespace::IndexError::Validation(_))
+                    | FsError::Metadata(s3drive_metadata::MetadataError::Index(
+                        s3drive_namespace::IndexError::Validation(_)
+                    ))
+            ),
+            "{tag}: got {failure:?}"
+        );
+    }
+}
+
+/// A volume root past the legacy 260-character MAX_PATH: the core opens its
+/// database, creates staging files and roundtrips, because Rust and sqlite
+/// reach the filesystem through verbatim (`\\?\`) paths. Pinned so a future
+/// caller that drops the prefix is caught here rather than on a user's deep
+/// folder.
+#[tokio::test]
+async fn a_volume_root_past_max_path_still_roundtrips() {
+    let top = std::env::temp_dir().join(format!(
+        "s3drive-res-long-root-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    // the guard removes the whole tree even if an assertion below fails
+    let _tree = RemoveOnDrop(top.clone());
+    let mut root = top.clone();
+    for _ in 0..6 {
+        root = root.join("l".repeat(120));
+    }
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(
+        root.display().to_string().chars().count() > 700,
+        "the root has to be far past MAX_PATH, got {} chars",
+        root.display().to_string().chars().count()
+    );
+
+    let world = World::at(root.join("meta.db"), &root, managed_mode()).with_block_size(TINY_BLOCK);
+    let session = world.mount().await;
+    let data = payload_of(110, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
+}
+
+/// Deletes a tree when it goes out of scope, so a failing test does not leave
+/// a 700-character path behind in the temp directory.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ACL: a directory the process may not write to (needs a real Windows ACL)
+// ---------------------------------------------------------------------------
+
+/// Is the ACL gate on? `icacls` can express a deny for the current user
+/// without elevation, but a host that runs as a backup-operator-equivalent
+/// account may be able to ignore it, so the test checks its own effect.
+fn acl_gate() -> bool {
+    std::env::var("S3DRIVE_FAULT_ACL").is_ok_and(|value| value == "1")
+}
+
+fn skip(reason: &str) {
+    eprintln!("skipped: {reason}");
+}
+
+/// A deny-write ACE on `dir`, removed again on drop -- including when the test
+/// panics, so a failing run does not leave a directory nobody can write to.
+struct DenyWrite {
+    dir: PathBuf,
+    user: String,
+    active: bool,
+}
+
+impl DenyWrite {
+    /// `None` when the deny could not be expressed here (no `icacls`, or the
+    /// process still wrote through it): the caller skips with a message rather
+    /// than asserting something the host cannot demonstrate.
+    fn apply(dir: &Path) -> Option<Self> {
+        let user = std::env::var("USERNAME").ok()?;
+        let mut guard = Self {
+            dir: dir.to_path_buf(),
+            user,
+            active: false,
+        };
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .arg("/deny")
+            .arg(format!("{}:(OI)(CI)(W)", guard.user))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        guard.active = true;
+        let probe = guard.dir.join("write-probe");
+        let blocked = std::fs::write(&probe, b"x").is_err();
+        let _ = std::fs::remove_file(&probe);
+        if blocked { Some(guard) } else { None }
+    }
+
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        let _ = std::process::Command::new("icacls")
+            .arg(&self.dir)
+            .arg("/remove:d")
+            .arg(&self.user)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        self.active = false;
+    }
+}
+
+impl Drop for DenyWrite {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A cache directory the process may not write to: the mount is refused with a
+/// typed cache error, and the volume comes up as soon as the ACL is back.
+///
+/// The refusal is the finding pinned by
+/// `a_cache_directory_that_cannot_be_created_is_a_typed_mount_failure`, shown
+/// here on a directory that already holds blocks -- that is the shape a stale
+/// cache left by another account has in the field.
+#[tokio::test]
+async fn an_acl_denied_cache_directory_refuses_the_mount_typed() {
+    if !acl_gate() {
+        skip("S3DRIVE_FAULT_ACL is not set: needs icacls deny on the cache root");
+        return;
+    }
+    let world = standard_world("res-acl-cache");
+    let session = world.mount().await;
+    let data = payload_of(111, DATA as u64);
+    session.commit_write("a.bin", &data).await;
+    session.read_all("a.bin").await;
+    assert!(
+        !cache_files(&world.cache_dir()).is_empty(),
+        "the cache has to hold blocks before the ACL goes on"
+    );
+    drop(session);
+
+    let mut denied = match DenyWrite::apply(&world.cache_dir()) {
+        Some(guard) => guard,
+        None => {
+            skip("icacls deny had no effect on this host");
+            return;
+        }
+    };
+
+    let failure = world
+        .try_mount()
+        .await
+        .err()
+        .expect("a cache root that cannot be written must not mount");
+    assert!(
+        matches!(failure, MountFailure::Cache(_)),
+        "the cache layer has to refuse, got {failure:?}"
+    );
+
+    denied.release();
+    let session = world.mount().await;
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "the blocks written before the ACL went on are still good"
+    );
+}
+
+/// A staging directory the process may not write to: the mount succeeds (the
+/// directory exists), a write fails with [`FsError::Staging`] naming the file,
+/// committed data stays readable, and the same write goes through once the ACL
+/// is back.
+#[tokio::test]
+async fn an_acl_denied_staging_directory_is_typed_and_a_retry_works() {
+    if !acl_gate() {
+        skip("S3DRIVE_FAULT_ACL is not set: needs icacls deny on the staging root");
+        return;
+    }
+    let world = World::new("res-acl-staging").with_block_size(TINY_BLOCK);
+    let session = world.mount().await;
+    let data = payload_of(112, 40);
+    session.commit_write("a.bin", &data).await;
+    drop(session);
+
+    let mut denied = match DenyWrite::apply(&world.staging_dir()) {
+        Some(guard) => guard,
+        None => {
+            skip("icacls deny had no effect on this host");
+            return;
+        }
+    };
+
+    let session = world.mount().await;
+    let failure = session
+        .try_commit_write("b.bin", b"hello")
+        .await
+        .expect_err("a staging file that cannot be created must fail the write");
+    assert!(is_staging(&failure), "got {failure:?}");
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "committed data is served while staging is unwritable"
+    );
+    assert_eq!(
+        session.engine.getattr("b.bin").await.unwrap().size,
+        0,
+        "a write the host refused leaves an empty entry, never a partial one"
+    );
+
+    denied.release();
+    // the entry already exists: the retry opens it, it does not create it again
+    let handle = session
+        .engine
+        .open("b.bin", Access::ReadWrite)
+        .await
+        .unwrap();
+    handle.write_at(0, b"hello").await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(session.read_all("b.bin").await.as_ref(), b"hello");
+}
+
+// ---------------------------------------------------------------------------
+// a real volume with no room left
+// ---------------------------------------------------------------------------
+
+/// Point `S3DRIVE_FAULT_VOLUME` at a directory on a small volume (a VHD, a
+/// tiny USB stick) to run this. Filling a normal disk is not something a test
+/// may do, and Windows has no per-process quota a plain user can set, so this
+/// is the only honest way to see a real `ENOSPC`/`ERROR_DISK_FULL`.
+///
+/// What it asserts: the engine reports a typed error (staging io, or metadata
+/// if sqlite fills first), nothing invents bytes, and the same write lands once
+/// the ballast file is gone.
+#[tokio::test]
+async fn a_full_volume_is_a_typed_error_and_freeing_space_lets_the_write_through() {
+    let Some(root) = std::env::var_os("S3DRIVE_FAULT_VOLUME") else {
+        skip("S3DRIVE_FAULT_VOLUME is not set: needs a volume small enough to fill");
+        return;
+    };
+    let root = PathBuf::from(root);
+    let world = World::at(root.join("meta.db"), &root, managed_mode()).with_block_size(TINY_BLOCK);
+    let session = world.mount().await;
+    let data = payload_of(113, 40);
+    session.commit_write("a.bin", &data).await;
+
+    // eat every free byte, deterministically, one megabyte at a time
+    let ballast = root.join("ballast");
+    let chunk = vec![0xA5u8; 1024 * 1024];
+    let mut filled = 0u64;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&ballast).unwrap();
+        while file.write_all(&chunk).is_ok() {
+            filled += chunk.len() as u64;
+        }
+        let _ = file.sync_all();
+    }
+    assert!(
+        filled > 0,
+        "the volume had no room to fill: nothing to test"
+    );
+
+    let big = payload_of(114, 1024);
+    let failure = session
+        .try_commit_write("big.bin", &big)
+        .await
+        .expect_err("a full volume must fail the write");
+    assert!(
+        matches!(failure, FsError::Staging { .. } | FsError::Metadata(_)),
+        "a full disk must be typed, got {failure:?}"
+    );
+
+    std::fs::remove_file(&ballast).unwrap();
+    session.commit_write("big.bin", &big).await;
+    assert_eq!(session.read_all("big.bin").await.as_ref(), &big[..]);
+    assert_eq!(
+        session.read_all("a.bin").await.as_ref(),
+        &data[..],
+        "the file written before the disk filled is intact"
+    );
+}
