@@ -28,8 +28,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
-use futures_util::future::try_join_all;
+use bytes::Bytes;
 use s3drive_core::{ByteRange, FileId, Revision};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -77,8 +76,8 @@ pub struct CacheEngine {
     /// Permits for blocks of one range: a range is assembled from independent
     /// blocks, and this is how many may be on the wire at once. Read-ahead runs
     /// inside the permit its block already holds, so it never takes a second
-    /// one (a limit of 1 would deadlock on itself).
-    range_semaphore: Arc<Semaphore>,
+    /// one (a limit of 1 would deadlock on itself). See the `range` module.
+    pub(crate) range_semaphore: Arc<Semaphore>,
     metrics: Arc<CacheMetrics>,
 }
 
@@ -347,12 +346,9 @@ impl CacheEngine {
     /// are rejected (assembly needs an end); bytes past EOF simply shorten
     /// the answer, like a read at EOF.
     ///
-    /// The blocks are independent, so they are fetched concurrently -- up to
-    /// `fetch_concurrency` at a time, which is also the extra RAM the read can
-    /// hold. Every block goes through [`CacheEngine::get_block`], so hits, the
-    /// disk layer and single-flight behave exactly as they do for one block;
-    /// the results are collected in block order, which is what keeps the
-    /// assembled bytes deterministic and the first failure the caller's.
+    /// The blocks are fetched concurrently and spliced in order; see the
+    /// `range` module for the concurrency limit, the RAM bound and why the
+    /// order is the contract.
     pub async fn get_range(
         &self,
         file_id: FileId,
@@ -361,38 +357,7 @@ impl CacheEngine {
         token: &CancellationToken,
     ) -> Result<Bytes, CacheError> {
         Self::ensure_not_cancelled(token)?;
-        let end = range.end_inclusive().ok_or_else(|| {
-            CacheError::InvalidRequest("open-ended ranges cannot be assembled".into())
-        })?;
-        let block_size = self.config.block_size;
-        let first = range.start() / block_size;
-        let last = end / block_size;
-
-        let blocks = (first..=last).map(|index| async move {
-            let key = BlockKey::new(file_id, revision.clone(), index);
-            let _permit =
-                self.range_semaphore.acquire().await.map_err(|_| {
-                    CacheError::Internal("the range semaphore was closed".to_owned())
-                })?;
-            self.get_block(&key, token).await
-        });
-        let blocks = try_join_all(blocks).await?;
-
-        let mut out = BytesMut::with_capacity(
-            usize::try_from(range.len().unwrap_or(0)).unwrap_or(usize::MAX),
-        );
-        for (step, block) in blocks.iter().enumerate() {
-            let index = first + step as u64;
-            let block_start = index * block_size;
-            let lo = range.start().max(block_start) - block_start;
-            let hi = (end + 1).min(block_start + block.data.len() as u64) - block_start;
-            if hi > lo {
-                let lo_usize = usize::try_from(lo).unwrap_or(usize::MAX);
-                let hi_usize = usize::try_from(hi).unwrap_or(usize::MAX);
-                out.extend_from_slice(&block.data[lo_usize..hi_usize]);
-            }
-        }
-        Ok(out.freeze())
+        self.assemble_range(file_id, revision, range, token).await
     }
 
     /// Store a block directly -- the staging path for dirty data. Always
