@@ -1,8 +1,10 @@
 name: Release
 
 # A tag is the release. Everything else here exists to turn that tag into a
-# GitHub Release whose assets the updater can verify: bare executables, one
-# sha256 digest each, uploaded through the API (docs/release.md).
+# GitHub Release whose assets the updater can verify: one bare executable and
+# the checksum file, a sha256 digest each, uploaded through the API
+# (docs/release.md). One file, because `s3drive.exe` is the whole product:
+# setup, the CLI, the service entry point and the updater.
 on:
   push:
     tags: ["v*"]
@@ -137,27 +139,46 @@ jobs:
           key: windows-cargo-release-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: windows-cargo-release-
 
-      - name: Build the release binaries
-        run: cargo build --release --locked -p s3drive-cli -p s3drive-installer -p s3drive-updater --features s3drive-cli/winfsp-host
+      # One package: `setup` and `update` are default features of
+      # s3drive-cli, so the wizard and the updater are already inside this exe.
+      # The dedicated `installer` and `updater` crates still build their own
+      # binaries for tests, but no release asset comes from them.
+      - name: Build the release executable
+        run: cargo build --release --locked -p s3drive-cli --features s3drive-cli/winfsp-host
 
-      - name: Check that every binary starts and reports the tag version
+      - name: Smoke the executable
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $expected = $env:RELEASE_VERSION
 
-          foreach ($exe in @("s3drive.exe", "installer.exe", "updater.exe")) {
-            $built = Join-Path "target/release" $exe
-            if (-not (Test-Path -LiteralPath $built)) { throw "$exe was not built" }
-            $path = (Resolve-Path -LiteralPath $built).Path
+          $built = Join-Path "target/release" "s3drive.exe"
+          if (-not (Test-Path -LiteralPath $built)) { throw "s3drive.exe was not built" }
+          $exe = (Resolve-Path -LiteralPath $built).Path
 
-            $out = & $path --version
-            if ($LASTEXITCODE -ne 0) { throw "$exe --version exited $LASTEXITCODE" }
-            "$exe -> $out"
+          $out = & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "s3drive.exe --version exited $LASTEXITCODE" }
+          "s3drive.exe --version -> $out"
+          if (-not ("$out".Contains($expected))) {
+            throw "s3drive.exe reports '$out', the tag says $expected"
+          }
 
-            if (-not ("$out".Contains($expected))) {
-              throw "$exe reports '$out', the tag says $expected"
-            }
+          # setup and update are hidden verbs of this one file. They only parse
+          # when their feature was compiled in, so running them here is the
+          # check that the release really is the multi-call product.
+          # a help screen is one row per line: join before matching.
+          $setupHelp = (& $exe setup --help) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "s3drive setup --help exited $LASTEXITCODE" }
+          if (-not ($setupHelp -match 'unattended')) {
+            throw "s3drive setup --help does not look like the installer wizard"
+          }
+          "s3drive setup --help -> 0"
+
+          $updateVersion = & $exe update --version
+          if ($LASTEXITCODE -ne 0) { throw "s3drive update --version exited $LASTEXITCODE" }
+          "s3drive update --version -> $updateVersion"
+          if (-not ("$updateVersion".Contains($expected))) {
+            throw "s3drive update reports '$updateVersion', the tag says $expected"
           }
 
       - name: Collect the assets and their checksums
@@ -167,9 +188,7 @@ jobs:
           $dist = "dist"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-          foreach ($exe in @("s3drive.exe", "installer.exe", "updater.exe")) {
-            Copy-Item -LiteralPath (Join-Path "target/release" $exe) -Destination $dist
-          }
+          Copy-Item -LiteralPath "target/release/s3drive.exe" -Destination $dist
 
           # sha256sum format, so `sha256sum -c` also reads it where that tool
           # exists: "<hex>  <name>", LF line endings, no BOM.
@@ -199,7 +218,7 @@ jobs:
 
       # The updater fails closed on a missing digest, so a release that made it
       # this far with a null digest would be silently uninstallable: check every
-      # asset against SHA256SUMS.txt and fail the run instead.
+      # asset against the bytes this run produced and fail instead.
       - name: Verify that every asset carries a sha256 digest
         shell: pwsh
         env:
@@ -207,10 +226,22 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
+          # everything we upload, exe and sums file alike
           $expected = @{}
-          foreach ($line in Get-Content -LiteralPath "dist/SHA256SUMS.txt") {
-            if ($line -match '^([0-9a-f]{64})  (\S+)$') { $expected[$Matches[2]] = $Matches[1] }
+          foreach ($file in Get-ChildItem -LiteralPath "dist" -File) {
+            $expected[$file.Name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           }
+
+          # and the sums file has to describe this exe, or `sha256sum -c` on a
+          # download would contradict the digest GitHub serves
+          foreach ($line in Get-Content -LiteralPath "dist/SHA256SUMS.txt") {
+            if ($line -match '^([0-9a-f]{64})  (\S+)$') {
+              if ($expected[$Matches[2]] -ne $Matches[1]) {
+                throw "SHA256SUMS.txt and the built $($Matches[2]) disagree"
+              }
+            }
+          }
+          if (-not $expected.ContainsKey("s3drive.exe")) { throw "the release has no s3drive.exe" }
 
           $release = gh api "repos/${{ github.repository }}/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
           foreach ($asset in $release.assets) {

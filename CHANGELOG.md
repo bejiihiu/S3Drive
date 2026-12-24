@@ -86,11 +86,13 @@ version bump and the tag ship together — see
 - Installer (`s3drive-installer`): wizard, unattended install, repair,
   reconfigure and uninstall as a separate `installer` binary, with the
   collected plan validated against the configuration layer.
-- Release pipeline (`.github/workflows/release.yml`): a `v*` tag builds the
-  three binaries on the msvc host, checks the tag against
-  `[workspace.package] version`, smoke-runs `--version`, publishes bare
-  executables plus `SHA256SUMS.txt`, and fails if any published asset digest
-  does not match the local hash.
+- Release pipeline (`.github/workflows/release.yml`): a `v*` tag builds
+  `s3drive-cli` on the msvc host (setup and update are default features, so the
+  wizard and the updater are inside that one executable), checks the tag
+  against `[workspace.package] version`, smoke-runs `--version`,
+  `setup --help` and `update --version`, publishes a single `s3drive.exe` plus
+  `SHA256SUMS.txt`, and fails if any published asset digest does not match the
+  local hash.
 - Fault injection suite (`s3drive-fault-tests`): one-shot store faults
   (dropped part uploads, lost multipart completions, 412/409, short 206,
   failing aborts), crash windows against real SQLite WAL + staging + cache,

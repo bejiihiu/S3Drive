@@ -2,8 +2,8 @@
 
 A release is a git tag. Pushing `v<version>` starts the
 [release workflow](../.github/workflows/release.yml), which builds the
-executables on a Windows runner and publishes them — through the GitHub API,
-so every asset carries a sha256 digest — as a GitHub Release. The updater
+executable on a Windows runner and publishes it — through the GitHub API, so
+every asset carries a sha256 digest — as a GitHub Release. The updater
 ([docs/updater.md](updater.md)) reads exactly that release: no digest, no
 update.
 
@@ -39,19 +39,24 @@ version.
   "Known limits" for why that matters.
 - Installs LLVM (`libclang` for bindgen), the Visual C++ environment and the
   WinFsp 2.2 runtime, the same recipe the live-mount CI job uses.
-- Builds the shipped binary with the mount engine linked in:
+- Builds one package with the mount engine linked in:
   ```
   cargo build --release -p s3drive-cli --features s3drive-cli/winfsp-host
   ```
-  (the default features of `s3drive-cli` bring setup and update along, so that
-  one build contains the CLI, the setup wizard and the updater).
-- Runs the executable with `--version` and checks that it prints the tag's
-  version. A binary that cannot start never becomes an asset.
+  The default features of `s3drive-cli` are `setup` and `update`, so this one
+  build contains the CLI, the setup wizard and the updater. Nothing else is
+  built for a release.
+- Smokes the executable before it can become an asset: `--version` has to print
+  the tag's version, `setup --help` has to show the wizard, and
+  `update --version` has to answer. The two hidden verbs only parse when their
+  feature was compiled in, so those two runs are the check that separates a
+  multi-call release from a mount-only CLI.
 - Writes `SHA256SUMS.txt` (`sha256sum` format: hash, two spaces, file name).
 - Creates the release with `gh release create --generate-notes`, uploading the
   executable and the sums file.
 - Reads the release back through the API and fails the run unless every asset
-  has a `sha256:<hex>` digest that matches `SHA256SUMS.txt`.
+  carries a `sha256:<hex>` digest equal to the bytes this run produced, with the
+  sums file describing the same executable.
 
 ## Assets
 
@@ -64,16 +69,39 @@ One file, one digest, no archive: the user downloads `s3drive.exe`, runs
 `s3drive setup`, and the updater later replaces that same asset name. Unpacking
 would put a second format between the published digest and the file on disk.
 
-`s3drive-installer` and `s3drive-updater` still build their own `installer.exe`
-and `updater.exe`; those are useful for CI and for reproducing a bug from a
-single surface, and they are not release assets. The published exe answers to
-those names anyway when a copy is renamed (see
-[the installer](installer.md#command-line)), so nothing that used to work on a
-user's machine stops working.
+What that one file answers to:
+
+| Command | Surface |
+| --- | --- |
+| `s3drive` (no verb) | config, cache, status, doctor, service, mount |
+| `s3drive setup` | the installer wizard: install, reconfigure, repair, uninstall, unattended |
+| `s3drive service run` | the entry point the service control manager starts |
+| `s3drive update check\|apply` | the updater |
+
+Nothing else is built for a release. `s3drive-installer` and `s3drive-updater`
+still produce `installer.exe` and `updater.exe` as crate binaries — handy when
+reproducing a bug from a single surface — but neither is an asset. A copy of the
+published exe renamed to `installer.exe` or `updater.exe` still behaves like
+that binary used to (see [the installer](installer.md#command-line)), so
+shortcuts and scheduled tasks written before the merge keep working.
 
 The asset name is not cosmetic: `s3drive-updater` looks for an asset called
 exactly `s3drive.exe` and refuses a release that does not carry one with a
 digest.
+
+## Checking a download by hand
+
+```
+s3drive.exe --version         # the tag's version
+s3drive.exe setup --help      # the wizard's own options
+s3drive.exe update --version  # the updater, same version
+```
+
+The first line alone would also pass on a mount-only build. The other two only
+work when `setup` and `update` were compiled in, so if they answer with a usage
+error the file is not the multi-call release. `SHA256SUMS.txt` from the same
+release carries the digest: check it with `sha256sum -c SHA256SUMS.txt`, or
+`(Get-FileHash .\s3drive.exe -Algorithm SHA256).Hash` on Windows.
 
 ## Why the digest depends on the API
 
@@ -131,7 +159,7 @@ a download where `sha256sum` exists.
   local builds cannot delay-load — a gnu build of `s3drive.exe` would not
   start at all without the driver. That is the reason the workflow installs
   the msvc host of the same pinned version.)
-- **Signing.** The binaries are unsigned: expect SmartScreen warnings until
+- **Signing.** The binary is unsigned: expect SmartScreen warnings until
   code signing is set up. Signing also changes the file, so it has to happen
   before the checksums are written, not after.
 - **Only Windows x64.** There is no other target; the product is a Windows
