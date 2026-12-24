@@ -150,8 +150,10 @@ version bump and the tag ship together — see
   `Internal` from a read-only directory, `Io` from a full volume) is
   counted in the new `cache_write_failures` counter and the fetched bytes
   are served from L1 anyway; an L2 lookup that fails is a miss, not an
-  error. Explicit `put_block` still refuses typed without a disk layer,
-  because it exists for durability. See
+  error. Calls that need a disk to mean anything refuse typed without one:
+  `put_block` (durability) and the flag pair `mark_dirty`/`mark_clean` plus
+  `pin`/`unpin`, so `false` from a flag keeps one meaning — "the block is not
+  in the disk layer" — instead of doubling as "there is no disk layer". See
   [docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md).
 
 ### Notes
@@ -166,6 +168,10 @@ version bump and the tag ship together — see
   `update` (check and apply). The crate binaries remain for CI and debugging,
   and a copy named `installer.exe` or `updater.exe` still answers as those
   verbs. No release has been published yet.
+- Exit codes stay distinguishable for scripts: `2` is a command line that did
+  not parse, `3` is "engine not linked", `4` is a `setup` run that finished
+  with failed steps (it used to share `2` with the usage error), and `10` is
+  "a newer release exists" from `update check`.
 - Metrics are a library surface: the facade and instrumentation compile behind
   per-crate `metrics` features, and Prometheus export is an opt-in
   `prometheus` feature. The shipped binary does not install a recorder.
