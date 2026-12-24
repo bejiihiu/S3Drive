@@ -161,9 +161,14 @@ version bump and the tag ship together — see
   and dispatcher threads from the configuration. A build without the
   feature reports the "engine not linked" exit code with a hint to
   rebuild.
-- The installer and updater exist as separate binaries; neither is
-  wired into the `s3drive` command surface yet, and no release has
-  been published.
+- One executable ships everything: `mount`, `status`, `doctor`, the service
+  surface, `setup` (wizard, unattended, repair, reconfigure, uninstall) and
+  `update` (check and apply). The crate binaries remain for CI and debugging,
+  and a copy named `installer.exe` or `updater.exe` still answers as those
+  verbs. No release has been published yet.
+- Metrics are a library surface: the facade and instrumentation compile behind
+  per-crate `metrics` features, and Prometheus export is an opt-in
+  `prometheus` feature. The shipped binary does not install a recorder.
 - Fault injection found four defects, now fixed and pinned by tests: an
   interrupted part upload left a multipart behind, a short 206 body was
   cached and zero-filled, a staging file that lost bytes was extended

@@ -9,7 +9,9 @@ Nothing here runs in CI. The benchmarks live in `crates/s3drive-bench`,
 which is a `publish = false` package whose only job is measuring; the
 library crates keep their dependency trees clean, `criterion` is a
 `dev-dependency` and every target sets `harness = false`, so
-`cargo test --workspace` neither builds nor runs them.
+`cargo test --workspace` does not run them. `cargo clippy --all-targets`
+(which CI runs) still compiles every bench target, so a benchmark that stops
+building fails CI even though the numbers are never produced there.
 
 ## Running
 

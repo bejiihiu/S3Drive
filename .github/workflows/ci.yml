@@ -66,6 +66,47 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+  # The feature-gated half of the tree: metrics facades and the Prometheus
+  # exporter are off by default (a shipped binary pays nothing for them), which
+  # also means a plain `--all-targets` run never compiles them. This job is the
+  # only place that does.
+  features:
+    name: Feature builds (metrics)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: windows-cargo-features-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-cargo-features-
+
+      - name: Clippy with metrics
+        run: >-
+          cargo clippy
+          -p s3drive-cache -p s3drive-fs -p s3drive-consistency
+          -p s3drive-updater -p s3drive-telemetry
+          --all-targets
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus
+          -- -D warnings
+
+      - name: Tests with metrics
+        run: >-
+          cargo test
+          -p s3drive-cache -p s3drive-fs -p s3drive-consistency
+          -p s3drive-updater -p s3drive-telemetry
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus
+
   # A live mount: the adapter driving a real volume on a real drive letter.
   # Separate from the job above on purpose -- it installs a kernel driver, so it
   # is slower and it is the only job that needs the WinFsp runtime at all. The

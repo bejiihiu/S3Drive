@@ -175,27 +175,27 @@ fails loudly, because the adapter claimed a capability it does not have.
 A "last run against X" line is worth keeping current: the capability matrix
 (`research/provider-matrix.md`) is documentation, this table is evidence.
 
-### Known finding: a zero-byte object cannot be read back
+### Fixed finding: a zero-byte object could not be read back
 
-On SeaweedFS 4.59 the empty-object scenario fails, and it fails in the
-adapter, not in the test:
+On SeaweedFS 4.59 the empty-object scenario used to fail, in the adapter rather
+than in the test:
 
 ```
 read the empty object back: Provider { code: Some("InvalidRange"),
   message: "The requested range is not satisfiable" }
 ```
 
-`get_range` always sends a `Range` header, and for a zero-byte object the only
-expressible request is `bytes=0-`, which is unsatisfiable by definition: a
-0-byte representation has no byte 0. A strict endpoint answers `416`
-(SeaweedFS does; AWS tolerates the request and returns 200 with an empty body,
-which is why this never showed up on S3). The trait has no "give me the whole
-object" form, so a caller that must read an empty file -- which a filesystem
-mapping has to do -- has no request that a strict provider will accept.
+`get_range` sent a `Range` header unconditionally, and for a zero-byte object the
+only expressible request is `bytes=0-`, which is unsatisfiable by definition: a
+0-byte representation has no byte 0. A strict endpoint answered `416`
+(SeaweedFS did; AWS tolerates the request and returns 200 with an empty body,
+which is why this never showed up on S3).
 
-The test stays red until that is fixed; it is not a provider quirk to be
-skipped, because the same adapter is supposed to work everywhere. Do not
-weaken the assertion.
+Fixed in `c30ea5a`: a whole-object read (offset 0, open-ended) now goes out as a
+plain `GET` with no `Range` header, and the body length comes from
+`Content-Length`. Every other span still uses `Range`, and `416` on a non-empty
+span remains an error. The scenario is green against SeaweedFS 4.59
+(18 of 18 live scenarios pass); the assertion was never weakened.
 
 
 ## What it deliberately does not cover

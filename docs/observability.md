@@ -77,11 +77,13 @@ s3drive_fs_commit_seconds_bucket{le="0.1"} 39
 s3drive_fs_in_flight_ops 0
 ```
 
-A scraper then needs one thing: an endpoint that returns that string. The daemon
-answers requests already, so exposing `render()` on a local path is the intended
-wiring; `s3drive status` and a `metrics` CLI subcommand are a separate change.
-Until then `render()` is reachable programmatically, which is all a test or an
-embedded caller needs.
+A scraper then needs one thing: an endpoint that returns that string. In 0.1.0
+nothing installs the recorder inside the shipped `s3drive.exe` — no crate enables
+the `metrics` feature there and no CLI verb serves `render()` — so the example
+below describes an embedded caller, not the daemon as shipped. Exposing the
+endpoint and a `metrics` CLI verb is a separate change; until then `render()` is
+reachable programmatically, which is all a test or an embedding application
+needs.
 
 ```yaml
 # prometheus.yml — scrape the local daemon, nothing leaves the machine
