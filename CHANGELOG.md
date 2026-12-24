@@ -131,6 +131,18 @@ version bump and the tag ship together — see
   [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md),
   [docs/compatibility.md](docs/compatibility.md),
   [docs/providers.md](docs/providers.md)).
+- CLI (`s3drive-cli`): `status` and `doctor` read what a mount left on disk
+  instead of leaving it to the log. `s3drive status [NAME] [--json]` gains an
+  `engine` block per mount — open journal operations by state, dirty and
+  pinned staging bytes, staging files that lost bytes, conflicts waiting for a
+  decision, the block cache shard with `l2_available`, and the retry stamps
+  previous recovery passes left in the journal — read without opening an
+  engine (the index read-only over WAL). `--json` prints the same report on a
+  versioned schema (`schema: 1`). `s3drive doctor` adds five engine checks as
+  PASS/WARN/FAIL lines and exits 1 only when one of them, or an existing
+  probe, actually failed; a warning such as pending operations or a degraded
+  block cache leaves the exit code at 0. See
+  [docs/cli.md](docs/cli.md#status-and-the-engine-state).
 
 ### Fixed
 
