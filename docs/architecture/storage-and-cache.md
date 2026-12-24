@@ -1,0 +1,248 @@
+# Storage and cache
+
+How S3Drive talks to an S3-compatible endpoint, and how it keeps blocks
+close to the application. The layers, bottom up:
+
+```
+s3drive-core        value types: keys, revisions, ranges, conditions
+s3drive-storage     the ObjectStore contract and its error taxonomy
+s3drive-provider-s3 the only crate that knows aws-sdk-s3
+s3drive-cache       L1 (memory) + L2 (disk) block cache
+s3drive-utils       the one retry policy everything routes through
+```
+
+## The `ObjectStore` contract
+
+`s3drive-storage::store::ObjectStore` is one bucket of file objects
+behind an adapter. The surface is deliberately narrow: ranged get,
+conditional put, head, one listing page, delete, server-side copy, and
+the multipart lifecycle (create / upload-part / complete / abort /
+list-parts / list-uploads). Request types carry the interesting
+decisions — a byte range, an `if_match`/`if_none_match` condition, an
+expected checksum — so no provider SDK type leaks into callers.
+
+Every method takes an owned `CancellationToken`. Tokens form trees
+(service shutdown → mount → operation); implementations must stop
+promptly when theirs fires, and the token is the only cancellation
+mechanism — there is no second one hiding in request structs.
+
+`list_uploads` is the one method with a default implementation, and the
+default is a loud `InvalidRequest`, not an empty page. A caller doing
+abandoned-upload cleanup must be told "unsupported" explicitly;
+silence would look like "nothing to clean up" and hide the mess.
+
+### One retry budget, and it is not the layers below
+
+Retry semantics are the caller's business, driven by
+`StorageError::is_retryable` through the centralized policy in
+`s3drive-utils::retry` (exponential backoff, equal jitter, hard cap,
+cancellation-aware sleeps, five total attempts by default and a hard
+cap of five at store construction). Each layer is configured so attempts
+cannot multiply:
+
+- the provider adapter disables the SDK's internal `RetryConfig`
+  (`s3drive-provider-s3/src/config.rs`, "SDK-inner retries OFF");
+- the block cache's fetcher is single-shot — one miss is one fetch
+  call, with no loop and no policy knob (`s3drive-cache` crate docs,
+  "One retry budget, and it is not ours").
+
+A second budget anywhere would multiply the store's attempts instead of
+replacing them. The test `a_transient_failure_is_one_fetch_attempt`
+pins this: a miss reaches the fetcher exactly once and the typed
+transient error travels back up for the layer that owns the budget.
+
+One special case in the contract docs worth repeating: a
+`ConditionalConflict` on multipart complete is **not** a retry of the
+complete call — the whole upload must be restarted (new create, all
+parts again), which counts as a new logical attempt upstream.
+
+## Capabilities
+
+`s3drive-storage::capabilities::Capabilities` records what an endpoint
+actually supports, as probed — not as hoped:
+
+| Field | Meaning |
+| --- | --- |
+| `conditional_writes` | `Confirmed` / `Unavailable` / `Unknown`; `Unknown` is treated as unavailable for commit safety |
+| `multipart` | the multipart lifecycle is supported at all |
+| `checksums` | algorithms the provider accepts on put/upload-part/complete |
+| `path_style` | requests must use `endpoint/bucket/key` |
+| `versioning`, `copy`, `range_reads` | the rest of the write/read surface |
+
+`Unknown` is the safe default: silently assuming conditional writes on
+a provider that ignores them loses other clients' data.
+`supports_condition` only admits a condition when the support is
+`Confirmed`; the file engine turns the refusal into a typed error
+rather than a silent fallback (see the capability gate in
+[consistency-and-recovery.md](consistency-and-recovery.md)). How each
+known provider scores is in [../providers.md](../providers.md).
+
+## Error classification
+
+`StorageError` (`s3drive-storage/src/error.rs`) is shaped the way the
+filesystem layer needs, not the way a provider spells things:
+`Cancelled`, `NotFound { key }`, `PreconditionFailed`,
+`ConditionalConflict`, `ChecksumMismatch`, `InvalidRequest`,
+`NoSuchUpload`, and a catch-all `Provider { code, message }` that keeps
+the provider code verbatim.
+
+`is_retryable` is the retry gate: precondition failures, not-found,
+checksum and invalid-request errors are permanent; `ConditionalConflict`
+is retryable for a single put (the caller re-checks the revision first)
+but not across a multipart complete; a `Provider` error is retryable
+only when its code is a throttling/transient spelling (`SlowDown`,
+`RequestTimeout`, `Throttling*`, `ServiceUnavailable`, `InternalError`,
+bare `500`/`503`/`429`). An unclassified or codeless error is never
+retryable.
+
+The S3 adapter classifies by **code**, not by typed enum variant
+(`s3drive-provider-s3/src/error.rs`). The ugly fact the module exists
+for: in `aws-sdk-s3` 1.166.0 the codes this project cares most about —
+`PreconditionFailed` (412), `ConditionalRequestConflict` (409),
+`InvalidPart` — are *not* typed variants on any operation error; they
+arrive as `Unhandled` with a code string. Variant matching would miss
+every conditional-write failure, so `classify_code` matches the wire
+spellings, including the bare numbers `412`/`409`/`404` some providers
+surface instead of a code.
+
+Failures that never reached the provider get synthetic codes that are
+deliberately not provider spellings: `SdkTimeout`, `SdkDispatchFailure`,
+`SdkResponseError`, `SdkStreamError`, `SdkCredentialsNotLoaded`. A
+dispatch failure (DNS/TLS/refused connection) may be retried once
+honestly — the request probably never landed — but an empty credential
+chain is terminal: retrying cannot conjure credentials and only delays
+the failure. The credential case is detected by downcasting the
+connector error's cause chain, not by matching messages that the SDK
+may reword.
+
+## The S3 adapter's client rules
+
+`s3drive-provider-s3/src/config.rs` builds one `aws_sdk_s3::Client`
+per store (construction spins up the connection pool, so one per
+request would be a defect) and pins the decisions that keep behaviour
+predictable:
+
+- `RetryConfig::disabled()` — the adapter owns the single budget;
+- `RequestChecksumCalculation::WhenRequired` — the SDK must not
+  auto-send a default CRC64NVME a provider may reject;
+- `BehaviorVersion` pinned to an explicit value — `latest()` would let
+  an SDK minor silently change retry and timeout semantics;
+- `force_path_style` mirrors into `Capabilities::path_style`, the one
+  capability that is a config fact rather than a probe result;
+- credentials come from the SDK default chain, static zeroized keys, or
+  a caller-built provider — never from a file this crate reads;
+- a concurrent-request semaphore caps in-flight calls
+  (`max_concurrent_requests`, default 64, shared with the config
+  layer's default).
+
+## The two-layer block cache
+
+`s3drive-cache` caches blocks keyed by
+`(file_id, revision, block_index)` — a stale revision can never be
+served as current, because it is a different key.
+
+### L1 — memory
+
+A `moka` future cache with a byte weigher. The byte limit is a
+mandatory constructor argument, not an optional knob ("an unbounded
+cache is not a cache"); because moka's weighted capacity is a
+best-effort bound under concurrent inserts, the configured L1 budget is
+spent at 80% (`effective_l1_capacity`) to absorb overshoot. moka's
+maintenance runs lazily on access; the engine adds no thread for it.
+
+### L2 — disk
+
+One file per block plus a text sidecar, at
+`<cache root>/<instance>/blocks/<fingerprint>.bin[.meta]`, where the
+fingerprint is the BLAKE3 hash of the block key. The resource
+bookkeeping — registration of every block file, leases ("while at
+least one lease is held, the resource cannot be physically deleted"),
+and instance-scoped crash recovery — is delegated to `cachegirl`; the
+instance id is fixed (`s3drive-cache-v1`), so startup recovery never
+removes the current instance's directory while it reclaims dirs left
+behind by dead runs. What stays in this crate:
+
+- **integrity**: the sidecar carries the key, length, BLAKE3 hex and
+  dirty/pinned flags; reads verify the hash and treat a mismatch as a
+  miss (file deleted, counter bumped), never as data. Writes are atomic
+  (tmp file in the same directory, sync, rename over), so a crash
+  mid-write leaves either the old block or a stray tmp — never a torn
+  block under the real name.
+- **the byte budget**: hard for clean blocks, best effort under
+  protection. Insert-driven LRU eviction runs until the tracked size
+  fits again, and stops at dirty or pinned blocks. Protected data can
+  therefore hold the total over budget — loudly and by design; the
+  test `a_cache_of_only_protected_blocks_stays_over_budget` pins that
+  behaviour. Dirty (bytes still owed) and pinned (in use) blocks are
+  never eviction candidates, full stop.
+- **the index**: a plain `HashMap` under a lock, rebuilt by scanning
+  sidecars at open. The scan is recorded debt — with hundreds of
+  thousands of blocks it stops being cheap — deliberately not solved
+  here so the crate stays usable standalone.
+
+cachegirl's cleanup passes and quota are *not* used: its quota is
+checked at creation against a size hint the block path does not pass,
+and its cleanup is TTL/priority-driven while this cache wants an exact
+byte total. Eviction on insert is the only reclaimer; there are no
+background threads and no timers anywhere in the cache.
+
+### The read path
+
+L1 (verified, revision-checked) → L2 (hash-verified, promoted into L1)
+→ single-flight network fetch. Concurrent requests for the same block
+coalesce onto one leader fetch; followers wait on a watch channel and
+get the same bytes or the same failure. If the leader is cancelled the
+whole flight fails and the next caller becomes a new leader — a wasted
+fetch, never a correctness problem.
+
+The fetcher itself is an engine-side type (`s3drive-fs/src/fetcher.rs`,
+`StoreBlockFetcher`): it resolves the file id to the entry's object key
+through the index, asks the store for the block's range, and refuses
+bytes whose etag differs from the one the block key was minted for.
+That revision guard is why reads are allowed to be unconditional —
+comparing revisions after the fact gives the same guarantee at zero
+capability cost.
+
+### Modes
+
+`CacheMode` decides what a read-through fetch stores:
+
+| Mode | Behaviour |
+| --- | --- |
+| `Minimal` | fetched blocks live in L1 only; disk footprint tracks only explicitly staged blocks |
+| `Standard` | L1 + L2, so reads survive restarts (the default) |
+| `AggressivePrefetch` | standard plus inline read-ahead: after a network fetch the next `read_ahead_blocks` neighbours are fetched before the call returns (capped at 256 by a sanity check) |
+| `Offline` | never touches the network; hits serve, misses fail with a typed `OfflineMiss` |
+
+Offline promises access to what was already downloaded; it does not
+promise that anything queued locally will sync later.
+
+`AggressivePrefetch` read-ahead is inline on purpose — deterministic
+and bounded, at the price of latency on that one read. Fire-and-forget
+warming belongs to the explicit `CacheEngine::prefetch` API: bounded by
+a semaphore (`prefetch_concurrency`, default 4), driven by the caller,
+cancellable, and reporting a `PrefetchReport` (requested / fetched /
+already cached / failed / cancelled) instead of failing on
+cancellation.
+
+## Why SQLite holds no file bytes
+
+`s3drive-metadata` is three tables — `entries`, `journal_operations`,
+`staging_files` — and the rule is stated in its module docs:
+**metadata only, file contents never become blobs here.** The reasons
+are structural rather than stylistic:
+
+- the data path is block-shaped and cache-shaped; SQLite would be a
+  third copy of bytes that already exist in staging and L2, with its
+  own write amplification on top;
+- the database is the crash-recovery source of truth and runs
+  `synchronous = FULL` on purpose — one fsync per *metadata* commit is
+  affordable precisely because commits are tiny and rare compared to a
+  data path that never touches the database;
+- eviction and orphan sweeps need cheap yes/no questions about files
+  (dirty? pinned? referenced?), which is what the `staging_files`
+  registry answers — a blob column would make every eviction decision
+  a database read of the payload's shadow.
+
+The full durability story — what those tables protect and how recovery
+uses them — is in [consistency-and-recovery.md](consistency-and-recovery.md).

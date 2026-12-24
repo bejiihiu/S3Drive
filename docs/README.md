@@ -15,6 +15,23 @@ why it was chosen.
 - [WinFsp adapter](architecture/winfsp-adapter.md) — callback
   ownership, NTSTATUS mapping, volume parameters, threads, cancellation
   and the test strategy.
+- [Storage and cache](architecture/storage-and-cache.md) — the
+  `ObjectStore` contract, capabilities, error classification in the S3
+  adapter, the single retry budget, and the two-layer block cache with
+  its modes and eviction rules.
+- [Consistency and recovery](architecture/consistency-and-recovery.md)
+  — the transaction journal, the atomic commit, the two recovery paths,
+  conflict resolution, orphan sweeps and the fault-injection evidence.
+- [Windows compatibility](compatibility.md) — what a mounted volume
+  supports, what it refuses and with which status, and the known
+  differences from NTFS.
+
+## Providers
+
+- [Providers](providers.md) — per-provider configuration profiles
+  (AWS S3, R2, B2, MinIO, Wasabi), what is confirmed about conditional
+  writes, the limits that bite, the conformance probe and a
+  pre-production checklist.
 
 ## Research
 
