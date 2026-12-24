@@ -74,8 +74,9 @@ impl Close for FileHandle {
 /// What happened when the adapter let go of a handle.
 #[derive(Debug)]
 pub(crate) enum Release {
-    /// The context held the only reference, so the handle closed: the engine
-    /// committed what was staged and finished a pending delete.
+    /// The context held the only reference, so the handle closed: a writer's
+    /// last close committed what it staged, and the last close of all finished
+    /// a pending delete.
     Closed(Result<(), FsError>),
     /// An operation still held a reference. nothing was closed here, and the
     /// staged bytes are the engine's recovery problem, which it says out loud.

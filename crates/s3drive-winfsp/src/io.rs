@@ -192,10 +192,11 @@ impl Io {
         Ok(())
     }
 
-    /// The last close commits staged bytes and finishes a pending delete. this
-    /// call cannot await and returns nothing, so it hands the handle to the
-    /// runtime; dropping the handle here instead would leave those bytes
-    /// uncommitted and log exactly that.
+    /// The close of the last writer publishes staged bytes, and the close of
+    /// the last handle at all finishes a pending delete. this call cannot
+    /// await and returns nothing, so it hands the handle to the runtime;
+    /// dropping the handle here instead would leave those bytes uncommitted
+    /// and log exactly that.
     pub(crate) fn close(&self, context: FileContext) {
         let FileContext {
             entry,

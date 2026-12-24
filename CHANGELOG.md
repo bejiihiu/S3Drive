@@ -159,6 +159,15 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- File engine (`s3drive-fs`): a read is no longer a write. Opening a file
+  read-only no longer adopts the staging file a crashed writer left behind,
+  no longer reads those unconfirmed bytes, and no longer publishes them on
+  `close` - so a reader can neither change a file it only looked at nor be
+  handed the commit's conflict. Staged bytes are the writer's: only a handle
+  that may write adopts them, and the close of the **last writer** is the one
+  that commits, even when readers still hold the entry. Existing `close`
+  semantics for writers, `flush`, delete-pending and recovery are unchanged;
+  see [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md).
 - S3 provider (`s3drive-provider-s3`): an empty object is readable. A
   whole-object read goes out as a plain `GET`; a `Range` header is sent
   only for a non-empty span, because `bytes=0-` on a zero-byte object is

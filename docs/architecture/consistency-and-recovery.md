@@ -30,10 +30,41 @@ serves committed content.**
   a partial overwrite marks a block dirty, the block's committed bytes
   are pulled in ("localized"), so no block is ever half-mine.
 - Reads of clean blocks go through the cache under the entry's
-  committed revision; reads of dirty blocks come from staging.
+  committed revision; reads of dirty blocks come from staging — but only
+  for a handle that may write, or one that opened while a writer of the
+  same engine still holds the entry. A read-only handle on its own reads
+  the committed revision at the committed size. Staged bytes belong to
+  the writer that staged them; a reader is not a party to them.
 - Nothing in the cache is invalidated on a commit, because nothing in
   the cache was ever written: the new revision is a new block key, and
   the old key still names bytes that are what they say they are.
+
+## Who commits
+
+Three rules, and the rest follows from them:
+
+- **Only a writer stages.** A handle opened read-only creates no staging
+  file and never adopts one left behind by an earlier run: those bytes are
+  unconfirmed (a crash, a dropped handle), and a reader that adopted them
+  would report a file nobody agreed to and take on a commit it cannot
+  answer for.
+- **Only the close of the last *writer* publishes.** A writer's `flush`
+  commits immediately; its `close` commits when it is the last writer
+  holding the entry, even if readers still have it open — nothing else
+  would ever publish those bytes. A writer that closes while another
+  writer is still staging leaves the commit to that one, exactly as
+  before.
+- **A read-only close is bookkeeping.** It commits nothing, cannot be
+  handed the commit's conflict, and can only fail on a delete somebody
+  else already marked: the last close finishes that delete, whoever made
+  it, because the handle count is all it was waiting for.
+
+A crashed write that never reached the journal (`recover` reports
+`examined=0`) leaves its bytes in staging with no operation to settle.
+They are still the writer's: the next write-access open adopts them, reads
+them, and publishes them on its close, and
+`FileEngine::flush_entry` does the same on request. Nothing a reader does
+short of writing can turn them into a revision.
 
 ## The journal
 

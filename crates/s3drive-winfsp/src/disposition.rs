@@ -150,7 +150,7 @@ impl Semantics {
     }
 
     /// The end of one handle's life: finish a pending delete, apply the size
-    /// and time flags, let staged bytes commit at the last close.
+    /// and time flags, let the last writer's close publish staged bytes.
     ///
     /// a commit is `close`'s job (`post_cleanup_when_modified_only` keeps this
     /// call rare), so this one only owns the delete branch.
