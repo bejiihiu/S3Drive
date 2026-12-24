@@ -64,6 +64,12 @@ pub enum UpdateError {
     #[error("the download of {name} passed {limit} bytes and was stopped")]
     TooLarge { name: String, limit: u64 },
 
+    #[error("the download of {name} did not finish within {timeout_ms} ms and was stopped")]
+    DownloadTimeout { name: String, timeout_ms: u64 },
+
+    #[error("the staging directory {path} is a link; refusing to write through it")]
+    StagingLink { path: PathBuf },
+
     #[error("the download of {name} does not match its digest: expected {expected}, got {actual}")]
     DigestMismatch {
         name: String,
@@ -81,6 +87,18 @@ pub enum UpdateError {
 
     #[error("install manifest {path}: {message}")]
     Manifest { path: PathBuf, message: String },
+
+    #[error("update state {path}: {message}")]
+    State { path: PathBuf, message: String },
+
+    #[error("{version} is already installed; nothing to apply")]
+    AlreadyInstalled { version: String },
+
+    #[error(
+        "the update to {version} is on disk but could not be recorded: {detail}. The next check \
+         will offer it again; fix the state file or run `installer repair`"
+    )]
+    StateNotRecorded { version: String, detail: String },
 
     #[error("updater configuration {path}: {message}")]
     Config { path: PathBuf, message: String },
@@ -100,9 +118,6 @@ pub enum UpdateError {
 
     #[error("replacing {path} failed with Windows error {code}")]
     Replace { path: PathBuf, code: u32 },
-
-    #[error("replacing {path} failed: {message}")]
-    ReplaceFailed { path: PathBuf, message: String },
 
     #[error("the new binary failed its health check: {detail}")]
     Unhealthy { detail: String },
@@ -131,6 +146,9 @@ pub enum UpdateError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("{program} did not answer within {timeout_ms} ms; the process was killed")]
+    HealthTimeout { program: String, timeout_ms: u64 },
 }
 
 impl UpdateError {

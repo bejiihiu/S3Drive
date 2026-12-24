@@ -42,6 +42,7 @@ impl HttpClient for FakeHttp {
 struct FakeService {
     elevated: bool,
     calls: Mutex<Vec<&'static str>>,
+    tamper: Option<PathBuf>,
 }
 
 impl FakeService {
@@ -49,6 +50,17 @@ impl FakeService {
         Self {
             elevated: true,
             calls: Mutex::new(Vec::new()),
+            tamper: None,
+        }
+    }
+
+    /// Rewrite `path` while the service is stopped, which is where an attacker
+    /// would get at the staged file.
+    fn tampering_with(path: PathBuf) -> Self {
+        Self {
+            elevated: true,
+            calls: Mutex::new(Vec::new()),
+            tamper: Some(path),
         }
     }
 
@@ -68,6 +80,9 @@ impl ServiceControl for FakeService {
 
     fn stop(&self) -> Result<(), UpdateError> {
         self.record("stop");
+        if let Some(path) = &self.tamper {
+            std::fs::write(path, b"somebody else's bytes").unwrap();
+        }
         Ok(())
     }
 
@@ -119,17 +134,23 @@ impl FileReplacer for FakeReplacer {
                 code: 5,
             });
         }
+        // `ReplaceFileW` leaves the old target at the backup; a fake that
+        // skipped that would hide a rollback path with nothing to restore and a
+        // success path that leaves litter behind
+        std::fs::write(_backup, b"the previous binary").unwrap();
         Ok(())
     }
 
     fn restore(&self, _target: &Path, _backup: &Path) -> Result<(), UpdateError> {
         self.calls.lock().unwrap().push("restore");
+        let _ = std::fs::remove_file(_backup);
         Ok(())
     }
 }
 
 struct FakeHealth {
     healthy: bool,
+    timed_out: bool,
     checks: Mutex<usize>,
 }
 
@@ -137,6 +158,7 @@ impl FakeHealth {
     fn healthy() -> Self {
         Self {
             healthy: true,
+            timed_out: false,
             checks: Mutex::new(0),
         }
     }
@@ -144,6 +166,16 @@ impl FakeHealth {
     fn unhealthy() -> Self {
         Self {
             healthy: false,
+            timed_out: false,
+            checks: Mutex::new(0),
+        }
+    }
+
+    /// What a `doctor` that never returns looks like from the seam.
+    fn timed_out() -> Self {
+        Self {
+            healthy: false,
+            timed_out: true,
             checks: Mutex::new(0),
         }
     }
@@ -156,6 +188,12 @@ impl FakeHealth {
 impl HealthCheck for FakeHealth {
     fn check(&self, _binary: &Path, expected: &Version) -> Result<(), UpdateError> {
         *self.checks.lock().unwrap() += 1;
+        if self.timed_out {
+            return Err(UpdateError::HealthTimeout {
+                program: "s3drive.exe".to_owned(),
+                timeout_ms: 120_000,
+            });
+        }
         if self.healthy {
             Ok(())
         } else {
@@ -211,6 +249,7 @@ impl Harness {
         let config = UpdaterConfig {
             binary: dir.join("bin").join("s3drive.exe"),
             manifest,
+            state: dir.join("update-state.json"),
             ..UpdaterConfig::default()
         };
         Self { dir, config }
@@ -356,6 +395,27 @@ fn a_failed_health_check_rolls_back_and_restarts_the_old_build() {
 }
 
 #[test]
+fn a_hung_health_check_rolls_back_and_restarts_the_old_build() {
+    let harness = Harness::new("hung-health", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::timed_out());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    let error = updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(matches!(error, UpdateError::RolledBack { .. }), "{error}");
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    assert_eq!(replacer.calls(), vec!["replace", "restore"]);
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start", "stop", "start"],
+        "the old build is started again after the rollback"
+    );
+}
+
+#[test]
 fn a_failed_replacement_brings_the_service_back_up() {
     let harness = Harness::new("replace-fail", "0.1.0");
     let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
@@ -400,6 +460,152 @@ fn without_elevation_apply_stops_before_downloading() {
 }
 
 #[test]
+fn a_second_check_and_a_second_apply_do_nothing_after_a_successful_update() {
+    let harness = Harness::new("apply-twice", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![
+        (200, release_json().into_bytes()),
+        (200, BODY.to_vec()),
+        (200, release_json().into_bytes()),
+    ]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+    let plan = harness.plan();
+
+    let CheckOutcome::Available(first) = updater.check().unwrap() else {
+        panic!("the fixture offers 0.2.0 to an installed 0.1.0");
+    };
+    updater.apply(&first, false).unwrap();
+    assert_eq!(service.calls(), vec!["stop", "start"]);
+
+    // the manifest still says 0.1.0; the updater's own state says 0.2.0
+    assert_eq!(
+        updater.check().unwrap(),
+        CheckOutcome::UpToDate {
+            current: Version::parse(VERSION).unwrap()
+        }
+    );
+    assert_eq!(http.calls(), 3, "the second check only asks about releases");
+
+    let error = updater.apply(&plan, false).unwrap_err();
+    assert!(
+        matches!(error, UpdateError::AlreadyInstalled { .. }),
+        "{error}"
+    );
+    assert_eq!(http.calls(), 3, "nothing is downloaded again");
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start"],
+        "the service is not bounced for a release that is already installed"
+    );
+}
+
+#[test]
+fn apply_records_what_it_installed() {
+    let harness = Harness::new("recorded", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    updater.apply(&harness.plan(), false).unwrap();
+
+    let recorded = crate::state::read(&harness.config.state).unwrap().unwrap();
+    assert_eq!(recorded.installed_version, VERSION);
+    assert_eq!(recorded.source_release, format!("v{VERSION}"));
+    assert_eq!(recorded.digest, format!("sha256:{}", digest_hex(BODY)));
+}
+
+#[test]
+fn a_rolled_back_update_records_nothing() {
+    let harness = Harness::new("no-record", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::unhealthy()),
+    );
+
+    updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(
+        crate::state::read(&harness.config.state).unwrap().is_none(),
+        "a version that never passed its health check is not recorded"
+    );
+}
+
+#[test]
+fn the_state_file_beats_the_manifest_whichever_says_what() {
+    let harness = Harness::new("state-wins", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![
+        (200, release_json().into_bytes()),
+        (200, release_json().into_bytes()),
+    ]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    // the manifest claims something older than what the updater applied
+    std::fs::write(&harness.config.manifest, "version = \"0.0.1\"\n").unwrap();
+    crate::state::record(
+        &harness.config.state,
+        &Version::new(0, 2, 0),
+        "v0.2.0",
+        harness.plan().asset.digest,
+    )
+    .unwrap();
+
+    assert_eq!(
+        updater.check().unwrap(),
+        CheckOutcome::UpToDate {
+            current: Version::parse(VERSION).unwrap()
+        },
+        "the manifest must not resurrect a release the updater already applied"
+    );
+
+    // and the other way round: a manifest ahead of the state does not hide the
+    // release either, because the state is what is actually on disk
+    std::fs::write(&harness.config.manifest, "version = \"9.9.9\"\n").unwrap();
+    crate::state::record(
+        &harness.config.state,
+        &Version::new(0, 1, 0),
+        "v0.1.0",
+        harness.plan().asset.digest,
+    )
+    .unwrap();
+    assert!(
+        matches!(updater.check().unwrap(), CheckOutcome::Available(_)),
+        "the state file, not the manifest, decides what is installed"
+    );
+}
+
+#[test]
+fn a_machine_without_a_state_file_falls_back_to_the_manifest() {
+    let harness = Harness::new("manifest-fallback", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, release_json().into_bytes())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    assert!(!harness.config.state.exists());
+    assert!(matches!(
+        updater.check().unwrap(),
+        CheckOutcome::Available(_)
+    ));
+}
+
+#[test]
 fn a_dry_run_changes_nothing() {
     let harness = Harness::new("dry-run", "0.1.0");
     let http = std::sync::Arc::new(FakeHttp::sequence(vec![]));
@@ -416,6 +622,53 @@ fn a_dry_run_changes_nothing() {
     assert!(replacer.calls().is_empty());
     assert_eq!(health.checks(), 0);
     assert!(!harness.staging().exists());
+}
+
+#[test]
+fn a_staged_file_swapped_before_the_swap_is_refused() {
+    let harness = Harness::new("swapped", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let staged = harness.staging().join("s3drive.exe");
+    let service = std::sync::Arc::new(FakeService::tampering_with(staged));
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    let error = updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(
+        matches!(error, UpdateError::DigestMismatch { .. }),
+        "{error}"
+    );
+    assert!(
+        replacer.calls().is_empty(),
+        "a file that no longer matches the digest is never swapped in"
+    );
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start"],
+        "the service comes back up after the refusal"
+    );
+}
+
+#[test]
+fn a_successful_update_leaves_no_previous_binary_behind() {
+    let harness = Harness::new("no-litter", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    let report = updater.apply(&harness.plan(), false).unwrap();
+
+    assert!(
+        !report.backup.exists(),
+        "the backup is only needed until the health check passes: {}",
+        report.backup.display()
+    );
 }
 
 #[test]

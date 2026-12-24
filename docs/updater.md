@@ -3,13 +3,15 @@
 S3Drive updates itself from GitHub Releases. The updater is a separate
 program, `updater.exe`, next to `installer.exe` in the release; it asks
 GitHub what the newest release is, and — when that release is newer than
-the version the installer recorded — downloads the published binary,
-verifies it, swaps it in, restarts the service and proves the new build
-still works. If it does not, the previous binary comes back automatically.
+the version it last applied — downloads the published binary, verifies
+it, swaps it in, restarts the service and proves the new build still
+works. If it does not, the previous binary comes back automatically.
 
 The installer still owns installation: configuration, credentials, SCM
 registration, repair. The updater only replaces the executable of a
-machine that is already installed.
+machine that is already installed, and it keeps its own record of which
+version that is (`update-state.json`) — it never writes the installer's
+manifest.
 
 ## Who runs it
 
@@ -45,8 +47,9 @@ becomes a message that says to run it as administrator.
    `X-GitHub-Api-Version`. `draft` and `prerelease` releases are refused,
    the version comes from `tag_name` (the `v` is optional) through
    `semver`, and it is compared as a version, not as a string. The
-   current version is read from `install-manifest.toml`, which is what
-   the installer wrote.
+   current version is read from the updater's own
+   `update-state.json`; `install-manifest.toml` is the fallback for a
+   machine the updater has never applied anything to.
 2. **Pick the asset, fail closed.** Exactly one asset with the configured
    name (`s3drive.exe`). Its `digest` must be present and must be
    `sha256:` followed by 64 hex characters. A missing digest is a
@@ -55,21 +58,34 @@ becomes a message that says to run it as administrator.
    the target binary — same volume, so the final step is a rename —
    hashed while it travels, and written as `<name>.part` until the digest
    matches. The API's `size` is the upper bound; a response longer than
-   that is stopped mid-transfer.
+   that is stopped mid-transfer. Two more bounds apply: the staging
+   directory must be a plain directory (a link or junction there is
+   refused, so the download cannot be redirected), and the transfer has a
+   wall-clock budget — this size at a modest throughput plus slack, capped
+   by `download_timeout_secs` — because a byte-per-second server would
+   stay under any byte limit forever.
 4. **Stop the service**, wait until the SCM reports `SERVICE_STOPPED`
    (a stop that does not settle within the timeout is a failure, and the
    update does not proceed).
 5. **Replace atomically.** `ReplaceFileW(target, staged, target.prev,
    REPLACEFILE_WRITE_THROUGH)`: one call swaps the file, leaves the old
    binary as `s3drive.exe.prev`, and carries the target's ACLs over. The
-   call is retried a few times on `ERROR_UNABLE_TO_REMOVE_REPLACED` and
-   `ERROR_SHARING_VIOLATION`, which is what a virus scanner holding the
-   file looks like.
+   staged file is re-hashed immediately before the call — anything that
+   rewrote it in staging after the download aborts the update here, with
+   the service started again. The call is retried a few times on
+   `ERROR_UNABLE_TO_REMOVE_REPLACED` and `ERROR_SHARING_VIOLATION`, which
+   is what a virus scanner holding the file looks like.
 6. **Start, then prove it.** After `SERVICE_RUNNING`, the new binary must
    pass `s3drive doctor` (exit `0`) and print the expected version on
    `--version`. Both are checked, because a doctor pass alone would not
-   catch the wrong file landing.
-7. **Roll back on any failure after the swap.** Stop, put
+   catch the wrong file landing. Each child runs under
+   `health_timeout_secs` and is killed when it overruns, so a hung
+   `doctor` is a failed check rather than a stuck apply.
+7. **Record, then clean up.** Only after both checks pass does the
+   updater write `update-state.json`: the version now on disk, the time,
+   the release tag and the digest. Then it removes `s3drive.exe.prev` —
+   the old binary is only needed until the new one is proven.
+8. **Roll back on any failure after the swap.** Stop, put
    `s3drive.exe.prev` back with the same atomic call, start again. The
    caller gets a `RolledBack` error naming the failed check; if the
    rollback itself fails, the error says the installation needs
@@ -77,7 +93,9 @@ becomes a message that says to run it as administrator.
 
 A digest mismatch, a missing asset, a rate limit or a failed health
 check never leaves a half-updated machine: the swap is atomic and the
-backup is what the rollback uses.
+backup is what the rollback uses. Applying a plan that is not newer than
+what is installed is refused before anything is downloaded, so running
+`apply` twice costs nothing the second time.
 
 ## Configuration
 
@@ -91,10 +109,13 @@ works with no file at all. `--config` points at a JSON document:
   "asset": "s3drive.exe",
   "binary": "C:/ProgramData/S3Drive/bin/s3drive.exe",
   "manifest": "C:/ProgramData/S3Drive/install-manifest.toml",
+  "state": "C:/ProgramData/S3Drive/update-state.json",
   "staging_dir": null,
   "service": "S3Drive",
   "max_download_bytes": 268435456,
-  "stop_timeout_secs": 30
+  "download_timeout_secs": 900,
+  "stop_timeout_secs": 30,
+  "health_timeout_secs": 120
 }
 ```
 
@@ -102,12 +123,45 @@ Every key is optional and unknown keys are refused, so a typo cannot
 silently point the updater at the wrong binary. `staging_dir: null` means
 `.staging` next to the binary.
 
+- `manifest` is the installer's file and is only read when there is no
+  state file yet. `state` is where the updater records what it applied.
+  Deleting the state file makes the next check compare against the
+  manifest again, which re-offers the release the machine already runs.
+- `download_timeout_secs` caps the per-asset budget; `max_download_bytes`
+  caps the size; the deadline itself is derived from the asset's size.
+- `health_timeout_secs` bounds `doctor` and `--version`; overrunning it
+  kills the child and rolls back.
+
+## State file
+
+`%ProgramData%\S3Drive\update-state.json`, written by `apply` and read by
+`check`:
+
+```json
+{
+  "installed_version": "1.2.3",
+  "updated_at": "2026-12-20T14:31:35Z",
+  "source_release": "v1.2.3",
+  "digest": "sha256:…"
+}
+```
+
+It is written after the health check, atomically (temp file then rename),
+and parsed strictly: a damaged file stops the check with a message naming
+it instead of falling back to the manifest, because that fallback would
+re-offer a release already installed.
+
 ## Environment
 
 | Variable | Use |
 | --- | --- |
-| `S3DRIVE_UPDATE_TOKEN` | optional GitHub token, sent as `Authorization: Bearer …`. Only from the environment — never from the config file, never logged. |
+| `S3DRIVE_UPDATE_TOKEN` | optional GitHub token, sent as `Authorization: Bearer …` — only to `api.github.com`. Only from the environment — never from the config file, never logged. |
 | `PROGRAMDATA` | root of the default install paths; tests and portable installs point it elsewhere. |
+
+The token authenticates the release check. It is not sent with the asset
+download: that request goes to a release-asset host, where the token would
+prove nothing (the digest is the trust anchor) and would only widen where the
+credential travels.
 
 The anonymous GitHub API allows 60 requests an hour per address. That is
 enough for a daily check, not for a fleet behind one NAT: set the token
@@ -142,6 +196,8 @@ stays on the build it has.
 - The health check runs `doctor`, which probes the endpoint. A machine
   whose endpoint is unreachable will roll a good update back — by
   design, since an unverifiable build is not an update.
+- `doctor` probes the network, so it is the slowest step of an apply; the
+  child is killed at `health_timeout_secs` rather than waited on forever.
 - `apply` drives the SCM service. A logon-task install has no service to
   stop; run the installer there instead.
 - Default TLS roots are the bundled webpki set. Behind a corporate proxy

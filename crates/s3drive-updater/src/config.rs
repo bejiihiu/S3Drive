@@ -29,6 +29,16 @@ pub const STAGING_DIR_NAME: &str = ".staging";
 
 /// Hard cap on a download, independent of what the API claims.
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Ceiling on one download whatever its size: a server that trickles bytes
+/// forever must not keep an apply alive.
+pub const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 900;
+/// Throughput the per-asset budget assumes. The size from the API sizes the
+/// deadline; a link slower than this is stopped by the ceiling above.
+const ASSUMED_DOWNLOAD_BYTES_PER_SEC: u64 = 64 * 1024;
+/// Fixed slack on top of the size-derived budget: a connection to establish,
+/// a redirect or two, the last flush.
+const DOWNLOAD_GRACE_SECS: u64 = 60;
+const HEALTH_TIMEOUT_SECS: u64 = 120;
 const STOP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,16 +52,28 @@ pub struct UpdaterConfig {
     pub asset: String,
     /// The installed binary that gets replaced.
     pub binary: PathBuf,
-    /// The install manifest the current version is read from.
+    /// The install manifest the installer wrote.
+    ///
+    /// Legacy fallback only: the current version is read from [`Self::state`],
+    /// and the manifest answers just for a machine the updater has never
+    /// touched. The updater does not rewrite it — the manifest is the
+    /// installer's file.
     pub manifest: PathBuf,
+    /// Where the updater records the version it last applied.
+    pub state: PathBuf,
     /// Where a download lands; defaults to `.staging` next to the binary.
     pub staging_dir: Option<PathBuf>,
     /// SCM service name that is stopped around the swap.
     pub service: String,
     /// Upper bound on an asset, and on what the download will accept.
     pub max_download_bytes: u64,
+    /// Ceiling on the wall-clock time one download may take, size included.
+    pub download_timeout_secs: u64,
     /// How long a stop or start may take before it counts as failed.
     pub stop_timeout_secs: u64,
+    /// How long `doctor` and `--version` may take before the child is killed
+    /// and the update rolls back.
+    pub health_timeout_secs: u64,
 }
 
 impl Default for UpdaterConfig {
@@ -63,10 +85,13 @@ impl Default for UpdaterConfig {
             asset: DEFAULT_ASSET.to_owned(),
             binary: data_dir.join(BIN_DIR_NAME).join(BINARY_NAME),
             manifest: data_dir.join(MANIFEST_FILE_NAME),
+            state: data_dir.join(crate::state::STATE_FILE_NAME),
             staging_dir: None,
             service: DEFAULT_SERVICE.to_owned(),
             max_download_bytes: MAX_DOWNLOAD_BYTES,
+            download_timeout_secs: DEFAULT_DOWNLOAD_TIMEOUT_SECS,
             stop_timeout_secs: STOP_TIMEOUT_SECS,
+            health_timeout_secs: HEALTH_TIMEOUT_SECS,
         }
     }
 }
@@ -79,6 +104,17 @@ impl UpdaterConfig {
             path: path.to_path_buf(),
             message: error.to_string(),
         })
+    }
+
+    /// How long one download may take, sized from the asset and capped.
+    ///
+    /// A size cap alone does not bound time: a server that sends a byte a
+    /// second stays under every byte limit forever. So the deadline is "this
+    /// size at an unremarkable throughput, plus slack", bounded above by
+    /// [`Self::download_timeout_secs`].
+    pub fn download_budget(&self, size: u64) -> std::time::Duration {
+        let by_size = (size / ASSUMED_DOWNLOAD_BYTES_PER_SEC).saturating_add(DOWNLOAD_GRACE_SECS);
+        std::time::Duration::from_secs(by_size.min(self.download_timeout_secs))
     }
 
     /// The staging directory: next to the target by default, which keeps the
@@ -161,6 +197,28 @@ mod tests {
             ..UpdaterConfig::default()
         };
         assert_eq!(config.staging(), PathBuf::from("D:/staging"));
+    }
+
+    #[test]
+    fn the_download_budget_grows_with_the_asset_and_is_capped() {
+        let config = UpdaterConfig::default();
+        assert_eq!(
+            config.download_budget(0),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            config.download_budget(64 * 1024),
+            std::time::Duration::from_secs(61)
+        );
+        assert_eq!(
+            config.download_budget(16 * 1024 * 1024),
+            std::time::Duration::from_secs(60 + 256)
+        );
+        assert_eq!(
+            config.download_budget(MAX_DOWNLOAD_BYTES),
+            std::time::Duration::from_secs(DEFAULT_DOWNLOAD_TIMEOUT_SECS),
+            "the ceiling wins over a size that would ask for more"
+        );
     }
 
     #[test]

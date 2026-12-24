@@ -1,5 +1,11 @@
 //! The version the installer recorded.
 //!
+//! This is the fallback, not the source of truth: [`crate::state`] holds the
+//! version the updater last applied, and that file wins whenever it exists. The
+//! manifest answers only for a machine this crate has never updated — the state
+//! a fresh installer run leaves behind. The updater never rewrites it: it is the
+//! installer's file.
+//!
 //! The manifest is TOML and this crate deliberately carries no TOML parser, so
 //! exactly one `version = "…"` line is read. Anything unexpected stops the
 //! check instead of guessing: a wrong "current version" would either hide an

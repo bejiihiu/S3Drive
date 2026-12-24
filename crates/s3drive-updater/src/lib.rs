@@ -18,6 +18,12 @@
 //! runs the download/stop/swap/start/rollback cycle, `manifest` reads the
 //! version the installer recorded.
 //!
+//! Version bookkeeping is split the same way. The installer's manifest says
+//! what it installed and is never rewritten here; the version this crate
+//! applied lives in its own [`state`] file, which `check` reads first and
+//! `apply` writes after the new build passes its health check. The manifest
+//! answers only for a machine the updater has not touched.
+//!
 //! Windows only in practice: the swap and the SCM are Win32. The transport and
 //! the orchestration compile anywhere, which is what lets the tests run
 //! everywhere.
@@ -35,6 +41,7 @@ pub mod http;
 pub mod release;
 pub mod replace;
 pub mod service;
+pub mod state;
 
 mod apply;
 mod check;
@@ -48,6 +55,7 @@ pub use http::{HttpClient, UreqClient};
 pub use release::Release;
 pub use replace::FileReplacer;
 pub use service::{ServiceControl, ServiceState};
+pub use state::UpdateState;
 
 /// An update that passed every check and is ready to be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,12 +113,16 @@ impl Updater {
             config.service.clone(),
             std::time::Duration::from_secs(config.stop_timeout_secs),
         );
+        let health = DoctorHealthCheck::new(SystemProcessRunner::new(
+            std::time::Duration::from_secs(config.health_timeout_secs),
+        ));
+        let http = UreqClient::with_budget(config.download_budget(config.max_download_bytes));
         Self::new(
             config,
-            Box::new(UreqClient::new()),
+            Box::new(http),
             Box::new(service),
             Box::new(replace::WindowsReplacer::new()),
-            Box::new(DoctorHealthCheck::new(SystemProcessRunner)),
+            Box::new(health),
         )
     }
 
@@ -120,6 +132,10 @@ impl Updater {
 
     /// Ask GitHub, compare against the installed version, and pick the asset.
     ///
+    /// The current version comes from the updater's own state file, and from
+    /// the installer's manifest only when the updater has never applied
+    /// anything (see [`crate::state`]).
+    ///
     /// `UpToDate` is an answer, not an error. A rate limit, a 404 or a missing
     /// digest are errors: "could not tell" must never read as "nothing new".
     pub fn check(&self) -> Result<CheckOutcome, UpdateError> {
@@ -127,6 +143,10 @@ impl Updater {
     }
 
     /// Run the full cycle for `plan`. With `dry_run` nothing is touched.
+    ///
+    /// A plan that is not newer than what is installed is refused before any
+    /// side effect: applying the same release twice would download it again and
+    /// bounce the service for nothing.
     pub fn apply(&self, plan: &UpdatePlan, dry_run: bool) -> Result<ApplyReport, UpdateError> {
         apply::run(self, plan, dry_run)
     }
