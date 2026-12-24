@@ -86,6 +86,16 @@ version bump and the tag ship together — see
 - Installer (`s3drive-installer`): wizard, unattended install, repair,
   reconfigure and uninstall as a separate `installer` binary, with the
   collected plan validated against the configuration layer.
+- Release pipeline (`.github/workflows/release.yml`): a `v*` tag builds the
+  three binaries on the msvc host, checks the tag against
+  `[workspace.package] version`, smoke-runs `--version`, publishes bare
+  executables plus `SHA256SUMS.txt`, and fails if any published asset digest
+  does not match the local hash.
+- Fault injection suite (`s3drive-fault-tests`): one-shot store faults
+  (dropped part uploads, lost multipart completions, 412/409, short 206,
+  failing aborts), crash windows against real SQLite WAL + staging + cache,
+  corruption runs over blocks, sidecars, database and WAL, seeded schedules,
+  writer/reader races, and an environment-gated process-kill test.
 - Documentation: workspace, namespace and WinFsp adapter architecture,
   WinFsp API research and a working WinFsp↔Tokio bridge spike, S3
   provider research plus a provider capability matrix, crate selection,
@@ -104,4 +114,9 @@ version bump and the tag ship together — see
 - The installer and updater exist as separate binaries; neither is
   wired into the `s3drive` command surface yet, and no release has
   been published.
+- Fault injection found four defects, now fixed and pinned by tests: an
+  interrupted part upload left a multipart behind, a short 206 body was
+  cached and zero-filled, a staging file that lost bytes was extended
+  instead of refused, and a journal row stamped in the future was
+  invisible to mount recovery.
 - The project is licensed under AGPL-3.0-only.
