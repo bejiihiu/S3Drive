@@ -32,8 +32,22 @@ version bump and the tag ship together — see
   written down in
   [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#external-changes-and-the-consistency-model).
 
-- Live metrics of a mounted volume (`s3drive-cli`, behind the `metrics`
-  feature): `s3drive mount --metrics-listen ADDR` answers `GET /metrics`
+- Live metrics in the release build (`s3drive-cli`, `.github/workflows/release.yml`):
+  the shipped `s3drive.exe` is built with `winfsp-host` **and** `metrics`, so
+  `s3drive metrics`, `s3drive metrics --serve` and
+  `s3drive mount --metrics-listen ADDR` answer on an installed machine instead
+  of reporting "metrics are not enabled in this build" — which is what a release
+  built from the previous flag combination did, against a CHANGELOG and an
+  observability guide that sold them. The release smoke now runs `s3drive
+  metrics` and fails the tag unless it prints a sample; a `winfsp-metrics` CI
+  job builds the exact release line, the one combination no other job compiled.
+- Recovery and orphan counters reach the scrape (`s3drive-cli`): the CLI's
+  `metrics` feature now enables `s3drive-consistency/metrics`. `mount` runs that
+  crate's journal pass and orphan sweep before the drive letter exists, so the
+  counters were being compiled as no-ops and `s3drive_consistency_*` never
+  appeared even in a metrics build.
+- Live metrics of a mounted volume (`s3drive-cli`): `s3drive mount
+  --metrics-listen ADDR` answers `GET /metrics`
   from inside the mounting process, on one named thread that exists only
   when the flag is given and stops with the unmount; the endpoint binds
   loopback unless `--allow-remote` is passed. The file engine now reports
@@ -439,7 +453,9 @@ version bump and the tag ship together — see
 - Metrics are a library surface plus an opt-in `s3drive metrics` verb: the
   facade and instrumentation compile behind per-crate `metrics` features and
   Prometheus export is a `prometheus` feature. A default build installs no
-  recorder and serves nothing.
+  recorder and serves nothing; the release build turns both on, so an installed
+  `s3drive.exe` answers `metrics` and `mount --metrics-listen` without being
+  rebuilt.
 - Fault injection found four defects, now fixed and pinned by tests: an
   interrupted part upload left a multipart behind, a short 206 body was
   cached and zero-filled, a staging file that lost bytes was extended

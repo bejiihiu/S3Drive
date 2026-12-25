@@ -63,14 +63,18 @@ update = ["dep:s3drive-updater"]
 winfsp-host = ["dep:s3drive-winfsp", "s3drive-winfsp/winfsp-host"]
 # Record metrics and let `s3drive metrics` hand them out: the counting features
 # of the library crates this binary links, plus the Prometheus renderer. Off by
-# default, so the shipped default build carries no registry, no recorder and no
-# endpoint; with it on, the recorder is installed by the commands that do work
-# (`mount`, `metrics`) and the endpoint only runs when asked for with `--serve`.
-# `s3drive-consistency` is not here on purpose: nothing this binary links runs
-# its recovery passes, so its counters would be compiled and never emitted.
+# default; with it on, the recorder is installed by the commands that do work
+# (`mount`, `metrics`) and the endpoint only runs when asked for, with `--serve`
+# or `mount --metrics-listen`.
+#
+# `s3drive-consistency` is here because this binary *does* run those passes: a
+# mount settles the journal and sweeps orphans through the crate before the
+# drive letter exists (`engine::open` -> `recovery::settle`), and without the
+# feature every one of those passes is compiled as an identity function.
 metrics = [
     "s3drive-telemetry/prometheus",
     "s3drive-cache/metrics",
+    "s3drive-consistency/metrics",
     "s3drive-fs/metrics",
     "s3drive-updater?/metrics",
 ]

@@ -143,8 +143,14 @@ jobs:
       # s3drive-cli, so the wizard and the updater are already inside this exe.
       # The dedicated `installer` and `updater` crates still build their own
       # binaries for tests, but no release asset comes from them.
+      #
+      # Two features on top, both of them the product the docs sell:
+      # `winfsp-host` is what makes `s3drive mount` mount, and `metrics` is what
+      # makes `s3drive metrics` and `mount --metrics-listen` answer instead of
+      # "not enabled in this build". The combination has its own CI job
+      # (winfsp-metrics), because this is the one place it gets built.
       - name: Build the release executable
-        run: cargo build --release --locked -p s3drive-cli --features s3drive-cli/winfsp-host
+        run: cargo build --release --locked -p s3drive-cli --features s3drive-cli/winfsp-host,s3drive-cli/metrics
 
       - name: Smoke the executable
         shell: pwsh
@@ -180,6 +186,21 @@ jobs:
           if (-not ("$updateVersion".Contains($expected))) {
             throw "s3drive update reports '$updateVersion', the tag says $expected"
           }
+
+          # and the metric surface has to answer: the release is built with
+          # `s3drive-cli/metrics`, so `s3drive metrics` prints a scrape instead
+          # of "metrics are not enabled in this build". one sample is enough --
+          # this is a build check, not a monitoring test.
+          $scrape = (& $exe metrics) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "s3drive metrics exited $LASTEXITCODE" }
+          if ($scrape -match 'not enabled in this build') {
+            throw "s3drive metrics says $($scrape.Trim()); the release was built without the metrics feature"
+          }
+          $series = @($scrape -split "`n" | Where-Object { $_ -match '^s3drive_[a-z0-9_]+(\{| )' })
+          if ($series.Count -lt 1) {
+            throw "s3drive metrics printed no s3drive_* sample:`n$scrape"
+          }
+          "s3drive metrics -> $($series.Count) sample(s), first: $($series[0])"
 
       - name: Collect the assets and their checksums
         shell: pwsh

@@ -107,6 +107,77 @@ jobs:
           -p s3drive-updater -p s3drive-telemetry -p s3drive-cli
           --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
 
+  # What the release ships is one exe built with two features on top of the
+  # defaults: `winfsp-host` (it mounts) and `metrics` (`s3drive metrics` and
+  # `mount --metrics-listen` answer). Neither the `test` job (no features) nor
+  # `features` (metrics, no host) nor `winfsp-live` (host, no metrics) compiles
+  # that pair, so a cfg arm that only breaks when both are on would reach a tag
+  # unnoticed. This job builds exactly the release line, nothing else -- the
+  # live tests stay in `winfsp-live`, where a driver and a drive letter are
+  # already paid for.
+  winfsp-metrics:
+    name: Build (winfsp-host + metrics)
+    runs-on: windows-latest
+    env:
+      # the checked-in .cargo/config.toml points the target dir at an absolute
+      # path on a developer machine; keep it inside the workspace so the cache
+      # below actually carries the build.
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      # vcvars: link.exe plus the INCLUDE/LIB paths bindgen needs to parse
+      # <windows.h> for winfsp-sys.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install LLVM (libclang for bindgen)
+        run: choco install llvm -y --no-progress
+
+      - name: Add libclang to PATH and LIBCLANG_PATH
+        run: |
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Same runtime the release job installs before it smoke-runs the exe, so
+      # a build that needs a newer WinFsp than the product ships fails here.
+      - name: Install WinFsp 2.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/$msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          $dll = "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
+          if (-not (Test-Path $dll)) { throw "WinFsp did not install ($dll is missing)" }
+          (Get-Item $dll).VersionInfo.FileVersion
+          "C:\Program Files (x86)\WinFsp\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: windows-cargo-winfsp-metrics-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-cargo-winfsp-metrics-
+
+      - name: Clippy with the host and the metric surface
+        run: >-
+          cargo clippy -p s3drive-cli
+          --features winfsp-host,s3drive-cli/metrics
+          --all-targets
+          -- -D warnings
+
+      - name: Build the release line
+        run: cargo build -p s3drive-cli --features winfsp-host,s3drive-cli/metrics
+
   # The provider contract suite: eighteen scenarios whose answers are wire facts
   # about an S3 endpoint (does it honour `If-None-Match: *`, does a ranged GET
   # return the span it asked for, is a multipart upload visible in

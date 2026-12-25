@@ -136,4 +136,66 @@ mod tests {
         );
         drop(first);
     }
+
+    /// The reason these two checks live in a test rather than in someone's head:
+    /// both are build-time facts, so a build that loses one still compiles,
+    /// still passes every other test, and only tells on the machine it shipped
+    /// to. They read the files relative to the crate, not to the working
+    /// directory, so `cargo test` finds them from anywhere.
+    fn repo_text(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable: {error}", path.display()))
+    }
+
+    /// `mount` settles the journal and sweeps orphans through
+    /// `s3drive-consistency` before the drive letter exists, so every counter
+    /// that crate emits has to be compiled into this binary. Attention in the
+    /// manifest is the whole mechanism: without it those emitters are identity
+    /// functions and the `s3drive_consistency_*` families never appear in a
+    /// scrape, while `mount` keeps printing the same recovery line.
+    #[test]
+    fn the_metrics_feature_counts_every_crate_the_binary_drives() {
+        let manifest = repo_text("Cargo.toml");
+        let features = manifest
+            .split("[features]")
+            .nth(1)
+            .expect("the manifest has no [features] section");
+        let metrics = features
+            .split("metrics = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("the manifest has no metrics feature");
+        for counted in [
+            "s3drive-cache/metrics",
+            "s3drive-consistency/metrics",
+            "s3drive-fs/metrics",
+            "s3drive-telemetry/prometheus",
+        ] {
+            assert!(
+                metrics.contains(counted),
+                "the metrics feature does not enable {counted}:\n{metrics}"
+            );
+        }
+    }
+
+    /// The one command that produces the shipped executable. The release is
+    /// meant to be the product the docs describe, so it carries both features:
+    /// `winfsp-host` is what makes `mount` mount, `metrics` is what makes
+    /// `s3drive metrics` and `mount --metrics-listen` answer instead of
+    /// "not enabled in this build".
+    #[test]
+    fn the_release_builds_the_host_and_the_metric_surface() {
+        let workflow = repo_text("../../.github/workflows/release.yml");
+        let build = workflow
+            .lines()
+            .find(|line| line.contains("cargo build") && line.contains("-p s3drive-cli"))
+            .expect("release.yml never builds s3drive-cli");
+        for feature in ["s3drive-cli/winfsp-host", "s3drive-cli/metrics"] {
+            assert!(
+                build.contains(feature),
+                "the release build does not enable {feature}: {build}"
+            );
+        }
+    }
 }
