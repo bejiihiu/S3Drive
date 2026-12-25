@@ -308,7 +308,15 @@ pub fn default_volume_size() -> ByteSize {
 }
 
 /// One mounted bucket.
+///
+/// Unknown keys are refused (`deny_unknown_fields`), like the cache section and
+/// for the same reason: this table is hand-written and has grown (`enabled`,
+/// `pins`, `revalidate_on_open`), so a key this build does not read is a typo
+/// or a leftover -- `enable = false` must fail at load, not mount the volume
+/// anyway and leave the operator wondering why it keeps starting. No field here
+/// is filled from a dynamic name; every key is one of the fields below.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MountConfig {
     /// Endpoint base URL, `http://` or `https://` and no trailing slash.
     pub endpoint: String,
@@ -611,6 +619,36 @@ mod tests {
             credentials_file: None,
             pins: Vec::new(),
         }
+    }
+
+    /// A key this build does not read is a typo, not a preference: `enable`
+    /// instead of `enabled`, `driveletter` instead of `drive_letter`. Reading
+    /// past them would mount a volume the document asked not to start, or on a
+    /// letter nobody chose, and say nothing.
+    #[test]
+    fn a_mount_key_this_build_does_not_read_is_refused_by_name() {
+        let bare = "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n";
+        for (bad, named) in [
+            ("enable = false\n", "enable"),
+            ("driveletter = \"T:\"\n", "driveletter"),
+            ("metadata_cache_ttl_secs = 60\n", "metadata_cache_ttl_secs"),
+        ] {
+            let document = format!("{bare}{bad}");
+            let error = toml::from_str::<MountConfig>(&document)
+                .expect_err("an unknown key under a mount has to be refused");
+            assert!(error.to_string().contains(named), "{bad} -> {error}");
+        }
+
+        // and every key the layer does read still parses, sub-tables included
+        let full = format!(
+            "{bare}enabled = false\npins = [\"photos\"]\nrevalidate_ttl_ms = 0\n\
+             [multipart]\npart_size = \"16MiB\"\n[retry]\nmax_attempts = 3\n\
+             [deadlines]\ncommit_ms = 600000\n[capabilities]\nmultipart = \"confirmed\"\n"
+        );
+        let mount = toml::from_str::<MountConfig>(&full).expect("a full table still parses");
+        assert!(!mount.enabled);
+        assert_eq!(mount.pins, vec!["photos".to_owned()]);
+        assert_eq!(mount.multipart.part_size.as_bytes(), 16 * 1024 * 1024);
     }
 
     #[test]
