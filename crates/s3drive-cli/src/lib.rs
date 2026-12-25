@@ -279,14 +279,17 @@ fn run_prefetch(path: &str, mount: Option<&str>, config_path: &Path) -> Result<O
 }
 
 /// Both `status` shapes: the engine block comes from the on-disk state, so a
-/// mount that nobody is running still answers "what did it leave behind".
+/// mount that nobody is running still answers "what did it leave behind". The
+/// pool block reads the pool catalog under the same data directory.
 fn run_status(config_path: &Path, name: Option<&str>, json: bool) -> Result<Outcome, CliError> {
     let layout = engine::Layout::machine();
+    let data_dir = paths::data_dir();
     let service = service_manager()?;
+    let now_ms = pool::now_ms();
     let text = if json {
-        status::report_json(config_path, &layout, &service, name)?
+        status::report_json(config_path, &layout, &data_dir, &service, name, now_ms)?
     } else {
-        status::report(config_path, &layout, &service, name)?
+        status::report(config_path, &layout, &data_dir, &service, name, now_ms)?
     };
     print!("{text}");
     Ok(Outcome::DONE)
@@ -299,6 +302,7 @@ fn run_mounts(config_path: &Path) -> Result<Outcome, CliError> {
 
 fn run_doctor(config_path: &Path, bundle: Option<&Path>) -> Result<Outcome, CliError> {
     let layout = engine::Layout::machine();
+    let data_dir = paths::data_dir();
     let report = doctor::run(
         config_path,
         &doctor::Probes {
@@ -307,6 +311,8 @@ fn run_doctor(config_path: &Path, bundle: Option<&Path>) -> Result<Outcome, CliE
             engine_state: &|name, mount, cache_root| {
                 engine_state::collect(name, mount, &layout, cache_root, SystemTime::now())
             },
+            data_dir: &data_dir,
+            now_ms: pool::now_ms(),
         },
     );
     print!("{}", report.render());

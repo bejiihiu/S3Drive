@@ -19,6 +19,10 @@
 //! - `metrics.txt` -- the metric surface, or the sentence saying the build has
 //!   no such feature;
 //! - `install-manifest.toml` -- what setup put on the machine, when setup did;
+//! - `pool.json` -- the pool's own diagnosis: catalog counters, the journal
+//!   summary, and one row per member. An *allowlist* of fields, built from the
+//!   catalog's numbers and never from its text, so no object key, no endpoint and
+//!   no sealed credential value has a way in (the notes inside the file say so);
 //! - `bundle.json` -- the list of the files above, so a reader can tell a
 //!   missing file from a file nobody asked for.
 //!
@@ -255,7 +259,14 @@ fn config_report(config_path: &Path) -> (String, String) {
 }
 
 fn status_report(inputs: &Inputs<'_>) -> (String, String) {
-    match status::report_json(inputs.config_path, inputs.layout, inputs.service, None) {
+    match status::report_json(
+        inputs.config_path,
+        inputs.layout,
+        inputs.data_dir,
+        inputs.service,
+        None,
+        crate::pool::now_ms(),
+    ) {
         Ok(text) => ("status.json".to_owned(), text),
         Err(error) => (
             "status.error.txt".to_owned(),
@@ -271,6 +282,8 @@ fn doctor_report(inputs: &Inputs<'_>) -> String {
             drive_letter_free: inputs.drive_letter_free,
             probe_endpoint: inputs.probe_endpoint,
             engine_state: inputs.engine_state,
+            data_dir: inputs.data_dir,
+            now_ms: crate::pool::now_ms(),
         },
     );
     redacted(&report.render())

@@ -15,14 +15,24 @@
 //! conflicts waiting for a decision. A warning means "this mount is telling you
 //! something"; a failure means something is damaged or unreadable, and that is
 //! the only thing that makes the command exit 1.
+//!
+//! The pool checks answer the same question for a storage pool, and they never
+//! touch a bucket: the document and the catalog file are the whole input. They
+//! are the invariants a mount relies on -- the schema this build reads, a
+//! registry row per declared member, a ledger that agrees with its locations, a
+//! journal nobody left behind, claims that did not outlive their TTL, a write
+//! path that is guarded on every member that can take one, a watermark that is
+//! not behind the catalog, and a control member that can still record.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use s3drive_config::{Config, MountConfig};
+use s3drive_config::{Config, MountConfig, PoolConfig};
 
+use crate::cache::human_bytes;
 use crate::engine_state::{self, MountState, STALE_STAGING};
+use crate::status::pool::{self, facts::Facts};
 
 /// How serious one finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +141,13 @@ pub struct Probes<'a> {
     /// What one mount left on disk, read without opening an engine. The third
     /// argument is the machine-wide cache directory from the document.
     pub engine_state: &'a dyn Fn(&str, &MountConfig, &Path) -> MountState,
+    /// `%ProgramData%\S3Drive`, where `pools/<pool>/catalog.db` lives. The pool
+    /// checks read that file directly: it is local, so nothing has to be
+    /// injected to keep a test off the network.
+    pub data_dir: &'a Path,
+    /// Milliseconds since the unix epoch, for the ages of journal rows, claims
+    /// and provider figures.
+    pub now_ms: u64,
 }
 
 pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
@@ -190,6 +207,11 @@ pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     for (name, mount) in &config.mounts {
         let state = (probes.engine_state)(name, mount, &config.cache.directory);
         checks.extend(engine_checks(name, &state));
+    }
+
+    if let Some(pool) = &config.pool {
+        let facts = pool::facts::read(pool, probes.data_dir, probes.now_ms);
+        checks.extend(pool_checks(pool, &facts));
     }
 
     Report { checks }
@@ -383,6 +405,409 @@ fn conflict_check(name: &str, state: &MountState) -> Check {
     }
     detail.push_str(&format!("; the copies are in {}", conflicts.area));
     Check::warn(label, detail)
+}
+
+/// The pool's invariants, as PASS/WARN/FAIL lines.
+///
+/// Nothing here touches a bucket: the document and the local catalog are the
+/// whole input, which is what makes these checks usable on the machine whose
+/// provider is down -- the one where somebody actually runs `doctor`. A failure
+/// is a broken invariant (an unreadable catalog, a member the catalog never
+/// registered, a ledger that disagrees with its own rows); a warning is work
+/// that was left behind or a promise that cannot be kept, which a running mount
+/// still settles.
+fn pool_checks(pool: &PoolConfig, facts: &Facts) -> Vec<Check> {
+    vec![
+        pool_catalog_check(pool, facts),
+        pool_registry_check(pool, facts),
+        pool_ledger_check(pool, facts),
+        pool_journal_check(pool, facts),
+        pool_reservation_check(pool, facts),
+        pool_capabilities_check(pool, facts),
+        pool_watermark_check(pool, facts),
+        pool_control_check(pool, facts),
+        pool_copies_check(pool, facts),
+    ]
+}
+
+fn pool_catalog_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool catalog ({})", pool.name);
+    if let Some(problem) = &facts.problem {
+        return Check::fail(label, problem.clone());
+    }
+    if !facts.present {
+        return Check::pass(
+            label,
+            format!(
+                "{} (not created yet: this machine has never mounted the pool)",
+                facts.path.display()
+            ),
+        );
+    }
+    Check::pass(
+        label,
+        format!(
+            "{} (schema {}, seq {}, {} live {})",
+            facts.path.display(),
+            facts.schema.unwrap_or(0),
+            facts.seq,
+            facts.live_objects(),
+            if facts.live_objects() == 1 {
+                "object"
+            } else {
+                "objects"
+            }
+        ),
+    )
+}
+
+/// The registry is the `members` table, and the document is the set it has to
+/// hold. A declared member without a row is not a cosmetic problem: `locations`
+/// points at that table, so the first copy that member takes is refused.
+fn pool_registry_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool registry ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(
+            label,
+            "no catalog yet, so there is nothing for the document to be out of sync with",
+        );
+    }
+    let missing: Vec<&str> = pool
+        .members
+        .iter()
+        .filter(|member| facts.member(&member.id).is_none())
+        .map(|member| member.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Check::fail(
+            label,
+            format!(
+                "the catalog has no row for {}; a mount registers the document's members, so the \
+                 next copy on such a member is refused (mount the pool once)",
+                missing.join(", ")
+            ),
+        );
+    }
+    let extra: Vec<&str> = facts
+        .members
+        .iter()
+        .filter(|row| !pool.members.iter().any(|member| member.id == row.id))
+        .map(|row| row.id.as_str())
+        .collect();
+    if !extra.is_empty() {
+        return Check::warn(
+            label,
+            format!(
+                "every member of the document has a row, and the catalog still holds {}: {} (they \
+                 keep counting in Used and take nothing new until they are drained and detached)",
+                if extra.len() == 1 {
+                    "a member the document dropped"
+                } else {
+                    "members the document dropped"
+                },
+                extra.join(", ")
+            ),
+        );
+    }
+    Check::pass(
+        label,
+        format!(
+            "every {} of the document has a row",
+            if pool.members.len() == 1 {
+                "member".to_owned()
+            } else {
+                format!("{} members", pool.members.len())
+            }
+        ),
+    )
+}
+
+/// The ledger against its own rows: what `PoolCatalog::reconcile` answers, over
+/// the same two tables and with the same rule.
+fn pool_ledger_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool ledger ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(label, "no ledger to reconcile yet");
+    }
+    let drifted: Vec<&pool::facts::Drift> = facts
+        .drift
+        .iter()
+        .filter(|row| row.stored != row.derived)
+        .collect();
+    if drifted.is_empty() {
+        return Check::pass(
+            label,
+            "every member's indexed_used is the number its location rows add up to",
+        );
+    }
+    let details: Vec<String> = drifted
+        .iter()
+        .map(|row| {
+            let drift = row.drift();
+            format!(
+                "{} stores {} where its rows add up to {} (drift {}{})",
+                row.member,
+                human_bytes(row.stored),
+                human_bytes(row.derived),
+                if drift < 0 { "-" } else { "" },
+                human_bytes(drift.unsigned_abs())
+            )
+        })
+        .collect();
+    Check::fail(
+        label,
+        format!(
+            "{}; the ledger is what admission and Free are computed from, so this is a write path \
+             that forgot its hook, not a rounding difference",
+            details.join("; ")
+        ),
+    )
+}
+
+/// Intents nobody touched for longer than the grace a recovery pass assumes. A
+/// live writer is never accused: the age is the only evidence doctor has.
+fn pool_journal_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool journal ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(label, "no journal yet, this pool has never run");
+    }
+    if facts.stale_intents.is_empty() {
+        return Check::pass(
+            label,
+            format!(
+                "{} open, none older than {}",
+                facts.journal_open,
+                engine_state::human_age(pool::facts::INTENT_GRACE_MS / 1_000)
+            ),
+        );
+    }
+    let oldest = facts
+        .stale_intents
+        .iter()
+        .min_by_key(|row| row.touched_at_ms)
+        .map(|row| (row.seq, row.op.as_str().to_owned()));
+    let mut detail = format!(
+        "{} of {} open {} older than {}",
+        facts.stale_intents.len(),
+        facts.journal_open,
+        if facts.stale_intents.len() == 1 {
+            "intent is"
+        } else {
+            "intents are"
+        },
+        engine_state::human_age(pool::facts::INTENT_GRACE_MS / 1_000)
+    );
+    if let Some((seq, op)) = oldest {
+        detail.push_str(&format!(" (oldest seq {seq}, {op})"));
+    }
+    detail
+        .push_str("; a mount's recovery pass settles them, and until it does the claim stays held");
+    Check::warn(label, detail)
+}
+
+/// Claims past the ledger's own TTL. They hold `Free` down until the sweep takes
+/// them, which is a number that shrinks for a reason nobody can see.
+fn pool_reservation_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool reservations ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(label, "no claims to look at yet");
+    }
+    if facts.expired_reservations.is_empty() {
+        return Check::pass(label, "no claim is past its TTL");
+    }
+    let bytes: u64 = facts.expired_reservations.iter().map(|row| row.bytes).sum();
+    Check::warn(
+        label,
+        format!(
+            "{} claim(s) older than the TTL still hold {} on {} member(s); the mount's sweep \
+             releases them, and until then Free is smaller than it should be",
+            facts.expired_reservations.len(),
+            human_bytes(bytes),
+            facts
+                .expired_reservations
+                .iter()
+                .map(|row| row.member_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        ),
+    )
+}
+
+/// Every member that may take a new object must be able to guard the write.
+/// A member without a confirmed profile is not an error -- it can hold imported
+/// objects and serve reads -- but the pool will place nothing on it, and the line
+/// names it and the command that settles it.
+fn pool_capabilities_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool capabilities ({})", pool.name);
+    let mut unguarded = Vec::new();
+    for member in &pool.members {
+        let write_eligible = match facts.member(&member.id) {
+            // no registry row yet: the document is all there is to judge by
+            None => true,
+            Some(row) => {
+                matches!(
+                    member_health(&row.health),
+                    Some(health) if health.accepts_placement()
+                ) && matches!(
+                    member_lifecycle(&row.lifecycle),
+                    Some(lifecycle) if lifecycle.accepts_placements()
+                )
+            }
+        };
+        if write_eligible && member.capabilities.conditional_writes.as_str() != "confirmed" {
+            unguarded.push(format!(
+                "{} ({})",
+                member.id,
+                member.capabilities.conditional_writes.as_str()
+            ));
+        }
+    }
+    if unguarded.is_empty() {
+        return Check::pass(
+            label,
+            "every write-eligible member is conditional_writes = confirmed",
+        );
+    }
+    Check::warn(
+        label,
+        format!(
+            "{} cannot guard a write, so the pool places nothing there (it can still hold imported \
+             objects and serve reads); measure the endpoint with `s3drive pool member probe {} <id>` \
+             or set conditional_writes = \"confirmed\" once it is proven",
+            unguarded.join(", "),
+            pool.name
+        ),
+    )
+}
+
+/// The watermark in `pool_state` against the commits the journal holds. A
+/// watermark behind its own journal means a snapshot (or a restore) believes the
+/// catalog is older than it is.
+fn pool_watermark_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool watermark ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(label, "no catalog, so no watermark to compare");
+    }
+    if facts.committed_high > facts.seq {
+        return Check::warn(
+            label,
+            format!(
+                "the watermark is seq {} and the journal holds committed rows up to {}: the catalog \
+                 is behind itself, so a snapshot taken now would carry a stale tail",
+                facts.seq, facts.committed_high
+            ),
+        );
+    }
+    Check::pass(
+        label,
+        format!(
+            "seq {} is at or ahead of every committed journal row ({})",
+            facts.seq, facts.committed_high
+        ),
+    )
+}
+
+/// The member that holds the control area -- the lock and the off-machine
+/// recovery records. A catalog row it does not have is a broken invariant; a
+/// member that is merely offline is a state the pool reports, not a failure.
+fn pool_control_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool control member ({})", pool.name);
+    let control = pool.metadata.member.as_str();
+    if !pool.members.iter().any(|member| member.id == control) {
+        return Check::fail(
+            label,
+            format!("{control} is not one of the pool's members in the document"),
+        );
+    }
+    if !facts.measured {
+        return Check::pass(
+            label,
+            format!("no catalog yet; the document names {control}"),
+        );
+    }
+    let Some(row) = facts.member(control) else {
+        return Check::fail(
+            label,
+            format!("the catalog has no row for {control}, so it cannot hold the control area"),
+        );
+    };
+    let health = member_health(&row.health);
+    let lifecycle = member_lifecycle(&row.lifecycle);
+    let writes = matches!(health, Some(health) if health.accepts_placement())
+        && matches!(lifecycle, Some(lifecycle) if lifecycle.accepts_placements());
+    if !writes {
+        return Check::warn(
+            label,
+            format!(
+                "{control} is {}/{}: the control area (the exclusive lock and the recovery records) \
+                 cannot be written while it stays that way",
+                row.health, row.lifecycle
+            ),
+        );
+    }
+    Check::pass(label, format!("{control} is registered and write-capable"))
+}
+
+/// Objects holding fewer copies than their write promised. `degraded` is a state
+/// the pool reports, so this is a warning with the command that repairs it.
+fn pool_copies_check(pool: &PoolConfig, facts: &Facts) -> Check {
+    let label = format!("pool copies ({})", pool.name);
+    if !facts.measured {
+        return Check::pass(label, "no catalog, nothing to count");
+    }
+    let mut report = s3drive_replication::UnderReplicationReport::new();
+    for (object, locations) in &facts.objects {
+        let _ = report.record(object, locations);
+    }
+    if report.objects == 0 {
+        return Check::pass(label, "every object holds the copies its write promised");
+    }
+    let mut missing = Vec::new();
+    for (member, bytes) in &report.members_missing {
+        missing.push(format!("{} lost {}", member.as_str(), human_bytes(*bytes)));
+    }
+    let mut detail = format!(
+        "{} {} fewer copies than promised ({})",
+        report.objects,
+        if report.objects == 1 {
+            "object holds"
+        } else {
+            "objects hold"
+        },
+        human_bytes(report.bytes)
+    );
+    if !missing.is_empty() {
+        detail.push_str(&format!(": {}", missing.join(", ")));
+    }
+    detail.push_str(&format!(
+        "; `s3drive pool repair {}` is the command that grows them back",
+        pool.name
+    ));
+    Check::warn(label, detail)
+}
+
+/// The catalog's spelling of a health state, in the pool crate's words. An
+/// unknown spelling is not a guess: the caller treats it as "not observed".
+fn member_health(raw: &str) -> Option<s3drive_pool::MemberHealth> {
+    match raw {
+        "healthy" => Some(s3drive_pool::MemberHealth::Healthy),
+        "degraded" => Some(s3drive_pool::MemberHealth::Degraded),
+        "offline" => Some(s3drive_pool::MemberHealth::Offline),
+        "read_only" | "readonly" => Some(s3drive_pool::MemberHealth::ReadOnly),
+        "full" => Some(s3drive_pool::MemberHealth::Full),
+        _ => None,
+    }
+}
+
+fn member_lifecycle(raw: &str) -> Option<s3drive_pool::MemberLifecycle> {
+    match raw {
+        "attached" => Some(s3drive_pool::MemberLifecycle::Attached),
+        "draining" => Some(s3drive_pool::MemberLifecycle::Draining),
+        "migrating" => Some(s3drive_pool::MemberLifecycle::Migrating),
+        "verifying" => Some(s3drive_pool::MemberLifecycle::Verifying),
+        "detached" => Some(s3drive_pool::MemberLifecycle::Detached),
+        _ => None,
+    }
 }
 
 /// Default drive-letter probe: a drive root that resolves is a letter in use.
