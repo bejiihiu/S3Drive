@@ -50,12 +50,17 @@ mod entry;
 pub mod error;
 pub mod federation;
 pub mod mirror;
+pub mod pool_index;
 pub mod restore;
 
 pub use discovery::{RebuildOptions, RebuildProgress, RebuildReport, rebuild};
 pub use entry::{CATALOG_FORMAT_VERSION, CatalogEntry, CatalogSnapshot, SNAPSHOT_FORMAT_VERSION};
 pub use error::{CatalogError, Result};
 pub use mirror::CatalogMirror;
+pub use pool_index::{
+    AdoptOutcome, AdoptResult, CatalogObject, PoolRebuildOptions, PoolRebuildProgress,
+    PoolRebuildReport, adopt_object, rebuild_pool_index,
+};
 pub use restore::{RestoreReport, RestoreSource, restore};
 
 /// `1 file` / `3 files`: the counts these reports print, spelled the way a
