@@ -1,0 +1,37 @@
+[package]
+name = "s3drive-federation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One object store over a pool of S3 buckets: routing, the pool revision, reads"
+
+[lints]
+workspace = true
+
+[dependencies]
+# the catalog's exclusive connection, and the Transaction the write path runs in
+rusqlite = { workspace = true }
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-pool = { path = "../s3drive-pool" }
+s3drive-replication = { path = "../s3drive-replication" }
+s3drive-storage = { path = "../s3drive-storage" }
+thiserror = { workspace = true }
+# the catalog is blocking sqlite: every call goes through spawn_blocking
+tokio = { workspace = true }
+# the read path's own integrity check: a whole-object read is hashed here, so a broken
+# or hostile adapter cannot be the last word on whether the bytes are the right ones
+sha2 = { workspace = true }
+s3drive-utils = { path = "../s3drive-utils" }
+# the token every ObjectStore call carries
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# the fake provider fleet: real ObjectStore members with fault knobs, so the read
+# path is exercised against a member that lies rather than against a mock
+s3drive-fault-tests = { path = "../s3drive-fault-tests" }
+s3drive-testkit = { path = "../s3drive-testkit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

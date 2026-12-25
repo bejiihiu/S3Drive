@@ -1,0 +1,612 @@
+//! One object store over a pool of S3 buckets.
+//!
+//! A pool is several independent buckets seen as one volume. Everything above the
+//! storage seam — the filesystem engine, its staging area, its journal, the cache —
+//! keeps working untouched: it hands a key to an `ObjectStore` and gets bytes,
+//! metadata or a typed error back. This crate is that `ObjectStore`. It answers the
+//! three questions the seam cannot:
+//!
+//! 1. **Where do the bytes of this key live?** The pool catalog is the router: a
+//!    key resolves to one primary copy and any number of replicas, each with a
+//!    physical key and the member's own etag. A key the catalog does not know is
+//!    `NotFound` without a single member being asked ([`router`]).
+//! 2. **What revision is this object at?** Not the provider's etag: that changes
+//!    when a copy moves between members, and the layer above would read a rebalance
+//!    as somebody else editing the file. The pool renders its own revision,
+//!    `"p<version>"`, from `objects.version` and translates the conditions the
+//!    layer above sends back into conditions a member can honour ([`revision`]).
+//! 3. **What may this store promise?** `capabilities()` is one answer for the whole
+//!    store, so it may only claim what the router guarantees: a conditional write
+//!    is promised when placement will *route* it to a member that honours it, not
+//!    when some member somewhere happens to ([`caps`]).
+//!
+//! Reads then walk the copies in the order [`s3drive_replication::read_order`]
+//! gives ([`read`]), and a pooled volume is a *managed* volume whose store happens
+//! to be federated: the local namespace index, the fs journal, staging, the
+//! conflict area and the namespace mirror all keep their behaviour.
+//!
+//! ## The catalog is blocking, and the rule for that
+//!
+//! `PoolCatalog` wraps one `rusqlite::Connection`: every call blocks on a file, and
+//! a `Connection` is `Send` but not `Sync`. So it lives behind an `Arc<Mutex<..>>`
+//! in [`CatalogHandle`], and **no catalog call ever runs on a runtime worker
+//! thread** — every read and every write goes through
+//! `tokio::task::spawn_blocking`. The complementary half of the rule: the lock is
+//! taken and released inside the blocking closure, so it is never held across an
+//! `.await`. Rows are cloned out of it; nothing borrowed from the connection leaves
+//! the closure.
+//!
+//! ## What is not here
+//!
+//! No placement decision, no rebalancing, no repair, no analytics: this crate
+//! executes what the placement engine decides and records what the catalog holds. (The
+//! engine arrives as an `Arc<dyn Placement>` so the store never depends on the crate
+//! that implements it.) No clock either: the store takes `now_ms` where it needs one, so
+//! a test can decide what time it is.
+
+#![warn(missing_docs)]
+
+pub mod caps;
+pub mod listing;
+pub mod multipart;
+pub mod read;
+pub mod recovery;
+pub mod revision;
+pub mod router;
+pub mod write;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rusqlite::Transaction;
+use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
+use s3drive_catalog::federation::{
+    FederationError, PoolCatalog, Result as CatalogResult, objects::ObjectError,
+};
+use s3drive_core::ObjectKey;
+use s3drive_pool::{
+    LifecycleError, MemberHealth, MemberId, MemberLifecycle, MemberRuntime, MemberSpec, Placement,
+    Pool,
+};
+use s3drive_replication::MemberHealthMap;
+use s3drive_storage::{Capabilities, ObjectStore};
+use thiserror::Error;
+
+/// What the federation layer itself can fail with, as opposed to a member or the
+/// caller.
+///
+/// A member's failures arrive as [`s3drive_storage::StorageError`] and stay there.
+/// These are the troubles of the pool's own bookkeeping: the catalog refused a
+/// change, its blocking task died, or the pool describes a member it has no store
+/// for. None of them is the caller's fault and none is worth retrying in place.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The catalog refused the question or the change.
+    #[error("the pool catalog failed: {0}")]
+    Catalog(#[from] FederationError),
+    /// A commit was refused by the catalog's own conditions.
+    #[error("the pool catalog refused the change: {0}")]
+    Object(#[from] ObjectError),
+    /// The blocking catalog task did not finish — a panic inside sqlite work.
+    #[error("the pool catalog task failed: {0}")]
+    CatalogTask(String),
+    /// The pool describes a member this store was built without a store for.
+    #[error("the pool has no store for member {member}")]
+    MissingStore {
+        /// The member the pool names.
+        member: String,
+    },
+    /// A store was handed for a member the pool does not describe.
+    #[error("member {member} is not part of this pool")]
+    UnknownMember {
+        /// The member the caller named.
+        member: String,
+    },
+}
+
+/// A sqlite failure is the catalog's failure, not a third kind: the door
+/// [`PoolCatalog::write`] opens has to map its own commit errors the same way a
+/// query does, or a lock timeout would have nowhere to land.
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Catalog(FederationError::from(error))
+    }
+}
+
+/// Where the pool learns an object's logical path.
+///
+/// Directory rules (`[pool.placement.rules]`, replication rules) match on the
+/// logical path, which is a fact about the mount's namespace and not about the
+/// bytes. The store deliberately does not depend on the namespace crate, so the
+/// composition root implements this over the mount's index and hands it in.
+///
+/// A `None` answer is honest and expected: a key with no path simply matches no
+/// path rule, which is recorded in the placement decision rather than guessed at.
+pub trait ObjectPathResolver: Send + Sync {
+    /// The logical path `key` is mounted at, when the index knows one.
+    fn path_of(&self, key: &ObjectKey) -> Option<String>;
+}
+
+/// The pool's numbers and the member rows that produced them.
+///
+/// One object because the two are only honest together: the totals without the
+/// per-member rows cannot explain themselves, and the write path needs both (a
+/// placement candidate carries one member's free bytes; the admission decision
+/// carries the pool's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityView {
+    /// Total, used, reserved, free — the arithmetic of the whole pool.
+    pub totals: PoolTotals,
+    /// One row per member of the pool, with the health the caller observed.
+    pub members: Vec<PoolMember>,
+}
+
+impl CapacityView {
+    /// The row for one member, when the view holds it.
+    #[must_use]
+    pub fn member(&self, id: &MemberId) -> Option<&PoolMember> {
+        self.members.iter().find(|member| &member.capacity.id == id)
+    }
+
+    /// The members a new object may land on, in the view's order.
+    ///
+    /// Both axes have to agree (health *and* lifecycle), which is what makes a
+    /// draining member stop taking writes without disappearing from reads.
+    pub fn write_eligible(&self) -> impl Iterator<Item = &MemberId> {
+        self.members
+            .iter()
+            .filter(|member| member.write_eligible())
+            .map(|member| &member.capacity.id)
+    }
+}
+
+/// Where the store's capacity numbers come from.
+///
+/// A trait rather than a struct because the numbers live in the catalog's ledger
+/// in production and in a test's own arithmetic in a test — and because computing
+/// them needs `now_ms`, which this crate refuses to read from a clock.
+pub trait CapacitySource: Send + Sync {
+    /// The pool's mode and knobs.
+    fn limits(&self) -> PoolLimits;
+
+    /// One row per member, with the health the caller observed.
+    ///
+    /// # Errors
+    ///
+    /// whatever the source's own ledger refuses with.
+    fn members(&self, now_ms: u64) -> Result<Vec<PoolMember>, CapacityError>;
+
+    /// The pool's numbers over those rows.
+    ///
+    /// The default is the arithmetic itself: a source that only holds rows gets the
+    /// one implementation of the sum, not a second opinion.
+    ///
+    /// # Errors
+    ///
+    /// as [`CapacitySource::members`], plus the mode refusals
+    /// [`s3drive_capacity::pool_totals`] makes (a provider-mode pool with a member
+    /// that states no total, a virtual claim above what the members declare).
+    fn view(&self, now_ms: u64) -> Result<CapacityView, CapacityError> {
+        let limits = self.limits();
+        let members = self.members(now_ms)?;
+        let totals = pool_totals(&limits, &members, now_ms)?;
+        Ok(CapacityView { totals, members })
+    }
+}
+
+/// The pool catalog, kept off the async runtime.
+///
+/// See the crate docs for the threading rule. Cloning the handle is cheap and is
+/// how a call site hands the catalog to a blocking task; the connection behind it
+/// is still one, and still one lock.
+pub struct CatalogHandle {
+    inner: Arc<Mutex<PoolCatalog>>,
+}
+
+impl CatalogHandle {
+    /// Own the catalog.
+    #[must_use]
+    pub fn new(catalog: PoolCatalog) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(catalog)),
+        }
+    }
+
+    /// Share a catalog somebody else also holds (the recovery pass and the CLI open
+    /// their own; a mount shares this one).
+    #[must_use]
+    pub fn from_shared(catalog: Arc<Mutex<PoolCatalog>>) -> Self {
+        Self { inner: catalog }
+    }
+
+    /// Run one read against the catalog, on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] for the catalog's own refusal,
+    /// [`StoreError::CatalogTask`] when the blocking task died.
+    pub async fn read<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&PoolCatalog) -> CatalogResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let joined = tokio::task::spawn_blocking(move || {
+            let catalog = lock(&inner);
+            f(&catalog)
+        })
+        .await;
+        match joined {
+            Ok(answer) => answer.map_err(StoreError::Catalog),
+            Err(error) => Err(StoreError::CatalogTask(error.to_string())),
+        }
+    }
+
+    /// Run one write transaction, on the blocking pool, committed when `f` answers
+    /// `Ok`.
+    ///
+    /// One call is one transaction — the catalog's whole write protocol — so a
+    /// failure anywhere inside leaves the bookkeeping exactly as it was.
+    ///
+    /// # Errors
+    ///
+    /// whatever `f` answers, or [`StoreError::CatalogTask`] when the blocking task
+    /// died.
+    pub async fn write<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut catalog = lock(&inner);
+            catalog.write(f)
+        })
+        .await;
+        match joined {
+            Ok(answer) => answer,
+            Err(error) => Err(StoreError::CatalogTask(error.to_string())),
+        }
+    }
+}
+
+/// A poisoned catalog lock is not a reason to refuse the next caller: the panic
+/// happened in somebody else's transaction, and dropping the work of the whole
+/// mount would be a worse answer than carrying on with what the file says.
+fn lock(inner: &Arc<Mutex<PoolCatalog>>) -> MutexGuard<'_, PoolCatalog> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One member of the pool: its spec, its store, and what has been observed about it.
+///
+/// Health and lifecycle are the two axes [`s3drive_pool`] keeps apart on purpose, and
+/// they are the two things a read path has to consult before believing a `404` — a
+/// member that is not provably reachable answering "no such object" is an outage
+/// wearing the costume of a deletion.
+///
+/// The observed state is behind a `Mutex` rather than an atomic because it is two
+/// enums, and because the critical section is a copy: nothing is held across an
+/// `.await`, and no member's state is ever read while another member is being
+/// called.
+pub struct MemberStore {
+    spec: MemberSpec,
+    store: Arc<dyn ObjectStore>,
+    caps: Capabilities,
+    runtime: Mutex<MemberRuntime>,
+}
+
+impl MemberStore {
+    /// Pair a pool member with the store that talks to it.
+    ///
+    /// The capabilities are taken from the adapter here and kept, because the
+    /// adapter is the thing that puts requests on the wire: what it says it can do
+    /// is what this member can be asked for. The per-member facts a document states
+    /// (`conditional_complete`, `checksums`, addressing) reach the store through the
+    /// adapter's own configuration, not through a second copy that could contradict
+    /// it.
+    ///
+    /// A new member starts at the pool's configured default: `healthy`/`attached`
+    /// with `measured_at_ms == 0`, which is "nobody probed it yet", not "a probe
+    /// said so".
+    #[must_use]
+    pub fn new(spec: MemberSpec, store: Arc<dyn ObjectStore>) -> Self {
+        let caps = store.capabilities().clone();
+        let runtime = Mutex::new(MemberRuntime::attached(spec.id.clone()));
+        Self {
+            spec,
+            store,
+            caps,
+            runtime,
+        }
+    }
+
+    /// The member's name.
+    #[must_use]
+    pub fn id(&self) -> &MemberId {
+        &self.spec.id
+    }
+
+    /// The member as the pool describes it.
+    #[must_use]
+    pub fn spec(&self) -> &MemberSpec {
+        &self.spec
+    }
+
+    /// The store that answers for this member.
+    #[must_use]
+    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    /// What this member's adapter says it can do.
+    #[must_use]
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// The member as it was last observed.
+    #[must_use]
+    pub fn runtime(&self) -> MemberRuntime {
+        lock_runtime(&self.runtime).clone()
+    }
+
+    /// Is the member answering, as far as anybody knows?
+    #[must_use]
+    pub fn health(&self) -> MemberHealth {
+        lock_runtime(&self.runtime).health
+    }
+
+    /// Record what a probe or a call just found out.
+    pub fn set_health(&self, health: MemberHealth) {
+        lock_runtime(&self.runtime).health = health;
+    }
+
+    /// Where the member sits in the detach story.
+    #[must_use]
+    pub fn lifecycle(&self) -> MemberLifecycle {
+        lock_runtime(&self.runtime).lifecycle
+    }
+
+    /// Move the member along the lifecycle, or refuse the jump.
+    ///
+    /// The transition table lives in [`s3drive_pool`]: this is the one door to it,
+    /// so a second writer cannot invent a shortcut.
+    ///
+    /// # Errors
+    ///
+    /// [`LifecycleError`] naming both ends when the jump is not allowed.
+    pub fn advance_lifecycle(
+        &self,
+        next: MemberLifecycle,
+    ) -> Result<MemberLifecycle, LifecycleError> {
+        let mut runtime = lock_runtime(&self.runtime);
+        runtime.lifecycle = runtime.lifecycle.advance(next)?;
+        Ok(runtime.lifecycle)
+    }
+
+    /// May a read be served from here? A draining, read-only or full member still
+    /// holds bytes.
+    #[must_use]
+    pub fn serves_reads(&self) -> bool {
+        self.runtime().serves_reads()
+    }
+
+    /// May a new object land here?
+    #[must_use]
+    pub fn may_take_new_objects(&self) -> bool {
+        self.runtime().may_take_new_objects()
+    }
+
+    /// May a conditional write land here?
+    #[must_use]
+    pub fn serves_conditional_writes(&self) -> bool {
+        self.runtime().serves_conditional_writes()
+    }
+
+    /// Is this member a candidate for a *new* write of any kind: its spec accepts
+    /// new objects (mode, declared limits) and its observed state does too.
+    #[must_use]
+    pub fn is_write_eligible(&self) -> bool {
+        self.spec.is_write_capable() && self.may_take_new_objects()
+    }
+}
+
+fn lock_runtime(runtime: &Mutex<MemberRuntime>) -> MutexGuard<'_, MemberRuntime> {
+    runtime.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The federated store: a pool of members behind the [`ObjectStore`] seam.
+///
+/// Built by the composition root (the CLI) from the pool document, the catalog and
+/// the member adapters. Construction refuses a pool it cannot honour: a described
+/// member with no store, a store for a member the pool does not describe, or a
+/// control member nobody pinned a store to.
+pub struct FederatedStore {
+    pool: Arc<Pool>,
+    members: BTreeMap<MemberId, Arc<MemberStore>>,
+    catalog: CatalogHandle,
+    capacity: Arc<dyn CapacitySource>,
+    placement: Arc<dyn Placement>,
+    paths: Option<Arc<dyn ObjectPathResolver>>,
+    caps: Capabilities,
+}
+
+impl FederatedStore {
+    /// The pool as it was described, including the pinned control member and the
+    /// reserved prefix.
+    #[must_use]
+    pub fn pool(&self) -> &Arc<Pool> {
+        &self.pool
+    }
+
+    /// One member, when the pool has it.
+    #[must_use]
+    pub fn member(&self, id: &MemberId) -> Option<&Arc<MemberStore>> {
+        self.members.get(id)
+    }
+
+    /// The member a key resolves to by name, or the typed refusal.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::MissingStore`] when the pool names a member this store was not
+    /// built with: the alternative is a stale catalog row quietly pointing at a
+    /// bucket nobody can reach.
+    pub fn member_or_err(&self, id: &MemberId) -> Result<&Arc<MemberStore>, StoreError> {
+        self.members
+            .get(id)
+            .ok_or_else(|| StoreError::MissingStore {
+                member: id.as_str().to_owned(),
+            })
+    }
+
+    /// Every member, in id order.
+    pub fn members(&self) -> impl Iterator<Item = &Arc<MemberStore>> {
+        self.members.values()
+    }
+
+    /// The catalog, for a module that has to read or commit.
+    #[must_use]
+    pub fn catalog(&self) -> &CatalogHandle {
+        &self.catalog
+    }
+
+    /// Where the capacity numbers come from.
+    #[must_use]
+    pub fn capacity(&self) -> &Arc<dyn CapacitySource> {
+        &self.capacity
+    }
+
+    /// The placement engine, as the write path uses it.
+    #[must_use]
+    pub fn placement(&self) -> &Arc<dyn Placement> {
+        &self.placement
+    }
+
+    /// The logical path of a key, when the composition root could resolve one.
+    #[must_use]
+    pub fn path_of(&self, key: &ObjectKey) -> Option<String> {
+        self.paths.as_ref().and_then(|paths| paths.path_of(key))
+    }
+
+    /// The capabilities this store may claim — worked out once, at construction.
+    #[must_use]
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// The member every control object lives on.
+    #[must_use]
+    pub fn control_member(&self) -> &MemberId {
+        &self.pool.metadata.control_member
+    }
+
+    /// The observed health of every member, in the shape the replication crate
+    /// ranks copies by.
+    ///
+    /// Every member is fed in, because silence is not health there: a member nobody
+    /// mentions counts as unreachable.
+    #[must_use]
+    pub fn health_map(&self) -> MemberHealthMap {
+        self.members
+            .values()
+            .map(|member| (member.id().clone(), member.health()))
+            .collect()
+    }
+}
+
+/// Builds a [`FederatedStore`], refusing a pool it cannot honour.
+///
+/// The refusals are the point: a pool document that names a member the composition
+/// root could not build an adapter for, or an adapter for a member the document does
+/// not describe, would produce a store that routes some keys nowhere or that holds a
+/// bucket nobody meant to write to. Both are construction errors, not the first
+/// request's problem.
+pub struct FederatedStoreBuilder {
+    pool: Pool,
+    members: BTreeMap<MemberId, Arc<MemberStore>>,
+    catalog: CatalogHandle,
+    capacity: Arc<dyn CapacitySource>,
+    placement: Arc<dyn Placement>,
+    paths: Option<Arc<dyn ObjectPathResolver>>,
+}
+
+impl FederatedStoreBuilder {
+    /// Start building the store for `pool`.
+    #[must_use]
+    pub fn new(
+        pool: Pool,
+        catalog: CatalogHandle,
+        capacity: Arc<dyn CapacitySource>,
+        placement: Arc<dyn Placement>,
+    ) -> Self {
+        Self {
+            pool,
+            members: BTreeMap::new(),
+            catalog,
+            capacity,
+            placement,
+            paths: None,
+        }
+    }
+
+    /// Give the store the adapter for one member.
+    ///
+    /// The spec has to be the pool's own entry for that member; [`Self::build`]
+    /// checks it, because a builder that silently took a second description of a
+    /// member would be a second place where a bucket is decided.
+    #[must_use]
+    pub fn member(mut self, spec: MemberSpec, store: Arc<dyn ObjectStore>) -> Self {
+        self.members
+            .insert(spec.id.clone(), Arc::new(MemberStore::new(spec, store)));
+        self
+    }
+
+    /// Let the store resolve logical paths, for the placement and replication rules.
+    #[must_use]
+    pub fn paths(mut self, resolver: Arc<dyn ObjectPathResolver>) -> Self {
+        self.paths = Some(resolver);
+        self
+    }
+
+    /// Finish the store, computing the capabilities once from the member facts.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::MissingStore`] when the pool names a member with no adapter,
+    /// [`StoreError::UnknownMember`] when an adapter was handed for a member the pool
+    /// does not describe.
+    pub fn build(self) -> Result<FederatedStore, StoreError> {
+        for spec in self.pool.members.iter() {
+            if !self.members.contains_key(&spec.id) {
+                return Err(StoreError::MissingStore {
+                    member: spec.id.as_str().to_owned(),
+                });
+            }
+        }
+        for id in self.members.keys() {
+            if self.pool.member(id).is_none() {
+                return Err(StoreError::UnknownMember {
+                    member: id.as_str().to_owned(),
+                });
+            }
+        }
+
+        let facts: Vec<caps::MemberFacts<'_>> = self
+            .members
+            .values()
+            .map(|member| caps::MemberFacts::of(member))
+            .collect();
+        let caps = caps::synthesise(&facts);
+
+        Ok(FederatedStore {
+            pool: Arc::new(self.pool),
+            members: self.members,
+            catalog: self.catalog,
+            capacity: self.capacity,
+            placement: self.placement,
+            paths: self.paths,
+            caps,
+        })
+    }
+}

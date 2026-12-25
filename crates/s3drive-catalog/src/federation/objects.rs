@@ -360,7 +360,12 @@ pub fn locations_of(conn: &Connection, key: &str) -> CatalogResult<Vec<LocationR
 /// the caller built, but the pool always *renders* the quoted form. An etag that
 /// is not a pool revision (a member's own `"e5"`, a stray string) is refused by
 /// the caller rather than matched against a version it cannot name.
-fn pool_version_of(etag: &Etag) -> Option<u64> {
+///
+/// Public because the two places that have to agree on this grammar are here (a
+/// write condition checked against `objects.version`) and the store's read path (a
+/// read condition translated into a member condition): two parsers would drift,
+/// and the drift would be a silently accepted condition.
+pub fn pool_version_of(etag: &Etag) -> Option<u64> {
     let raw = etag.as_str();
     let inner = raw
         .strip_prefix('"')

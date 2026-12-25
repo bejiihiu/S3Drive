@@ -243,6 +243,52 @@ impl PoolCatalog {
         &mut self.conn
     }
 
+    /// Run one read against the connection.
+    ///
+    /// The catalog owns a single connection and hands it out read-only through
+    /// this door: the sibling modules take a `&Connection`, and a caller outside
+    /// this crate (the store) has no other way to reach them. A write needs a
+    /// transaction and therefore [`Self::write`] -- there is deliberately no way
+    /// to run a mutating statement through here, because a mutation outside a
+    /// transaction is the shape that leaves the ledger and the locations
+    /// disagreeing after a crash.
+    ///
+    /// # Errors
+    ///
+    /// whatever `f` answers; the connection itself hands out nothing new.
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(self.conn())
+    }
+
+    /// Open one transaction, run `f`, and commit it when `f` answers `Ok`.
+    ///
+    /// One call is one transaction: this is the whole write protocol for the
+    /// pool, because every mutation in the sibling modules either commits a
+    /// complete change (object, locations, ledger, reservations) or writes
+    /// nothing at all. An `Err` from `f` rolls the transaction back -- dropping
+    /// the `Transaction` is the rollback -- and the catalog is left exactly as it
+    /// was.
+    ///
+    /// `E: From<rusqlite::Error>` so the caller keeps its own error type
+    /// (`ObjectError`, `JournalError`, `FederationError`) instead of flattening
+    /// every refusal into one.
+    ///
+    /// # Errors
+    ///
+    /// `f`'s refusal, or a sqlite failure opening or committing the transaction.
+    pub fn write<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut rusqlite::Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        let mut transaction = self.conn_mut().transaction()?;
+        let value = f(&mut transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+
     /// Bring the file from `from` up to [`SCHEMA_VERSION`], one transaction per
     /// step.
     ///
@@ -603,6 +649,51 @@ mod tests {
     fn a_negative_schema_version_is_a_corrupt_row() {
         let error = refuse_schema(-1, true).unwrap_err();
         assert!(matches!(error, FederationError::CorruptRow { .. }));
+    }
+
+    /// The two doors the store uses: a read sees committed state, and a write is
+    /// one transaction that either lands completely or not at all.
+    #[test]
+    fn the_read_and_write_doors_agree_with_the_transaction() {
+        let (_dir, mut catalog) = fresh("db-doors");
+
+        let seq_before = catalog.read(catalog_seq).unwrap();
+        catalog
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE pool_state SET seq = seq + 1, updated_at_ms = 2_000 WHERE id = 1",
+                    [],
+                )?;
+                Ok::<_, FederationError>(())
+            })
+            .unwrap();
+        assert_eq!(
+            catalog.read(catalog_seq).unwrap(),
+            seq_before + 1,
+            "a committed transaction is visible through the read door"
+        );
+
+        let refused = catalog.write(|tx| {
+            tx.execute("UPDATE pool_state SET seq = seq + 10 WHERE id = 1", [])?;
+            Err::<(), _>(FederationError::CorruptRow {
+                table: "pool_state",
+                id: "1".to_owned(),
+                reason: "the test said no".to_owned(),
+            })
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            catalog.read(catalog_seq).unwrap(),
+            seq_before + 1,
+            "a refused transaction leaves no half-written state behind"
+        );
+    }
+
+    fn catalog_seq(conn: &Connection) -> Result<u64> {
+        let stored: i64 = conn.query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
+        Ok(u64::try_from(stored).unwrap_or(0))
     }
 
     #[test]
