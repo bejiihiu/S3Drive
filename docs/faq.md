@@ -56,6 +56,12 @@ the requests. A mount can be left out of `--all` with `enabled = false`
 and still started by name. The full design is in
 [multi-volume mounts](architecture/multi-mount.md).
 
+The one thing several drives cannot share is a **managed** bucket: its keys are
+entry ids from each mount's own index, so two mounts of one bucket would write
+the same path to two keys and drift apart silently. Give each drive its own
+bucket, or use `namespace = "native"` (paths are keys, several writers are
+allowed) when two machines really do share one bucket.
+
 ## Which S3 providers are supported?
 
 The provider adapter is written against `aws-sdk-s3` and targets any
@@ -91,17 +97,25 @@ Both are namespace modes for mapping bucket keys to Windows paths
   reserved service prefix; file data is addressed by entry id, not by
   path. Renames become cheap index operations, and empty directories
   work. The trade-off: the bucket is dedicated to S3Drive and opaque
-  to other tools.
+  to other tools — and one mount owns it, because the ids that make
+  renames cheap come from that mount's own index (see below).
 
 ## What happens when two clients write the same file?
 
-On providers with conditional writes, the second commit fails with a
-precondition error: the local staging copy is kept and the conflict is
-surfaced to the caller instead of silently overwriting the newer
+In **native** mode, on providers with conditional writes, the second commit
+fails with a precondition error: the local staging copy is kept and the conflict
+is surfaced to the caller instead of silently overwriting the newer
 remote version. On providers where conditional writes are unproven, a
 commit that needs a condition is refused with that reason rather than
 pretending the guarantee exists — unless the document opts into
 last-writer-wins with `unconditional_commits = true`.
+
+In **managed** mode there is no such conflict to detect: each mount's object
+keys are entry ids from that mount's index, so two mounts of one bucket write
+the same path to two different keys and never collide. That is why
+`namespace = "managed"` accepts only `consistency = "exclusive"` (one writer,
+held by a lock) or `"readonly"`; the configuration layer refuses
+managed + optimistic with an explanation instead of letting the volumes drift.
 
 ## What if I want only one writer at all?
 
@@ -116,6 +130,28 @@ mount on the same prefix does not look for it — and the endpoint has to
 have `conditional_writes = "confirmed"`, because the lock is a
 conditional create. The details are in
 [consistency and recovery](architecture/consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object).
+
+A **managed** namespace is refused with `consistency = "optimistic"`, because
+its object keys are entry ids from the mount's own index: two mounts of one
+bucket would map the same path onto two keys and drift apart without ever
+reporting a conflict. Managed mounts are `exclusive` (one writer) or
+`readonly` (none). `optimistic` belongs to the native namespace, where the path
+*is* the key and the commit's write condition catches the second writer.
+
+## How do I send a report?
+
+```console
+s3drive doctor --bundle %USERPROFILE%\Desktop\s3drive-report
+```
+
+That writes a folder with the build and its features, the configuration as the
+mount sees it, `status --json`, the doctor report, the mount list, the metric
+surface and the install manifest, and prints where it went. It needs no bucket
+and no mounted volume, so it works on the machine that is broken. Nothing in it
+is a secret: keys live in `credentials.dpapi` and never in the document, and
+every line that names a key is dropped while the bundle is written. Compress the
+folder and attach it — the file list is in
+[the CLI reference](cli.md#the-support-bundle).
 
 ## How does caching work?
 

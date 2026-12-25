@@ -148,6 +148,7 @@ s3drive setup             # wizard: bucket, letter, autostart, keys, endpoint ch
 s3drive probe --mount default --write   # measure the endpoint, record the profile
 s3drive config validate   # check the configuration document
 s3drive doctor            # pre-flight: config, drive letters, profile, endpoints
+s3drive doctor --bundle <dir>   # the same findings as a folder to send
 s3drive status            # config, service and cache on one screen
 s3drive cache inspect     # what the disk cache holds right now
 s3drive service install   # register the Windows service

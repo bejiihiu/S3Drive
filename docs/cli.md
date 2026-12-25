@@ -58,7 +58,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive cache unpin <path> [--mount NAME]` | Hand a path's pinned blocks back to eviction | the bytes become reclaimable in the same call |
 | `s3drive cache prefetch <path> [--mount NAME]` | Fetch a path's blocks into the cache before something reads them | needs the bucket and an unmounted volume; Ctrl+C stops it and keeps what was fetched |
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
-| `s3drive doctor` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line |
+| `s3drive doctor [--bundle DIR]` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line; `--bundle` also writes a support folder — see [Sending a report](faq.md#how-do-i-send-a-report) |
 | `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
 | `s3drive service install [--start auto\|demand] [--autostart]` | Register the Windows service with the SCM | `--autostart` also installs the logon task that mounts drives for interactive users; `s3drive setup` installs the logon task by default, because the service itself mounts nothing yet |
@@ -246,6 +246,43 @@ with something worth knowing — and `1` when at least one check failed, with th
 same findings already printed. The summary line counts both:
 `9 checks, 1 failed, 0 warnings`.
 
+### The support bundle
+
+`doctor --bundle DIR` writes everything above into a folder, for the case where
+the machine cannot explain itself over the phone:
+
+```console
+s3drive doctor --bundle C:\Users\me\Desktop\s3drive-report
+```
+
+| File | What it holds |
+| --- | --- |
+| `version.txt` | the build, its target and the features compiled in |
+| `config.toml` | the document as this build reads it: the parsed config re-printed, so it is the effective one. Lines that name a key are dropped — see below |
+| `config.error.txt` / `config.missing.txt` | instead of `config.toml`: why it did not load (the parser's excerpt is left out; it quotes the line it choked on), or that there is no document at all |
+| `status.json` | the `status --json` document: config, service, cache, per-mount engine state |
+| `doctor.txt` | the report above, endpoint checks included |
+| `mounts.txt` | one line per configured mount and its presence |
+| `logs.txt` | this build logs to the Windows event log, never to a file, so the file says that instead of pretending to be empty |
+| `metrics.txt` | the metric surface of this process, or the sentence saying the build has no `metrics` feature |
+| `install-manifest.toml` / `install-manifest.txt` | what setup put on the machine, or that setup never ran here |
+| `bundle.json` | the list of the files above (`schema`, tool, version, names and sizes). It does not list itself |
+
+The folder is a directory, not an archive: Windows has no `tar`, and zipping is
+the recipient's one click. What it never contains: S3 keys, the DPAPI file or
+its contents. Keys live in `credentials.dpapi` and are never part of the
+document; anything that came from a hand-edited file is passed through a
+line filter that drops every line naming a key (`access_key`, `secret_*`,
+`password`, `*_key`, …). Attaching the folder to a ticket is safe by
+construction, and the `config.toml` it carries is the document that was in
+effect, not a screenshot.
+
+The bundle needs no bucket, no mounted volume and no working config: a document
+that does not parse becomes a finding, and only a filesystem that refuses the
+directory fails the command. The exit code is the report's: `0` clean, `1` with
+a failed check — and the folder is written either way, because the run that
+needs it most is the failing one.
+
 ## Pinning and prefetching
 
 Two cache features are about a *file*, not about a block: keeping it and
@@ -295,6 +332,7 @@ applies it on the way up:
 [mounts.production]
 endpoint = "https://s3.example.com"
 bucket = "my-projects"
+namespace = "native"
 pins = ["photos/2024", "docs/report.pdf"]
 ```
 
@@ -563,6 +601,7 @@ So each mount states what its provider honours:
 endpoint = "https://s3.eu-central-1.amazonaws.com"
 bucket = "my-projects"
 drive_letter = "S:"
+namespace = "native"
 
 [mounts.production.capabilities]
 # confirmed = probed and honoured, unavailable = probed and ignored,

@@ -134,13 +134,57 @@ zero extra latency, and an external change is found out at the next commit — a
 a conflict, with the local bytes kept. The knob exists for endpoints where a
 `HEAD` on every open costs more than a stale size does.
 
-**Several clients at once.** Optimistic concurrency with a short blind window:
-each mount commits against the revision it last saw. Within the TTL two mounts
-may report different sizes for the same file; whoever writes first wins the
-base, and the second one gets `FsError::Conflict` and keeps its bytes in
+**Several clients at once.** In native mode, optimistic concurrency with a short
+blind window: each mount commits against the revision it last saw. Within the TTL
+two mounts may report different sizes for the same file; whoever writes first
+wins the base, and the second one gets `FsError::Conflict` and keeps its bytes in
 staging (`s3drive-consistency` copies them into the conflict area before any
 resolution is reported). Nothing is merged, retried with a fresh base, or
-repaired behind the user's back.
+repaired behind the user's back. A managed namespace has no such window because
+it has no shared keys to compare — see the next section.
+
+## Managed namespaces are single-writer, and the config says so
+
+A managed namespace addresses file data by entry id (`.s3drive/data/<entry-id>`,
+see [namespace](namespace.md#managed-mode)) and those ids come from *this
+mount's* index. Two mounts of one bucket therefore build two indexes, and the
+same path becomes two different keys: nothing overwrites anything, nothing
+returns 412, and the two volumes recount the tree differently from the first
+write on. Optimistic concurrency has nothing to check, because the objects the
+two mounts write are not the same objects. That is the failure this mode cannot
+report, and `optimistic` under `managed` was exactly how a document asked for it.
+
+The rule in [`MountConfig::validate`](../../crates/s3drive-config/src/mount.rs)
+follows from the address scheme, not from taste:
+
+| `namespace` | `exclusive` | `optimistic` | `readonly` |
+| --- | --- | --- | --- |
+| `managed` | allowed (needs `conditional_writes = "confirmed"`) | **refused** | allowed |
+| `native` | allowed (needs `conditional_writes = "confirmed"`) | allowed | allowed |
+
+- a managed mount is `exclusive` (the lock below holds the one writer) or
+  `readonly` (nobody writes, so nothing diverges);
+- `optimistic` is a promise native mode can keep: there the path *is* the key,
+  so a second writer commits against a revision both mounts can see and the
+  write condition turns it into `FsError::Conflict` with the local bytes kept;
+- the refusal names the field and the three ways out (`exclusive`, `readonly`,
+  `namespace = "native"`), and it fires at load — before a drive letter, before
+  a journal, before the first write.
+
+A managed mount that cannot take the lock (an endpoint that never confirmed
+conditional writes) is written `readonly` rather than `exclusive`: the volume
+mounts, keeps its dedicated layout and refuses to save, which is honest, and it
+is the same downgrade the installer's endpoint check applies
+(`InstallPlan::without_writer_lock`). The alternative — a lock the provider
+ignores — is the silent sharing this whole section exists to prevent.
+
+Migrating a machine that has `namespace = "managed"` and
+`consistency = "optimistic"` (the pair earlier installers wrote): either add
+`consistency = "exclusive"` together with a confirmed profile
+(`s3drive probe --mount <name> --write`), or `consistency = "readonly"` if the
+volume is only read, or switch to `namespace = "native"` **only** if the bucket
+is not already addressed by ids — switching re-addresses every object, so a
+bucket already in use keeps its layout and gains a writer mode instead.
 
 ## Exclusive mode: one writer, by a lock object
 
@@ -566,7 +610,8 @@ test did not actually visit proves nothing.
 - **Process kill** (`tests/process_kill.rs`): a real child process
   killed mid-write leaves a recoverable write (gated behind
   `S3DRIVE_FAULT_PROCESS=1`).
-- **Races** (`tests/races.rs`): two volumes over one bucket — the
+- **Races** (`tests/races.rs`): two volumes over one bucket, the same path in
+  native mode — the
   second writer gets a conflict with its local bytes kept, never a
   silent overwrite; a reader during a commit gets the old version or an
   error, never a mix. Both are driven by a gate, not a sleep, so the
