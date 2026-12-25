@@ -72,29 +72,28 @@ drive_letter = "s:"
 namespace = "native"
 "#;
 
-    /// A config file in the OS temp dir; the caller cleans up.
-    fn write_temp(name: &str, text: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("s3drive-cli-config-{name}"));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A config file in a scratch dir that removes itself with the guard.
+    fn write_temp(name: &str, text: &str) -> (s3drive_testkit::TestDir, PathBuf) {
+        let dir = s3drive_testkit::TestDir::new(&format!("cli-config-{name}"));
         let path = dir.join("config.toml");
         std::fs::write(&path, text).unwrap();
-        path
+        (dir, path)
     }
 
     #[test]
     fn validate_summarizes_a_good_document() {
-        let path = write_temp("valid", VALID);
+        let (_dir, path) = write_temp("valid", VALID);
         let report = validate_report(&path).unwrap();
         assert!(report.contains("is valid"), "{report}");
         assert!(report.contains("production"), "{report}");
         assert!(report.contains("S:"), "{report}");
         assert!(report.contains("1073741824"), "{report}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn missing_file_says_which_path_to_create() {
-        let path = std::env::temp_dir().join("s3drive-cli-config-absent/none.toml");
+        let absent = s3drive_testkit::TestDir::new("cli-config-absent");
+        let path = absent.join("none.toml");
         let err = validate_report(&path).unwrap_err();
         assert!(matches!(err, CliError::ConfigMissing { .. }), "{err:?}");
         assert_eq!(err.exit_code(), crate::EXIT_FAILURE);
@@ -103,7 +102,7 @@ namespace = "native"
 
     #[test]
     fn invalid_document_names_the_file_and_the_field() {
-        let path = write_temp(
+        let (_dir, path) = write_temp(
             "bad",
             "[mounts.production]\nendpoint = \"ftp://x\"\nbucket = \"b\"\n",
         );
@@ -113,16 +112,14 @@ namespace = "native"
             other => panic!("expected Config error, got {other:?}"),
         }
         assert!(err.to_string().contains("endpoint"), "{err}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn show_prints_toml_that_round_trips() {
-        let path = write_temp("show", VALID);
+        let (_dir, path) = write_temp("show", VALID);
         let text = show_report(&path).unwrap();
         let reparsed = Config::from_toml_str(&text).unwrap();
         assert_eq!(reparsed.mounts["production"].bucket, "my-projects");
         assert!(text.contains("max_size"), "{text}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

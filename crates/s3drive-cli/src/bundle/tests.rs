@@ -23,18 +23,8 @@ namespace = "native"
 conditional_writes = "confirmed"
 "#;
 
-fn scratch(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "s3drive-cli-bundle-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("cli-bundle-{tag}"))
 }
 
 fn config_at(root: &Path, text: &str) -> PathBuf {
@@ -178,7 +168,6 @@ fn a_bundle_holds_its_files_and_no_secret() {
 
     assert!(!bundle.render().is_empty());
     assert_no_secret(&out);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A document nobody can parse is a finding, not a reason to give up -- and the
@@ -215,7 +204,6 @@ fn a_broken_document_is_reported_without_its_secret() {
     assert!(!mounts.is_empty(), "{mounts}");
 
     assert_no_secret(&out);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A machine with no document at all still produces a bundle: that is the state
@@ -239,7 +227,6 @@ fn a_machine_without_a_document_still_produces_a_bundle() {
     assert!(note.contains("no configuration document"), "{note}");
     let status = std::fs::read_to_string(out.join("status.json")).unwrap();
     assert!(status.contains("missing"), "{status}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The two files this build cannot fill say why: there is no log file, and
@@ -268,7 +255,6 @@ fn the_log_note_and_the_metrics_file_say_what_they_are() {
     assert!(manifest.contains("not installed by setup"), "{manifest}");
     let version = std::fs::read_to_string(out.join("version.txt")).unwrap();
     assert!(version.contains(env!("CARGO_PKG_VERSION")), "{version}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The bundle is a diagnosis, so an unreachable endpoint is written, not thrown:
@@ -291,7 +277,6 @@ fn an_unreachable_endpoint_is_a_finding_not_a_failed_bundle() {
     let doctor = std::fs::read_to_string(out.join("doctor.txt")).unwrap();
     assert!(doctor.contains("FAIL endpoint"), "{doctor}");
     assert!(doctor.contains("timed out"), "{doctor}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A path that is already a file is refused by name: writing over it would
@@ -313,7 +298,6 @@ fn a_bundle_path_that_is_a_file_is_refused() {
     .expect_err("a file in the way is an error");
     assert!(error.to_string().contains("report.txt"), "{error}");
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "not a directory");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The redactor is the one thing standing between a hand-edited document and a

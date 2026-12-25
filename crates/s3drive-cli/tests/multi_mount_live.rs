@@ -110,7 +110,6 @@ fn two_mounts_come_up_and_go_down_together() {
     }
 
     assert_eq!(live(&config), 0, "`s3drive mounts` still shows a mount");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two letters nothing on this machine holds, highest first.
@@ -126,12 +125,8 @@ fn two_free_letters() -> Option<(String, String)> {
     }
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("s3drive-multi-mount-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a temp directory for the two mounts");
-    dir
+fn temp_dir(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("multi-mount-{tag}"))
 }
 
 /// A document with two mounts, a cache directory nobody else uses, and an

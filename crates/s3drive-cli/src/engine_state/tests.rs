@@ -3,7 +3,6 @@
 //! The probes against a real index: the states below are the ones the engine
 //! leaves behind after a crash, a conflict and a truncated staging file.
 
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use s3drive_cache::{CacheDirReport, CacheError};
@@ -25,19 +24,9 @@ fn now() -> SystemTime {
     ts(NOW)
 }
 
-/// A scratch directory per test, cleaned up by the caller.
-fn scratch(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "s3drive-cli-state-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A scratch directory per test, removed when the guard drops.
+fn scratch(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("cli-state-{tag}"))
 }
 
 fn mount() -> MountConfig {
@@ -80,7 +69,6 @@ fn a_mount_that_never_ran_reports_nothing_rather_than_an_error() {
     assert!(!state.cache.present);
     assert_eq!(state.cache.problem, None);
     assert_eq!(state.recovery.retried, 0);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -123,7 +111,6 @@ fn open_operations_are_counted_by_state_and_by_age() {
     assert_eq!(state.journal.newest_age_seconds, Some(300));
     assert_eq!(state.recovery.retried, 0, "no pass has touched them yet");
     assert_eq!(state.recovery.retried, 0);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -148,7 +135,6 @@ fn a_recovery_retry_stamp_shows_up_as_recovery_activity() {
     assert_eq!(state.recovery.retried, 1);
     assert_eq!(state.recovery.max_retries, 1);
     assert_eq!(state.recovery.newest_retry_age_seconds, Some(60));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -170,7 +156,6 @@ fn a_dirty_staging_file_is_counted_with_its_bytes_and_its_age() {
     assert_eq!(state.staging.dirty_bytes, 4096);
     assert_eq!(state.staging.oldest_dirty_age_seconds, Some(900));
     assert_eq!(state.staging.corrupt, 0);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -211,7 +196,6 @@ fn a_staging_file_that_lost_bytes_is_reported_the_way_the_engine_refuses_it() {
         "{:?}",
         state.staging.corrupt_examples
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -235,7 +219,6 @@ fn a_pinned_staging_file_is_counted_apart_from_the_dirty_ones() {
     assert_eq!(state.staging.pinned_files, 1);
     assert_eq!(state.staging.pinned_bytes, 1024);
     assert_eq!(state.staging.corrupt, 0, "a held file is not a lost file");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -288,7 +271,6 @@ fn only_parked_conflicts_count_as_open() {
     assert_eq!(state.conflicts.oldest_open_age_seconds, Some(3600));
     assert_eq!(state.conflicts.corrupt, 1);
     assert_eq!(state.conflicts.problem, None);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The record the engine actually writes is the record this probe reads: the
@@ -328,7 +310,6 @@ async fn a_record_written_by_the_engine_reads_as_an_open_conflict() {
     );
     assert_eq!(state.conflicts.corrupt, 0, "the engine's format parses");
     assert_eq!(state.conflicts.problem, None);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -343,7 +324,6 @@ fn a_block_directory_the_cli_cannot_read_is_degraded_not_an_error() {
         summary.problem.as_deref(),
         Some("cache bookkeeping error: access is denied")
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -352,7 +332,6 @@ fn an_empty_cache_directory_is_present_and_available() {
     let summary = cache_from(&root, Ok(CacheDirReport::default()));
     assert!(!summary.present, "the scan found no root");
     assert_eq!(summary.problem, None);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -384,7 +363,6 @@ fn a_clock_that_ran_ahead_reads_as_zero_not_as_a_negative_age() {
 
     let state = collect("work", &mount(), &layout, &root.join("cache"), now());
     assert_eq!(state.journal.oldest_age_seconds, Some(0));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -413,7 +391,6 @@ fn the_index_is_opened_without_writing_to_it() {
         after.modified().unwrap(),
         "a probe must not touch the index"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The state file the mount would leave behind if its namespace mode changed
@@ -430,12 +407,12 @@ fn an_index_that_cannot_be_opened_is_a_problem_not_a_panic() {
     assert!(state.index.problem.is_some(), "{:?}", state.index);
     assert_eq!(state.journal.problem, state.index.problem);
     assert_eq!(state.journal.open, 0);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn the_layout_keeps_index_staging_and_conflicts_apart() {
-    let layout = Layout::under(std::env::temp_dir().join("s3drive-cli-state-layout"));
+    let root = scratch("layout");
+    let layout = Layout::under(&root);
     assert_eq!(layout.index("work").file_name().unwrap(), "index.db");
     assert_eq!(layout.staging("work").file_name().unwrap(), "staging");
     assert_eq!(layout.conflicts("work").file_name().unwrap(), "conflicts");

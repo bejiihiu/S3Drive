@@ -94,15 +94,12 @@ mod tests {
 
     #[test]
     fn a_missing_file_says_how_to_fix_it() {
-        let dir = std::env::temp_dir().join("s3drive-cli-credentials-missing");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = s3drive_testkit::TestDir::new("cli-credentials-missing");
         let path = dir.join("nope.dpapi");
         let error = load("work", &mount(Some(path.clone()), true)).unwrap_err();
         let text = error.to_string();
         assert!(text.contains(&path.display().to_string()), "{text}");
         assert!(text.contains("s3drive setup reconfigure"), "{text}");
         assert!(text.contains("use_installer_credentials = false"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

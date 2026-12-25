@@ -58,7 +58,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 #[test]
 fn the_engine_gets_the_values_the_document_names() {
-    let root = std::env::temp_dir().join(format!("s3drive-cli-engine-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-engine");
     let config = document(&root);
     let mount = config.mounts["work"].clone();
     let layout = Layout::under(&root);
@@ -108,12 +108,11 @@ fn the_engine_gets_the_values_the_document_names() {
     drop(opened);
     // the index and cache hold handles until they drop; a cleanup that
     // races them is not what this test is about
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_stated_profile_reaches_the_client_and_silences_the_note() {
-    let root = std::env::temp_dir().join(format!("s3drive-cli-profile-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-profile");
     let mut config = document(&root);
     let mount = config.mounts.get_mut("work").unwrap();
     mount.capabilities.conditional_writes = CapabilityState::Confirmed;
@@ -137,7 +136,7 @@ fn a_stated_profile_reaches_the_client_and_silences_the_note() {
 fn an_unconfirmed_profile_refuses_the_first_commit() {
     // the store is a real adapter over a bogus endpoint: the refusal has to
     // happen before any request, so nothing here is slow or flaky
-    let root = std::env::temp_dir().join(format!("s3drive-cli-refusal-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-refusal");
     let config = document(&root);
     let mount = config.mounts["work"].clone();
     let layout = Layout::under(&root);
@@ -174,12 +173,11 @@ fn an_unconfirmed_profile_refuses_the_first_commit() {
     );
     drop(handle);
     drop(opened);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn the_escape_hatch_is_what_makes_the_engine_write_unconditionally() {
-    let root = std::env::temp_dir().join(format!("s3drive-cli-hatch-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-hatch");
     let mut config = document(&root);
     config.mounts.get_mut("work").unwrap().unconditional_commits = true;
     let mount = config.mounts["work"].clone();
@@ -188,12 +186,11 @@ fn the_escape_hatch_is_what_makes_the_engine_write_unconditionally() {
     assert!(engine_config("work", &mount, &layout).unconditional_commits);
     // and an operator who accepted the trade does not get lectured
     assert!(provider::unproven_notice("work", &mount).is_none());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_missing_key_file_stops_the_mount_instead_of_guessing() {
-    let root = std::env::temp_dir().join(format!("s3drive-cli-keys-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-keys");
     std::fs::create_dir_all(&root).unwrap();
     let mut config = document(&root);
     let mount = config.mounts.get_mut("work").unwrap();
@@ -215,7 +212,6 @@ fn a_missing_key_file_stops_the_mount_instead_of_guessing() {
         .expect("a missing key file stops the mount");
     let text = error.to_string();
     assert!(text.contains("use_installer_credentials = false"), "{text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The file the installer writes is the file the mount reads: same crate,
@@ -239,7 +235,7 @@ fn the_installers_key_file_is_what_the_mount_reads() {
         }
     }
 
-    let root = std::env::temp_dir().join(format!("s3drive-cli-fixture-{}", uuid_like()));
+    let root = s3drive_testkit::TestDir::new("cli-fixture");
     std::fs::create_dir_all(&root).unwrap();
     let install = InstallerLayout::rooted(&root);
     let keys = s3drive_installer::Credentials::new("AKIAEXAMPLEKEY", "top-secret-value");
@@ -267,7 +263,6 @@ fn the_installers_key_file_is_what_the_mount_reads() {
     ));
     assert!(live.is_ok(), "{:?}", live.err().map(|e| e.to_string()));
     drop(live);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -325,14 +320,14 @@ fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
 /// leaves: an operation with nothing staged, one whose staged bytes are
 /// gone, and one the bucket already accepted.
 struct Crash {
-    root: PathBuf,
+    root: s3drive_testkit::TestDir,
     committed: PathBuf,
     open_before: usize,
 }
 
 impl Crash {
     fn seed(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("s3drive-cli-mount-{tag}-{}", uuid_like()));
+        let root = s3drive_testkit::TestDir::new(&format!("cli-mount-{tag}"));
         let config = document(&root);
         let mount = config.mounts["work"].clone();
         let layout = Layout::under(&root);
@@ -401,12 +396,6 @@ impl Crash {
             committed,
             open_before,
         }
-    }
-}
-
-impl Drop for Crash {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -525,15 +514,4 @@ fn a_sweep_at_mount_removes_what_no_longer_belongs() {
         }
         drop(opened);
     }
-}
-
-/// No dependency for a unique temp name: the clock plus a counter is
-/// enough for tests that only need different directories.
-fn uuid_like() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{nanos}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }

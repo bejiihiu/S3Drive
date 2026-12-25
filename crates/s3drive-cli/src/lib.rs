@@ -548,22 +548,11 @@ mod tests {
                 .unwrap()
                 .contains("FAIL endpoint")
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A scratch directory per test, cleaned up by the caller.
-    fn scrub(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "s3drive-cli-run-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A scratch directory per test, removed when the guard drops.
+    fn scrub(tag: &str) -> s3drive_testkit::TestDir {
+        s3drive_testkit::TestDir::new(&format!("cli-run-{tag}"))
     }
 
     /// One mount on a free drive letter, pointed at `endpoint`.

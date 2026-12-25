@@ -164,8 +164,8 @@ mod tests {
 
     #[test]
     fn inspecting_a_missing_root_reports_an_empty_cache() {
-        let root = std::env::temp_dir().join("s3drive-cli-cache-absent");
-        let text = inspect_report(&root).unwrap();
+        let dir = s3drive_testkit::TestDir::new("cli-cache-absent");
+        let text = inspect_report(&dir.join("absent")).unwrap();
         assert!(text.contains("no cache"), "{text}");
     }
 
@@ -177,8 +177,8 @@ mod tests {
 
     #[test]
     fn clear_on_an_empty_root_removes_nothing() {
-        let root = std::env::temp_dir().join("s3drive-cli-cache-clear-none");
-        let text = clear_report(&root, true).unwrap();
+        let dir = s3drive_testkit::TestDir::new("cli-cache-clear-none");
+        let text = clear_report(&dir.join("absent"), true).unwrap();
         assert!(text.contains("removed 0 blocks"), "{text}");
     }
 }
