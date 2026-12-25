@@ -8,6 +8,7 @@
 
 pub mod checksum;
 pub mod conditional;
+pub mod encoding;
 pub mod error;
 pub mod ids;
 pub mod key;

@@ -262,6 +262,7 @@ fn core_status(error: &CoreError) -> NTSTATUS {
         | CoreError::InvalidByteRange(_)
         | CoreError::MissingEtagForMatch
         | CoreError::InvalidChecksum(_)
+        | CoreError::ChecksumShape { .. }
         | CoreError::EmptyCompletedParts
         | CoreError::UnorderedCompletedParts(_) => STATUS_INVALID_PARAMETER,
     }

@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 rand = { workspace = true }
+# the base64 codec is re-exported from here: a checksum's wire form is spelled with
+# it, so it lives next to the checksum type instead of above it
+s3drive-core = { path = "../s3drive-core" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
