@@ -197,6 +197,12 @@ revalidate_on_open = true           # ask the bucket on the first open
 revalidate_ttl_ms = 5000            # how long one answer stands; 0 = every open
 ```
 
+One honest limit on the parsing itself: `[cache]` refuses unknown keys
+(`deny_unknown_fields`), so a typo there stops the load with the key named.
+The `[mounts.<name>]` tables do not yet — an unknown key inside a mount is
+ignored quietly, which `s3drive config validate` cannot catch either. A
+misnamed mount key is the one spelling mistake this document swallows.
+
 A deadline that expires fails the adapter operation with
 `STATUS_IO_TIMEOUT`, so the classes mean something: `metadata_ms`
 covers lookups and listings (a couple of index calls), `io_ms` one read
@@ -211,6 +217,7 @@ same configuration.
 
 Layering: built-in defaults, then the TOML file, then `S3DRIVE_*`
 environment overrides, then CLI flags at the application layer. Credentials
-are never read from this file; they come from the OS credential store
-(session processes) or DPAPI-sealed blobs (the service account) at
-startup.
+are never read from this file. A mount reads the DPAPI-sealed key file
+`s3drive setup` wrote (machine scope for a service install, user scope
+for a logon task) or, when `use_installer_credentials = false`, the
+SDK's own credential chain; the Windows credential store plays no part.

@@ -16,8 +16,11 @@ version bump and the tag ship together — see
 ### Added
 
 - External changes are found at open (`s3drive-fs`, `s3drive-config`,
-  `s3drive-cli`): the first look at a file now `HEAD`s its object and adopts a
-  size, revision and modified time that another client moved, so the volume
+  `s3drive-cli`): the first look at a file now `HEAD`s its object and adopts
+  the size and revision another client moved — the entry is dated with the
+  moment the difference was noticed, not with a time from the bucket, since
+  an S3 `HeadObject` answer carries no modifiable timestamp to adopt. So the
+  volume
   stops handing out metadata nobody has checked since. The adopted revision is
   also the base of the next commit, which turns the first write after an
   external change from a false conflict into a successful commit; a vanished
@@ -67,8 +70,9 @@ version bump and the tag ship together — see
   the dirty count, read without opening an engine. Pinning flips the flag
   eviction already respects, so it is the existing policy aimed at files; dirty
   blocks are left alone, a pin list that would push pinned data past
-  `cache.max_size` is skipped and reported instead of applied, and unpin evicts
-  once so the bytes actually come back. See
+  `cache.max_size` is skipped and reported instead of applied, and unpin only
+  clears the pins: the bytes become reclaimable again and go at the next
+  insert-driven eviction, not inside the unpin call itself. See
   [docs/cli.md](docs/cli.md#pinning-and-prefetching) and
   [docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md#pinning-and-warming).
 - Prefetch, reachable (`s3drive-cache`, `s3drive-cli`): `CacheEngine::prefetch`
