@@ -214,6 +214,19 @@ version bump and the tag ship together — see
   block cache leaves the exit code at 0. See
   [docs/cli.md](docs/cli.md#status-and-the-engine-state).
 
+- Multipart resume (`s3drive-fs`, `s3drive-metadata`): a large upload that
+  died is finished instead of restarted. The journal (schema v3) remembers the
+  provider upload id, the layout the parts were cut with and every part the
+  provider accepted, so the next attempt asks `ListParts`, compares each part's
+  etag and size, and sends only what is missing — after a crash, after a failed
+  part, or on a later mount's recovery pass. An upload the provider no longer
+  knows is started over from the staged bytes, which are never dropped. The
+  complete now carries the object checksum when the endpoint confirmed SHA-256:
+  the composite value S3 defines for a multipart object (SHA-256 over the raw
+  digests of its parts), and every part carries its own digest, so a body that
+  does not match fails at the endpoint. See
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#multipart-resume).
+
 ### Changed
 
 - Block cache (`s3drive-cache`): the block size is configuration, not a
@@ -236,7 +249,8 @@ version bump and the tag ship together — see
   bytes when the provider confirmed the algorithm. Multipart parts of a
   larger commit now upload in parallel under `multipart.max_concurrency`
   (capped at 16, memory bounded by concurrency × part size); a part failure
-  still aborts the upload.
+  keeps the upload (it is what the resume continues from) instead of aborting
+  it, and only a refused complete aborts.
 
 ### Removed
 

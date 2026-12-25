@@ -11,6 +11,7 @@ use crate::db::ts_from_i64;
 use crate::error::{MetadataError, Result};
 use crate::staging::staging_path_text;
 
+use super::multipart::MultipartProgress;
 use super::state::{JournalOpType, JournalState};
 
 /// One journal row, start to finish.
@@ -33,6 +34,9 @@ pub struct JournalOperation {
     pub staging_path: Option<PathBuf>,
     /// Current lifecycle state.
     pub state: JournalState,
+    /// Multipart upload this operation is writing into, and how far it got.
+    /// Empty until a commit actually starts a multipart upload.
+    pub multipart: MultipartProgress,
     /// How many times recovery has resurrected this operation.
     pub retry_count: u32,
     /// When the operation began.
@@ -43,7 +47,7 @@ pub struct JournalOperation {
 
 pub(crate) const JOURNAL_COLUMNS: &str = "id, entry_id, object_key, op_type, base_etag, \
     base_version_id, local_etag, local_version_id, staging_path, state, \
-    retry_count, created_at, updated_at";
+    upload_id, parts_done, object_size, part_size, retry_count, created_at, updated_at";
 
 #[derive(Debug)]
 pub(crate) struct RawJournal {
@@ -57,6 +61,10 @@ pub(crate) struct RawJournal {
     pub local_version_id: Option<String>,
     pub staging_path: Option<String>,
     pub state: String,
+    pub upload_id: Option<String>,
+    pub parts_done: String,
+    pub object_size: Option<i64>,
+    pub part_size: Option<i64>,
     pub retry_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -74,6 +82,10 @@ pub(crate) fn raw_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJourna
         local_version_id: row.get("local_version_id")?,
         staging_path: row.get("staging_path")?,
         state: row.get("state")?,
+        upload_id: row.get("upload_id")?,
+        parts_done: row.get("parts_done")?,
+        object_size: row.get("object_size")?,
+        part_size: row.get("part_size")?,
         retry_count: row.get("retry_count")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -97,6 +109,14 @@ pub(crate) fn journal_from_raw(raw: RawJournal) -> Result<JournalOperation> {
         .ok_or_else(|| corrupt(format!("unknown state {:?}", raw.state)))?;
     let retry_count =
         u32::try_from(raw.retry_count).map_err(|_| corrupt("negative retry_count".to_owned()))?;
+    let size_or = |value: Option<i64>, column: &str| -> Result<Option<u64>> {
+        match value {
+            None => Ok(None),
+            Some(v) => u64::try_from(v)
+                .map(Some)
+                .map_err(|_| corrupt(format!("negative {column} {v}"))),
+        }
+    };
     Ok(JournalOperation {
         id,
         entry_id,
@@ -112,6 +132,12 @@ pub(crate) fn journal_from_raw(raw: RawJournal) -> Result<JournalOperation> {
         },
         staging_path: raw.staging_path.map(PathBuf::from),
         state,
+        multipart: MultipartProgress {
+            upload_id: raw.upload_id,
+            object_size: size_or(raw.object_size, "object_size")?,
+            part_size: size_or(raw.part_size, "part_size")?,
+            parts: super::multipart::decode_parts(&raw.id, &raw.parts_done)?,
+        },
         retry_count,
         created_at: ts_from_i64(raw.created_at),
         updated_at: ts_from_i64(raw.updated_at),

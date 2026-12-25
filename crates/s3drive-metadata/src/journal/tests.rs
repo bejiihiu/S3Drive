@@ -7,7 +7,7 @@ use crate::db::MetadataDb;
 use crate::namespace_store::NamespaceStore;
 use s3drive_namespace::{EntryId, EntryState, NamespaceMode, Revision};
 
-use super::{JournalOpType, JournalState, JournalStore};
+use super::{JournalOpType, JournalState, JournalStore, PartRecord};
 
 fn ts(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
@@ -334,5 +334,120 @@ fn commit_file_rolls_back_on_bad_entry() {
     assert_eq!(op_again.state, JournalState::Uploading);
     let entry_again = db.get_entry(file_id).unwrap().unwrap();
     assert_eq!(entry_again.state, EntryState::DeletePending);
+    cleanup(&path);
+}
+
+fn part(number: u32, size: u64) -> PartRecord {
+    PartRecord {
+        part_number: number,
+        etag: format!("\"p{number}\""),
+        size,
+        checksum: Some(format!("c{number}")),
+    }
+}
+
+/// The whole point of the multipart columns: a part that landed before a crash
+/// is still known after it, so the next attempt sends only what is missing.
+#[test]
+fn multipart_progress_survives_a_reopen() {
+    let (mut db, path) = test_db("multipart");
+    let file_id = put_file(&mut db, "big.bin", ts(1));
+    let op = db
+        .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
+        .unwrap();
+    assert!(
+        !op.multipart.is_resumable(),
+        "a fresh operation points at no upload"
+    );
+
+    let op = db
+        .set_journal_multipart(op.id, "upload-7", 12, 5, ts(20))
+        .unwrap();
+    assert_eq!(op.multipart.upload_id.as_deref(), Some("upload-7"));
+    assert_eq!(op.multipart.object_size, Some(12));
+    assert_eq!(op.multipart.part_size, Some(5));
+    assert!(op.multipart.parts.is_empty(), "a new upload has no parts");
+
+    db.record_journal_part(op.id, &part(1, 5), ts(21)).unwrap();
+    let op = db.record_journal_part(op.id, &part(2, 5), ts(22)).unwrap();
+    assert_eq!(op.multipart.parts.len(), 2);
+    drop(db);
+
+    // reopen the file: the records came from sqlite, not from memory
+    let mut db = MetadataDb::open(
+        &path,
+        NamespaceMode::Managed(Default::default()),
+        ts(1_000_000_000),
+    )
+    .unwrap();
+    let remembered = db.get_journal(op.id).unwrap().unwrap().multipart;
+    assert_eq!(remembered.upload_id.as_deref(), Some("upload-7"));
+    assert!(remembered.matches_layout(12, 5));
+    assert_eq!(remembered.part(1), Some(&part(1, 5)));
+    assert_eq!(remembered.part(2), Some(&part(2, 5)));
+
+    // a new upload id starts from an empty part list
+    let reset = db
+        .set_journal_multipart(op.id, "upload-9", 12, 5, ts(30))
+        .unwrap();
+    assert_eq!(reset.multipart.upload_id.as_deref(), Some("upload-9"));
+    assert!(
+        reset.multipart.parts.is_empty(),
+        "parts of a dead upload are not evidence about a new one"
+    );
+
+    // and forgetting it leaves nothing resumable behind
+    let cleared = db.clear_journal_multipart(op.id, ts(31)).unwrap();
+    assert!(!cleared.multipart.is_resumable());
+    assert_eq!(cleared.multipart.object_size, None);
+    assert!(cleared.multipart.parts.is_empty());
+    cleanup(&path);
+}
+
+/// Re-recording a part number is how a part re-sent after an etag mismatch is
+/// noted: the same number, the new etag, one record.
+#[test]
+fn recording_a_part_twice_keeps_one_record() {
+    let (mut db, path) = test_db("multipart-repeat");
+    let file_id = put_file(&mut db, "big.bin", ts(1));
+    let op = db
+        .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
+        .unwrap();
+    let op = db
+        .set_journal_multipart(op.id, "u1", 12, 5, ts(11))
+        .unwrap();
+
+    db.record_journal_part(op.id, &part(1, 5), ts(12)).unwrap();
+    let replaced = PartRecord {
+        part_number: 1,
+        etag: "\"again\"".to_owned(),
+        size: 5,
+        checksum: None,
+    };
+    let op = db.record_journal_part(op.id, &replaced, ts(13)).unwrap();
+    assert_eq!(op.multipart.parts, vec![replaced]);
+    cleanup(&path);
+}
+
+/// A part list that cannot be read is a corrupt row, and reading the operation
+/// says so instead of pretending the upload has no parts.
+#[test]
+fn a_garbage_part_list_is_a_corrupt_row() {
+    let (mut db, path) = test_db("multipart-garbage");
+    let file_id = put_file(&mut db, "big.bin", ts(1));
+    let op = db
+        .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
+        .unwrap();
+    db.conn_mut()
+        .execute(
+            "UPDATE journal_operations SET parts_done = 'not json' WHERE id = ?1",
+            rusqlite::params![op.id.to_string()],
+        )
+        .unwrap();
+    let error = db.get_journal(op.id).unwrap_err();
+    assert!(
+        matches!(error, crate::error::MetadataError::CorruptRow { .. }),
+        "got {error:?}"
+    );
     cleanup(&path);
 }

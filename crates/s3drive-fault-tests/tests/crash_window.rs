@@ -20,7 +20,9 @@ use s3drive_metadata::{JournalOpType, JournalState, JournalStore, MetadataError,
 use s3drive_namespace::Revision;
 use s3drive_storage::ObjectStore;
 
-use s3drive_fault_tests::support::{Injection, PART, SplitMix64, World, describe, payload_of};
+use s3drive_fault_tests::support::{
+    FaultStore, Injection, PART, SplitMix64, World, describe, payload_of,
+};
 
 /// The invariant every crash case must keep: the bucket either has the old
 /// object or the complete new one, never a partial or a mixed one.
@@ -128,11 +130,13 @@ async fn a_complete_that_never_applied_is_uploaded_again() {
 }
 
 /// A part that dies mid-transfer. The rule is the same one the whole upload
-/// path is built on: a multipart object exists only when the complete lands,
-/// so an interrupted part must leave the bucket with nothing.
+/// path is built on: a multipart object exists only when the complete lands, so
+/// an interrupted part must leave the bucket with nothing. What it must *not*
+/// do is throw away the parts that did land: the upload is the resume state,
+/// and the journal names it.
 #[tokio::test]
 async fn an_interrupted_part_leaves_no_object_behind() {
-    let world = World::new("part-interrupt");
+    let world = World::new("part-interrupt").with_part_concurrency(1);
     let data = payload_of(3, PART + 4096);
     let session = world.mount().await;
 
@@ -145,18 +149,16 @@ async fn an_interrupted_part_leaves_no_object_behind() {
         world.store.object(&entry.object_key).is_none(),
         "one part out of two is not a file"
     );
-    // a failure anywhere after `create_multipart` owns the upload: the
-    // part loop, the part count, the complete. anything less leaves parts in
-    // the bucket that nothing looks at again but the 24h orphan sweep.
     assert_eq!(
         world.store.upload_count(),
-        0,
-        "an interrupted part must not leave a dangling multipart upload"
+        1,
+        "the upload survives the failed part: it holds nothing yet, but the next \
+         attempt continues it instead of starting over"
     );
     assert_eq!(
         world.store.aborts(),
-        1,
-        "the upload that died mid-part was aborted"
+        0,
+        "a part failure is not an abort -- the upload is what makes a resume possible"
     );
 
     drop(handle);
@@ -168,6 +170,148 @@ async fn an_interrupted_part_leaves_no_object_behind() {
     assert_eq!(report.resumed, vec![entry.id], "{}", describe(&report));
     assert_object_is_whole(&world.store, &entry.object_key, &data);
     assert_eq!(recovered.read_all("big.bin").await.as_ref(), &data[..]);
+}
+
+/// The whole point of the journal's multipart record: a commit that died
+/// between two parts is finished by the next start, and it sends only the parts
+/// the provider does not have.
+#[tokio::test]
+async fn a_crashed_multipart_is_resumed_part_by_part() {
+    const PARTS: u64 = 3;
+    let world = World::new("part-resume").with_part_concurrency(1);
+    let data = payload_of(30, (PARTS - 1) * PART + 4096);
+    let session = world.mount().await;
+
+    let (entry, handle) = session.stage_write("big.bin", &data).await;
+    // part 1 lands, part 2 dies: the process never gets to abort anything
+    world.store.arm(Injection::PartInterrupted { part: 2 });
+    handle.flush().await.unwrap_err();
+    assert!(world.store.pending_injections().is_empty());
+    assert_eq!(world.store.parts(), 2, "part 1 landed, part 2 was refused");
+    assert_eq!(world.store.upload_count(), 1, "the upload is still open");
+    let parts_before = world.store.parts();
+
+    drop(handle);
+    let crash = session.crash();
+    assert!(
+        crash.staging_path(entry.id).exists(),
+        "the staged bytes are the only copy and they stay"
+    );
+
+    let recovered = crash.mount().await;
+    let report = recovered.engine.recover().await.unwrap();
+    assert!(report.failed.is_empty(), "{}", describe(&report));
+    assert_eq!(report.resumed, vec![entry.id], "{}", describe(&report));
+
+    assert_eq!(
+        world.store.part_lists(),
+        1,
+        "recovery asked the provider what it already holds"
+    );
+    assert_eq!(
+        world.store.parts() - parts_before,
+        (PARTS - 1) as usize,
+        "only the missing parts were sent: part 1 was not uploaded twice"
+    );
+    assert_eq!(
+        world.store.creates(),
+        1,
+        "the same upload was continued, not replaced"
+    );
+    assert_object_is_whole(&world.store, &entry.object_key, &data);
+
+    let after = recovered.engine.getattr_by_id(entry.id).await.unwrap();
+    assert_eq!(after.size, data.len() as u64);
+    assert_eq!(recovered.read_all("big.bin").await.as_ref(), &data[..]);
+    assert!(!crash.staging_path(entry.id).exists());
+
+    let again = recovered.engine.recover().await.unwrap();
+    assert!(again.is_clean(), "{}", describe(&again));
+}
+
+/// An upload the provider forgot (a lifecycle rule, an operator with a bucket
+/// console) cannot be continued. The staged bytes are still the only copy, so
+/// the operation starts over -- and still lands the whole file.
+#[tokio::test]
+async fn an_expired_multipart_starts_over_with_the_staged_bytes() {
+    let world = World::new("part-expired").with_part_concurrency(1);
+    let data = payload_of(31, PART + 4096);
+    let session = world.mount().await;
+
+    let (entry, handle) = session.stage_write("big.bin", &data).await;
+    world.store.arm(Injection::PartInterrupted { part: 2 });
+    handle.flush().await.unwrap_err();
+    assert_eq!(world.store.upload_count(), 1, "one part is in the upload");
+    drop(handle);
+    let crash = session.crash();
+
+    // the provider expired it: the id means nothing and the parts are gone
+    world.store.expire_uploads();
+    assert_eq!(world.store.upload_count(), 0);
+
+    let recovered = crash.mount().await;
+    let report = recovered.engine.recover().await.unwrap();
+    assert!(report.failed.is_empty(), "{}", describe(&report));
+    assert_eq!(report.resumed, vec![entry.id], "{}", describe(&report));
+    assert_eq!(
+        world.store.parts(),
+        4,
+        "the expired upload held nothing usable: two parts before the crash, and \
+         the retried commit sent both again"
+    );
+    assert_eq!(
+        world.store.creates(),
+        2,
+        "the expired upload could not be continued: a fresh one holds the file"
+    );
+    assert_object_is_whole(&world.store, &entry.object_key, &data);
+    assert_eq!(recovered.read_all("big.bin").await.as_ref(), &data[..]);
+}
+
+/// A provider that rejected the complete (checksum or condition) took the
+/// upload with it: the next attempt has to build a new one, and the staged
+/// bytes are still on disk for it to build it from.
+#[tokio::test]
+async fn a_complete_the_provider_refused_aborts_and_keeps_staging() {
+    let world = World::new("complete-checksum").with_part_concurrency(1);
+    let data = payload_of(32, PART + 4096);
+    let session = world.mount().await;
+
+    let (entry, handle) = session.stage_write("big.bin", &data).await;
+    world.store.arm(Injection::CompleteChecksumMismatch);
+    let error = handle.flush().await.unwrap_err();
+    assert!(
+        matches!(&error, FsError::Storage(storage) if storage.to_string().contains("BadDigest")),
+        "a rejected checksum is a storage failure with the provider's code: {error:?}"
+    );
+    assert!(world.store.pending_injections().is_empty());
+    assert_eq!(
+        world.store.aborts(),
+        1,
+        "the upload a refused complete leaves behind is aborted"
+    );
+    assert_eq!(world.store.upload_count(), 0, "nothing to resume");
+    assert!(
+        session.staging_path(entry.id).exists(),
+        "the user's bytes stay staged"
+    );
+    assert!(
+        world.store.object(&entry.object_key).is_none(),
+        "a refused complete lands nothing"
+    );
+
+    drop(handle);
+    let crash = session.crash();
+    let recovered = crash.mount().await;
+    let report = recovered.engine.recover().await.unwrap();
+    assert!(report.failed.is_empty(), "{}", describe(&report));
+    assert_eq!(report.resumed, vec![entry.id], "{}", describe(&report));
+    assert_eq!(
+        world.store.upload_count(),
+        0,
+        "the retried commit completed its upload"
+    );
+    assert_object_is_whole(&world.store, &entry.object_key, &data);
 }
 
 /// A dying abort is a warning, not a new failure: the upload the caller was
@@ -779,5 +923,51 @@ async fn a_broken_listing_fails_the_pass_and_the_next_one_finishes_it() {
     assert_eq!(
         after.size, 0,
         "nothing was committed, so the entry keeps its old size"
+    );
+}
+
+/// A provider that confirmed SHA-256 is sent the object's checksum on the
+/// complete -- and the value is the composite one S3 defines for a multipart
+/// object, not the digest of the whole file: SHA-256 over the raw digests of the
+/// parts, in part order. An endpoint that verifies it has something to verify
+/// against; a wrong shape would fail every large commit on such a provider.
+#[tokio::test]
+async fn a_complete_carries_the_composite_sha256() {
+    use s3drive_core::ChecksumAlgorithm;
+    use sha2::Digest as _;
+
+    let world = World::new("composite-checksum")
+        .with_store(FaultStore::arc_with_checksums(vec![
+            ChecksumAlgorithm::Sha256,
+        ]))
+        .with_part_concurrency(1);
+    let data = payload_of(33, PART + 4096);
+    let session = world.mount().await;
+
+    let entry = session.commit_write("big.bin", &data).await;
+    assert_eq!(
+        world
+            .store
+            .object(&entry.object_key)
+            .map(|bytes| bytes.len()),
+        Some(data.len())
+    );
+
+    let mut checksum_of_checksums = sha2::Sha256::new();
+    for chunk in data.chunks(PART as usize) {
+        checksum_of_checksums.update(sha2::Sha256::digest(chunk));
+    }
+    let expected = s3drive_utils::base64_encode(&checksum_of_checksums.finalize());
+
+    let sent = world.store.complete_checksums();
+    assert_eq!(sent.len(), 1, "one complete, one checksum");
+    let checksum = sent[0]
+        .clone()
+        .expect("an endpoint that confirmed SHA-256 gets a checksum");
+    assert_eq!(checksum.clone().algorithm(), ChecksumAlgorithm::Sha256);
+    assert_eq!(
+        checksum.value(),
+        expected,
+        "the complete carries the checksum of the part digests"
     );
 }

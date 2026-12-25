@@ -182,21 +182,55 @@ async fn parts_upload_two_at_a_time() {
     );
 }
 
-/// A part the provider refuses takes the whole upload down: the error reaches
-/// the caller and the upload is aborted, so no invisible parts are left for the
-/// provider's own sweep to find a day later.
+/// A part the provider refuses is not the end of the upload. The error reaches
+/// the caller and nothing lands in the bucket -- but the parts that *did* land
+/// stay where they are, and the journal names them, so the next attempt
+/// continues that upload instead of creating a second one and sending the whole
+/// object again.
 #[tokio::test]
-async fn a_failed_part_aborts_the_upload() {
-    let h = Harness::tuned(|config| config.with_put_threshold(0)).await;
+async fn a_failed_part_is_finished_by_the_next_attempt() {
+    let part = 5 << 20; // the provider minimum for non-final parts
+    let h = Harness::tuned(|config| {
+        config
+            .with_part_size(part)
+            .with_part_concurrency(1)
+            .with_put_threshold(0)
+    })
+    .await;
     let file = h.create_file("boom.bin").await;
-    h.store.fail_part(1);
+    let payload = vec![0x22u8; (2 * part) as usize];
     let handle = h.engine.open("boom.bin", Access::ReadWrite).await.unwrap();
-    handle.write_at(0, &[0x22u8; BLOCK as usize]).await.unwrap();
-    let error = handle.flush().await.unwrap_err();
+    handle.write_at(0, &payload).await.unwrap();
 
+    h.store.fail_part(2);
+    let error = handle.flush().await.unwrap_err();
     assert!(matches!(error, FsError::Storage(_)), "got {error:?}");
-    assert_eq!(h.store.upload_count(), 0, "the upload was aborted");
-    assert!(h.object(&file).is_none(), "nothing landed");
+    assert!(h.object(&file).is_none(), "one part of two is not a file");
+    assert_eq!(
+        h.store.upload_count(),
+        1,
+        "the upload survives: it holds the part that landed"
+    );
+    assert_eq!(h.store.part_count(), 2, "part 1 landed, part 2 was refused");
+
+    // the provider is healthy again: the same handle flushes the rest
+    h.store.fail_part(0);
+    handle.flush().await.unwrap();
+    assert_eq!(
+        h.store.multipart_count(),
+        1,
+        "the retry continues the upload instead of starting a second one"
+    );
+    assert_eq!(
+        h.store.part_count(),
+        3,
+        "only the part the provider never accepted was sent again"
+    );
+    assert_eq!(
+        h.object(&file).map(|bytes| bytes.len()),
+        Some(payload.len())
+    );
+    handle.close().await.unwrap();
 }
 
 /// The provider's etag becomes the entry's revision, whichever shape the
@@ -269,4 +303,49 @@ async fn a_small_file_still_commits_when_the_provider_has_no_multipart() {
     assert_eq!(h.object(&file).as_deref(), Some(&b"small"[..]));
     assert_eq!(h.store.put_count(), 1, "one put carried it");
     assert_eq!(h.store.multipart_count(), 0, "and no upload was needed");
+}
+
+/// A provider that confirmed SHA-256 gets the composite value on the complete:
+/// SHA-256 over the raw digests of the parts, which is the only object checksum
+/// S3 defines for a multipart upload with that algorithm -- and the one an
+/// endpoint that verifies it will compare against what it assembled.
+#[tokio::test]
+async fn a_multipart_complete_carries_the_composite_sha256() {
+    use sha2::Digest as _;
+
+    let store = std::sync::Arc::new(FakeStore::with_checksums(vec![ChecksumAlgorithm::Sha256]));
+    let part = 5 << 20;
+    let h = Harness::with_store_tuned(std::sync::Arc::clone(&store), |config| {
+        config.with_part_size(part).with_put_threshold(0)
+    })
+    .await;
+    let file = h.create_file("summed.bin").await;
+    let payload = vec![0x5au8; (part + 7) as usize];
+    let handle = h
+        .engine
+        .open("summed.bin", Access::ReadWrite)
+        .await
+        .unwrap();
+    handle.write_at(0, &payload).await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(
+        h.object(&file).map(|bytes| bytes.len()),
+        Some(payload.len())
+    );
+
+    // what S3 calls the checksum of checksums: one digest per part, in part
+    // order, hashed as one buffer
+    let mut cat = sha2::Sha256::new();
+    for chunk in payload.chunks(part as usize) {
+        cat.update(sha2::Sha256::digest(chunk));
+    }
+    let expected = s3drive_utils::base64_encode(&cat.finalize());
+
+    let sent = store.complete_checksums();
+    assert_eq!(sent.len(), 1, "one complete, one checksum");
+    let checksum = sent[0]
+        .clone()
+        .expect("a confirmed provider gets a checksum");
+    assert_eq!(checksum.clone().algorithm(), ChecksumAlgorithm::Sha256);
+    assert_eq!(checksum.value(), expected);
 }

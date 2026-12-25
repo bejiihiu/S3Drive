@@ -9,6 +9,6 @@ pub mod encoding;
 pub mod retry;
 pub mod size;
 
-pub use encoding::base64_encode;
+pub use encoding::{base64_decode, base64_encode};
 pub use retry::{RetryError, RetryPolicy, RetryPolicyError, retry};
 pub use size::{ParseSizeError, parse_byte_size};

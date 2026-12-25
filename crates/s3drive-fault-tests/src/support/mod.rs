@@ -157,6 +157,9 @@ pub enum Injection {
     CompletePreconditionFailed,
     /// `complete_multipart` is rejected with 409.
     CompleteConflict,
+    /// `complete_multipart` is rejected the way a provider rejects a body that
+    /// does not match the checksum it was promised (`BadDigest`).
+    CompleteChecksumMismatch,
     /// `abort_multipart` fails (the bucket keeps the parts).
     AbortFails,
     /// `put` applies the object and then loses its response (empty files).
@@ -174,8 +177,13 @@ struct StoredObject {
     etag: String,
 }
 
+struct StoredPart {
+    data: Bytes,
+    etag: String,
+}
+
 struct StoredUpload {
-    parts: BTreeMap<u32, Bytes>,
+    parts: BTreeMap<u32, StoredPart>,
 }
 
 struct Bucket {
@@ -208,12 +216,14 @@ impl Bucket {
 #[derive(Default)]
 struct Counters {
     puts: AtomicUsize,
+    creates: AtomicUsize,
     parts: AtomicUsize,
     completes: AtomicUsize,
     aborts: AtomicUsize,
     heads: AtomicUsize,
     gets: AtomicUsize,
     lists: AtomicUsize,
+    part_lists: AtomicUsize,
 }
 
 /// One bucket in memory, with an armable fault list. clone the `Arc`, never
@@ -224,11 +234,18 @@ pub struct FaultStore {
     armed: Mutex<Vec<Injection>>,
     gate: Mutex<Option<Arc<Gate>>>,
     after_apply: Mutex<Option<Arc<Gate>>>,
+    complete_checksums: Mutex<Vec<Option<s3drive_core::Checksum>>>,
     counters: Counters,
 }
 
 impl FaultStore {
     pub fn new() -> Self {
+        Self::with_checksums(Vec::new())
+    }
+
+    /// A bucket that advertises the given checksum algorithms — a provider that
+    /// verified what it received, as far as this fake is concerned.
+    pub fn with_checksums(algorithms: Vec<s3drive_core::ChecksumAlgorithm>) -> Self {
         Self {
             state: Mutex::new(Bucket {
                 objects: BTreeMap::new(),
@@ -239,17 +256,24 @@ impl FaultStore {
                 conditional_writes: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 range_reads: true,
+                checksums: algorithms,
                 ..Capabilities::default()
             },
             armed: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
             after_apply: Mutex::new(None),
+            complete_checksums: Mutex::new(Vec::new()),
             counters: Counters::default(),
         }
     }
 
     pub fn arc() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// An `Arc` of a bucket that advertises checksums.
+    pub fn arc_with_checksums(algorithms: Vec<s3drive_core::ChecksumAlgorithm>) -> Arc<Self> {
+        Arc::new(Self::with_checksums(algorithms))
     }
 
     /// Arm one injection for the next matching call.
@@ -320,6 +344,12 @@ impl FaultStore {
         self.counters.parts.load(Ordering::SeqCst)
     }
 
+    /// How many multipart uploads were started: a resume continues one, a dead
+    /// upload forces a new one.
+    pub fn creates(&self) -> usize {
+        self.counters.creates.load(Ordering::SeqCst)
+    }
+
     pub fn completes(&self) -> usize {
         self.counters.completes.load(Ordering::SeqCst)
     }
@@ -330,6 +360,23 @@ impl FaultStore {
 
     pub fn lists(&self) -> usize {
         self.counters.lists.load(Ordering::SeqCst)
+    }
+
+    /// How many `list_parts` calls the store answered: the resume path asks the
+    /// provider what it holds, and nothing else does.
+    pub fn part_lists(&self) -> usize {
+        self.counters.part_lists.load(Ordering::SeqCst)
+    }
+
+    /// The provider expired every in-progress upload the way a lifecycle rule
+    /// does: the parts are gone, the ids are unknown.
+    pub fn expire_uploads(&self) {
+        self.state.lock().unwrap().uploads.clear();
+    }
+
+    /// The checksum every `complete_multipart` carried, in order.
+    pub fn complete_checksums(&self) -> Vec<Option<s3drive_core::Checksum>> {
+        self.complete_checksums.lock().unwrap().clone()
     }
 
     /// Take the first armed injection matching `wanted`.
@@ -518,6 +565,7 @@ impl ObjectStore for FaultStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<CreateMultipartOutcome>> {
         Box::pin(async move {
+            self.counters.creates.fetch_add(1, Ordering::SeqCst);
             let mut state = self.state.lock().unwrap();
             let n = state.next;
             state.next += 1;
@@ -553,9 +601,16 @@ impl ObjectStore for FaultStore {
                     request.upload_id.as_str().to_owned(),
                 ));
             };
-            upload.parts.insert(request.part_number.get(), request.data);
+            let etag = format!("\"p{n}\"");
+            upload.parts.insert(
+                request.part_number.get(),
+                StoredPart {
+                    data: request.data,
+                    etag: etag.clone(),
+                },
+            );
             Ok(UploadPartOutcome {
-                etag: Etag::new(format!("\"p{n}\"")).unwrap(),
+                etag: Etag::new(etag).unwrap(),
                 checksum: None,
             })
         })
@@ -568,6 +623,10 @@ impl ObjectStore for FaultStore {
     ) -> BoxFuture<'a, StoreResult<CompleteMultipartOutcome>> {
         Box::pin(async move {
             self.counters.completes.fetch_add(1, Ordering::SeqCst);
+            self.complete_checksums
+                .lock()
+                .unwrap()
+                .push(request.checksum.clone());
             let gate = self.gate.lock().unwrap().take();
             if let Some(gate) = gate {
                 gate.pass().await;
@@ -579,6 +638,7 @@ impl ObjectStore for FaultStore {
                         | Injection::CompleteFailsBeforeApply
                         | Injection::CompletePreconditionFailed
                         | Injection::CompleteConflict
+                        | Injection::CompleteChecksumMismatch
                 )
             });
             // no awaits inside this block: the state lock must never be held
@@ -595,6 +655,15 @@ impl ObjectStore for FaultStore {
                         }
                         Some(Injection::CompleteConflict) => {
                             return Err(StorageError::ConditionalConflict);
+                        }
+                        Some(Injection::CompleteChecksumMismatch) => {
+                            // exactly what a strict endpoint answers when the
+                            // assembled object does not match the checksum it
+                            // was promised
+                            return Err(StorageError::provider(
+                                Some("BadDigest".to_owned()),
+                                "the checksum of the assembled object did not match",
+                            ));
                         }
                         Some(Injection::CompleteLandsThenFails) => {
                             // apply below, then pretend the answer never arrived
@@ -617,7 +686,7 @@ impl ObjectStore for FaultStore {
                                 part.part_number
                             )));
                         };
-                        data.extend_from_slice(bytes);
+                        data.extend_from_slice(&bytes.data);
                     }
                     let etag = state.next_etag();
                     let size = data.len() as u64;
@@ -669,10 +738,42 @@ impl ObjectStore for FaultStore {
 
     fn list_parts<'a>(
         &'a self,
-        _request: ListPartsRequest,
+        request: ListPartsRequest,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<ListPartsOutcome>> {
-        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+        Box::pin(async move {
+            self.counters.part_lists.fetch_add(1, Ordering::SeqCst);
+            let state = self.state.lock().unwrap();
+            let Some(upload) = state.uploads.get(request.upload_id.as_str()) else {
+                return Err(StorageError::NoSuchUpload(
+                    request.upload_id.as_str().to_owned(),
+                ));
+            };
+            // one page: this bucket never holds more parts than a page, and the
+            // resume path only needs to see what is really there
+            let parts = upload
+                .parts
+                .iter()
+                .filter_map(|(number, part)| {
+                    if let Some(marker) = request.part_number_marker
+                        && *number <= marker.get()
+                    {
+                        return None;
+                    }
+                    Some(s3drive_core::PartInfo {
+                        part_number: s3drive_core::PartNumber::new(*number).ok()?,
+                        etag: Etag::new(part.etag.clone()).ok(),
+                        size: part.data.len() as u64,
+                        checksum: None,
+                    })
+                })
+                .collect();
+            Ok(ListPartsOutcome {
+                parts,
+                is_truncated: false,
+                next_part_number_marker: None,
+            })
+        })
     }
 
     fn list_uploads<'a>(
@@ -732,6 +833,9 @@ pub struct World {
     pub mode: NamespaceMode,
     pub block_size: u64,
     pub part_size: u64,
+    /// How many parts of one commit may be on the wire at once. A test that
+    /// counts part uploads wants this at 1, so the count is not a race.
+    pub part_concurrency: usize,
     pub cache_mode: CacheMode,
     /// L1 (RAM) budget in bytes; `None` keeps the derived default.
     pub l1_capacity: Option<u64>,
@@ -773,6 +877,7 @@ impl World {
             mode,
             block_size: BLOCK,
             part_size: PART,
+            part_concurrency: 4,
             cache_mode: CacheMode::Minimal,
             l1_capacity: None,
             l2_capacity: None,
@@ -791,6 +896,12 @@ impl World {
     /// Override the block size (tiny blocks for multi-block tests).
     pub fn with_block_size(mut self, block_size: u64) -> Self {
         self.block_size = block_size;
+        self
+    }
+
+    /// Override how many parts of one commit are in flight.
+    pub fn with_part_concurrency(mut self, concurrency: usize) -> Self {
+        self.part_concurrency = concurrency;
         self
     }
 
@@ -895,6 +1006,7 @@ impl World {
             cache,
             EngineConfig::new(self.staging_dir())
                 .with_part_size(self.part_size)
+                .with_part_concurrency(self.part_concurrency)
                 // the suite is about the multipart lifecycle -- interrupted
                 // parts, orphan sweeps, lost completions -- so every commit
                 // takes it, whatever the production threshold would do with a
