@@ -315,6 +315,25 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- Timestamps are writable (`s3drive-winfsp`): `SetFileTime` /
+  `File::set_modified` failed with `ERROR_ACCESS_DENIED` on every file, so
+  `touch`, `tar -x`, `robocopy /COPY:T` and every tool that stamps an output
+  broke on the volume. A request that only names a time arrives with
+  `0xFFFFFFFF` in the attribute word — WinFsp's `INVALID_FILE_ATTRIBUTES`,
+  "the caller asked for nothing there" — and the attribute check read it as a
+  request for every bit the adapter does not model. The sentinel (and `0`) now
+  means "leave the attributes alone", so the time is stored and nothing else on
+  the entry moves. Pinned live by
+  `live_meta::a_timestamp_write_moves_the_write_time_and_nothing_else`.
+- A write's size is the one the next `stat` reports (`s3drive-winfsp`,
+  `s3drive-fs`): the volume declared a one-second file-info cache and nothing
+  invalidated it, so a file written and immediately `stat`ed or mapped read back
+  its previous length (a 64 KiB write showed `0`, and a mapping taken in that
+  window was zero bytes). This crate cannot invalidate the driver's cache, so
+  the volume declares a zero timeout instead of a cache it cannot correct, and
+  the pending-size overlay now applies while the close that publishes the bytes
+  is still running. Pinned live by
+  `live_meta::a_size_a_write_just_gave_is_the_one_the_next_stat_reports`.
 - Mount capabilities (`s3drive-config`, `s3drive-cli`): the write notice is
   owed by the one answer a commit depends on. `CapabilitiesConfig::is_unproven`
   no longer means "all three capabilities unknown" — a document that stated
