@@ -39,7 +39,12 @@ s3drive-winfsp = { path = "../s3drive-winfsp", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-util = { workspace = true }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [features]
 # What the release ships is one exe that does everything, so both are on by

@@ -40,11 +40,23 @@ unsafe impl Send for StopSignal {}
 impl StopSignal {
     /// Create the event the unmount command will set.
     ///
+    /// A name whose event already exists is refused: `CreateEventW` would
+    /// hand back the *same* object, and two mounts would then share one stop
+    /// channel -- `s3drive unmount name` would take one of them down at
+    /// random, and the second process would hold the first one's letter.
+    ///
     /// # Errors
     ///
-    /// the event cannot be created (a name collision with a different object,
-    /// out of handles).
+    /// the name is already taken by a listener in this session (which means
+    /// that mount is up), or the event cannot be created at all (a name
+    /// collision with a different object, out of handles).
     pub fn create(mount: &str) -> Result<Self, CliError> {
+        if is_listening(mount) {
+            return Err(CliError::message(format!(
+                "{mount:?} is already mounted in this session; `s3drive mounts` shows it and \
+                 `s3drive unmount {mount}` takes it down"
+            )));
+        }
         let name = event_name(mount);
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         // manual reset: once set it stays set, so a signal that arrives before
@@ -170,5 +182,24 @@ mod tests {
         signal.wait().unwrap();
         drop(signal);
         assert!(!is_listening(&name), "the event outlived its listener");
+    }
+
+    /// Two mounts must never share one stop channel: a second `mount <name>`
+    /// for a name that is up is refused instead of silently attaching to the
+    /// event the first one listens on.
+    #[test]
+    fn a_second_signal_for_one_mount_is_refused() {
+        let name = format!("twice-{}", std::process::id());
+        let first = StopSignal::create(&name).unwrap();
+        let error = match StopSignal::create(&name) {
+            Ok(_) => panic!("a second listener grabbing the same event was allowed"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("already mounted"), "{error}");
+        assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
+        drop(first);
+        // and the refusal does not leave the name poisoned
+        let again = StopSignal::create(&name).unwrap();
+        drop(again);
     }
 }

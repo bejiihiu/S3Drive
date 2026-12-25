@@ -24,6 +24,7 @@ pub mod recovery;
 pub mod service;
 pub mod status;
 pub mod stop;
+pub mod supervise;
 
 pub use cli::{
     AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, ServiceCommand,
@@ -225,8 +226,9 @@ fn run_mount(
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    print!("{}", mount::mount(config_path, name, all, recovery)?);
-    Ok(Outcome::DONE)
+    let report = mount::mount(config_path, name, all, recovery)?;
+    print!("{}", report.text);
+    Ok(report.outcome)
 }
 
 fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {

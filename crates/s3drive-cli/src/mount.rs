@@ -22,9 +22,10 @@ use s3drive_service::{RunMode, require_interactive};
 
 use crate::config;
 use crate::doctor;
-use crate::error::CliError;
+use crate::error::{CliError, Outcome};
 use crate::recovery::Recovery;
 use crate::stop;
+use crate::supervise;
 
 /// How long unmount waits for the mounting process to release the letter.
 pub const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
@@ -40,8 +41,21 @@ pub fn mount(
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
-) -> Result<String, CliError> {
+) -> Result<MountReport, CliError> {
     mount_in(config_path, name, all, recovery, RunMode::detect())
+}
+
+/// What `s3drive mount` did: the text to print and the exit code.
+///
+/// One mount either mounts or fails with an error; `mount --all` runs a
+/// supervisor, and a supervisor finishes even when a volume it started did not
+/// come up — that is what the outcome is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountReport {
+    /// Ready to print.
+    pub text: String,
+    /// The exit code this run deserves.
+    pub outcome: Outcome,
 }
 
 /// Unmount one configured mount, or every one of them with `--all`.
@@ -85,16 +99,58 @@ fn mount_in(
     all: bool,
     recovery: Recovery,
     mode: RunMode,
-) -> Result<String, CliError> {
+) -> Result<MountReport, CliError> {
     let config = config::load(config_path)?;
+    require_interactive(mode)?;
     if all {
-        return Err(CliError::message(
-            "mount one volume at a time: pass the mount name instead of --all",
-        ));
+        return mount_all(&config, config_path, recovery);
     }
     let name = resolve_name(&config, config_path, name)?;
-    require_interactive(mode)?;
-    live::mount(&config, &name, recovery)
+    let text = live::mount(&config, &name, recovery)?;
+    Ok(MountReport {
+        text,
+        outcome: Outcome::DONE,
+    })
+}
+
+/// `mount --all`: one child per mount, or this process when there is only one.
+/// The supervisor owns the exit code; a single mount fails as an error, exactly
+/// like `mount <name>`.
+fn mount_all(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+    recovery: Recovery,
+) -> Result<MountReport, CliError> {
+    let targets = supervisor_targets(config, config_path)?;
+    if targets.len() == 1 {
+        let text = live::mount(config, &targets[0].name, recovery)?;
+        return Ok(MountReport {
+            text,
+            outcome: Outcome::DONE,
+        });
+    }
+    let spawner = supervise::SystemSpawner::new(config_path, recovery)?;
+    let probe = supervise::EventProbe;
+    let summary = supervise::Supervisor::system(&spawner, &probe).run(&targets)?;
+    Ok(MountReport {
+        text: summary.text,
+        outcome: Outcome::new(summary.code),
+    })
+}
+
+/// The mounts `--all` covers: every enabled one, with the letter it will take.
+fn supervisor_targets(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+) -> Result<Vec<supervise::Target>, CliError> {
+    let names = resolve_targets(config, config_path, None, true)?;
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let letter = config.mounts[&name].normalized_drive_letter();
+            supervise::Target { name, letter }
+        })
+        .collect())
 }
 
 fn unmount_in(
@@ -439,17 +495,11 @@ drive_letter = "S:"
     }
 
     #[test]
-    fn several_mounts_need_a_name_and_all_is_not_one() {
+    fn several_mounts_need_a_name() {
         let path = temp_config("several", TWO_MOUNTS);
         let config = config::load(&path).unwrap();
         let error = resolve_name(&config, &path, None).unwrap_err();
         assert!(error.to_string().contains("name one"), "{error}");
-        let error =
-            mount_in(&path, None, true, Recovery::default(), RunMode::Interactive).unwrap_err();
-        assert!(
-            error.to_string().contains("one volume at a time"),
-            "{error}"
-        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
