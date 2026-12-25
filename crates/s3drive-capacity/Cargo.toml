@@ -1,0 +1,15 @@
+[package]
+name = "s3drive-capacity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The arithmetic of Total/Used/Reserved/Free and the admission decision, for every capacity mode"
+
+[lints]
+workspace = true
+
+[dependencies]
+s3drive-pool = { path = "../s3drive-pool" }
+serde = { workspace = true }
+thiserror = { workspace = true }

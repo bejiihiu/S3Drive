@@ -2471,6 +2471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-capacity"
+version = "0.1.0"
+dependencies = [
+ "s3drive-pool",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "s3drive-catalog"
 version = "0.1.0"
 dependencies = [
