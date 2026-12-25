@@ -2470,6 +2470,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-catalog"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "s3drive-core",
+ "s3drive-metadata",
+ "s3drive-namespace",
+ "s3drive-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "s3drive-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,29 @@
+[package]
+name = "s3drive-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Namespace discovery (bucket listing into the index) and the control-plane catalog that keeps a managed tree recoverable"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-metadata = { path = "../s3drive-metadata" }
+s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-storage = { path = "../s3drive-storage" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid = { workspace = true }
+
+[features]
+default = []
