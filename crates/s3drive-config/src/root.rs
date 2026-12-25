@@ -50,10 +50,6 @@ fn default_cache_max_size() -> ByteSize {
     ByteSize::from_bytes(10 * 1024 * 1024 * 1024)
 }
 
-fn default_metadata_cache_ttl_secs() -> u64 {
-    60
-}
-
 /// Smallest cache block a mount may ask for. Below this a block is a handful
 /// of allocation units and every cold read pays a whole round trip for a few
 /// kilobytes.
@@ -74,14 +70,19 @@ fn default_cache_block_size() -> ByteSize {
     ByteSize::from_bytes(256 * 1024)
 }
 
+/// The cache section: where the disk layer lives, how big it may get, and the
+/// block it works in.
+///
+/// Unknown keys are refused here (`deny_unknown_fields`): the document is
+/// hand-written, so a setting this build does not read is a typo or a leftover
+/// -- either way, pretending to honour it is the one thing a config must not do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_cache_directory")]
     pub directory: PathBuf,
     #[serde(default = "default_cache_max_size")]
     pub max_size: ByteSize,
-    #[serde(default = "default_metadata_cache_ttl_secs")]
-    pub metadata_cache_ttl_secs: u64,
     /// Bytes per cached block: the unit of a fetch, an eviction and a dirty
     /// range. Changing it invalidates the on-disk cache (blocks are keyed by
     /// index, and an index means a different offset at a different size), so
@@ -96,7 +97,6 @@ impl Default for CacheConfig {
         Self {
             directory: default_cache_directory(),
             max_size: default_cache_max_size(),
-            metadata_cache_ttl_secs: default_metadata_cache_ttl_secs(),
             block_size: default_cache_block_size(),
         }
     }
@@ -204,7 +204,7 @@ impl Config {
     /// Apply `S3DRIVE_*` environment overrides on top of file values.
     /// Recognized names: `S3DRIVE_LOG_LEVEL`,
     /// `S3DRIVE_MAX_CONCURRENT_REQUESTS`, `S3DRIVE_CACHE_DIRECTORY`,
-    /// `S3DRIVE_CACHE_MAX_SIZE`, `S3DRIVE_METADATA_CACHE_TTL_SECS`.
+    /// `S3DRIVE_CACHE_MAX_SIZE`.
     ///
     /// Mount-level names apply to *every* mount of the document, because a
     /// machine is normally set up against one provider family: an operator
@@ -227,10 +227,6 @@ impl Config {
         }
         if let Some(value) = env_var("S3DRIVE_CACHE_MAX_SIZE") {
             self.cache.max_size = parse_env("S3DRIVE_CACHE_MAX_SIZE", &value)?;
-        }
-        if let Some(value) = env_var("S3DRIVE_METADATA_CACHE_TTL_SECS") {
-            self.cache.metadata_cache_ttl_secs =
-                parse_env_u64("S3DRIVE_METADATA_CACHE_TTL_SECS", &value)?;
         }
         self.apply_mount_overrides()?;
         self.validate()
@@ -353,14 +349,6 @@ fn parse_env_u32(name: &str, value: &str) -> Result<u32, ConfigError> {
     })
 }
 
-fn parse_env_u64(name: &str, value: &str) -> Result<u64, ConfigError> {
-    value.parse().map_err(|_| ConfigError::InvalidEnv {
-        name: name.to_owned(),
-        value: value.to_owned(),
-        message: "expected an unsigned integer".to_owned(),
-    })
-}
-
 fn validate_mount_name(name: &str) -> Result<(), ConfigError> {
     let ok = !name.is_empty()
         && name
@@ -403,7 +391,6 @@ max_concurrent_requests = 64
 [cache]
 directory = "C:/ProgramData/S3Drive/cache"
 max_size = "100GB"
-metadata_cache_ttl_secs = 60
 
 [mounts.production]
 endpoint = "https://s3.example.com"
@@ -431,7 +418,6 @@ max_backoff_ms = 30000
         assert_eq!(config.global.log_level, "info");
         assert_eq!(config.global.max_concurrent_requests, 64);
         assert_eq!(config.cache.max_size.as_bytes(), 100 * 1000u64.pow(3));
-        assert_eq!(config.cache.metadata_cache_ttl_secs, 60);
         let mount = &config.mounts["production"];
         assert_eq!(mount.bucket, "my-projects");
         assert_eq!(mount.prefix, "workspace");
@@ -508,6 +494,25 @@ bucket = "b1"
             let text = format!("[cache]\nblock_size = \"{good}B\"\n");
             assert!(Config::from_toml_str(&text).is_ok(), "{good} must be legal");
         }
+    }
+
+    /// The cache section refuses what it does not know. This is where the
+    /// removed `metadata_cache_ttl_secs` went: a document that still sets it
+    /// fails at load with the name in the message, instead of parsing into a
+    /// value nothing reads.
+    #[test]
+    fn an_unknown_cache_key_is_refused_by_name() {
+        let error = Config::from_toml_str(
+            "[cache]\ndirectory = \"x\"\nmax_size = \"1GiB\"\nmetadata_cache_ttl_secs = 60\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("metadata_cache_ttl_secs"),
+            "{error}"
+        );
+        // the keys that are still read are fine, including a bare section
+        assert!(Config::from_toml_str("[cache]\nblock_size = \"1MiB\"\n").is_ok());
+        assert!(Config::from_toml_str("[cache]\n").is_ok());
     }
 
     #[test]

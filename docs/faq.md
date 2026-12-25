@@ -62,9 +62,24 @@ Both are namespace modes for mapping bucket keys to Windows paths
 On providers with conditional writes, the second commit fails with a
 precondition error: the local staging copy is kept and the conflict is
 surfaced to the caller instead of silently overwriting the newer
-remote version. On providers where conditional writes are unproven,
-the adapter runs in a stricter mode (detect-and-fail-after or
-exclusive-writer) rather than pretending the guarantee exists.
+remote version. On providers where conditional writes are unproven, a
+commit that needs a condition is refused with that reason rather than
+pretending the guarantee exists — unless the document opts into
+last-writer-wins with `unconditional_commits = true`.
+
+## What if I want only one writer at all?
+
+Set `consistency = "exclusive"`. The mounting volume takes a lock object
+on the namespace (`<prefix>/.s3drive/locks/exclusive.json`) and a second
+exclusive mount on the same prefix refuses to start, naming the machine
+that holds it. Unmounting removes the lock; a mount that was killed
+leaves it behind, and it stops blocking once it is a day old (a take-over
+prints a warning naming the previous holder). Two things to know: the
+lock only binds mounts whose document says `exclusive` — an `optimistic`
+mount on the same prefix does not look for it — and the endpoint has to
+have `conditional_writes = "confirmed"`, because the lock is a
+conditional create. The details are in
+[consistency and recovery](architecture/consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object).
 
 ## How does caching work?
 

@@ -300,8 +300,12 @@ With a single configured mount the name may be omitted. An endpoint that
 cannot be reached is deliberately not a mount failure: the volume comes
 up, and the first read surfaces the connection problem as a Windows
 error the application understands. What does stop the mount: a drive
-letter somebody else already holds, the missing WinFsp runtime, or a
-dispatcher that will not start.
+letter somebody else already holds, the missing WinFsp runtime, a
+dispatcher that will not start, or — for `consistency = "exclusive"` — a
+namespace another exclusive mount holds (see
+[consistency and recovery](architecture/consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object)).
+An exclusive mount also needs the bucket to answer at start, because its
+lock is a conditional create.
 
 `unmount` works between processes. The mounting process listens on a
 session-local named event; `s3drive unmount` sets it and waits up to 30

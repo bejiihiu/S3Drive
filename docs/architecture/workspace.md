@@ -123,7 +123,6 @@ max_concurrent_requests = 64
 [cache]
 directory = "C:/ProgramData/S3Drive/cache"
 max_size = "100GB"
-metadata_cache_ttl_secs = 60
 # Bytes per cached block: the unit of a fetch, an eviction and a dirty
 # range. 64KiB..=4MiB in whole 4KiB allocation units, default 256KiB.
 # Changing it drops the on-disk cache (a block index means another offset
@@ -138,6 +137,9 @@ prefix = "workspace"
 drive_letter = "S:"
 volume_size = "1TiB"
 namespace = "managed"
+# optimistic (default), exclusive or readonly. `exclusive` takes a lock
+# object on the namespace at mount and refuses to share it -- see
+# consistency-and-recovery.md#exclusive-mode.
 consistency = "optimistic"
 cache_mode = "standard"
 # WinFsp dispatcher threads for this volume: each synchronous callback

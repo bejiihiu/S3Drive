@@ -87,8 +87,12 @@ fn the_engine_gets_the_values_the_document_names() {
     );
 
     // the document states no capability, so the mount has to say so
-    let notice = opened.live.notice.as_deref().expect("a note is owed here");
+    let notices = &opened.live.notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = notices.first().expect("a note is owed here");
     assert!(notice.contains("[mounts.work.capabilities]"), "{notice}");
+    // and an optimistic mount holds no exclusive lock
+    assert!(opened.live.lock.is_none());
 
     drop(opened);
     // the index and cache hold handles until they drop; a cleanup that

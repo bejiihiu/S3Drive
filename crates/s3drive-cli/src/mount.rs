@@ -206,11 +206,14 @@ mod live {
         // the volume appears only once `open` has settled the journal: a drive
         // letter that shows a size nobody can back up is worse than a mount
         // that took a second longer
-        let opened = runtime.block_on(engine::open(name, config, mount, &layout, recovery))?;
+        let mut opened = runtime.block_on(engine::open(name, config, mount, &layout, recovery))?;
         print_line(&opened.startup.render());
-        if let Some(notice) = &opened.live.notice {
+        for notice in &opened.live.notices {
             print_line(notice);
         }
+        // the lock belongs to this process, not to the engine the adapter
+        // drives: it is taken out here so an unmount can give it back
+        let lock = opened.live.lock.take();
 
         let request = MountRequest {
             mount_name: name.to_owned(),
@@ -222,8 +225,15 @@ mod live {
             drain_budget: drain_budget(mount),
         };
         let limits = request.limits;
-        let mut volume = MountedVolume::mount(request)
-            .map_err(|error| CliError::message(format!("mount {name:?} failed: {error}")))?;
+        let mut volume = match MountedVolume::mount(request) {
+            Ok(volume) => volume,
+            Err(error) => {
+                let note = release_lock(&runtime, lock);
+                return Err(CliError::message(format!(
+                    "mount {name:?} failed: {error}{note}"
+                )));
+            }
+        };
 
         print_line(&format!(
             "mounted {name} on {} ({} dispatcher threads, {} concurrent operations)\n",
@@ -237,8 +247,9 @@ mod live {
 
         let reason = wait_for_stop(&runtime, signal);
         let outcome = volume.unmount();
+        let note = release_lock(&runtime, lock);
         let mut text = format!(
-            "unmounted {name} ({}) after {}",
+            "unmounted {name} ({}) after {}{note}",
             volume.letter(),
             reason.describe()
         );
@@ -247,6 +258,23 @@ mod live {
         }
         text.push('\n');
         Ok(text)
+    }
+
+    /// Give the namespace back. A lock that will not come off is a warning, not
+    /// a failed unmount -- the volume is already down -- but it has to be said:
+    /// the object keeps the namespace locked until its TTL runs out.
+    fn release_lock(
+        runtime: &tokio::runtime::Runtime,
+        lock: Option<crate::exclusive::MountLock>,
+    ) -> String {
+        let Some(lock) = lock else {
+            return String::new();
+        };
+        let key = lock.key().clone();
+        let outcome = runtime.block_on(lock.release());
+        crate::exclusive::release_note(&key, outcome)
+            .map(|note| format!("\n  {note}"))
+            .unwrap_or_default()
     }
 
     /// How long unmount waits for admitted work: the commit class plus a

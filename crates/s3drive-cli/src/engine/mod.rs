@@ -24,6 +24,7 @@ use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
+use crate::exclusive;
 use crate::provider;
 use crate::recovery::{Recovery, StartupReport};
 
@@ -86,9 +87,14 @@ pub struct LiveEngine {
     pub cancel: CancellationToken,
     /// The root entry's creation time, which becomes the volume date.
     pub root_created: SystemTime,
-    /// Something the operator has to hear before using the volume (a provider
-    /// nobody confirmed, say). `None` when the document stated a profile.
-    pub notice: Option<String>,
+    /// The exclusive lock this mount holds, when its document asked for one.
+    /// Released by the unmount path -- never dropped on the floor: an object
+    /// left behind keeps the namespace locked until its TTL runs out.
+    pub lock: Option<exclusive::MountLock>,
+    /// Everything the operator has to hear before using the volume (a provider
+    /// nobody confirmed, a dead mount's lock taken over). Empty when the
+    /// document left nothing to say.
+    pub notices: Vec<String>,
 }
 
 /// An engine and what the start-up passes did before it existed.
@@ -99,6 +105,16 @@ pub struct Opened {
     pub startup: StartupReport,
 }
 
+/// Everything `open` needs that the mount work below only reads.
+struct Wiring<'a> {
+    name: &'a str,
+    config: &'a Config,
+    mount: &'a MountConfig,
+    layout: &'a Layout,
+    recovery: Recovery,
+    now: SystemTime,
+}
+
 /// Open the index, the bucket client, the cache and the engine for one mount.
 ///
 /// The order is the whole point: the journal an earlier process left open is
@@ -107,11 +123,17 @@ pub struct Opened {
 /// therefore never appears on top of a half-settled journal, which is what
 /// makes the size Windows shows the size a user wrote.
 ///
+/// An `exclusive` mount takes its namespace lock before any of that: a second
+/// writer has to be turned away before it settles a journal that is not its
+/// own. A failed mount gives the lock back -- a namespace locked by a volume
+/// that never appeared would be the same lie as no lock at all.
+///
 /// # Errors
 ///
 /// a directory that cannot be created, an index that cannot be opened or is
 /// from a newer schema, an unwritable cache directory, a provider configuration
-/// the store refuses, an engine configuration the engine refuses, or an index
+/// the store refuses, an engine configuration the engine refuses, a namespace
+/// an exclusive mount may not have ([`exclusive::LockError`]), or an index
 /// whose journal cannot be read (a mount would be a volume that lies about
 /// what is durable).
 pub async fn open(
@@ -126,13 +148,61 @@ pub async fn open(
 
     let now = SystemTime::now();
     let mode = namespace_mode(name, mount)?;
-    let mut index = MetadataDb::open(&layout.index(name), mode, now)?;
+    let index = MetadataDb::open(&layout.index(name), mode, now)?;
 
     // the store comes before the pass: settling a stale multipart upload and
     // the upload half of the orphan report both need a bucket handle, and a
     // bucket that does not answer degrades inside `settle` rather than here
     let store = open_store(name, mount, config)?;
     let cancel = CancellationToken::new();
+
+    // `consistency = "exclusive"` is a claim about the whole namespace, so it
+    // is checked before a single journal row is read
+    let taken = exclusive::take_for(name, mount, Arc::clone(&store)).await?;
+
+    let wiring = Wiring {
+        name,
+        config,
+        mount,
+        layout,
+        recovery,
+        now,
+    };
+    match build(&wiring, index, store, cancel).await {
+        Ok(mut opened) => {
+            if let Some(taken) = taken {
+                if let Some(stale) = taken.stale {
+                    opened.live.notices.push(stale);
+                }
+                opened.live.lock = Some(taken.lock);
+            }
+            Ok(opened)
+        }
+        Err(error) => {
+            if let Some(taken) = taken {
+                let _ = taken.lock.release().await;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The rest of `open`: settle, cache, engine, scan. Kept apart so the lock is
+/// given back when any of it fails.
+async fn build(
+    wiring: &Wiring<'_>,
+    mut index: MetadataDb,
+    store: Arc<dyn ObjectStore>,
+    cancel: CancellationToken,
+) -> Result<Opened, CliError> {
+    let Wiring {
+        name,
+        config,
+        mount,
+        layout,
+        recovery,
+        now,
+    } = *wiring;
 
     // recovery is the owner of the raw index: it writes the journal and the
     // staging registry, and this is the last moment a `&mut` handle exists
@@ -176,7 +246,8 @@ pub async fn open(
             engine: Arc::new(engine),
             cancel,
             root_created,
-            notice: provider::unproven_notice(name, mount),
+            lock: None,
+            notices: provider::unproven_notice(name, mount).into_iter().collect(),
         },
         startup,
     })
