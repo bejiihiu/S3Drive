@@ -65,32 +65,122 @@ pub enum PoolCommand {
     Catalog(CatalogCommand),
     /// Move objects between members to even the pool out.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Rebalance(StoreArgs),
+    /// Plans against the capacity ledger and the catalog, prints the plan with a
+    /// reason for every object it leaves alone, and — unless `--dry-run` — runs
+    /// the moves under the byte throttle.
+    Rebalance(RebalanceArgs),
     /// Put the promised copies back where they are missing.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Repair(StoreArgs),
+    /// Replicates a missing copy from a verified one, in a different failure
+    /// domain, through the same mover a rebalance uses.
+    Repair(RepairArgs),
     /// Ask the members what they really hold and compare it with the catalog.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Verify(StoreArgs),
+    /// Reports copies that are gone, copies that changed, calls that got no
+    /// answer and keys the catalog does not know. Writes nothing.
+    Verify(VerifyArgs),
     /// Take an existing bucket into the pool's layout.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Import(StoreArgs),
+    /// Scans a member, creates the catalog rows and reports every path two
+    /// members both hold. The member's mode in the document changes to `import`;
+    /// the document is only written with `--write-config`.
+    Import(ImportArgs),
 }
 
-/// Arguments of a verb this build refuses.
-///
-/// They are swallowed rather than parsed: a flag that nothing reads would be a
-/// knob that lies, and rejecting `--dry-run` with "unexpected argument" would
-/// read as a typo instead of "not here yet".
+/// `s3drive pool rebalance <name>`.
 #[derive(Debug, Args)]
-pub struct StoreArgs {
-    /// Whatever the verb takes; nothing is read before the refusal.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
+pub struct RebalanceArgs {
+    /// The pool to even out; a document holds one.
+    pub name: String,
+    /// Print the plan and change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Continue the moves an earlier run left open in the journal instead of
+    /// planning from the catalog.
+    #[arg(long)]
+    pub resume: bool,
+    /// Byte budget for this run; the design's default is 50 GiB of egress.
+    #[arg(long, value_name = "BYTES", value_parser = size_arg)]
+    pub max_bytes: Option<u64>,
+    /// Operation budget for this run (moves plus drops); the default is 1000.
+    #[arg(long, value_name = "N")]
+    pub max_moves: Option<usize>,
+}
+
+/// `s3drive pool repair <name>`.
+#[derive(Debug, Args)]
+pub struct RepairArgs {
+    /// The pool whose copies are checked.
+    pub name: String,
+    /// Print the repair tasks and change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Repair this object only.
+    #[arg(long, value_name = "KEY")]
+    pub object: Option<String>,
+    /// Byte budget for this run.
+    #[arg(long, value_name = "BYTES", value_parser = size_arg)]
+    pub max_bytes: Option<u64>,
+    /// Operation budget for this run.
+    #[arg(long, value_name = "N")]
+    pub max_moves: Option<usize>,
+}
+
+/// `s3drive pool verify <name>`.
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// The pool whose member is checked; a document holds one.
+    pub name: String,
+    /// The member to ask; every member of the pool otherwise.
+    #[arg(long, value_name = "ID")]
+    pub member: Option<String>,
+    /// Check at most this many of the member's copies, drawn by a fixed rule.
+    #[arg(long, value_name = "N", conflicts_with = "full")]
+    pub sample: Option<u32>,
+    /// Walk the member's whole bucket as well, which is the only scope a detach
+    /// may rest on. The default.
+    #[arg(long)]
+    pub full: bool,
+    /// Print the report as JSON on one stable schema.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `s3drive pool import <pool> <member>`.
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Pool the member belongs to.
+    pub pool: String,
+    /// Member whose keys become pool objects.
+    pub member: String,
+    /// Adopt a managed member's foreign prefix, which turns the pass into an
+    /// import. Without it a managed member with foreign keys is refused.
+    #[arg(long)]
+    pub adopt: bool,
+    /// Copy the bytes into the pool layout instead of adopting them where they
+    /// lie (costs the network once).
+    #[arg(long)]
+    pub copy: bool,
+    /// How a path two members both hold is resolved.
+    #[arg(
+        long,
+        value_name = "POLICY",
+        default_value = "namespace",
+        value_parser = ["namespace", "rename", "conflict-area"]
+    )]
+    pub policy: String,
+    /// Report what would be imported and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Write the member's new mode into the document. Without it the change is
+    /// printed and nothing is edited.
+    #[arg(long)]
+    pub write_config: bool,
+}
+
+/// A byte figure on the command line (`8MiB`, `50GiB`, `1048576`).
+fn size_arg(raw: &str) -> Result<u64, String> {
+    s3drive_utils::parse_byte_size(raw).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Subcommand)]
@@ -110,12 +200,41 @@ pub enum MemberCommand {
     Probe(ProbeArgs),
     /// Change a member's lifecycle from attached to draining.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Drain(StoreArgs),
+    /// Moves every object off the member, verifies it, and stops at `verifying`:
+    /// `detach` is the step that lets it go.
+    Drain(DrainArgs),
     /// Let an emptied, verified member go.
     ///
-    /// Not wired into this build: the operation needs the pool store.
-    Detach(StoreArgs),
+    /// Refused while the member still holds locations (exit 23).
+    Detach(DetachArgs),
+}
+
+/// `s3drive pool member drain <pool> <id>`.
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    /// Pool the member belongs to.
+    pub pool: String,
+    /// Member to empty.
+    pub id: String,
+    /// Byte budget for this run; the member stops draining when it is spent and
+    /// the next run continues.
+    #[arg(long, value_name = "BYTES", value_parser = size_arg)]
+    pub max_bytes: Option<u64>,
+    /// Operation budget for this run.
+    #[arg(long, value_name = "N")]
+    pub max_moves: Option<usize>,
+    /// Print the plan and what would move, and change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `s3drive pool member detach <pool> <id>`.
+#[derive(Debug, Args)]
+pub struct DetachArgs {
+    /// Pool the member belongs to.
+    pub pool: String,
+    /// Member to let go.
+    pub id: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -448,25 +567,113 @@ mod tests {
         );
     }
 
-    /// The store verbs parse and swallow their flags, so the refusal is this
-    /// build's sentence and not clap's "unexpected argument".
+    /// Every store verb parses its own flags: a flag nothing reads would be a
+    /// knob that lies, so the tree is asserted here rather than discovered from a
+    /// refusal sentence.
     #[test]
-    fn the_store_verbs_swallow_their_arguments() {
+    fn the_store_verbs_take_their_documented_flags() {
         match pool(&["rebalance", "prod", "--dry-run", "--max-moves", "5"]) {
             PoolCommand::Rebalance(args) => {
-                assert_eq!(args.args.first().map(String::as_str), Some("prod"));
-                assert_eq!(args.args.len(), 4);
+                assert_eq!(args.name, "prod");
+                assert!(args.dry_run);
+                assert!(!args.resume);
+                assert_eq!(args.max_moves, Some(5));
+                assert_eq!(args.max_bytes, None, "the design's default applies");
             }
             other => panic!("expected rebalance, got {other:?}"),
         }
+        match pool(&["rebalance", "prod", "--resume", "--max-bytes", "2GiB"]) {
+            PoolCommand::Rebalance(args) => {
+                assert!(args.resume);
+                assert_eq!(args.max_bytes, Some(2 * 1024 * 1024 * 1024));
+            }
+            other => panic!("expected rebalance, got {other:?}"),
+        }
+        match pool(&["repair", "prod", "--object", "a/b.bin"]) {
+            PoolCommand::Repair(args) => {
+                assert!(!args.dry_run);
+                assert_eq!(args.object.as_deref(), Some("a/b.bin"));
+            }
+            other => panic!("expected repair, got {other:?}"),
+        }
+        match pool(&["verify", "prod", "--member", "r2", "--json"]) {
+            PoolCommand::Verify(args) => {
+                assert_eq!(args.member.as_deref(), Some("r2"));
+                assert!(args.json);
+                assert!(!args.full);
+                assert_eq!(args.sample, None, "the full pass is the default");
+            }
+            other => panic!("expected verify, got {other:?}"),
+        }
         assert!(matches!(
-            pool(&["member", "drain", "prod", "aws"]),
-            PoolCommand::Member(MemberCommand::Drain(_))
+            pool(&["verify", "prod", "--sample", "10"]),
+            PoolCommand::Verify(VerifyArgs {
+                sample: Some(10),
+                full: false,
+                ..
+            })
         ));
-        match pool(&["import", "prod", "r2", "--adopt"]) {
-            PoolCommand::Import(args) => assert_eq!(args.args.len(), 3),
+        match pool(&[
+            "import",
+            "prod",
+            "r2",
+            "--adopt",
+            "--policy",
+            "conflict-area",
+            "--dry-run",
+        ]) {
+            PoolCommand::Import(args) => {
+                assert_eq!(args.pool, "prod");
+                assert_eq!(args.member, "r2");
+                assert!(args.adopt && args.dry_run && !args.copy);
+                assert_eq!(args.policy, "conflict-area");
+                assert!(!args.write_config, "editing the document is opt-in");
+            }
             other => panic!("expected import, got {other:?}"),
         }
+        assert!(matches!(
+            pool(&["member", "drain", "prod", "aws", "--max-moves", "2"]),
+            PoolCommand::Member(MemberCommand::Drain(DrainArgs {
+                max_moves: Some(2),
+                ..
+            }))
+        ));
+        match pool(&["member", "detach", "prod", "aws"]) {
+            PoolCommand::Member(MemberCommand::Detach(args)) => {
+                assert_eq!(args.pool, "prod");
+                assert_eq!(args.id, "aws");
+            }
+            other => panic!("expected member detach, got {other:?}"),
+        }
+    }
+
+    /// `--full` and `--sample N` are two answers to one question, and a command
+    /// line that gives both is refused before anything is read.
+    #[test]
+    fn a_sample_and_a_full_pass_do_not_combine() {
+        let error = Cli::try_parse_from([
+            "s3drive", "pool", "verify", "prod", "--sample", "5", "--full",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// A byte figure a person mistyped is a usage error (2), the same as any
+    /// other argument clap cannot read.
+    #[test]
+    fn a_mistyped_byte_budget_is_a_usage_error() {
+        let error = Cli::try_parse_from([
+            "s3drive",
+            "pool",
+            "rebalance",
+            "prod",
+            "--max-bytes",
+            "lots",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use s3drive_catalog::federation::snapshot::SnapshotDoc;
 
 use super::catalog::Catalog;
-use super::command::{CatalogCommand, MemberCommand, PoolCommand};
+use super::command::{CatalogCommand, PoolCommand};
 use super::fixtures::*;
 use super::{Context, PoolError, run_report};
 
@@ -555,35 +555,59 @@ fn the_five_pool_codes_are_theirs_and_nobody_else_s() {
     }
 }
 
-/// The verbs that need the store refuse with a sentence, and exit 1: none of the
-/// five pool codes means "this build does not do that".
+/// A store that cannot be opened is exit 3 — the code for "the machinery is not
+/// available on this machine" — and the line says which member and which file.
+/// (What the verbs *do* over a working fleet is covered in `store_tests`.)
 #[test]
-fn the_store_verbs_refuse_and_say_why() {
+fn a_store_that_cannot_be_opened_is_exit_3() {
     let fixture = Fixture::new("store");
-    let context = fixture.document(&pool_document());
-    for command in [
-        PoolCommand::Rebalance(super::command::StoreArgs { args: Vec::new() }),
-        PoolCommand::Repair(super::command::StoreArgs { args: Vec::new() }),
-        PoolCommand::Verify(super::command::StoreArgs { args: Vec::new() }),
-        PoolCommand::Import(super::command::StoreArgs { args: Vec::new() }),
-        PoolCommand::Member(MemberCommand::Drain(super::command::StoreArgs {
-            args: Vec::new(),
-        })),
-        PoolCommand::Member(MemberCommand::Detach(super::command::StoreArgs {
-            args: Vec::new(),
-        })),
-    ] {
-        let error = run_report(&context, command).unwrap_err();
-        assert_eq!(error.exit_code(), 1, "{error}");
-        assert!(
-            error.to_string().contains("not wired into this build"),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("needs the pool store"),
-            "{error}"
-        );
-    }
+    let context = fixture.document(
+        "\
+[pool]
+name = \"prod\"
+capacity = { mode = \"quota\" }
+
+[pool.metadata]
+member = \"aws\"
+
+[[pool.members]]
+id = \"aws\"
+provider = \"s3\"
+endpoint = \"https://aws.example.com\"
+bucket = \"assets\"
+capacity_limit = \"10GiB\"
+use_installer_credentials = true
+credentials_file = \"C:/nowhere/aws.dpapi\"
+
+[pool.members.capabilities]
+conditional_writes = \"confirmed\"
+",
+    );
+    let report = run_report(
+        &context,
+        PoolCommand::Verify(super::command::VerifyArgs {
+            name: "prod".to_owned(),
+            member: None,
+            sample: None,
+            full: true,
+            json: false,
+        }),
+    )
+    .unwrap();
+    assert_eq!(report.outcome.code(), crate::EXIT_ENGINE_NOT_LINKED);
+    assert!(
+        report
+            .text
+            .contains("the store for member \"aws\" could not be built"),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("nowhere"), "{}", report.text);
+    assert!(
+        !report.text.contains("not wired into this build"),
+        "the verb runs now: {}",
+        report.text
+    );
 }
 
 /// Nothing in this tree resolves a mount: `pool status` on a document with no

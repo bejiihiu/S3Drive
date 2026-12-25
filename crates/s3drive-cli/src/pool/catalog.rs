@@ -16,14 +16,14 @@
 //! `pool status` prints is exact, and a pool with a million objects makes the
 //! command slow rather than wrong.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use s3drive_catalog::federation::model::{
-    CapacityRow, JournalRow, JournalState, LocationRow, MemberRow, MultipartRow, ObjectRow,
-    ReservationRow,
+    CapacityRow, JournalOp, JournalRow, JournalState, LocationRow, MemberRow, MultipartRow,
+    ObjectRow, ReservationRow,
 };
 use s3drive_pool::{MemberHealth, MemberLifecycle};
 
@@ -49,6 +49,9 @@ pub struct Facts {
     pub journal_open: u64,
     /// Journal rows in the file.
     pub journal_rows: u64,
+    /// The object keys an unfinished journal row names: a placement, move or
+    /// replicate is in flight for each, so a plan leaves them alone.
+    pub open_keys: BTreeSet<String>,
     /// The highest committed seq.
     pub seq: u64,
     /// Every live object with its copies, in key order.
@@ -160,6 +163,7 @@ impl Catalog {
             "SELECT COUNT(*) FROM journal WHERE state NOT IN (?1, ?2)",
             &[&committed as &dyn rusqlite::ToSql, &abandoned],
         )?;
+        let open_keys = self.open_keys()?;
         let seq = self.seq()?;
 
         let objects = self.objects()?;
@@ -170,9 +174,79 @@ impl Catalog {
             uploads,
             journal_open,
             journal_rows,
+            open_keys,
             seq,
             objects,
         })
+    }
+
+    /// The object keys an unfinished journal row names.
+    fn open_keys(&self) -> Result<BTreeSet<String>, CliError> {
+        let committed = JournalState::Committed.as_str();
+        let abandoned = JournalState::Abandoned.as_str();
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT object_key FROM journal WHERE state NOT IN (?1, ?2)")
+            .map_err(|error| unreadable(&self.path, &error))?;
+        let mut cursor = statement
+            .query(rusqlite::params![committed, abandoned])
+            .map_err(|error| unreadable(&self.path, &error))?;
+        let mut keys = BTreeSet::new();
+        while let Some(row) = cursor
+            .next()
+            .map_err(|error| unreadable(&self.path, &error))?
+        {
+            keys.insert(
+                row.get::<_, String>(0)
+                    .map_err(|error| unreadable(&self.path, &error))?,
+            );
+        }
+        Ok(keys)
+    }
+
+    /// How many unfinished journal rows name this member, as source or destination.
+    ///
+    /// A drain counts these before it calls the member empty: a move mid-flight is
+    /// a byte that is neither here nor gone yet.
+    pub fn open_intents_for(&self, member: &str) -> Result<u64, CliError> {
+        let committed = JournalState::Committed.as_str();
+        let abandoned = JournalState::Abandoned.as_str();
+        let raw: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM journal
+                  WHERE state NOT IN (?1, ?2) AND (src_member = ?3 OR dst_member = ?3)",
+                rusqlite::params![committed, abandoned, member],
+                |row| row.get(0),
+            )
+            .map_err(|error| unreadable(&self.path, &error))?;
+        u64::try_from(raw).map_err(|error| unreadable(&self.path, &error))
+    }
+
+    /// The moves an earlier run left open, oldest first.
+    ///
+    /// `--resume` continues these instead of planning from scratch: the journal row
+    /// is the authority on what was in flight, and re-planning would lose the
+    /// upload id and the parts a streamed move already landed.
+    pub fn open_moves(&self) -> Result<Vec<JournalRow>, CliError> {
+        let pending = JournalState::Pending.as_str();
+        let applied = JournalState::Applied.as_str();
+        let moving = JournalOp::Move.as_str();
+        let mut statement = self
+            .conn
+            .prepare("SELECT * FROM journal WHERE state IN (?1, ?2) AND op = ?3 ORDER BY seq")
+            .map_err(|error| unreadable(&self.path, &error))?;
+        let mut cursor = statement
+            .query(rusqlite::params![pending, applied, moving])
+            .map_err(|error| unreadable(&self.path, &error))?;
+        let mut out = Vec::new();
+        while let Some(row) = cursor
+            .next()
+            .map_err(|error| unreadable(&self.path, &error))?
+        {
+            out.push(JournalRow::from_row(row).map_err(|error| unreadable(&self.path, &error))?);
+        }
+        Ok(out)
     }
 
     /// The highest committed journal seq, which is also the snapshot watermark.

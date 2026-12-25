@@ -22,7 +22,7 @@ use super::catalog::Catalog;
 use super::command::{MemberArgs, MemberCommand, NewMember, ProbeArgs, UpdateArgs};
 use super::document;
 use super::error::PoolError;
-use super::{Context, Report, load_document, needs_store, pool_of, shown};
+use super::{Context, Report, load_document, pool_of, shown};
 use crate::error::{CliError, Outcome};
 use s3drive_config::pool::{MetadataSection, PoolMember};
 use s3drive_config::{Config, PoolConfig};
@@ -428,14 +428,22 @@ fn credentials_of(
 // ---------------------------------------------------------------------------
 
 /// `pool member ...`.
-pub(crate) fn run(context: &Context, command: MemberCommand) -> Result<Report, CliError> {
+pub(crate) fn run(
+    context: &Context,
+    command: MemberCommand,
+    adapters: &dyn super::store::Adapters,
+) -> Result<Report, CliError> {
     match command {
         MemberCommand::Add(args) => add(context, &args, keys_from_env()?),
         MemberCommand::Update(args) => update(context, &args),
         MemberCommand::Remove { pool, id } => remove(context, &pool, &id),
         MemberCommand::Probe(args) => probe(context, &args, &measured_endpoint),
-        MemberCommand::Drain(_) => Err(needs_store("member drain")),
-        MemberCommand::Detach(_) => Err(needs_store("member detach")),
+        MemberCommand::Drain(args) => {
+            super::runtime()?.block_on(super::drain::drain(context, &args, adapters))
+        }
+        MemberCommand::Detach(args) => {
+            super::runtime()?.block_on(super::drain::detach(context, &args, adapters))
+        }
     }
 }
 
