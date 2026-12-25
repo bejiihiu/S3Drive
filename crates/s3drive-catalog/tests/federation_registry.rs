@@ -10,10 +10,11 @@
 
 use s3drive_catalog::federation::objects::{CommittedLocation, CommittedPut, commit_put};
 use s3drive_catalog::federation::{
-    FederationError, LocationRole, ObjectOrigin, PoolCatalog, PoolMeta, SyncReport,
+    FederationError, HealthChange, LocationRole, ObjectOrigin, PoolCatalog, PoolMeta, SyncReport,
 };
 use s3drive_pool::{
-    Endpoint, HostPolicy, MemberId, MemberLifecycle, MemberSet, MemberSpec, ProviderKind,
+    Endpoint, HostPolicy, MemberHealth, MemberId, MemberLifecycle, MemberSet, MemberSpec,
+    ProviderKind,
 };
 
 fn catalog() -> PoolCatalog {
@@ -307,4 +308,73 @@ fn the_detach_lifecycle_spelling_is_the_pools() {
     // the column stores whatever the pool crate spells; if that ever changes, this fails
     // here instead of in a status line
     assert_eq!(MemberLifecycle::Detached.as_str(), "detached");
+}
+
+#[test]
+fn set_health_writes_the_transition_once_and_is_idempotent() {
+    let mut catalog = catalog();
+    catalog.sync_members(&set(&["aws"]), 2_000).unwrap();
+
+    // a write path that was refused for space says so, and learns what the row said
+    let first = catalog
+        .set_health("aws", MemberHealth::Offline, 5_000)
+        .unwrap();
+    assert_eq!(
+        first,
+        HealthChange {
+            previous: MemberHealth::Healthy,
+            current: MemberHealth::Offline,
+            changed: true,
+        }
+    );
+    let row = catalog.member("aws").unwrap().unwrap();
+    assert_eq!(row.health, "offline");
+    assert_eq!(row.health_at_ms, Some(5_000));
+
+    // the same state again is a no-op: it does not churn the row or restamp the clock
+    let again = catalog
+        .set_health("aws", MemberHealth::Offline, 9_000)
+        .unwrap();
+    assert_eq!(
+        again,
+        HealthChange {
+            previous: MemberHealth::Offline,
+            current: MemberHealth::Offline,
+            changed: false,
+        }
+    );
+    assert_eq!(
+        catalog.member("aws").unwrap().unwrap().health_at_ms,
+        Some(5_000),
+        "an unchanged health is not a write"
+    );
+
+    // a probe that answers brings it back, and reports where it came from
+    let back = catalog
+        .set_health("aws", MemberHealth::Healthy, 12_000)
+        .unwrap();
+    assert_eq!(
+        back,
+        HealthChange {
+            previous: MemberHealth::Offline,
+            current: MemberHealth::Healthy,
+            changed: true,
+        }
+    );
+    assert_eq!(catalog.member("aws").unwrap().unwrap().health, "healthy");
+}
+
+#[test]
+fn set_health_refuses_a_member_the_catalog_never_registered() {
+    let mut catalog = catalog();
+    catalog.sync_members(&set(&["aws"]), 2_000).unwrap();
+
+    let error = catalog
+        .set_health("r2", MemberHealth::Offline, 5_000)
+        .unwrap_err();
+    assert!(
+        matches!(error, FederationError::UnknownMember { ref member } if member == "r2"),
+        "{error}"
+    );
+    assert_eq!(catalog.members().unwrap().len(), 1, "nothing was written");
 }

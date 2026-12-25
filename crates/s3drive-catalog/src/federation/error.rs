@@ -91,6 +91,15 @@ pub enum FederationError {
         /// What was wrong with it.
         reason: &'static str,
     },
+    /// The catalog was asked about a member it does not hold. A well-formed id
+    /// that was never registered is a caller bug, not a lookup that may answer
+    /// "nothing": a health write for a member nobody knows would otherwise be a
+    /// silent no-op.
+    #[error("member {member} is not in this pool catalog")]
+    UnknownMember {
+        /// The member the caller named.
+        member: String,
+    },
     /// A member id that is not `[a-z0-9._-]{1,32}` — the pool's own spelling,
     /// checked here so a catalog written through this crate can never hold an
     /// id the pool crate would refuse to read back.
