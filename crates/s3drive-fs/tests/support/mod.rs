@@ -736,7 +736,7 @@ impl Harness {
     /// A fresh engine whose conflict area decides by `policy`: the
     /// `on_conflict = "local" | "remote"` cases.
     pub async fn with_conflict_policy(policy: ConflictPolicy) -> Self {
-        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let dir = TestDir::new("fs-it");
         let db = MetadataDb::open_in_memory(
             NamespaceMode::Managed(ManagedConfig::default()),
             SystemTime::now(),
