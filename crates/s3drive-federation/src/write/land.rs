@@ -8,7 +8,9 @@ use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::ledger::{
     LedgerError, MemberLimit, NewReservation, ReservationId,
 };
-use s3drive_catalog::federation::objects::{self, CommitOutcome, CommittedLocation, CommittedPut};
+use s3drive_catalog::federation::objects::{
+    self, CommitOutcome, CommittedLocation, CommittedPut, ObjectError,
+};
 use s3drive_catalog::federation::{
     Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState,
 };
@@ -17,7 +19,9 @@ use s3drive_pool::{MemberHealth, MemberId, OnReplicaFailure};
 use s3drive_storage::{DeleteRequest, PutRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
-use crate::{CapacityView, FederatedStore, commit, revision, router::Route};
+use crate::{
+    CapacityView, FederatedStore, StoreError, commit, revision, router::Route,
+};
 
 use super::control_put;
 use super::plan::{CopyTarget, Plan, create_plan, member_limit, overwrite_plan};
@@ -231,6 +235,26 @@ async fn land(
     }
 
     let copies_present = u8::try_from(committed).unwrap_or(u8::MAX);
+    // an overwrite that reached some copies and not others published a revision the
+    // copies it did not reach do not hold. The row said they were copies of this object,
+    // and after this put it may not say that any more: those bytes are the previous
+    // revision's (or nobody's), and nothing under this call can tell them apart — a slice
+    // carries no digest. Marking the row `stale` is the honest statement, and it is what
+    // keeps the read path from serving them under the revision this put just published.
+    if !plan.created && committed > 0 {
+        let rewritten: std::collections::BTreeSet<&str> = landed
+            .iter()
+            .map(|copy| copy.target.member.as_str())
+            .collect();
+        let left: Vec<String> = plan
+            .previous_copies
+            .iter()
+            .filter(|member| !rewritten.contains(member.as_str()))
+            .cloned()
+            .collect();
+        mark_stale(store, key.as_str(), &left, now).await;
+    }
+
     Ok(PutReport {
         outcome: PutOutcome {
             key,
@@ -441,6 +465,42 @@ async fn commit_one(
         })
         .await
         .map_err(commit_failed)
+}
+
+/// Say what the catalog may no longer claim about a copy: its bytes are not this
+/// revision's.
+///
+/// Best effort and never fatal: the put has already succeeded, and a copy left
+/// `unverified` is the same shape a `pool verify` pass fixes later. A member with no row
+/// for this key (a copy that was never recorded) is simply not there to mark.
+async fn mark_stale(store: &FederatedStore, key: &str, members: &[String], now: u64) {
+    if members.is_empty() {
+        return;
+    }
+    let key = key.to_owned();
+    let log_key = key.clone();
+    let members = members.to_vec();
+    let answer = store
+        .catalog()
+        .write(move |tx| {
+            for member in &members {
+                match objects::mark_location(tx, &key, member, LocationState::Stale, now) {
+                    Ok(()) | Err(ObjectError::LocationNotFound { .. }) => {}
+                    Err(error) => return Err(StoreError::from(error)),
+                }
+            }
+            Ok(())
+        })
+        .await;
+    match answer {
+        Ok(()) => {}
+        Err(error) => tracing::warn!(
+            key = %log_key,
+            %error,
+            "a copy this put could not rewrite was not marked stale; it still reads as a copy \
+             of the new revision"
+        ),
+    }
 }
 
 /// Give the claim back. Idempotent by the ledger's own contract, so a double release is a
