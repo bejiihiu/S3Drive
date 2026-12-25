@@ -13,6 +13,8 @@ version bump and the tag ship together — see
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
 ### Added
 
 - Conflicts are a product feature instead of a dead end (`s3drive-config`,
@@ -565,7 +567,7 @@ version bump and the tag ship together — see
   surface, `setup` (wizard, unattended, repair, reconfigure, uninstall) and
   `update` (check and apply). The crate binaries remain for CI and debugging,
   and a copy named `installer.exe` or `updater.exe` still answers as those
-  verbs. No release has been published yet.
+  verbs.
 - Exit codes stay distinguishable for scripts: `2` is a command line that did
   not parse, `3` is "engine not linked", `4` is a run that finished with
   incomplete steps (`setup`, `mount --all`, `unmount --all`, `cache pin` or
