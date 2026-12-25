@@ -1,5 +1,7 @@
 //! Object metadata and the outcome types returned by head/put/list/copy.
 
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::Revision;
@@ -12,6 +14,12 @@ pub struct ObjectMetadata {
     pub size: u64,
     pub revision: Revision,
     pub checksum: Option<Checksum>,
+    /// The bucket's own `LastModified` for the object. `HEAD` and `LIST` both
+    /// carry it; the write path does not (a put answers with an etag, not a
+    /// time). `None` means the answer did not say, or said something no host
+    /// clock can represent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<SystemTime>,
 }
 
 impl ObjectMetadata {
@@ -21,7 +29,15 @@ impl ObjectMetadata {
             size,
             revision,
             checksum: None,
+            last_modified: None,
         }
+    }
+
+    /// Attach the time the bucket reported for the object.
+    #[must_use]
+    pub fn with_last_modified(mut self, at: SystemTime) -> Self {
+        self.last_modified = Some(at);
+        self
     }
 }
 
@@ -71,6 +87,38 @@ mod tests {
         assert_eq!(metadata.key, key);
         assert_eq!(metadata.size, 42);
         assert!(metadata.checksum.is_none());
+    }
+
+    /// The bucket's time travels with the metadata: a reader that only has a
+    /// head answer still knows when the object was last written, which is what
+    /// lets the index adopt somebody else's timestamp instead of its own clock.
+    #[test]
+    fn metadata_carries_the_providers_last_modified() {
+        use std::time::Duration;
+
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let metadata = ObjectMetadata::new(
+            ObjectKey::new("a/b.txt").unwrap(),
+            7,
+            Revision::from_etag(Etag::new("\"e\"").unwrap()),
+        )
+        .with_last_modified(at);
+        assert_eq!(metadata.last_modified, Some(at));
+
+        let json = serde_json::to_string(&metadata).unwrap();
+        let back: ObjectMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, metadata, "the time round-trips");
+    }
+
+    /// A payload written before the field existed has no `last_modified` and
+    /// must still deserialize — as "the answer did not say", not as an error.
+    #[test]
+    fn metadata_without_a_time_still_deserializes() {
+        let old = r#"{"key":"a/b.txt","size":1,
+            "revision":{"etag":null,"version_id":null},"checksum":null}"#;
+        let back: ObjectMetadata = serde_json::from_str(old).unwrap();
+        assert_eq!(back.last_modified, None);
+        assert_eq!(back.revision, Revision::new(None, None).unwrap());
     }
 
     #[test]

@@ -11,7 +11,9 @@ use s3drive_storage::{
 use tokio_util::sync::CancellationToken;
 
 use crate::checksum::reported_checksum;
-use crate::convert::{core_u64, etag_from_provider, provider_unexpected, revision_from_provider};
+use crate::convert::{
+    core_u64, etag_from_provider, provider_unexpected, revision_from_provider, system_time_from,
+};
 use crate::error::{classify_sdk, should_retry};
 use crate::store::S3Store;
 
@@ -83,8 +85,10 @@ pub(crate) fn list_page<'a>(
                                 // list entries carry a checksum *algorithm* name
                                 // but no value on this API, so checksum stays
                                 // None here (head can fill it in when needed).
-                                entries
-                                    .push(s3drive_core::ObjectMetadata::new(key, size, revision));
+                                let mut metadata =
+                                    s3drive_core::ObjectMetadata::new(key, size, revision);
+                                metadata.last_modified = system_time_from(obj.last_modified);
+                                entries.push(metadata);
                             }
                         }
 

@@ -20,7 +20,7 @@ use crate::checksum::{apply_checksum, locally_verifiable, reported_checksum, ver
 use crate::conditions::{require_read_condition, require_write_condition};
 use crate::convert::{
     copy_source, core_u64, invalid, provider_unexpected, read_condition_headers,
-    revision_from_provider, sdk_i64, write_condition_headers,
+    revision_from_provider, sdk_i64, system_time_from, write_condition_headers,
 };
 use crate::error::{CODE_SDK_STREAM, classify_sdk, should_retry};
 use crate::response::{check_range_response, check_whole_object_response, parse_content_range};
@@ -331,6 +331,7 @@ pub(crate) fn head<'a>(
                         let mut metadata =
                             s3drive_core::ObjectMetadata::new(key.clone(), size, revision);
                         metadata.checksum = checksum;
+                        metadata.last_modified = system_time_from(resp.last_modified);
                         Ok(metadata)
                     }
                 },
