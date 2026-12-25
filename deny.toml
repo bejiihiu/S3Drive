@@ -1,0 +1,80 @@
+# The supply-chain gate: `cargo deny check`.
+#
+# Every rule below is calibrated against the tree that is in Cargo.lock today.
+# A check that is red on an unchanged lock file is noise, and noise is how a
+# gate ends up switched off. If a new crate trips something in here, the answer
+# is a decision in review - a new licence, an advisory, a second version - not
+# another line in this file.
+#
+# Schema for the version CI pins (cargo-deny 0.21):
+#   https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+#   https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
+#   https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+#   https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
+#   https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
+#
+# Run it locally with:  cargo deny check
+
+# RUSTSEC. This reads the same advisory database `cargo audit` reads, which is
+# why the CI job does not install cargo-audit on top: one database, one verdict.
+[advisories]
+# No `ignore`, no per-advisory exceptions, no blanket `unmaintained = "allow"`.
+# Today's lock file is clean, and an empty list is the only way to find out the
+# day it stops being clean. If an advisory ever has to be accepted, add it here
+# by id *with* a reason and a link to the upstream fix - an unexplained id in
+# this list is the same as turning the check off.
+
+[licenses]
+# An AGPL-3.0-only product may link against permissive licences and against weak
+# copyleft that stays separable. Strong copyleft that would reach our own code
+# (GPL-2.0-only, GPL-3.0-only, SSPL, BUSL, Commons Clause), proprietary terms and
+# crates with no SPDX expression at all are absent by design: they fail here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    # BSD-2-Clause is absent on purpose: two crates offer it as a choice
+    # ("BSD-2-Clause OR Apache-2.0 OR MIT"), but the resolver always takes the
+    # Apache branch, so allowing it here would only produce an "unused
+    # allowance" warning. A crate that is BSD-2-Clause *only* should cost one
+    # line and a review, not slip through.
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # the CA bundle in webpki-roots is data, not code, and this is the licence
+    # its authors chose for it
+    "CDLA-Permissive-2.0",
+    # our own licence. Every workspace member declares it, and cargo-deny checks
+    # workspace members like any other package. It sits in `allow` rather than in
+    # a per-crate `exceptions` list on purpose: an exception list would have to
+    # be edited every time a crate is added, and the federation wave is adding
+    # several. For a product that is already AGPL-3.0-only this does not widen
+    # what we may depend on - an AGPL dependency was always licence-compatible
+    # with us - while the copyleft we actually refuse above still fails.
+    "AGPL-3.0-only",
+]
+
+[licenses.private]
+# Workspace crates carry no version we publish, but they are not "private" in
+# cargo-deny's sense either (that would need `publish = false` in every manifest),
+# so they are checked above like everything else. Kept explicit so nobody
+# wonders later whether it was forgotten.
+ignore = false
+
+# Duplicate versions and banned crates.
+[bans]
+# Warn, not deny: the tree already carries duplicates by design (two `windows`
+# generations, one from winfsp and one from windows-service, and whatever the
+# aws-smithy stack keeps aligned on its own release cadence). Denying this would
+# be red on an untouched lock file. The warning still lands in the job log,
+# which is where a new copy gets noticed and argued about.
+multiple-versions = "warn"
+
+# Where a crate is allowed to come from. Anything that is not crates.io is a
+# supply chain we did not choose.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
