@@ -66,6 +66,54 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+  # Supply chain: licences, RUSTSEC advisories, duplicate versions and crate
+  # provenance, all four from the one deny.toml. It runs on every push and PR
+  # rather than only when Cargo.lock moves: advisories are published against the
+  # crates we already have, so a gate that only wakes up on a dependency diff
+  # would sleep through the exact day it is needed.
+  #
+  # There is no second `cargo audit` step on purpose. Its advisory check reads
+  # the same RustSec database `cargo deny check advisories` reads, so the extra
+  # binary would buy a duplicate verdict on one source of truth, one more pinned
+  # tool to keep fresh, and a second place for the two to disagree.
+  supply-chain:
+    name: Supply chain
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to the version deny.toml was written and proven against, not to
+      # `latest`: the config schema moves between cargo-deny releases, and a
+      # gate that changes its own rules overnight is not a gate. This action
+      # installs the official prebuilt binary from the cargo-deny GitHub
+      # release; the project's own EmbarkStudios/cargo-deny-action is a Docker
+      # action and cannot run on a Windows runner at all.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.21.0
+
+      - name: Show the tool version
+        run: cargo deny --version
+
+      # The advisory database is a git clone and the slow half of a cold run;
+      # a restored copy is still fetched up to date before it is read, so
+      # caching it cannot hide a new advisory. Nothing here is compiled, hence
+      # no target/ in the cache.
+      - name: Cache cargo and the advisory database
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\advisory-dbs
+          key: windows-cargo-deny-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-cargo-deny-
+
+      # No `continue-on-error` and no `|| true` anywhere in this job: a gate
+      # that reports green while refusing nothing is worse than no gate.
+      - name: Gate the dependency graph
+        run: cargo deny check
+
   # The feature-gated half of the tree: metrics facades and the Prometheus
   # exporter are off by default (a shipped binary pays nothing for them), which
   # also means a plain `--all-targets` run never compiles them. This job is the

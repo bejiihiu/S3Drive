@@ -1,0 +1,46 @@
+# Dependency updates. Weekly, one PR per ecosystem, so a bump arrives as a
+# reviewable change instead of a surprise in a release diff.
+#
+# The two gates that judge a dependency - `cargo deny check` for licences and
+# advisories, and the contract suite for wire behaviour - are in ci.yml. This
+# file is how a bump reaches them.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore"
+    # Patch and minor bumps share one PR (one lock file, one CI run, one
+    # review); a major arrives on its own, which is where it belongs - a major
+    # is a breaking change that needs its own argument.
+    groups:
+      cargo-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Hand-pinned, not stale. rusqlite is held at 0.44.0 because
+      # libsqlite3-sys declares `links = "sqlite3"`, so it and the migration
+      # crate have to move in the same commit; a bot bumping one of them breaks
+      # the link check or silently pulls a second SQLite.
+      - dependency-name: rusqlite
+        update-types: ["version-update:semver-major"]
+      # Hand-pinned to the aws-smithy generation the provider adapter was
+      # proven against. Conditional writes, checksum defaults and the multipart
+      # surface - the three things this product cannot get wrong - are
+      # version-specific, so the move is measured with the live provider suite,
+      # not merged from a PR.
+      - dependency-name: aws-sdk-s3
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore"
+    groups:
+      github-actions:
+        patterns: ["*"]
