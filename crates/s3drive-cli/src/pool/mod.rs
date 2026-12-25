@@ -16,32 +16,45 @@
 //! and the provider's figure, `Free` is our admission budget, and a figure that
 //! does not exist prints as words and never as a zero.
 //!
+//! The **store** half (`rebalance`, `repair`, `verify`, `import`,
+//! `member drain|detach`) talks to the members: it moves bytes, asks buckets what
+//! they hold, and drives the member lifecycle to `detached`.
+//!
 //! Nothing in here needs a mount. Each verb takes a [`Context`] (the document
 //! path, the data directory, the clock) and returns its own report string, so
 //! every report is unit-testable against a fixture document and a fixture
 //! catalog.
 //!
-//! The verbs that need the store -- `rebalance`, `repair`, `verify`, `import`,
-//! and the drain/detach lifecycle -- are declared in the tree and refused with
-//! a sentence saying so, because a typo must not read as "this product does
-//! that" and clap's "unexpected argument" would read as a typo.
+//! The verbs that need the store are assembled over a real one
+//! ([`store::Store`]): member adapters, the pool catalog and the federated store,
+//! the same way a mount assembles them, with one seam ([`store::Adapters`]) a test
+//! replaces with a fake fleet.
 
 mod analytics;
 mod capacity;
 mod catalog;
 mod command;
 mod document;
+mod drain;
 #[cfg(test)]
 mod edit_tests;
 mod error;
 #[cfg(test)]
 mod fixtures;
+mod import;
 mod member;
 mod members;
+mod rebalance;
+mod repair;
 mod snapshot;
 mod status;
+mod store;
+#[cfg(test)]
+mod store_tests;
 #[cfg(test)]
 mod tests;
+mod transfer;
+mod verify;
 
 pub use command::{CatalogCommand, MemberCommand, PoolCommand};
 pub use error::PoolError;
@@ -103,6 +116,24 @@ impl Context {
     }
 }
 
+/// The runtime the store verbs run on.
+///
+/// One current-thread runtime per command, the way every other short-lived
+/// command in this binary does it: the verbs await member calls and the mover's
+/// blocking catalog work, and nothing outlives the command. A current-thread
+/// runtime is enough — the caterpillar of `spawn_blocking` calls the store makes
+/// gets a blocking pool either way.
+///
+/// # Errors
+///
+/// the runtime could not start.
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::message(format!("the local runtime could not start: {error}")))
+}
+
 /// The clock, in the one spelling the catalog takes.
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -120,6 +151,18 @@ pub fn run(context: &Context, command: PoolCommand) -> Result<Outcome, CliError>
 
 /// The same, without printing: what the tests read.
 pub(crate) fn run_report(context: &Context, command: PoolCommand) -> Result<Report, CliError> {
+    run_report_with(context, command, &store::Providers)
+}
+
+/// The same, over member adapters the caller supplies.
+///
+/// Production passes [`store::Providers`]; a test passes a fake fleet, which is
+/// the only way to exercise a member that lost a copy without a network.
+pub(crate) fn run_report_with(
+    context: &Context,
+    command: PoolCommand,
+    adapters: &dyn store::Adapters,
+) -> Result<Report, CliError> {
     match command {
         PoolCommand::Create(args) => member::create(context, &args),
         PoolCommand::Status {
@@ -136,25 +179,13 @@ pub(crate) fn run_report(context: &Context, command: PoolCommand) -> Result<Repo
         PoolCommand::Analytics { name, days, json } => {
             analytics::run(context, name.as_deref(), days, json)
         }
-        PoolCommand::Member(command) => member::run(context, command),
+        PoolCommand::Member(command) => member::run(context, command, adapters),
         PoolCommand::Catalog(command) => snapshot::run(context, command),
-        PoolCommand::Rebalance(_) => Err(needs_store("rebalance")),
-        PoolCommand::Repair(_) => Err(needs_store("repair")),
-        PoolCommand::Verify(_) => Err(needs_store("verify")),
-        PoolCommand::Import(_) => Err(needs_store("import")),
+        PoolCommand::Rebalance(args) => rebalance::run(context, &args, adapters),
+        PoolCommand::Repair(args) => repair::run(context, &args, adapters),
+        PoolCommand::Verify(args) => verify::run(context, &args, adapters),
+        PoolCommand::Import(args) => import::run(context, &args, adapters),
     }
-}
-
-/// The refusal every store-dependent verb answers with.
-///
-/// Exit 1 is deliberate: none of the five pool codes (20-24) means "this build
-/// does not do that", and reusing one would make a script branch on a lie.
-pub(crate) fn needs_store(verb: &str) -> CliError {
-    CliError::message(format!(
-        "`pool {verb}` is not wired into this build: it needs the pool store, which can read and move \
-         objects on the members, and nothing in this command can. Nothing was read and nothing was \
-         changed; `pool status` reports the same catalog without it"
-    ))
 }
 
 /// Load the document. Missing and unreadable are the two errors a person can

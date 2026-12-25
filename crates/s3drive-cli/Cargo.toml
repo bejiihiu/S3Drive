@@ -39,6 +39,7 @@ s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-provider-s3 = { path = "../s3drive-provider-s3" }
+s3drive-rebalancer = { path = "../s3drive-rebalancer" }
 s3drive-replication = { path = "../s3drive-replication" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-storage = { path = "../s3drive-storage" }
