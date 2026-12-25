@@ -10,7 +10,7 @@ use s3drive_pool::{
     Strategy,
 };
 
-use super::{capacity_error, corrupt_member, now_ms, object_row, storage_from_store};
+use super::{capacity_error, corrupt_member, object_row, storage_from_store};
 use crate::FederatedStore;
 use crate::router::{self, Route};
 use s3drive_capacity::free_of;
@@ -30,12 +30,19 @@ pub(super) struct Target {
 
 /// Decide the member and the physical key for a new upload.
 ///
+/// `now` is the instant `create_multipart` read once and passes down; nothing here asks the
+/// host what time it is.
+///
 /// # Errors
 ///
 /// [`StorageError::InvalidRequest`] for a control key or a live object with no copy;
 /// [`StorageError::Provider`] with the code `placement` when no member can take the
 /// object, or `catalog`/`capacity` when the numbers behind the decision cannot be read.
-pub(super) async fn place(store: &FederatedStore, key: &ObjectKey) -> Result<Target, StorageError> {
+pub(super) async fn place(
+    store: &FederatedStore,
+    key: &ObjectKey,
+    now: u64,
+) -> Result<Target, StorageError> {
     match router::route(store, key)
         .await
         .map_err(storage_from_store)?
@@ -66,7 +73,6 @@ pub(super) async fn place(store: &FederatedStore, key: &ObjectKey) -> Result<Tar
             control.member.as_str()
         ))),
         Route::Unknown => {
-            let now = now_ms();
             let candidates = candidates(store, now).await?;
             let path = store.path_of(key);
             let rule = path
