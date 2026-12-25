@@ -46,8 +46,9 @@ impl Harness {
         let fleet = Fleet::builder(seed).extend(profiles).build();
         let specs: Vec<MemberSpec> = fleet.member_ids().iter().map(|id| spec(id)).collect();
 
+        // a fresh catalog and no member rows written by hand: opening the store is what
+        // registers the pool, and the foreign key on `locations` is what proves it
         let catalog = catalog_handle();
-        register_members(&catalog, specs.clone()).await;
 
         let mut builder = FederatedStoreBuilder::new(
             pool(specs),
@@ -58,7 +59,7 @@ impl Harness {
         for (id, store) in fleet.stores() {
             builder = builder.member(spec(&id), store);
         }
-        let store = builder.build().unwrap();
+        let store = builder.build(2_000).unwrap();
         Self { fleet, store }
     }
 
@@ -173,44 +174,6 @@ fn catalog_handle() -> CatalogHandle {
     CatalogHandle::new(PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), 1_000).unwrap())
 }
 
-/// Put the pool's member rows in the catalog.
-///
-/// `locations.member_id` is a foreign key into `members`, so a catalog without them
-/// cannot hold a single copy. Nothing in the crates writes these rows yet — creating a
-/// pool is the CLI's job — so a test that wants a routable catalog has to.
-async fn register_members(catalog: &CatalogHandle, specs: Vec<MemberSpec>) {
-    catalog
-        .write(move |tx| {
-            for spec in &specs {
-                tx.execute(
-                    "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, \
-                     weight, capacity_limit, failure_domain, health, lifecycle, health_at_ms, \
-                     added_at_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    rusqlite::params![
-                        spec.id.as_str(),
-                        spec.provider.label(),
-                        spec.endpoint.as_str(),
-                        spec.region,
-                        spec.bucket,
-                        spec.prefix,
-                        spec.mode.as_str(),
-                        spec.weight,
-                        spec.capacity_limit.map(|limit| limit as i64),
-                        spec.failure_domain_key(),
-                        MemberHealth::Healthy.as_str(),
-                        s3drive_pool::MemberLifecycle::Attached.as_str(),
-                        0_i64,
-                        1_000_i64,
-                    ],
-                )?;
-            }
-            Ok::<(), StoreError>(())
-        })
-        .await
-        .unwrap();
-}
-
 /// Placement is not what these tests are about; the write path is the one that asks.
 struct FirstCandidate;
 
@@ -292,7 +255,7 @@ fn a_store_refuses_a_pool_it_cannot_honour() {
         Arc::new(FirstCandidate),
     )
     .member(spec("aws"), fleet.handle("aws"))
-    .build();
+    .build(2_000);
     let Err(missing) = missing else {
         panic!("a pool with a member that has no adapter must not build");
     };
@@ -310,7 +273,7 @@ fn a_store_refuses_a_pool_it_cannot_honour() {
     .member(spec("aws"), fleet.handle("aws"))
     .member(spec("b2"), fleet.handle("b2"))
     .member(spec("minio"), fleet.handle("aws"))
-    .build();
+    .build(2_000);
     let Err(unknown) = unknown else {
         panic!("a store for an undescribed member must not build");
     };

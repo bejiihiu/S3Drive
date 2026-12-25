@@ -2744,6 +2744,7 @@ dependencies = [
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",
+ "s3drive-pool",
  "s3drive-storage",
  "s3drive-testkit",
  "serde",

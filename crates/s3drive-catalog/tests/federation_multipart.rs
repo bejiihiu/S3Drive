@@ -12,7 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -23,6 +23,7 @@ use s3drive_catalog::federation::multipart::{
 };
 use s3drive_catalog::federation::{MultipartRow, PoolCatalog, PoolMeta, validate_member_id};
 use s3drive_core::{MAX_PART_NUMBER, PartNumber};
+use s3drive_pool::{Endpoint, HostPolicy, MemberId, MemberSet, MemberSpec, ProviderKind};
 use s3drive_testkit::TestDir;
 
 /// A fixed, late timestamp: big enough that `now - grace` is still positive, so a
@@ -58,22 +59,7 @@ impl Fixture {
     }
 
     fn member(&self, id: &str) {
-        self.db
-            .execute(
-                "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode,
-                     weight, capacity_limit, failure_domain, health, lifecycle,
-                     health_at_ms, added_at_ms, detached_at_ms)
-                 VALUES (?1, 's3', ?2, 'eu-west-1', ?3, ?4,
-                     'managed', 1, 100000, 'provider:aws', 'healthy', 'attached',
-                     NULL, 1, NULL)",
-                params![
-                    id,
-                    format!("https://{id}.example"),
-                    format!("pool-{id}"),
-                    format!("data/{id}")
-                ],
-            )
-            .unwrap();
+        register_member(&self.path, "test-pool", id);
         self.db
             .execute(
                 "INSERT INTO capacity(member_id, indexed_used) VALUES (?1, 0)",
@@ -818,4 +804,37 @@ fn the_claim_counter_does_not_wrap() {
     assert!(matches!(overflow, MultipartError::BytesOverflow { .. }));
     // the stored row is untouched by a refused touch
     assert_eq!(f.get(&key).unwrap().bytes_reserved, biggest);
+}
+
+/// Register one more member in the catalog at `path`, on top of the ones already there.
+///
+/// A connection of its own, the way `pool add` opens one next to a running mount: the file
+/// is WAL, and [`PoolCatalog::sync_members`] is the product's door to this table.
+fn register_member(path: &Path, pool: &str, id: &str) {
+    let mut catalog = PoolCatalog::open(path, PoolMeta::new(pool), 1_000).unwrap();
+    let mut ids: Vec<String> = catalog
+        .members()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    ids.push(id.to_owned());
+    let members = MemberSet::new(ids.iter().map(|id| member_spec(id))).unwrap();
+    catalog.sync_members(&members, 1_000).unwrap();
+}
+
+/// The pool's own description of one of these members.
+fn member_spec(id: &str) -> MemberSpec {
+    let endpoint = Endpoint::parse_strict(&format!("https://{id}.example")).unwrap();
+    let mut builder = MemberSpec::builder(
+        MemberId::new(id).unwrap(),
+        ProviderKind::S3,
+        endpoint,
+        HostPolicy::strict(),
+        "eu-west-1",
+        format!("pool-{id}"),
+    );
+    builder.spec_mut().prefix = format!("data/{id}/");
+    builder.spec_mut().capacity_limit = Some(100_000);
+    builder.build().unwrap()
 }

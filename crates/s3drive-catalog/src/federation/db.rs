@@ -419,7 +419,7 @@ fn stamp_pool_state(conn: &Connection, meta: &PoolMeta, now_ms: u64) -> Result<S
 
 /// A millisecond timestamp that does not fit sqlite's signed 64-bit integer is a
 /// caller bug, not a schema problem.
-fn ms_to_i64(ms: u64) -> Result<i64> {
+pub(crate) fn ms_to_i64(ms: u64) -> Result<i64> {
     i64::try_from(ms).map_err(|_| FederationError::TimestampOutOfRange { value: ms })
 }
 
