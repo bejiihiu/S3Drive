@@ -89,8 +89,8 @@
 //! ## The clock
 //!
 //! The seam's request carries no time and the store holds no clock (`lib.rs` says so),
-//! so [`now_ms`] is the one place this crate asks the host what time it is. Every value
-//! it produces is a timestamp on a catalog row.
+//! so the module's `now_ms` is the one place this file asks the host what time it is, once
+//! per call. Every value it produces is a timestamp on a catalog row.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -953,8 +953,9 @@ async fn object_delete(
             tracing::warn!(
                 key = %key,
                 member = %copy.member_id,
-                "a copy on a member that is not provably reachable was kept; its bytes stay \
-                 where they are and its intent stays open"
+                "a copy this delete could not ask about (no store for the member, or a \
+                 member that is not provably reachable) was kept; its bytes stay where they \
+                 are and its intent stays open"
             );
             finish_best_effort(store, *seq, IntentOutcome::Failed, now).await;
             continue;

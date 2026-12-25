@@ -52,7 +52,7 @@
 //! Both conditions are answered by the catalog before a byte moves, so a `CreateNew` copy
 //! onto a live destination is refused without touching anything.
 //!
-//! [`write::put`](crate::write::put) is the write path, and `copy` uses it: a copy is a read
+//! [`crate::write::put`] is the write path, and `copy` uses it: a copy is a read
 //! of the source through the read path and a write of the destination through the write path,
 //! so there is one sequence in this crate and not two. There is no server-side copy here —
 //! `CopyObject` is a fact about one bucket and a pool has several — so the bytes travel
