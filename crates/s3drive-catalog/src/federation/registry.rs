@@ -14,9 +14,10 @@
 //!   a copy nobody can explain is worse than a row that says `detached`. Detaching is
 //!   only allowed when the member holds no locations at all; otherwise the whole call is
 //!   refused ([`FederationError::MemberStillHoldsData`]) and the operator drains first.
-//! - **Health is not ours.** A probe writes it, not a config reload, so an insert starts
-//!   at `healthy` (the pool's own default for a member nobody has measured) and an
-//!   existing value is never overwritten — not even by a sync that changes everything
+//! - **Health is not ours.** A probe, a write path or a tracker writes it, not a config
+//!   reload: an insert starts at `healthy` (the pool's own default for a member nobody
+//!   has measured) and [`PoolCatalog::set_health`] is the one door that moves it after
+//!   that — an existing value is never overwritten by a sync that changes everything
 //!   else about the member.
 //! - **`added_at_ms` is stamped once.** On the first insert, never moved; a member that
 //!   leaves the document and comes back keeps the day it joined.
@@ -57,6 +58,20 @@ impl SyncReport {
     }
 }
 
+/// What one [`PoolCatalog::set_health`] did: the row moved, or it already said so.
+///
+/// The previous value comes back so a caller can log the transition ("aws: healthy ->
+/// offline") without a second read of the row it just wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthChange {
+    /// The health the row held before the call.
+    pub previous: MemberHealth,
+    /// The health the row holds after it.
+    pub current: MemberHealth,
+    /// Was there a write? `false` when the row already stated [`Self::current`].
+    pub changed: bool,
+}
+
 /// The configured columns, the ones the pool document owns. `health` and its stamp are
 /// absent on purpose — see the module docs.
 const INSERT_MEMBER: &str = "\
@@ -71,6 +86,8 @@ const UPDATE_MEMBER: &str = "\
            mode = ?7, weight = ?8, capacity_limit = ?9, failure_domain = ?10,
            lifecycle = ?11, detached_at_ms = ?12
      WHERE id = ?1";
+
+const SET_HEALTH: &str = "UPDATE members SET health = ?2, health_at_ms = ?3 WHERE id = ?1";
 
 const DETACH_MEMBER: &str = "UPDATE members SET lifecycle = ?2, detached_at_ms = ?3 WHERE id = ?1";
 
@@ -135,6 +152,55 @@ impl PoolCatalog {
     pub fn member(&self, id: &str) -> Result<Option<MemberRow>> {
         validate_member_id(id)?;
         read_member(self.conn(), id)
+    }
+
+    /// Record what somebody just observed about a member's health.
+    ///
+    /// Health is the catalog's fact, not the store's: whoever can see the member — a
+    /// write path that was refused for space, a probe that was answered, a tracker that
+    /// watched a run of failures — writes it here, and placement and the volume both
+    /// read it from the row.
+    ///
+    /// Idempotent by design: a call that asks for the state the row already has writes
+    /// nothing and answers `changed: false`. That is what keeps a member that fails the
+    /// same way twenty times a minute one transition rather than twenty rows of churn.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::InvalidMemberId`] for an id the pool could never spell,
+    /// [`FederationError::UnknownMember`] for a well-formed id the catalog never
+    /// registered (a silent no-op would hide the caller's bug),
+    /// [`FederationError::CorruptRow`] for a stored health this build cannot read, and
+    /// [`FederationError::TimestampOutOfRange`] for an `at_ms` sqlite cannot store.
+    pub fn set_health(
+        &mut self,
+        member: &str,
+        health: MemberHealth,
+        at_ms: u64,
+    ) -> Result<HealthChange> {
+        validate_member_id(member)?;
+        let at_ms = ms_to_i64(at_ms)?;
+        self.write(|tx| {
+            let Some(row) = read_member(tx, member)? else {
+                return Err(FederationError::UnknownMember {
+                    member: member.to_owned(),
+                });
+            };
+            let previous = parse_health(&row.health, &row.id)?;
+            if previous == health {
+                return Ok(HealthChange {
+                    previous,
+                    current: health,
+                    changed: false,
+                });
+            }
+            tx.execute(SET_HEALTH, params![member, health.as_str(), at_ms])?;
+            Ok(HealthChange {
+                previous,
+                current: health,
+                changed: true,
+            })
+        })
     }
 }
 
@@ -301,6 +367,26 @@ fn refuse_taken_place(tx: &Transaction<'_>, spec: &MemberSpec) -> Result<()> {
             ),
         }),
         None => Ok(()),
+    }
+}
+
+/// The `members.health` column as the pool crate spells it.
+///
+/// The five states the catalog itself writes (`MemberHealth::as_str`) round-trip; a
+/// sixth word means a hand-edited file, which this build refuses rather than guesses
+/// at — every decision above health reads it.
+fn parse_health(raw: &str, id: &str) -> Result<MemberHealth> {
+    match raw {
+        "healthy" => Ok(MemberHealth::Healthy),
+        "degraded" => Ok(MemberHealth::Degraded),
+        "offline" => Ok(MemberHealth::Offline),
+        "read_only" | "readonly" => Ok(MemberHealth::ReadOnly),
+        "full" => Ok(MemberHealth::Full),
+        other => Err(FederationError::CorruptRow {
+            table: "members",
+            id: id.to_owned(),
+            reason: format!("unknown health {other:?}"),
+        }),
     }
 }
 

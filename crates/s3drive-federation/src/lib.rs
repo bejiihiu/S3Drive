@@ -74,12 +74,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
 use s3drive_catalog::federation::{
-    FederationError, PoolCatalog, Result as CatalogResult, SyncReport, objects::ObjectError,
+    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport,
+    objects::ObjectError,
 };
 use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_pool::{
-    LifecycleError, MemberHealth, MemberId, MemberLifecycle, MemberRuntime, MemberSet, MemberSpec,
-    Placement, Pool,
+    HealthOutcome, HealthTracker, LifecycleError, MemberHealth, MemberId, MemberLifecycle,
+    MemberRuntime, MemberSet, MemberSpec, Placement, Pool,
 };
 use s3drive_replication::MemberHealthMap;
 use s3drive_storage::{
@@ -372,6 +373,17 @@ impl CatalogHandle {
             .sync_members(members, now_ms)
             .map_err(StoreError::Catalog)
     }
+
+    /// The catalog's member rows, synchronously — what a store reads once while it is
+    /// being built to seed the in-memory health mirror from the file.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] when the catalog refuses the read.
+    pub fn members(&self) -> Result<Vec<MemberRow>, StoreError> {
+        let catalog = lock(&self.inner);
+        catalog.members().map_err(StoreError::Catalog)
+    }
 }
 
 /// A poisoned catalog lock is not a reason to refuse the next caller: the panic
@@ -397,6 +409,10 @@ pub struct MemberStore {
     store: Arc<dyn ObjectStore>,
     caps: Capabilities,
     runtime: Mutex<MemberRuntime>,
+    /// The error-rate EWMA that turns a run of failed calls into `degraded`/`offline`.
+    /// It never reads a clock and never decides `full` or `read_only`: those come from
+    /// evidence this tracker cannot see.
+    tracker: Mutex<HealthTracker>,
 }
 
 impl MemberStore {
@@ -421,6 +437,7 @@ impl MemberStore {
             store,
             caps,
             runtime,
+            tracker: Mutex::new(HealthTracker::new()),
         }
     }
 
@@ -463,6 +480,21 @@ impl MemberStore {
     /// Record what a probe or a call just found out.
     pub fn set_health(&self, health: MemberHealth) {
         lock_runtime(&self.runtime).health = health;
+    }
+
+    /// Feed one call's outcome into this member's health tracker and answer the state
+    /// it now classifies as.
+    ///
+    /// The thresholds are [`s3drive_pool::HealthTracker`]'s, not a second rule invented
+    /// here: a run of faults drifts to `degraded` and then `offline`, and a sustained run
+    /// of successes pays for the recovery. `NotFound` is not a fault (the member
+    /// answered), so it never moves the state.
+    pub fn observe(&self, outcome: HealthOutcome) -> MemberHealth {
+        let mut tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        tracker.record(outcome);
+        let state = tracker.state();
+        lock_runtime(&self.runtime).health = state;
+        state
     }
 
     /// Where the member sits in the detach story.
@@ -517,6 +549,20 @@ impl MemberStore {
 
 fn lock_runtime(runtime: &Mutex<MemberRuntime>) -> MutexGuard<'_, MemberRuntime> {
     runtime.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `members.health` column as the pool crate spells it, for seeding the in-memory
+/// mirror at open. A word this build does not know is left alone (`None`): the read path
+/// then treats the member by its last observation instead of a guess.
+fn health_from_row(raw: &str) -> Option<MemberHealth> {
+    match raw {
+        "healthy" => Some(MemberHealth::Healthy),
+        "degraded" => Some(MemberHealth::Degraded),
+        "offline" => Some(MemberHealth::Offline),
+        "read_only" | "readonly" => Some(MemberHealth::ReadOnly),
+        "full" => Some(MemberHealth::Full),
+        _ => None,
+    }
 }
 
 /// The federated store: a pool of members behind the [`ObjectStore`] seam.
@@ -610,6 +656,64 @@ impl FederatedStore {
             .values()
             .map(|member| (member.id().clone(), member.health()))
             .collect()
+    }
+
+    /// Record what one call to a member observed, and write the catalogue row when the
+    /// classification moved.
+    ///
+    /// The row is the fact placement and the volume both read; the in-memory runtime is
+    /// the mirror a read or a recovery pass consults within one process. The tracker's
+    /// classification is the gate, so a member that fails the same way a hundred times is
+    /// one transition — [`PoolCatalog::set_health`] writes nothing when the row already
+    /// says so.
+    pub async fn note_call(&self, member: &MemberId, outcome: HealthOutcome, now_ms: u64) {
+        let Some(store) = self.member(member) else {
+            return;
+        };
+        let previous = store.health();
+        let current = store.observe(outcome);
+        if current != previous {
+            self.publish_health(member, current, now_ms).await;
+        }
+    }
+
+    /// Set a member's health from evidence the tracker cannot see — a provider that
+    /// refused for space is `full`, not slow — and write the row.
+    pub async fn mark_health(&self, member: &MemberId, health: MemberHealth, now_ms: u64) {
+        let Some(store) = self.member(member) else {
+            return;
+        };
+        if store.health() == health {
+            return;
+        }
+        store.set_health(health);
+        self.publish_health(member, health, now_ms).await;
+    }
+
+    /// Put one health value in the catalogue row. Best effort: the caller already holds
+    /// the observation, and a refused write is a log line — not a reason to unwind a put
+    /// whose bytes landed.
+    async fn publish_health(&self, member: &MemberId, health: MemberHealth, now_ms: u64) {
+        let id = member.as_str().to_owned();
+        let answer = self
+            .catalog
+            .with_pool(move |catalog| catalog.set_health(&id, health, now_ms))
+            .await;
+        match answer {
+            Ok(Ok(change)) if change.changed => tracing::info!(
+                member = %member,
+                from = %change.previous,
+                to = %change.current,
+                "member health moved"
+            ),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(member = %member, %error, "the catalog refused a health change");
+            }
+            Err(error) => {
+                tracing::warn!(member = %member, %error, "the health change task died");
+            }
+        }
     }
 }
 
@@ -863,6 +967,21 @@ impl FederatedStoreBuilder {
 
         // opening a store is the one place a pool document reaches the catalog
         self.catalog.sync_members(&self.pool.members, now_ms)?;
+
+        // the catalog's row is the fact: seed the in-memory mirror from it so a restart
+        // does not forget a member that was offline (or full) when the pool last closed.
+        // A fresh catalog registered every member `healthy` a line above, so this only
+        // changes memory for a pool whose health somebody already wrote.
+        for row in self.catalog.members()? {
+            let Ok(id) = MemberId::new(row.id.clone()) else {
+                continue;
+            };
+            if let Some(member) = self.members.get(&id)
+                && let Some(health) = health_from_row(&row.health)
+            {
+                member.set_health(health);
+            }
+        }
 
         let facts: Vec<caps::MemberFacts<'_>> = self
             .members
