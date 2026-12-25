@@ -66,7 +66,10 @@ addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style
 
 `confirmed` is a claim, not a wish: fill it in from the §10 probe run
 against this exact endpoint (see the matrix and
-[testing-providers.md](testing-providers.md)). A mount whose document never
+[testing-providers.md](testing-providers.md)). `s3drive probe --mount
+<name> --write` runs that probe from the installed binary and writes the
+measured table for you, so the usual way to fill this in is one command
+([cli.md](cli.md#provider-capabilities-and-keys)). A mount whose document never
 answers `conditional_writes` prints a note when it starts and refuses every
 commit; `s3drive config validate` accepts such a document, because a mount
 that can only read is a legitimate shape. Stating `multipart` or
@@ -224,27 +227,44 @@ Incomplete multipart uploads are swept automatically after ~31 days.
 ## Conformance probe
 
 A capability flag is only ever flipped by a live probe against a
-scratch bucket, never by a doc quote. The full suite — twelve checks
-from addressing style through conditional-write races, multipart
-boundaries, checksum round-trips and stale-upload sweeps — is specified
-in
+scratch key, never by a doc quote. The full suite — twelve checks from
+addressing style through conditional-write races, multipart boundaries,
+checksum round-trips and stale-upload sweeps — is specified in
 [provider-matrix.md §10](research/provider-matrix.md#10-live-probe-suite-for-ci).
 
-There is no dedicated probe crate in the tree yet (`s3drive-probe` is
-a planned binary under the workspace's `tests/providers/` layout); until
-it lands, the checklist in §10 is the definition of "probed": run each
-item per endpoint, record status codes and raw error `<Code>` strings,
-and fail on any deviation. The two checks that decide the
-`conditional_writes` flag are §10.2 (eight parallel conditional creates
-on an absent key — one 200 and seven 412, any 200/200 pair means the
-header is ignored) and §10.5 (conditional complete on MinIO — do not
-flip the flag on a guess).
+`docs/research/s3-provider.md` used to end with "there is no probe
+binary yet". There is one: `s3drive probe`, built on the same client the
+adapter uses, running the subset of §10 that does not need a scratch
+bucket of its own:
+
+| §10 item | `s3drive probe` |
+| --- | --- |
+| 10.1 addressing | yes — `HeadBucket` path-style and virtual-hosted, both tried |
+| 10.2 conditional create | yes — a scratch key, then the same create again; `412` is the answer that confirms the flag |
+| 10.3 conditional complete | with `--write` (it needs a multipart upload to ask) |
+| 10.4 conditional overwrite | not yet (`If-Match` with a stale etag — the engine's conflict path covers it in the live suite) |
+| 10.6 multipart boundaries | with `--write`: two parts at the 5 MiB minimum; the error codes per boundary are the live suite's job |
+| 10.7 ranged GET | yes — one span, compared byte for byte |
+| 10.8 checksum round-trip | with `--write`: SHA256 written, read back and checked locally |
+| 10.2 race (eight parallel creates) | no — the CI suite (`tests/provider_it*`) is where a race belongs |
+| 10.9–10.12 rates, listing, key edges, sweeps | no — those need a bucket designed for it |
+
+The probe writes one object under `<prefix>/.s3drive/probe/<uuid>` (plus a
+two-part upload with `--write`) and deletes both again. It never claims
+anything it did not ask: a check it skipped stays `unknown`, which the
+engine treats as unavailable.
+
+The two checks that decide the `conditional_writes` flag remain §10.2
+(one 200, then 412 on the same key — a 200 means the header is ignored)
+and §10.5 (conditional complete on MinIO — do not flip the flag on a
+guess); the CI suite additionally runs eight parallel creates, where any
+200/200 pair means the header is ignored.
 
 ## Before production
 
 | Check | Why |
 | --- | --- |
-| Run the §10 probe against this exact endpoint, record results | a doc quote is not a capability; account endpoints and custom domains behave differently |
+| Run `s3drive probe --mount <name> --write` against this exact endpoint | a doc quote is not a capability; account endpoints and custom domains behave differently, and the command records what it measured |
 | Confirm conditional writes (§10.2–10.4) before `Confirmed` | silently ignoring `If-Match` loses other clients' writes — the failure the capability gate exists to prevent |
 | Confirm conditional multipart complete (§10.3, §10.5) | R2 aborts the upload on a failed condition; MinIO does not document it at all |
 | Verify addressing style and the region host | MinIO wants path-style; a wrong Wasabi region host passes reads and fails writes |

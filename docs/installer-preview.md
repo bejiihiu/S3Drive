@@ -534,6 +534,38 @@ S3 credentials
   type the value, or q to go back
 ```
 
+### Checking the endpoint — the probe runs before the document is written
+
+```text
+S3Drive Setup 0.1.0
+
+Checking the endpoint
+
+  reaching the bucket and asking whether it is there
+  a conditional create on a scratch key, then a ranged read
+  the scratch object is deleted again
+
+  this runs on its own; the result follows
+```
+
+### The endpoint was not checked — this build carries no probe, so the choice is a read-only volume or a stop
+
+```text
+S3Drive Setup 0.1.0
+
+The endpoint was not checked
+
+  The endpoint was not checked: this program carries no endpoint probe; run `s3drive probe --mount <name> --write` afterwards to record what the bucket supports
+  
+  Without a profile the volume mounts and refuses to write.
+  
+  > 1. Continue: the volume will be read-only until it is probed
+    2. Stop: fix the endpoint first
+
+  the install still works; only saving is refused
+  up/down moves, Enter picks, q quits
+```
+
 ### Ready to go — the summary, and the one question before the machine is touched
 
 ```text
@@ -553,6 +585,7 @@ Ready to go
   Retries        5
   Autostart      logon-task
   Telemetry      info
+  Provider       not measured yet: a read-only volume unless the check passes
   Access key     AKIA…
   
   > 1. No, go back
@@ -581,6 +614,7 @@ Ready to go
   Retries        5
   Autostart      logon-task
   Telemetry      info
+  Provider       not measured yet: a read-only volume unless the check passes
   Access key     AKIA…
   
     1. No, go back
@@ -615,7 +649,7 @@ Installed
   ok   config       C:\ProgramData\S3Drive\config.toml
   ok   credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   ok   manifest     C:\ProgramData\S3Drive\install-manifest.toml
-  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in: every enabled mount
+  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in
 
   press Enter to close
 ```
@@ -648,7 +682,7 @@ Repair
 1 | this is not a configuration
   |      ^
 key with no value, expected `=`
-; run `installer reconfigure` to write it again
+; run `s3drive setup reconfigure` to write it again
   ok   credentials  decrypt with this account
   fix  logon task   S3Drive-Mount was missing, created again
 

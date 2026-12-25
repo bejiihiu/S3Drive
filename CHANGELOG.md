@@ -15,6 +15,25 @@ version bump and the tag ship together — see
 
 ### Added
 
+- `s3drive probe` (`s3drive-cli`, `s3drive-provider-s3`): a live capability
+  measurement for one mount's endpoint. `HeadBucket` in both addressing styles,
+  a conditional create on a scratch key under the mount's prefix
+  (`If-None-Match: *` answering `200` and then `412`), and a ranged read that is
+  compared byte for byte; `--write` adds a SHA256 round-trip and a two-part
+  (5 MiB per part) multipart upload, runs only when asked, and records the
+  measured `[mounts.<name>.capabilities]` table in the document — previous file
+  copied to `<config>.bak`, the edit confined to that one table (comments and
+  ordering survive), the new text renamed into place, the diff printed. The
+  probe deletes its scratch object and aborts its upload before returning; an
+  endpoint that never answered fails the command (exit 1) instead of producing a
+  profile, and one that answered "no" leaves the profile unproven (exit 5).
+  `s3drive doctor` now reports an unproven profile as a WARN naming that
+  command, and the setup wizard probes the endpoint before it writes the
+  configuration instead of installing a volume that mounts and refuses every
+  save (the installer takes the probe as an injected `Prober` — it still carries
+  no S3 client; the unattended file gained `probe = true` and an optional
+  `[capabilities]` section, mutually exclusive by design).
+
 - External changes are found at open (`s3drive-fs`, `s3drive-config`,
   `s3drive-cli`): the first look at a file now `HEAD`s its object and adopts a
   size, revision and modified time that another client moved, so the volume
