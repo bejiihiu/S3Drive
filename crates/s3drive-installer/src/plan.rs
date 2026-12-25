@@ -378,6 +378,7 @@ impl InstallPlan {
                 ..CacheConfig::default()
             },
             mounts,
+            ..Config::default()
         })
     }
 
