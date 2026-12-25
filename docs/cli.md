@@ -505,7 +505,9 @@ exposure is intended. There is no authentication behind the flag — an
 endpoint exposed on a real interface answers anyone who can reach the
 port — and the payload names counters, never paths, keys or credentials.
 
-Both forms need a build with the `metrics` feature:
+Both forms need a build with the `metrics` feature — the released executable is
+built with it (and with `winfsp-host`), so an installed copy answers out of the
+box; this is the flag for a build from source:
 
 ```console
 cargo build -p s3drive-cli --features metrics

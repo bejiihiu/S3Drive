@@ -39,18 +39,25 @@ version.
   "Known limits" for why that matters.
 - Installs LLVM (`libclang` for bindgen), the Visual C++ environment and the
   WinFsp 2.2 runtime, the same recipe the live-mount CI job uses.
-- Builds one package with the mount engine linked in:
+- Builds one package with the mount engine and the metric surface linked in:
   ```
-  cargo build --release -p s3drive-cli --features s3drive-cli/winfsp-host
+  cargo build --release -p s3drive-cli --features s3drive-cli/winfsp-host,s3drive-cli/metrics
   ```
   The default features of `s3drive-cli` are `setup` and `update`, so this one
-  build contains the CLI, the setup wizard and the updater. Nothing else is
-  built for a release.
+  build contains the CLI, the setup wizard and the updater. `winfsp-host` is
+  what makes `s3drive mount` mount; `metrics` is what makes `s3drive metrics`
+  and `mount --metrics-listen` answer instead of reporting "not enabled in this
+  build" (see [observability](observability.md#turning-it-on)). Neither feature
+  is a default, so this command line is the only place the shipped combination
+  is decided — and the `winfsp-metrics` CI job builds exactly it, for the same
+  reason. Nothing else is built for a release.
 - Smokes the executable before it can become an asset: `--version` has to print
-  the tag's version, `setup --help` has to show the wizard, and
-  `update --version` has to answer. The two hidden verbs only parse when their
-  feature was compiled in, so those two runs are the check that separates a
-  multi-call release from a mount-only CLI.
+  the tag's version, `setup --help` has to show the wizard,
+  `update --version` has to answer, and `metrics` has to print at least one
+  `s3drive_*` sample. The two hidden verbs only parse when their feature was
+  compiled in, and `metrics` only prints a scrape when that feature was, so
+  those runs are the check that separates a multi-call, mountable, observable
+  release from a mount-only CLI.
 - Writes `SHA256SUMS.txt` (`sha256sum` format: hash, two spaces, file name).
 - Creates the release with `gh release create --generate-notes`, uploading the
   executable and the sums file.
@@ -74,6 +81,7 @@ What that one file answers to:
 | Command | Surface |
 | --- | --- |
 | `s3drive` (no verb) | config, cache, status, doctor, service, mount |
+| `s3drive metrics` | the process metric surface, printed or served on request |
 | `s3drive setup` | the installer wizard: install, reconfigure, repair, uninstall, unattended |
 | `s3drive service run` | the entry point the service control manager starts |
 | `s3drive update check\|apply` | the updater |
@@ -95,12 +103,15 @@ digest.
 s3drive.exe --version         # the tag's version
 s3drive.exe setup --help      # the wizard's own options
 s3drive.exe update --version  # the updater, same version
+s3drive.exe metrics           # a scrape, not "not enabled in this build"
 ```
 
-The first line alone would also pass on a mount-only build. The other two only
-work when `setup` and `update` were compiled in, so if they answer with a usage
-error the file is not the multi-call release. `SHA256SUMS.txt` from the same
-release carries the digest: check it with `sha256sum -c SHA256SUMS.txt`, or
+The first line alone would also pass on a mount-only build. The next two only
+work when `setup` and `update` were compiled in, and the last one only prints
+`# TYPE s3drive_*` lines when `metrics` was, so if any of them answers with a
+usage error or with "not enabled in this build" the file is not the full
+release. `SHA256SUMS.txt` from the same release carries the digest: check it
+with `sha256sum -c SHA256SUMS.txt`, or
 `(Get-FileHash .\s3drive.exe -Algorithm SHA256).Hash` on Windows.
 
 ## Why the digest depends on the API

@@ -45,8 +45,13 @@ cargo build -p s3drive-cli --features metrics
 ```
 
 which turns on `prometheus` in `s3drive-telemetry` and `metrics` in
-`s3drive-cache`, `s3drive-fs` and `s3drive-updater` — the counting crates
-this binary actually links. An embedding application asks for them itself:
+`s3drive-cache`, `s3drive-fs`, `s3drive-consistency` and `s3drive-updater` — the
+counting crates this binary actually drives. `s3drive-consistency` belongs in
+that list because `mount` is a caller: it settles the journal and sweeps orphans
+before the drive letter exists (see *Watching a mounted volume*), so leaving the
+feature out compiles those emitters to no-ops and the `s3drive_consistency_*`
+families silently disappear from the scrape. An embedding application asks for
+them itself:
 
 ```toml
 # in the crate that owns the process (the service, or a test harness)
@@ -60,6 +65,18 @@ s3drive-updater = { path = "../../crates/s3drive-updater", features = ["metrics"
 
 Nothing in the workspace enables them by default on purpose: the default build
 stays a plain file system, not a monitored one.
+
+**The released executable already has them.** The release pipeline builds
+`s3drive-cli` with `s3drive-cli/winfsp-host,s3drive-cli/metrics`, so on an
+installed machine nothing has to be rebuilt for either half of this document:
+`s3drive metrics` prints a scrape, `s3drive metrics --serve` serves it, and
+`s3drive mount <name> --metrics-listen ADDR` answers `/metrics` from the volume's
+own process. A build from source without the feature is the only thing that
+prints "metrics are not enabled in this build" — and `mount --metrics-listen` is
+refused there rather than ignored. Two CI jobs hold that line: `features`
+compiles every counting crate with its feature, and `winfsp-metrics` builds the
+exact release line (`winfsp-host` and `metrics` together), which no other job
+covers.
 
 ### 2. Install the recorder at startup
 
@@ -145,6 +162,14 @@ serving metrics on http://127.0.0.1:9101/metrics
 
 > curl -s http://127.0.0.1:9101/metrics | grep -E 'bytes_(read|written)|upload'
 ```
+
+The payload is this volume's registry, family by family: the cache counters, the
+file engine's byte counts, operation rates, latencies and upload gauges, the
+`cli` scrape counter — and the `s3drive_consistency_*` verdicts from the pass
+that ran while the volume was coming up (`outcome=recovered` / `skipped`, and
+`orphans_removed` when `--sweep` removed something). Those last two come from
+the mount's own recovery, so on a clean start they are simply absent: `0` is not
+recorded.
 
 Rules, all of them deliberate:
 
@@ -357,6 +382,13 @@ surface is safe to leave on:
   `AlreadyInstalled` failure; the endpoint on an ephemeral loopback port answers
   `GET /metrics` with 200, the exposition content type and the whole body, and
   404 for another path; a wildcard address is refused without `--allow-remote`.
+- Two build-time facts are tests too, because losing either compiles and passes
+  everything else: one reads the crate manifest and fails when the `metrics`
+  feature stops turning on a counting crate this binary drives
+  (`s3drive-consistency` above all), the other reads `release.yml` and fails when
+  the release build drops `winfsp-host` or `s3drive-cli/metrics`. The release
+  workflow then runs the built `s3drive.exe metrics` as a smoke step and fails
+  the tag if it prints no sample.
 - The background endpoint a mount uses is tested directly, without WinFsp: it
   is spawned on an ephemeral loopback port, a scrape comes back with this
   process's samples (an `s3drive_fs_*` family included), `shutdown()` joins the
