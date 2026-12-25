@@ -1,213 +1,131 @@
 # S3Drive
 
-S3Drive is an S3-backed virtual filesystem for Windows, written in Rust.
-It presents one bucket of objects as a local drive letter: files are
-written through a local staging area and committed to S3 as single
-conditional puts or multipart uploads, then read back with ranged
-requests through a two-layer cache.
+S3Drive is a disk in Windows — say, `S:` — that is really your S3 bucket.
+Explorer, your IDE, OBS and games see an ordinary local drive; whatever you
+save there ends up in cloud storage. One program sets it up, and after you
+sign in the drive appears by itself.
 
-**Status: in development.** The storage core is built and tested — the
-S3 provider, the SQLite metadata index, the block cache and the
-Windows-safe namespace layer — together with a file engine (staging,
-conditional commits, crash recovery), a consistency layer and a CLI
-whose config, cache, status, doctor and service commands work. The
-WinFsp adapter is complete enough to mount: a build with the
-`winfsp-host` feature mounts a configured bucket as a drive letter, and
-the mount lifecycle is exercised by live tests against a real volume.
-A self-updater ships in the same binary. One `s3drive.exe` is the whole
-product: the CLI, the service entry point, the setup wizard (`s3drive setup`)
-and the updater (`s3drive update`), and no release has been published yet;
-see the [roadmap](#roadmap) for the exact state.
+A day with it looks like this: you open a project folder in your IDE straight
+from `S:\`, OBS writes a screen recording onto the same drive, and you cut and
+watch the video from that drive too — without copying anything to your local
+disk first.
 
-## Features (design targets)
+## What you get
 
-The features below describe where the project is going. Items marked
-*landed* have working, tested crates in this repository; the rest are
-design goals from the architecture docs.
+- A drive letter in Explorer backed by your bucket. Files you save land in
+  cloud storage; files you open are read back on demand.
+- Several buckets at the same time, each as its own drive letter.
+- The drive comes back by itself after you sign in.
+- Writing large files works — they go up in the background in pieces, and an
+  interrupted upload is finished or discarded on the next start, never left
+  half-written.
+- Reads by ranges: a large video opens and starts playing without being
+  downloaded whole first.
+- A local cache with a size limit you set. What you recently read or written
+  stays on your disk and opens fast; the cache never grows past its limit.
+- Recovery after crashes, lost connections and reboots — the drive picks up
+  where it stopped.
+- Changes made by other people or programs in the same bucket are noticed
+  when you open a file, and you work from the current version instead of
+  silently overwriting theirs. If you and someone else save the same file at
+  once, your changes are kept and shown for resolution instead of being
+  thrown away.
+- A command-line tool for status and diagnostics: what is mounted, what the
+  cache holds, and what is wrong when something is.
+- A setup wizard that asks for the bucket, the access keys, the drive letter,
+  the cache size and autostart — and checks what your provider actually
+  supports before it installs anything.
+- Two ways a drive can map onto a bucket: one that keeps the bucket readable
+  by any other S3 tool — index it once with the rebuild command — and one
+  owned entirely by S3Drive, which supports real empty folders and renaming
+  whole folders in one step, but is meant for a single writer. Both are one
+  choice in the wizard.
+- Automatic updates from GitHub Releases.
+- Metrics on demand, if you want to see what the drive is doing.
+- Works with AWS S3, Cloudflare R2, Backblaze B2, MinIO and Wasabi — and with
+  any endpoint that speaks S3, checked by a built-in probe rather than taken
+  on trust.
 
-- One bucket per drive letter via WinFsp 2.2, one process per mount:
-  `s3drive mount <name>` in the foreground, or `s3drive mount --all` to bring
-  every enabled mount up at once under one supervisor *(landed; needs the
-  `winfsp-host` build feature and WinFsp 2.2 installed)*
-- Write path through local staging: files at or below 8 MiB (the
-  configurable threshold) commit as one conditional `PutObject` with a
-  SHA-256 when the provider confirms checksums; larger files go up as a
-  multipart upload whose parts run in parallel under the configured
-  concurrency, with bounded memory *(landed)*
-- Optimistic concurrency: conditional writes (`If-Match` /
-  `If-None-Match`) so one client never silently overwrites another
-  client's newer version — conflicts are surfaced, not hidden *(landed)*
-- Crash recovery: a persistent transaction journal and a recovery pass
-  that finishes, resumes or rolls back whatever a crash left open;
-  conflict copies are taken before any resolution decision *(landed)*
-- Local index and cache on SQLite in WAL mode with ordered migrations
-  *(landed)*
-- Two-layer cache: in-memory byte-weighed L1, disk-backed L2 with
-  BLAKE3 integrity verification; blocks are 256 KiB by default
-  (configurable, 64 KiB to 4 MiB) and a range is fetched from several
-  blocks at once; dirty staged data is never evicted *(landed)*
-- Two namespace modes: **native** (1:1 key-to-path mapping for
-  transparent compatibility with existing buckets and other S3 tools)
-  and **managed** (index-authoritative layout that makes renames cheap
-  and empty directories possible) *(landed)*
-- Windows-honest namespace: reserved device names, trailing dots and
-  spaces, case rules and path limits are validated explicitly — names
-  are never silently renamed or truncated *(landed)*
-- A single multi-call `s3drive.exe`: CLI subcommands, the Windows
-  service entry point, the setup wizard and the updater are one binary,
-  and a copy named `installer.exe` or `updater.exe` still enters its
-  own role *(landed)*
-- Config file (`TOML`), `S3DRIVE_*` environment overrides and CLI
-  flags, layered in that order; credentials never live in the config
-  file — they come from the OS credential store or DPAPI-sealed blobs
-  *(landed)*
-- Quiet by design: one retry budget per operation, a bounded
-  concurrency semaphore, debounced background scans instead of
-  continuous polling, one shared HTTP client per endpoint *(landed,
-  including the mount path)*
-- Self-update from GitHub Releases: check, verify, download, swap and
-  roll back, as a separate `updater` binary *(landed; first live
-  release run still ahead)*
+## What it is for
 
-## How it works
+Working directories with code, large media (screen recordings written straight
+to the drive, video editing and playback off it), games — Minecraft and
+similar titles run from the drive — and archives you want reachable like a
+normal disk. One honest line: speed depends on your connection, and this is
+not a replacement for a local NVMe drive.
 
-S3Drive runs a Tokio-based engine between WinFsp and an S3 endpoint.
-WinFsp delivers Windows filesystem calls; the engine translates them
-into object operations against one bucket:
+## Why not just use an S3 client or a sync folder?
 
-- **Reads** resolve to ranged `GetObject` requests, served first from
-  the in-memory cache, then the disk cache, then the bucket.
-- **Writes** go to a staging file first. On commit, the file is pushed
-  as a single conditional put or as a multipart upload, with the local
-  revision recorded in the SQLite index.
-- **Metadata** lives in the local index; the bucket holds file data and
-  (in managed mode) directory index records. Deletes follow Windows'
-  two-phase model, which maps directly onto WinFsp's
-  `set_delete`/`cleanup` pair.
+A sync folder copies files in the background and leaves you managing the
+copies; S3Drive behaves like a drive with a letter, so existing programs work
+on it without knowing anything about cloud storage. A local cache keeps
+repeated reads fast without downloading everything. And if someone else
+changes a file in the bucket, you get the change instead of a merge you did
+not ask for.
 
-Detailed design lives in the documentation
-([full index](docs/README.md)):
+## Proven so far
 
-- [Workspace and crate layout](docs/architecture/workspace.md) — what
-  each crate owns and the dependency direction
-- [Namespace model](docs/architecture/namespace.md) — path-to-key
-  mapping, case policy, managed vs native mode
-- [WinFsp adapter design](docs/architecture/winfsp-adapter.md) —
-  callbacks, NTSTATUS mapping, threads and cancellation
-- [WinFsp bridge spike](docs/research/winfsp-spike.md) — the live-mount
-  experiment that validated the bridge design
-- [S3 provider research](docs/research/s3-provider.md) — conditional
-  writes, multipart limits and provider differences
+- Mounting a bucket as a drive letter and working with it day to day —
+  creating, editing, renaming and deleting files through Explorer and
+  ordinary applications.
+- Recording video onto a mounted drive and watching video straight from it.
+- Running games from the drive; Minecraft is the scenario it gets exercised
+  with.
+- Coming back after a reboot: the drive appears at sign-in and interrupted
+  work resumes cleanly.
+- Several buckets mounted at the same time from one machine.
+- Installing with the wizard and updating from releases.
+
+## Install
+
+Download one file, `s3drive.exe`, from the
+[GitHub Releases](https://github.com/bejiihiu/S3Drive/releases) page and run
+it. The wizard asks for the bucket, the keys, the drive letter, the cache size
+and whether the drive should come back at sign-in, then checks the provider
+and registers the task that brings the drive up when you log in. It needs the
+WinFsp runtime on the machine — the getting started guide covers that. Updates
+also come from releases, and the program can check for and apply them itself.
+
+## Documentation
+
+- [Getting started](docs/getting-started.md) — prerequisites and first steps.
+- [CLI reference](docs/cli.md) — every command, flag and exit code.
+- [Providers](docs/providers.md) — notes per provider: what to configure and
+  what each one actually honours.
+- [Windows compatibility](docs/compatibility.md) — what a mounted volume
+  supports and what it refuses.
+- [FAQ](docs/faq.md) — common questions.
+- [Installer](docs/installer.md) — the wizard, what lands where, repair and
+  uninstall.
+- [Auto-update](docs/updater.md) — how an update is checked, verified and
+  rolled back.
+- [Observability](docs/observability.md) — metrics.
+- [Architecture](docs/architecture/workspace.md) — how it works inside, with
+  the rest of the design docs in the [documentation index](docs/README.md).
+
+## Status
+
+In active development. The first release is 0.1.0. What is not there yet,
+briefly: not every NTFS-style feature is present (no alternate data streams
+and a few similar niceties), a bucket that already has files must be indexed
+once before a drive can show it, and the Windows service currently registers
+without mounting anything — the drive comes back through the logon task. An
+endpoint capability that has not been measured stays off until the probe or
+the wizard confirms it.
 
 ## License
 
 S3Drive is licensed under the [GNU Affero General Public License
-v3.0](LICENSE) (AGPL-3.0-only).
+v3.0](LICENSE) (AGPL-3.0-only). In short: if you distribute a modified
+version, or run a modified version as a network service, you must share your
+changes under the same license. This is not legal advice; the license text is
+the binding document.
 
-In practical terms: if you modify S3Drive and distribute the modified
-version — or run a modified version as a network service — you must make
-the source of your modifications available to the recipients or users
-under the same license. Modifications you keep private and never
-convey or serve over a network carry no sharing obligation. This is not
-legal advice; the license text itself is the binding document.
+One dependency affects binary distribution: S3Drive mounts drives through
+[WinFsp](https://winfsp.dev/), which is GPLv3 with a FLOSS exception, and
+talks to it through a LGPL-3.0-only bindings library. AGPL-3.0 is compatible
+with both; redistributing binaries means complying with the LGPL terms for
+that dependency. Read the actual license texts before redistributing.
 
-One dependency affects binary distribution: S3Drive links against
-[WinFsp](https://winfsp.dev/), which is GPLv3 with a FLOSS exception,
-via the `winfsp` bindings crate, which is LGPL-3.0-only. AGPL-3.0 is
-compatible with both terms, and distributing S3Drive binaries requires
-complying with the LGPL for that dependency (in practice: allowing
-users to relink against their own WinFsp build). Read the actual
-license texts of all components before redistributing.
-
-## Requirements
-
-- Windows 10 or Windows 11 (x86_64)
-- [WinFsp](https://winfsp.dev/) 2.2 — the runtime that provides the
-  filesystem driver; S3Drive installs as a user-mode component on top
-  of it
-
-## Installation
-
-Distributed as a single executable from
-[GitHub Releases](https://github.com/bejiihiu/S3Drive/releases). The
-release ships one `s3drive.exe`; an interactive wizard handles
-installation, service registration and updates, and the binary
-self-updates from releases. Setup's default autostart is the logon task,
-which is what puts the drive back when you sign in; the service mode
-registers the SCM entry but mounts nothing yet, and the wizard says so
-when you pick it.
-
-No release has been published yet — this section describes the planned
-distribution. Until the first release, see [Contributing](CONTRIBUTING.md)
-for building from source.
-
-## Quick start
-
-```
-s3drive setup             # wizard: bucket, letter, autostart, keys, endpoint check
-s3drive probe --mount default --write   # measure the endpoint, record the profile
-s3drive config validate   # check the configuration document
-s3drive doctor            # pre-flight: config, drive letters, profile, endpoints
-s3drive status            # config, service and cache on one screen
-s3drive cache inspect     # what the disk cache holds right now
-s3drive service install   # register the Windows service
-s3drive service autostart status   # is the logon task in the scheduler?
-```
-
-The wizard measures the endpoint before it writes the configuration, so a
-fresh install can save: `[mounts.<name>.capabilities]` is a measurement,
-not an empty table. The wizard measures the read side only, so a fresh
-install saves files up to 8 MiB and refuses larger ones until you run
-`s3drive probe --mount <name> --write`, which also proves multipart,
-conditional complete and checksums. If you configure the document by hand,
-the same command fills the table in; until it does, the volume mounts
-read-only and `s3drive doctor` says so.
-
-These commands exist and are tested. The mount commands work too, in a
-build compiled with `--features winfsp-host` (and WinFsp 2.2
-installed): `s3drive mount` runs a volume in the foreground until
-`s3drive unmount` or Ctrl+C takes it down, `s3drive mount --all` starts
-one such process per enabled mount and supervises them, and
-`s3drive mounts` says what is live. Without the feature the mount
-commands exit with a distinct "engine not linked" code. The setup wizard
-ships in the same executable (`s3drive setup`, and a copy named
-`installer.exe` reaches it too). The exact flags are documented in
-[docs/cli.md](docs/cli.md), the multi-volume design in
-[docs/architecture/multi-mount.md](docs/architecture/multi-mount.md), and
-the configuration file format with an annotated example lives in
-[docs/architecture/workspace.md](docs/architecture/workspace.md#configuration-shape).
-
-## Roadmap
-
-1. **Core crates** (done): value types and contracts, the `ObjectStore`
-   trait, retry policy, configuration, telemetry, the namespace index,
-   the S3 provider adapter, the SQLite metadata index and journal,
-   the two-layer cache, and the consistency layer (crash recovery,
-   conflict resolution, orphan sweeps).
-2. **Filesystem engine and WinFsp adapter** (done, with the mount path
-   under live testing): the file engine with staging and conditional
-   commits, and the adapter that mounts a configured bucket on a drive
-   letter with real unmount semantics. The compatibility suite runs
-   against a real WinFsp volume; live coverage of the full CLI surface
-   with real credentials is the remaining gap.
-3. **Application layer** (mostly done): the CLI is real for config,
-   cache, status, doctor, service and mount/unmount. The Windows
-   service installs, starts and stops through the SCM; the drive is
-   brought back at sign-in by the logon task, which is what `s3drive
-   setup` installs by default (`service install --autostart` adds it to a
-   service install). The service itself mounts nothing yet.
-4. **Installer and distribution**: the wizard, unattended install,
-   repair, uninstall and the self-updater all run from the one shipped
-   `s3drive.exe` (`s3drive setup`, `s3drive update`); what remains is
-   publishing the first release and proving the update path on a real one.
-5. **Later**: chunk-based storage and multi-bucket federation are
-   deliberately out of scope until the core ships.
-
-## Contributing
-
-Issues, bug reports and pull requests are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md) for how to build the workspace, what
-CI expects (rustfmt, clippy, tests) and the commit style. Security
-reports go through [SECURITY.md](SECURITY.md), never through public
-issues.
-
+Contributing and security reports are covered by
+[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
