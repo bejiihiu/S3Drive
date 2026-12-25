@@ -4,7 +4,11 @@
 //! The first three lines are the probes this command always had: the
 //! configuration document, the service, the cache directory. The `engine`
 //! block is what a mount leaves on disk -- journal, staging, conflicts, cache
-//! shard -- read without opening an engine (see [`crate::engine_state`]).
+//! shard -- read without opening an engine (see [`crate::engine_state`]). The
+//! `pool` block is the other half of the same question when the document
+//! describes a storage pool: the members, the ledger's four numbers with their
+//! source, the journal and the copies an object is short of, all read from the
+//! pool catalog without a mount (see [`pool`]).
 //! Everything a probe cannot learn is printed as unknown rather than guessed
 //! at, and every failure of the engine block is reported in place: only an
 //! invalid configuration document or an unusable name argument makes `status`
@@ -25,6 +29,8 @@ use crate::engine_state::{self, STATUS_SCHEMA};
 use crate::error::CliError;
 use crate::presence::Presence;
 
+pub mod pool;
+
 /// The whole document `status --json` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
@@ -38,6 +44,8 @@ pub struct StatusReport {
     pub cache: CacheLine,
     /// One block per mount, sorted by name.
     pub engine: Vec<engine_state::MountState>,
+    /// The pool the document describes, when it describes one.
+    pub pool: Option<pool::PoolBlock>,
 }
 
 /// How the configuration document read.
@@ -89,7 +97,12 @@ pub struct CacheLine {
 }
 
 /// Build the report. Fails on an invalid configuration document and on a name
-/// no mount answers to; everything else is reported inline.
+/// no mount (and no pool) answers to; everything else is reported inline.
+///
+/// `data_dir` is where `pools/<pool>/catalog.db` lives -- the pool block reads it
+/// there, the same file a mount would open. `now_ms` is an argument because the
+/// age of a provider figure is part of the report and a test cannot wait for a
+/// clock.
 ///
 /// # Errors
 ///
@@ -98,8 +111,10 @@ pub struct CacheLine {
 pub fn collect(
     config_path: &Path,
     layout: &Layout,
+    data_dir: &Path,
     service: &ServiceManager,
     only: Option<&str>,
+    now_ms: u64,
 ) -> Result<StatusReport, CliError> {
     let config = match config::load(config_path) {
         Ok(config) => config,
@@ -115,17 +130,20 @@ pub fn collect(
                 service: service_line(service),
                 cache: cache_line(&resolve_root(None, None)),
                 engine: Vec::new(),
+                pool: None,
             });
         }
         Err(error) => return Err(error),
     };
 
+    let names = mount_names(&config, only)?;
     Ok(StatusReport {
         schema: STATUS_SCHEMA,
         config: config_line(config_path, &config),
         service: service_line(service),
         cache: cache_line(&resolve_root(None, Some(&config.cache.directory))),
-        engine: engine_states(&config, layout, only)?,
+        engine: engine_states(&config, layout, &names),
+        pool: pool_block(&config, data_dir, only, now_ms),
     })
 }
 
@@ -137,10 +155,19 @@ pub fn collect(
 pub fn report(
     config_path: &Path,
     layout: &Layout,
+    data_dir: &Path,
     service: &ServiceManager,
     only: Option<&str>,
+    now_ms: u64,
 ) -> Result<String, CliError> {
-    Ok(render(&collect(config_path, layout, service, only)?))
+    Ok(render(&collect(
+        config_path,
+        layout,
+        data_dir,
+        service,
+        only,
+        now_ms,
+    )?))
 }
 
 /// The same report as JSON, on one stable schema.
@@ -151,54 +178,78 @@ pub fn report(
 pub fn report_json(
     config_path: &Path,
     layout: &Layout,
+    data_dir: &Path,
     service: &ServiceManager,
     only: Option<&str>,
+    now_ms: u64,
 ) -> Result<String, CliError> {
-    let report = collect(config_path, layout, service, only)?;
+    let report = collect(config_path, layout, data_dir, service, only, now_ms)?;
     let mut text = serde_json::to_string_pretty(&report)
         .map_err(|error| CliError::message(error.to_string()))?;
     text.push('\n');
     Ok(text)
 }
 
+/// Which mounts the screen shows, and whether the name was one at all. A name
+/// the pool answers to shows the pool block and no mount, which is why this
+/// answers with an empty list rather than an error.
+fn mount_names(config: &Config, only: Option<&str>) -> Result<Vec<String>, CliError> {
+    let Some(name) = only else {
+        return Ok(config.mounts.keys().cloned().collect());
+    };
+    if config.mounts.contains_key(name) {
+        return Ok(vec![name.to_owned()]);
+    }
+    if config.pool.as_ref().is_some_and(|pool| pool.name == name) {
+        return Ok(Vec::new());
+    }
+    let configured: Vec<&str> = config.mounts.keys().map(String::as_str).collect();
+    let mounts = if configured.is_empty() {
+        "none".to_owned()
+    } else {
+        configured.join(", ")
+    };
+    Err(CliError::message(match &config.pool {
+        Some(pool) => format!(
+            "no mount named {name:?} and the pool is not called that either; configured mounts: \
+             {mounts}; the pool is {:?}",
+            pool.name
+        ),
+        None => format!("no mount named {name:?}; configured: {mounts}"),
+    }))
+}
+
+/// The pool block, when the document has a pool and the name asked for it.
+/// Reading a pool catalog costs a pass over the live objects, so a `status` for
+/// one mount by name does not do it.
+fn pool_block(
+    config: &Config,
+    data_dir: &Path,
+    only: Option<&str>,
+    now_ms: u64,
+) -> Option<pool::PoolBlock> {
+    let pool = config.pool.as_ref()?;
+    if only.is_some_and(|name| name != pool.name) {
+        return None;
+    }
+    let facts = pool::facts::read(pool, data_dir, now_ms);
+    Some(pool::block(pool, &facts, now_ms))
+}
+
 fn engine_states(
     config: &Config,
     layout: &Layout,
-    only: Option<&str>,
-) -> Result<Vec<engine_state::MountState>, CliError> {
-    let names: Vec<String> = match only {
-        Some(name) => {
-            if !config.mounts.contains_key(name) {
-                let configured: Vec<&str> = config.mounts.keys().map(String::as_str).collect();
-                return Err(CliError::message(format!(
-                    "no mount named {name:?}; configured: {}",
-                    if configured.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        configured.join(", ")
-                    }
-                )));
-            }
-            vec![name.to_owned()]
-        }
-        None => config.mounts.keys().cloned().collect(),
-    };
-
+    names: &[String],
+) -> Vec<engine_state::MountState> {
     let cache_root = resolve_root(None, Some(&config.cache.directory));
     let now = SystemTime::now();
     let mut states = Vec::with_capacity(names.len());
     for name in names {
-        if let Some(mount) = config.mounts.get(&name) {
-            states.push(engine_state::collect(
-                &name,
-                mount,
-                layout,
-                &cache_root,
-                now,
-            ));
+        if let Some(mount) = config.mounts.get(name) {
+            states.push(engine_state::collect(name, mount, layout, &cache_root, now));
         }
     }
-    Ok(states)
+    states
 }
 
 fn config_line(config_path: &Path, config: &Config) -> ConfigLine {
@@ -279,9 +330,14 @@ pub fn render(report: &StatusReport) -> String {
         )),
         ConfigState::Ok => {
             out.push_str(&format!(
-                "config:   {} ({} mounts)\n",
+                "config:   {} ({} mounts{})\n",
                 report.config.path,
-                report.config.mounts.len()
+                report.config.mounts.len(),
+                if report.pool.is_some() {
+                    " and the pool"
+                } else {
+                    ""
+                }
             ));
             for mount in &report.config.mounts {
                 out.push_str(&format!(
@@ -309,6 +365,10 @@ pub fn render(report: &StatusReport) -> String {
     }
 
     out.push_str(&format!("cache:    {}\n", cache_text(&report.cache)));
+
+    if let Some(pool) = &report.pool {
+        out.push_str(&pool::render(pool));
+    }
 
     for state in &report.engine {
         out.push_str(&format!("engine:   {}\n", state.mount));

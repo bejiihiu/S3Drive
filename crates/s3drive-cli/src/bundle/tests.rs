@@ -129,6 +129,7 @@ fn a_bundle_holds_its_files_and_no_secret() {
         "logs.txt",
         "metrics.txt",
         "install-manifest.toml",
+        "pool.json",
         "bundle.json",
     ] {
         assert!(
@@ -344,4 +345,148 @@ fn assert_no_secret(dir: &Path) {
             );
         }
     }
+}
+
+/// A machine that runs a pool bundles the pool's own diagnosis: the catalog
+/// counters, the member rows and the journal summary -- and none of the things
+/// that make a folder of numbers into somebody's file listing.
+#[test]
+fn a_pool_bundle_holds_the_counters_and_no_payload() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("pool");
+    let document = crate::status::pool::fixtures::document();
+    // the document carries one hand-written key that no product writes: the
+    // redactor is the only thing between it and the ticket
+    let config = config_at(
+        &fixture.dir,
+        &format!("{document}\n# AKIAIOSFODNN7EXAMPLE / shhh-do-not-ship\n"),
+    );
+    fixture.seed(&crate::status::pool::fixtures::healthy("prod"));
+    // a sealed credential blob, which a bundle must never open or copy
+    let credentials = fixture.data_dir().join("credentials");
+    std::fs::create_dir_all(&credentials).unwrap();
+    std::fs::write(
+        credentials.join("aws.dpapi"),
+        "\u{1}sealed-hunter2-blob\u{1}",
+    )
+    .unwrap();
+    // a reservation, which is the one ledger row a snapshot does not carry
+    {
+        let conn = fixture.open("prod");
+        conn.execute(
+            "INSERT INTO reservations(id, member_id, object_key, seq, bytes, created_at_ms, \
+             touched_at_ms) VALUES ('claim-1', 'aws', 'one.bin', NULL, 4096, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let layout = Layout::under(fixture.dir.join("engine"));
+    let service = service();
+    let out = fixture.dir.join("report");
+    let bundle = write(
+        &out,
+        &inputs(&config, &fixture.data_dir(), &layout, &service, &reachable),
+    )
+    .unwrap();
+
+    assert!(
+        bundle.files.iter().any(|(name, _)| name == "pool.json"),
+        "the pool file is in the index: {:?}",
+        bundle.files
+    );
+
+    let pool: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("pool.json")).unwrap()).unwrap();
+    assert_eq!(pool["schema"], 1);
+    assert_eq!(pool["pool"]["name"], serde_json::json!("prod"));
+    assert_eq!(pool["catalog"]["seq"], serde_json::json!(7));
+    assert_eq!(pool["catalog"]["live_objects"], serde_json::json!(2));
+    assert_eq!(pool["journal"]["rows"], serde_json::json!(1));
+    assert_eq!(pool["journal"]["open"], serde_json::json!(0));
+    assert_eq!(pool["members"][0]["id"], serde_json::json!("aws"));
+    assert_eq!(pool["members"][0]["health"], serde_json::json!("healthy"));
+    // the ledger's own stored numbers, per member
+    assert_eq!(pool["capacity"][0]["member"], serde_json::json!("aws"));
+    assert_eq!(
+        pool["capacity"][0]["indexed_used"],
+        serde_json::json!(3 << 20)
+    );
+    // and the file says why the endpoints and the object keys are not in it
+    assert!(
+        pool["notes"]["endpoints"]
+            .as_str()
+            .unwrap()
+            .contains("not here"),
+        "{pool}"
+    );
+    assert!(
+        pool["notes"]["object_keys"]
+            .as_str()
+            .unwrap()
+            .contains("no object key"),
+        "{pool}"
+    );
+
+    // no object key, no physical key, no sealed value: the fields are an
+    // allowlist, so this is a check of the shape, not of a word list
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for needle in [
+            "payroll-2019",
+            "one.bin",
+            "two.bin",
+            "aws/one",
+            "sealed-hunter2-blob",
+        ] {
+            assert!(
+                !text.contains(needle),
+                "{needle} reached {:?}:\n{text}",
+                path.file_name()
+            );
+        }
+    }
+    // the member rows carry no endpoint either -- the document's own
+    // `config.toml` does, because that *is* the document, and the pool file is
+    // the one that must not repeat it
+    let pool_text = std::fs::read_to_string(out.join("pool.json")).unwrap();
+    assert!(!pool_text.contains("example.com"), "{pool_text}");
+    // the blob itself is not in the folder either
+    assert!(
+        !out.join("aws.dpapi").exists(),
+        "{:?}",
+        std::fs::read_dir(&out).unwrap().count()
+    );
+
+    // and the same run's doctor report carries the pool checks
+    let doctor = std::fs::read_to_string(out.join("doctor.txt")).unwrap();
+    assert!(doctor.contains("ok   pool catalog (prod)"), "{doctor}");
+    assert!(doctor.contains("ok   pool ledger (prod)"), "{doctor}");
+
+    assert_no_secret(&out);
+}
+
+/// A document with a pool but no accessible data directory still produces the
+/// file: it says nothing was measured, which is the finding.
+#[test]
+fn a_pool_bundle_without_a_catalog_says_so() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("pool-absent");
+    let config = config_at(&fixture.dir, &crate::status::pool::fixtures::document());
+    let layout = Layout::under(fixture.dir.join("engine"));
+    let service = service();
+    let out = fixture.dir.join("report");
+
+    write(
+        &out,
+        &inputs(&config, &fixture.data_dir(), &layout, &service, &reachable),
+    )
+    .unwrap();
+
+    let pool: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("pool.json")).unwrap()).unwrap();
+    assert_eq!(pool["pool"]["name"], serde_json::json!("prod"));
+    assert_eq!(pool["catalog"]["present"], serde_json::json!(false));
+    assert_eq!(pool["catalog"]["measured"], serde_json::json!(false));
+    assert_eq!(pool["members"].as_array().unwrap().len(), 2);
+    assert_no_secret(&out);
 }

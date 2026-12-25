@@ -43,6 +43,16 @@ fn tree(tag: &str) -> s3drive_testkit::TestDir {
     s3drive_testkit::TestDir::new(&format!("cli-status-{tag}"))
 }
 
+/// The instant every age in a status report is measured against.
+const NOW: u64 = 1_700_000_000_000;
+
+/// `%ProgramData%\S3Drive` for a fixture tree: no pool catalog lives there
+/// unless a test puts one, which is the state of a machine that never mounted
+/// the pool.
+fn data_dir(root: &Path) -> PathBuf {
+    root.join("data")
+}
+
 fn config_with(root: &Path, mounts: &str) -> PathBuf {
     let cache = root.join("cache");
     let text = format!(
@@ -71,7 +81,7 @@ fn reports_config_mounts_service_and_cache() {
     let root = tree("good");
     let path = config_with(&root, ONE_MOUNT);
     let layout = Layout::under(&root);
-    let text = report(&path, &layout, &running(), None).unwrap();
+    let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.contains("1 mounts"), "{text}");
     assert!(text.contains("production"), "{text}");
     assert!(text.contains("service:  running"), "{text}");
@@ -90,7 +100,15 @@ fn reports_config_mounts_service_and_cache() {
 fn missing_config_and_missing_service_are_reported_not_fatal() {
     let root = tree("missing");
     let layout = Layout::under(&root);
-    let text = report(&root.join("absent.toml"), &layout, &not_installed(), None).unwrap();
+    let text = report(
+        &root.join("absent.toml"),
+        &layout,
+        &data_dir(&root),
+        &not_installed(),
+        None,
+        NOW,
+    )
+    .unwrap();
     assert!(text.contains("not created yet"), "{text}");
     assert!(text.contains("service:  not installed"), "{text}");
     assert!(!text.contains("engine:"), "no config, no mounts: {text}");
@@ -101,7 +119,7 @@ fn an_invalid_config_is_a_failure_with_its_reason() {
     let root = tree("bad");
     let path = config_with(&root, "[mounts.bad]\nendpoint = \"nope\"\nbucket = \"b\"\n");
     let layout = Layout::under(&root);
-    let error = report(&path, &layout, &running(), None).unwrap_err();
+    let error = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap_err();
     let text = error.to_string();
     assert!(text.contains("invalid configuration"), "{text}");
     assert!(text.contains("endpoint"), "{text}");
@@ -113,7 +131,15 @@ fn a_name_no_mount_answers_to_is_a_message_not_an_empty_screen() {
     let root = tree("unknown-name");
     let path = config_with(&root, ONE_MOUNT);
     let layout = Layout::under(&root);
-    let error = report(&path, &layout, &running(), Some("staging")).unwrap_err();
+    let error = report(
+        &path,
+        &layout,
+        &data_dir(&root),
+        &running(),
+        Some("staging"),
+        NOW,
+    )
+    .unwrap_err();
     let text = error.to_string();
     assert!(text.contains("no mount named \"staging\""), "{text}");
     assert!(text.contains("production"), "{text}");
@@ -130,7 +156,15 @@ fn one_name_shows_one_mount() {
          prefix = \"b\"\ndrive_letter = \"G:\"\nnamespace = \"native\"\n",
     );
     let layout = Layout::under(&root);
-    let text = report(&path, &layout, &running(), Some("second")).unwrap();
+    let text = report(
+        &path,
+        &layout,
+        &data_dir(&root),
+        &running(),
+        Some("second"),
+        NOW,
+    )
+    .unwrap();
     assert!(text.contains("engine:   second"), "{text}");
     assert!(!text.contains("engine:   first"), "{text}");
 }
@@ -169,7 +203,7 @@ fn the_engine_block_reads_a_live_index() {
     .unwrap();
     drop(db);
 
-    let text = report(&path, &layout, &running(), None).unwrap();
+    let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.contains("engine:   production"), "{text}");
     assert!(text.contains("1 open"), "{text}");
     assert!(text.contains("1 pending"), "{text}");
@@ -234,7 +268,7 @@ fn a_conflict_and_a_staged_file_show_up_in_the_engine_block() {
     )
     .unwrap();
 
-    let text = report(&path, &layout, &running(), None).unwrap();
+    let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.contains("1 dirty file, 2.0 KiB"), "{text}");
     assert!(text.contains("1 open"), "{text}");
     assert!(
@@ -248,7 +282,7 @@ fn the_json_document_parses_and_carries_the_same_fields() {
     let root = tree("json");
     let path = config_with(&root, ONE_MOUNT);
     let layout = Layout::under(&root);
-    let text = report_json(&path, &layout, &running(), None).unwrap();
+    let text = report_json(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.ends_with("}\n"), "{text}");
 
     let document: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -353,6 +387,7 @@ fn a_degraded_cache_and_stale_staging_read_the_way_the_doctor_says_them() {
             problem: None,
         },
         engine: vec![state],
+        pool: None,
     };
 
     let text = render(&report);
@@ -408,6 +443,134 @@ fn a_cache_directory_that_cannot_be_read_is_unknown_and_not_fatal() {
     // a plain file where the shard should be: the scan finds no block
     // directory, which is the "nothing cached yet" answer, not an error
     std::fs::write(root.join("cache"), b"not a directory").unwrap();
-    let text = report(&path, &layout, &running(), None).unwrap();
+    let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.contains("engine:   production"), "{text}");
+}
+
+/// The pool block is the other half of `status` when the document describes a
+/// pool: the members, the ledger's numbers with their sources, the journal and
+/// the copies an object is short of.
+#[test]
+fn the_pool_block_appears_for_the_pool_the_document_describes() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("status-block");
+    let path = fixture.document(&crate::status::pool::fixtures::document());
+    fixture.seed(&crate::status::pool::fixtures::healthy("prod"));
+    let layout = Layout::under(fixture.dir.join("engine"));
+
+    let text = report(
+        &path,
+        &layout,
+        &fixture.data_dir(),
+        &running(),
+        None,
+        crate::status::pool::fixtures::NOW,
+    )
+    .unwrap();
+    assert!(text.contains("and the pool"), "{text}");
+    assert!(
+        text.contains("pool:     prod (2 members, S:, quota mode"),
+        "{text}"
+    );
+    assert!(text.contains("state:     healthy"), "{text}");
+    assert!(text.contains("catalog:"), "{text}");
+    assert!(text.contains("aws"), "{text}");
+    assert!(text.contains("r2"), "{text}");
+    assert!(text.contains("every object holds the copies"), "{text}");
+}
+
+/// Asking for the pool by name is a legitimate `status` argument: it shows the
+/// pool block and no mount, and it does not read a mount's index to do it.
+#[test]
+fn a_pool_name_shows_the_pool_and_no_engine_block() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("status-name");
+    let path = fixture.document(&crate::status::pool::fixtures::document());
+    let layout = Layout::under(fixture.dir.join("engine"));
+
+    let text = report(
+        &path,
+        &layout,
+        &fixture.data_dir(),
+        &running(),
+        Some("prod"),
+        crate::status::pool::fixtures::NOW,
+    )
+    .unwrap();
+    assert!(text.contains("pool:     prod"), "{text}");
+    assert!(
+        !text.contains("engine:"),
+        "a pool has no mount index to read: {text}"
+    );
+}
+
+/// A name that is neither a mount nor the pool names both in the refusal.
+#[test]
+fn a_name_the_pool_does_not_answer_to_either_is_a_message() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("status-noname");
+    let path = fixture.document(&crate::status::pool::fixtures::document());
+    let layout = Layout::under(fixture.dir.join("engine"));
+
+    let error = report(
+        &path,
+        &layout,
+        &fixture.data_dir(),
+        &running(),
+        Some("staging"),
+        crate::status::pool::fixtures::NOW,
+    )
+    .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("no mount named \"staging\""), "{text}");
+    assert!(text.contains("\"prod\""), "the pool is named too: {text}");
+}
+
+/// `--json` round-trips: `schema` is still 1, and the pool block is a document a
+/// script can read without parsing prose.
+#[test]
+fn the_json_document_carries_the_pool_block() {
+    let fixture = crate::status::pool::fixtures::Fixture::new("status-json");
+    let path = fixture.document(&crate::status::pool::fixtures::document());
+    fixture.seed(&crate::status::pool::fixtures::healthy("prod"));
+    let layout = Layout::under(fixture.dir.join("engine"));
+
+    let text = report_json(
+        &path,
+        &layout,
+        &fixture.data_dir(),
+        &running(),
+        None,
+        crate::status::pool::fixtures::NOW,
+    )
+    .unwrap();
+    let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["schema"], serde_json::json!(1));
+
+    let pool = &document["pool"];
+    assert_eq!(pool["name"], serde_json::json!("prod"));
+    assert_eq!(pool["state"], serde_json::json!("healthy"));
+    assert_eq!(pool["catalog"]["present"], serde_json::json!(true));
+    assert_eq!(pool["catalog"]["seq"], serde_json::json!(7));
+    assert_eq!(pool["capacity"]["source"], serde_json::json!("configured"));
+    assert_eq!(
+        pool["capacity"]["total"]["bytes"],
+        serde_json::json!(200 * crate::status::pool::fixtures::GIB)
+    );
+    assert_eq!(
+        pool["capacity"]["free"]["bytes"],
+        serde_json::json!(200 * crate::status::pool::fixtures::GIB - (6 << 20))
+    );
+    assert_eq!(pool["members"][0]["id"], serde_json::json!("aws"));
+    assert_eq!(pool["members"][0]["health"], serde_json::json!("healthy"));
+    assert_eq!(
+        pool["members"][0]["used"]["source"],
+        serde_json::json!("indexed")
+    );
+    assert_eq!(pool["journal"]["open"], serde_json::json!(0));
+    assert_eq!(pool["replication"]["objects"], serde_json::json!(0));
+
+    // a document with no pool says so instead of pretending
+    let root = tree("status-json-nopool");
+    let plain = config_with(&root, ONE_MOUNT);
+    let text = report_json(&plain, &layout, &root.join("data"), &running(), None, NOW).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(document["pool"].is_null(), "{document}");
 }
