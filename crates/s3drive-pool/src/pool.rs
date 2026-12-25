@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn control_keys_never_follow_placement() {
         let mut pool = pool();
-        pool.placement.rules = vec![PathRule::strategy("projects/", Strategy::CostAware)];
+        pool.placement.rules = vec![PathRule::strategy("projects/", Strategy::LeastUsed)];
         assert_eq!(pool.validate(), Ok(()));
         assert_eq!(
             pool.resolve_rule(".s3drive/locks/exclusive.json"),
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn a_rule_may_not_claim_the_control_prefix() {
         let mut pool = pool();
-        pool.placement.rules = vec![PathRule::strategy(".s3drive/", Strategy::CostAware)];
+        pool.placement.rules = vec![PathRule::strategy(".s3drive/", Strategy::LeastUsed)];
         assert_eq!(
             pool.validate(),
             Err(PoolError::Placement(
@@ -416,7 +416,7 @@ mod tests {
             ))
         );
 
-        pool.placement.rules = vec![PathRule::strategy("archive/", Strategy::CostAware)];
+        pool.placement.rules = vec![PathRule::strategy("archive/", Strategy::LeastUsed)];
         pool.replication.rules = vec![crate::replication::ReplicationRule {
             path: ".s3drive/".into(),
             copies: 1,
@@ -428,6 +428,36 @@ mod tests {
                 path: ".s3drive/".into(),
                 prefix: ".s3drive/".into()
             })
+        );
+    }
+
+    #[test]
+    fn a_strategy_nothing_can_feed_is_refused_at_load() {
+        let mut pool = pool();
+        // no member states a price, so `cost-aware` would have nothing to score and
+        // would fail at the first decision instead of at the document
+        pool.placement.rules = vec![PathRule::strategy("archive/", Strategy::CostAware)];
+        assert_eq!(
+            pool.validate(),
+            Err(PoolError::Placement(
+                crate::placement::PlacementError::CostWithoutPrices
+            ))
+        );
+
+        // one stated price is enough for the rule to run
+        let mut priced: Vec<MemberSpec> = pool.members.iter().cloned().collect();
+        priced[0].cost.storage_per_gib_month_micros = 23_000;
+        pool.members = MemberSet::new(priced).unwrap();
+        assert!(pool.validate().is_ok());
+
+        // nothing in this build measures latency, so the strategy is refused wherever
+        // it appears rather than silently scored as `balanced`
+        pool.placement.default_strategy = Strategy::LatencyAware;
+        assert_eq!(
+            pool.validate(),
+            Err(PoolError::Placement(
+                crate::placement::PlacementError::LatencyNeverMeasured
+            ))
         );
     }
 

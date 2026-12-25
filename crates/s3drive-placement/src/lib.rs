@@ -57,6 +57,13 @@
 //! | [`LatencyAware`](s3drive_pool::Strategy::LatencyAware) | the fastest measured member wins; an unmeasured member is neutral, not guessed fast |
 //! | [`Affinity`](s3drive_pool::Strategy::Affinity) | this directory lives on that member — and nothing else, or the mask says why it could not |
 //!
+//! Two of the seven need a fact the caller supplies: a price, or a measured
+//! latency. A pool whose document asks for one of them and has no such fact refuses
+//! to load (`s3drive-pool`), because a strategy that silently becomes another
+//! strategy is a lie about what it does. Nothing in the product measures latency
+//! yet, so `latency-aware` is refused everywhere today; this crate still scores it
+//! correctly for a caller that has the samples.
+//!
 //! # What this crate deliberately does not do
 //!
 //! - **An overwrite is not a placement decision** (§5.6). The store answers one
@@ -71,8 +78,9 @@
 //!   "multipart is required but unsupported" and "the part limit is exceeded"
 //!   are one number and one filter name here rather than three vocabularies for
 //!   the same fact.
-//! - **Latency is measured elsewhere.** The candidate carries an EWMA the store
-//!   fed from real calls; this crate never reads a timer.
+//! - **Latency has no producer yet.** The candidate carries an EWMA field and
+//!   nothing in the product fills it, so `latency-aware` is a strategy this crate
+//!   can score but no pool can honestly ask for.
 //! - **Capacity is the ledger's answer.** `free` arrives as the admission budget
 //!   (limits, reservations and the reserve floor already applied by
 //!   `s3drive-capacity`), so no second copy of that formula lives here.

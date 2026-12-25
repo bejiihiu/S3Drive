@@ -207,11 +207,24 @@ impl PlacementPolicy {
         Ok(())
     }
 
-    /// Check that every member a rule names is in the pool and may take writes.
+    /// Check that a strategy the policy asks for has data to run on, and that every
+    /// member a rule names is in the pool and may take writes.
+    ///
+    /// The data check is here rather than in [`PlacementPolicy::validate`] because it
+    /// needs the members: `cost-aware` needs at least one stated price, and a strategy
+    /// with no input would silently become another strategy at the first decision. That
+    /// is a lie about what the pool does, so it is a load error.
     pub fn validate_members(
         &self,
         members: &crate::member_set::MemberSet,
     ) -> Result<(), PlacementError> {
+        if self.uses(Strategy::LatencyAware) {
+            // nothing in this build times a member, so the strategy has no input at all
+            return Err(PlacementError::LatencyNeverMeasured);
+        }
+        if self.uses(Strategy::CostAware) && !members.iter().any(|spec| spec.cost.has_figures()) {
+            return Err(PlacementError::CostWithoutPrices);
+        }
         for rule in &self.rules {
             let Some(named) = &rule.member else {
                 continue;
@@ -223,6 +236,11 @@ impl PlacementPolicy {
             }
         }
         Ok(())
+    }
+
+    /// Whether `strategy` is the policy's default or one of its rules'.
+    pub fn uses(&self, strategy: Strategy) -> bool {
+        self.default_strategy == strategy || self.rules.iter().any(|rule| rule.strategy == strategy)
     }
 
     /// Check that no rule path sits inside the pool's reserved prefix: control

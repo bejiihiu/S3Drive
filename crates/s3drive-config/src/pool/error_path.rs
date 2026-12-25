@@ -86,7 +86,24 @@ fn placement_path(config: &PoolConfig, error: &PlacementError) -> String {
         | PlacementError::InvalidPathPrefix(_)
         | PlacementError::CostDataMissing(_)
         | PlacementError::NoCandidate { .. } => "pool.rules".to_owned(),
+        PlacementError::LatencyNeverMeasured => strategy_path(config, Strategy::LatencyAware),
+        PlacementError::CostWithoutPrices => strategy_path(config, Strategy::CostAware),
     }
+}
+
+/// The document key that asked for a strategy: the default, or the first rule using it.
+fn strategy_path(config: &PoolConfig, strategy: Strategy) -> String {
+    if config.placement.default == strategy {
+        return "pool.placement.default".to_owned();
+    }
+    config
+        .rules
+        .iter()
+        .position(|rule| rule.strategy == strategy)
+        .map_or_else(
+            || "pool.rules".to_owned(),
+            |index| format!("pool.rules.{index}.strategy"),
+        )
 }
 
 fn replication_path(config: &PoolConfig, error: &ReplicationError) -> String {
