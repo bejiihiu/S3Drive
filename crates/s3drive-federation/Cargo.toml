@@ -30,8 +30,13 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# the bytes a test hands to a put: the seam's own payload type
+bytes = { workspace = true }
 # the fake provider fleet: real ObjectStore members with fault knobs, so the read
 # path is exercised against a member that lies rather than against a mock
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }
+# the real chooser: the write path's job is to obey placement, so faking it would
+# test the fake
+s3drive-placement = { path = "../s3drive-placement" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
