@@ -281,6 +281,16 @@ pub(crate) fn run(
         Some(_) => Some(totals(&pool, &lines, context.now_ms)?),
     };
 
+    // an unmeasured pool still states a total when its mode does: `virtual` picked one,
+    // `quota` sums the members' limits, and `provider` states nothing until a provider
+    // answers. Printing "not stated by anything" over a limit the operator wrote is the
+    // document being contradicted by its own report.
+    let claim = match (&totals, pool.capacity.mode) {
+        (Some(_), _) => None,
+        (None, s3drive_pool::CapacityMode::Provider) => None,
+        (None, _) => Some(pool.static_capacity_claim()).filter(|claim| *claim > 0),
+    };
+
     let report = CapacityReport {
         schema: super::STATUS_SCHEMA,
         pool: pool.name.clone(),
@@ -293,7 +303,7 @@ pub(crate) fn run(
             .iter()
             .map(|line| MemberNumbers::of(line, context.now_ms))
             .collect(),
-        pool_total: totals.as_ref().and_then(|totals| totals.total),
+        pool_total: totals.as_ref().and_then(|totals| totals.total).or(claim),
         pool_used: totals.as_ref().map(|totals| totals.used),
         pool_reserved: totals.as_ref().map(|totals| totals.reserved),
         pool_pending_uploads: totals.as_ref().map(|totals| totals.pending_uploads),
@@ -458,10 +468,17 @@ fn text(report: &CapacityReport, now_ms: u64) -> String {
         ));
         out.push_str("used:     not measured (no catalog on this machine)\n");
         out.push_str("free:     not measured\n");
-        out.push_str(
-            "note:     the total above is the document's claim, not a measurement; mount the pool \
-             once and it becomes a ledger number\n",
-        );
+        if report.pool_total.is_some() {
+            out.push_str(
+                "note:     the total above is the document's claim, not a measurement; mount the \
+                 pool once and it becomes a ledger number\n",
+            );
+        } else {
+            out.push_str(
+                "note:     the document states no total this mode can read; the mode line above \
+                 says where one would come from\n",
+            );
+        }
         out.push_str(&members_text(report, now_ms, true));
         return out;
     }

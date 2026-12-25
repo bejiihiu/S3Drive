@@ -241,6 +241,59 @@ fn capacity_shows_the_four_numbers_per_member_and_for_the_pool() {
     assert_eq!(json["members"][0]["free"], 100 * GIB - 3 * (1 << 20));
 }
 
+/// The printed total for each mode before a catalog exists: the document's own
+/// number where the mode states one, and words where it does not.
+#[test]
+fn a_virtual_pool_states_its_limit_before_it_is_measured() {
+    let fixture = Fixture::new("capacity-modes");
+    let capacity = |document: &str| {
+        let context = fixture.document(document);
+        run_report(
+            &context,
+            PoolCommand::Capacity {
+                name: None,
+                refresh: false,
+                json: false,
+            },
+        )
+        .unwrap()
+        .text
+    };
+
+    // virtual: the operator's limit is the total, measured or not
+    let virtual_doc = pool_document().replace(
+        "capacity = { mode = \"quota\" }",
+        "capacity = { mode = \"virtual\", limit = \"150GiB\" }",
+    );
+    let text = capacity(&virtual_doc);
+    assert!(text.contains("total:    150.0 GiB"), "{text}");
+    assert!(
+        text.contains("virtual mode: total is the limit the operator picked"),
+        "{text}"
+    );
+    assert!(!text.contains("not stated by anything"), "{text}");
+
+    // quota: the sum of what the members declare
+    let text = capacity(&pool_document());
+    assert!(text.contains("total:    200.0 GiB"), "{text}");
+    assert!(!text.contains("not stated by anything"), "{text}");
+
+    // provider: nothing is stated until an endpoint answers, and the line says so
+    let provider_doc = pool_document()
+        .replace(
+            "capacity = { mode = \"quota\" }",
+            "capacity = { mode = \"provider\" }",
+        )
+        .replace("provider = \"s3\"", "provider = \"minio\"")
+        .replace("provider = \"r2\"", "provider = \"minio\"");
+    let text = capacity(&provider_doc);
+    assert!(text.contains("total:    not stated by anything"), "{text}");
+    assert!(
+        text.contains("the document states no total this mode can read"),
+        "{text}"
+    );
+}
+
 /// `--refresh` cannot ask a provider, and says so instead of printing a fresh
 /// number.
 #[test]
@@ -590,6 +643,7 @@ conditional_writes = \"confirmed\"
             member: None,
             sample: None,
             full: true,
+            deep: false,
             json: false,
         }),
     )
