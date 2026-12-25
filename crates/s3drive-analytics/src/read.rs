@@ -146,7 +146,11 @@ pub(crate) fn member_facts(conn: &Connection) -> Result<Vec<MemberFacts>> {
 
 /// How many multipart uploads the catalog still has open.
 pub(crate) fn pending_uploads(conn: &Connection) -> Result<u64> {
-    count(conn, "SELECT COUNT(*) FROM multipart")
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM multipart", [], |row| row.get(0))?;
+    u64::try_from(rows).map_err(|_| AnalyticsError::UnreadableColumn {
+        table: "multipart",
+        column: "rows",
+    })
 }
 
 /// Open `move` intents: the moves a rebalance left to finish.
@@ -237,14 +241,6 @@ fn sums_by_member(conn: &Connection, sql: &str) -> Result<BTreeMap<String, u64>>
     Ok(sums)
 }
 
-fn count(conn: &Connection, sql: &str) -> Result<u64> {
-    let value: i64 = conn.query_row(sql, [], |row| row.get(0))?;
-    u64::try_from(value).map_err(|_| AnalyticsError::UnreadableColumn {
-        table: "multipart",
-        column: "rows",
-    })
-}
-
 /// One `INTEGER` column as a `u64`, naming the column when it is negative.
 fn u64_at(row: &rusqlite::Row<'_>, column: &'static str) -> Result<u64> {
     let raw: i64 = row.get(column)?;
@@ -265,8 +261,3 @@ fn opt_u64_at(row: &rusqlite::Row<'_>, column: &'static str) -> Result<Option<u6
     })
     .transpose()
 }
-
-// `sums_by_member` reads its value column positionally because the two call sites
-// name the column differently (`bytes`, `bytes_reserved`) while the fold is the
-// same; the type is read through the same helper so a negative number is still
-// refused by name.
