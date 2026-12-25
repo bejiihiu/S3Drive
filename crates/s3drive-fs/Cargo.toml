@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 bytes = { workspace = true }
 s3drive-cache = { path = "../s3drive-cache" }
+s3drive-catalog = { path = "../s3drive-catalog" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
@@ -31,10 +32,12 @@ bytes = { workspace = true }
 metrics = { workspace = true }
 metrics-util = { version = "0.21.0", features = ["debugging"] }
 s3drive-cache = { path = "../s3drive-cache" }
+s3drive-catalog = { path = "../s3drive-catalog" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }

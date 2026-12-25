@@ -732,6 +732,18 @@ impl Harness {
         dir: PathBuf,
         tune: impl FnOnce(EngineConfig) -> EngineConfig,
     ) -> Self {
+        Self::over_full(index, store, dir, tune, None).await
+    }
+
+    /// [`Harness::over_tuned`] with a namespace catalog wired in, the way a
+    /// managed mount wires one.
+    pub async fn over_full(
+        index: SharedIndex,
+        store: Arc<FakeStore>,
+        dir: PathBuf,
+        tune: impl FnOnce(EngineConfig) -> EngineConfig,
+        catalog: Option<Arc<s3drive_catalog::CatalogMirror>>,
+    ) -> Self {
         let config = CacheConfig::new(BLOCK, 1 << 20, 1 << 20, CacheMode::Standard).unwrap();
         let fetcher: Arc<dyn BlockFetcher> = block_fetcher(index.clone(), store.clone());
         let cache = Arc::new(
@@ -748,6 +760,10 @@ impl Harness {
         )
         .await
         .unwrap();
+        let engine = match catalog {
+            Some(catalog) => engine.with_catalog(catalog).unwrap(),
+            None => engine,
+        };
         Self {
             engine,
             store,

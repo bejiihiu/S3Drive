@@ -89,6 +89,7 @@
 
 #![warn(missing_docs)]
 
+mod catalog;
 mod commit;
 mod delete;
 pub mod engine;
@@ -115,3 +116,4 @@ pub use fetcher::{StoreBlockFetcher, block_fetcher};
 pub use handle::{Access, FileHandle};
 pub use metadata::{MetadataStore, SharedIndex, shared_index};
 pub use recovery::{RecoveryFailure, RecoveryReport};
+pub use s3drive_catalog::CatalogEntry;

@@ -157,8 +157,11 @@ impl Inner {
             }));
         }
         if record.kind == EntryKind::Directory {
-            let mut index = self.index.lock().await;
-            index.purge(entry)?;
+            {
+                let mut index = self.index.lock().await;
+                index.purge(entry)?;
+            }
+            self.mirror_forget(entry).await;
             return Ok(DeleteOutcome::Purged);
         }
         let open_handles = {
@@ -222,6 +225,7 @@ impl Inner {
                     index.purge(entry)?;
                 }
                 drop(index);
+                self.mirror_forget(entry).await;
                 self.cleanup_local(entry).await;
                 Ok(())
             }
@@ -274,6 +278,7 @@ impl Inner {
                 index.purge(entry)?;
             }
         }
+        self.mirror_forget(entry).await;
         self.cleanup_local(entry).await;
         Ok(())
     }

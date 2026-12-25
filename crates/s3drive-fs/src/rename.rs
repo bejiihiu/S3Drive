@@ -37,14 +37,20 @@ impl Inner {
         new_parent: EntryId,
         new_name: &str,
     ) -> Result<EntryRecord> {
-        let mut index = self.index.lock().await;
-        if !index.mode().is_managed() {
-            return Err(FsError::Unsupported(
-                "rename on a native mount: keys follow the path, so moving a subtree is \
-                 a multi-object copy this engine does not do yet"
-                    .to_owned(),
-            ));
-        }
-        Ok(index.move_to(id, new_parent, new_name, SystemTime::now())?)
+        let renamed = {
+            let mut index = self.index.lock().await;
+            if !index.mode().is_managed() {
+                return Err(FsError::Unsupported(
+                    "rename on a native mount: keys follow the path, so moving a subtree is \
+                     a multi-object copy this engine does not do yet"
+                        .to_owned(),
+                ));
+            }
+            index.move_to(id, new_parent, new_name, SystemTime::now())?
+        };
+        // the record keeps its id, so the catalog object is the same one,
+        // rewritten with the new name and path
+        self.mirror_entry(renamed.id).await;
+        Ok(renamed)
     }
 }

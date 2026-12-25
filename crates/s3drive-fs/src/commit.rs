@@ -121,6 +121,9 @@ impl Inner {
         self.advance_journal(upload.journal, JournalState::Cleaned)
             .await?;
         self.discard_staging(state).await?;
+        // the record carries the size and revision this commit just landed,
+        // so the catalog learns about them where the bytes did
+        self.mirror_entry(committed.0.id).await;
         Ok(committed.0)
     }
 
