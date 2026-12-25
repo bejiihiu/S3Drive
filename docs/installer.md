@@ -32,7 +32,8 @@ own render; the coloured version is
 
 ## What setup does
 
-Installing puts four things on the machine and then one autostart entry:
+Installing puts four things on the machine and then the autostart entry the
+plan asks for:
 
 | Where | What |
 | --- | --- |
@@ -40,7 +41,7 @@ Installing puts four things on the machine and then one autostart entry:
 | `%ProgramData%\S3Drive\config.toml` | the configuration the service reads, same format as the `s3drive` CLI |
 | `%ProgramData%\S3Drive\credentials.dpapi` | the S3 keys, DPAPI-encrypted, never inside the TOML |
 | `%ProgramData%\S3Drive\install-manifest.toml` | what setup put here, so repair and uninstall do not guess |
-| service `S3Drive` or task `S3Drive-Mount` | who brings the mount back after a reboot |
+| task `S3Drive-Mount` (default), service `S3Drive`, or nothing | the logon task brings the mount back at sign-in; the service is registered but mounts nothing yet — see [Autostart](#autostart-what-actually-mounts) |
 
 Whatever file setup runs from — `s3drive.exe` in Downloads, a copy named
 `installer.exe`, the installed binary itself — the copy that lands in `bin\` is
@@ -67,16 +68,17 @@ so there is no per-step progress to show.
 - The existing configuration is prefilled into the questions; what you see on
   the confirmation screen is exactly what gets written.
 - Installing over an existing install reaches the desired state instead of
-  duplicating it: a second run finds the service registered and leaves it
-  alone, and never creates a second task, config or key file.
+  duplicating it: a second run finds the logon task in the scheduler and leaves
+  it alone, and never creates a second task, config or key file.
 
 ### Change the configuration (reconfigure)
 
 Same questions, starting from what is installed, and the keys are offered with
 the stored secret kept unless you type a new one. Reconfigure is also where the
 autostart mode is switched: moving from service to logon task removes the SCM
-registration, and moving the other way removes the logon task, so one bucket
-never gets mounted twice.
+registration, moving the other way removes the logon task, and moving to `none`
+removes both, so one bucket never gets mounted twice and nothing is left behind
+that claims to mount.
 
 ### Repair
 
@@ -87,8 +89,9 @@ Checks what setup left behind and puts back the mechanical parts:
 | the installed binary is there | copied again from the installer |
 | the config parses | reported — run reconfigure, setup will not invent answers |
 | the keys decrypt for this account | reported — run reconfigure |
-| the service is registered and running (service mode) | registered and started |
-| the logon task exists (logon task mode) | created again |
+| the logon task exists (logon task mode) | created again; the report says the task mounts at sign-in |
+| the service is registered and running (service mode) | registered and started — and the report warns that it mounts no drive |
+| nothing is registered (no autostart) | nothing to restore; the report says to mount by hand |
 
 Repair never rewrites the configuration or the keys: those are a person's
 answers, and guessing them would be worse than saying what is wrong. It needs a
@@ -96,11 +99,11 @@ manifest, i.e. a machine that was installed by setup.
 
 ### Uninstall
 
-Stops the service, removes the SCM registration, deletes the logon task,
-removes the key file, and then asks about the two things that cost something to
-recreate — the configuration and the cache. The installed binary cannot delete
-itself while it runs; when that happens the report says which file to delete
-once the window closes.
+Stops the service, removes the SCM registration if there is one, deletes the
+logon task if there is one, removes the key file, and then asks about the two
+things that cost something to recreate — the configuration and the cache. The
+installed binary cannot delete itself while it runs; when that happens the
+report says which file to delete once the window closes.
 
 A cache folder is only removed when it sits inside the install directory. A
 cache pointed at `D:\` is not setup's to delete.
@@ -125,11 +128,16 @@ s3drive setup --unattended C:\setup\s3drive-unattended.toml --dry-run
 A dry run needs the file: it has nobody to answer the questions, so
 `--dry-run` without `--unattended` is refused.
 
-## Autostart: service or logon task
+## Autostart: what actually mounts
 
-**Service** (`S3Drive`, `start= auto`) starts with Windows, before anyone logs
-in, and runs as LocalSystem. Registering it needs an elevated console: without
-one, setup says so and offers the logon task instead.
+Setup registers one autostart entry. The three modes differ in what they put on
+the machine, and in whether a drive appears at all:
+
+| Mode | What setup registers | After a reboot |
+| --- | --- | --- |
+| `logon-task` (default) | task `S3Drive-Mount`, on-logon trigger, runs `s3drive.exe mount --all` in your session | the drive, once you sign in |
+| `service` | service `S3Drive`, `start= auto`, runs as LocalSystem | the service runs, **no drive**: a drive letter belongs to a session, and a service has none |
+| `none` | nothing | nothing until you run `s3drive mount --all` yourself |
 
 **Logon task** (`S3Drive-Mount`) is a Task Scheduler entry with an on-logon
 trigger that runs `s3drive.exe mount --all` in the user's own session, which is
@@ -141,8 +149,28 @@ machines — but some machines restrict on-logon tasks, and an elevated task
 always needs an administrator to create it. When the scheduler refuses, setup
 says so and names the fix.
 
-Use the service when the machine is a shared server; use the logon task on a
-laptop where one person mounts their own bucket.
+After creating the task, setup also asks the scheduler to run it right away, so
+the drive is there after the install instead of after the next sign-in. A
+machine that will not start an elevated task from an unelevated console shows
+that step as `skip` with the reason, and the sign-in trigger still does the job.
+
+**Service** (`S3Drive`, `start= auto`) starts with Windows, before anyone logs
+in, and runs as LocalSystem. Registering it needs an elevated console: without
+one, setup says so and offers the logon task instead. Its body does not mount
+anything yet — mounting into the sessions of logged-on users is the work the
+service is kept for — so choosing it means "no drive after a reboot": the
+summary warns before the machine is touched and the report repeats it after.
+Use it when you want the SCM entry in place; use the logon task if you want the
+drive.
+
+**None** registers nothing: the keys, the config and the binary are installed,
+and `s3drive mount --all` brings the drive up whenever you want it.
+
+Switching between the three is `s3drive setup reconfigure`: it removes what the
+old mode left (the service registration, the logon task, or both) before
+installing the new one, so one bucket is never mounted twice. On the command
+line, `s3drive service install --autostart` registers the service *and* the
+logon task, for a machine that wants both entries.
 
 ## The questions
 
@@ -160,7 +188,7 @@ laptop where one person mounts their own bucket.
 | Part size | `32MiB` | 5 MiB to 5 GiB |
 | Uploads at once | `8` | 1 to 64 |
 | Retry attempts | `5` | 1 to 20, per logical operation |
-| Autostart | `service` when elevated, `logon-task` otherwise | see above |
+| Autostart | `logon-task` | `logon-task`, `service` or `none`; see [Autostart](#autostart-what-actually-mounts) |
 | Telemetry | `info` | `off`, `error`, `warn`, `info`, `debug` — the service log level |
 
 Answers are validated before the next question: an endpoint that is not a URL,
@@ -212,7 +240,7 @@ bucket = "my-bucket"
 prefix = "workspace"
 drive_letter = "S:"
 namespace = "managed"
-autostart = "service"          # or "logon-task"
+autostart = "logon-task"        # or "service", "none"
 telemetry = "info"
 
 [cache]
@@ -231,6 +259,11 @@ file = "keys.toml"             # relative to this file
 
 Unknown keys are refused: `endpiont = …` is an error, not a silently ignored
 line, because the file is usually written once and shipped.
+`autostart` is optional and defaults to `logon-task`, the mode that brings the
+drive back; `service` registers and starts the SCM entry without mounting
+anything, `none` registers nothing at all. A value that is none of the three is
+an error naming the field, not a fallback.
+
 The credentials section takes either a file or the two keys inline:
 
 ```toml
@@ -323,6 +356,13 @@ configuration it did not get confirmation for; use `s3drive setup reconfigure`.
 **The drive does not appear after signing in** — check `s3drive doctor` first
 (config, drive letter, endpoint), then `s3drive service status` or
 `schtasks /Query /TN S3Drive-Mount`.
+
+**The drive is gone after a reboot** — an install that picked the service
+registers something that starts, not something that mounts: run
+`s3drive setup reconfigure` and pick the logon task, or run `s3drive mount --all`
+after signing in. An install that picked "none" has no autostart by design.
+`s3drive service autostart status` says whether the logon task is in the
+scheduler.
 
 ## Not in this version
 

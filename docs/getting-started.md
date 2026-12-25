@@ -66,9 +66,11 @@ mount host in it.
 
 The setup wizard is part of the same executable: `s3drive setup` asks for the
 bucket, the drive letter, the cache and the autostart, stores the keys with
-DPAPI and registers the service or the logon task. Doing it by hand is still
-possible — the configuration file is TOML and the [installer
-page](installer.md) documents every field — but it is the long way round.
+DPAPI and registers the logon task — the default, and the only mode that puts
+the drive back at sign-in; the service is the other choice, and it mounts
+nothing yet. Doing it by hand is still possible — the configuration file is
+TOML and the [installer page](installer.md) documents every field — but it is
+the long way round.
 
 ## Building from source
 
