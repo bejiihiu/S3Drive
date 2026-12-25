@@ -40,6 +40,9 @@ disk first.
   owned entirely by S3Drive, which supports real empty folders and renaming
   whole folders in one step, but is meant for a single writer. Both are one
   choice in the wizard.
+- A drive that can be brought back: an existing bucket is indexed once with one
+  command, and the mode S3Drive owns keeps a catalog of its folders in the
+  bucket itself, so a drive can be restored instead of rebuilt by hand.
 - Automatic updates from GitHub Releases.
 - Metrics on demand, if you want to see what the drive is doing.
 - Works with AWS S3, Cloudflare R2, Backblaze B2, MinIO and Wasabi — and with

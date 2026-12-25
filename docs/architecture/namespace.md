@@ -144,6 +144,86 @@ always fails: service keys resolve to entries by id
 (`entry_id_from_service_key`), and non-service keys in a managed bucket
 are foreign objects (`NotManagedKey`). Managed buckets are dedicated.
 
+## Discovery: a bucket that existed before the volume
+
+A mount starts from an empty local index, and an index that guesses is worse
+than a volume that starts empty. The consequence is that a bucket somebody
+else filled looks like an empty drive — the promise of transparent
+compatibility with existing buckets only holds once something walks that
+bucket. That walk is `s3drive namespace rebuild [NAME]`, and
+`mount --rebuild-index` runs the same pass before recovery and before the
+drive letter exists (`s3drive-catalog`, `discovery` module).
+
+How it reads the bucket:
+
+- **one listing per directory prefix**, with `delimiter = "/"`: an object is a
+  file, a common prefix is a directory. That is what makes directories exist
+  without placeholder objects, and it keeps a pass to one request per
+  directory plus one per thousand keys.
+- **bounded concurrency.** Listings run in a small worker set (four in flight
+  by default) and the main loop imports every page before it asks for the
+  next, so the wire is busy while the sqlite connection still has exactly one
+  writer and memory holds one page.
+- **look up, then create.** Every name is checked against the index before it
+  is written, which is what makes a second pass safe: it imports nothing,
+  reports every name as already known, and leaves the tree exactly as it found
+  it. A rebuild answers "what does the index not know yet", not "what changed
+  since".
+- **the listing is metadata.** A file is imported with its size, its etag and
+  the bucket's `LastModified`, so the first conditional write already has the
+  base revision to compare against and the volume shows the time the object
+  was written, not the time it was imported.
+- **nothing is renamed.** A key Windows cannot represent (`CON.txt`, a
+  trailing space, a segment over 255 characters) is counted, named in the
+  report and left in the bucket — the same rule as everywhere else in this
+  layer.
+- **it can be stopped.** Ctrl+C trips the mount token, the loop stops between
+  pages, the import so far stays, the report says it was cut short and the
+  command exits `4`.
+
+Managed mounts import nothing from a key walk: their keys are ids, not paths.
+The pass still walks the bucket and reports how many objects are the service's
+own (`<prefix>/…`) and how many are foreign — the second number is what tells
+an operator that a bucket claimed as dedicated is not.
+
+## The catalog: the tree, in the bucket
+
+Managed data objects are named by entry id, so the tree exists only where the
+index says it does — and the index is a local file. The catalog closes that
+hole (`s3drive-catalog`, `mirror` module):
+
+| Object | Written when | Holds |
+| --- | --- | --- |
+| `<prefix>/catalog/entries/<entry-id>.json` | every namespace mutation: create, rename/move, a committed write; a purge removes it | one entry: id, parent id, name, kind, size, revision, the three times, and the path it had at that moment |
+| `<prefix>/catalog/snapshot.json` | a clean unmount | every entry except the root, plus the format version and the service prefix it was written under |
+
+Two properties are worth stating plainly:
+
+- **the record is rewritten under the same key.** Ids do not change on rename,
+  so a rename is one small `PutObject` over the same object, and a commit that
+  lands a new size and etag writes the record on the same path the bytes took.
+- **`path` in a record is informational.** Restoring rebuilds paths from
+  `parent_id` + `name`, so renaming a directory does not have to rewrite every
+  descendant's record. What the restore trusts is the tree, not the string.
+
+**The price** is one extra small object write per namespace mutation. Create,
+rename and commit already touch the store (except a directory create, which
+used to be index-only), so the additional round trips are bounded and paid
+where the change happens. A failed catalog write never fails the filesystem
+operation — the namespace change already happened locally — but it is counted
+by the mirror and printed at unmount, because a catalog that silently lags the
+index is exactly what a restore cannot detect.
+
+**Restoration** (`s3drive namespace restore [NAME]`) reads the snapshot, checks
+it against the per-entry records (same ids, same service prefix, same format
+version) and inserts the entries parents-first through `restore_entry`, which
+keeps the id a record carries — the data objects are named by it — and checks
+the same bindings a create does. It writes into an empty index only: a tree
+that already exists is somebody's namespace, and merging two trees is not a
+restore. When the snapshot and the records disagree the command fails with an
+`Inconsistent` error naming the gap instead of restoring a tree that looks
+complete.
+
 ## Metadata model
 
 Each `EntryRecord` carries:
@@ -200,8 +280,19 @@ its behaviour exactly, including collision and delete-pending rules.
   rejected/grouped explicitly; an adapter-level policy (refuse mount vs
   read-only quarantine listing) remains to be chosen by the filesystem
   layer — the namespace core only guarantees nothing is mangled silently.
-- The `.s3drive/` layout reserves `data/` and `directory-index/`
+  `namespace rebuild` counts those keys and names a few in its report; it does
+  not quarantine them, and a volume whose bucket holds them shows everything
+  else.
+- The `.s3drive/` layout reserves `data/`, `directory-index/` and `catalog/`
   sub-prefixes; journal/transaction objects from the concept doc will get
   their own sub-prefixes in the journal crate, which must call
   `check_user_path` semantics rather than inventing a second reservation
   rule.
+- The catalog is written on every managed mutation, which is one extra small
+  object write per create/rename/commit. A mount that creates thousands of
+  files therefore makes thousands of extra requests; native mounts do not pay
+  this at all, because their keys are their paths.
+- Rebuild does not notice *changes* to entries it already holds: an object
+  another client overwrote keeps its indexed size until the next open (with
+  `revalidate_on_open`) or the next commit. Discovery answers "what is
+  missing", not "what moved".

@@ -45,6 +45,20 @@ pub const SERVICE_DATA_DIR: &str = "data";
 /// Sub-prefix (under the service prefix) holding directory index records.
 pub const SERVICE_INDEX_DIR: &str = "directory-index";
 
+/// Sub-prefix (under the service prefix) holding the catalog: one small JSON
+/// record per entry, plus a snapshot of the whole tree.
+///
+/// The catalog is what keeps a managed tree recoverable: data objects are
+/// id-named blobs, so without it a lost local index means a lost tree. See
+/// [`ManagedConfig::catalog_entry_key`].
+pub const SERVICE_CATALOG_DIR: &str = "catalog";
+
+/// Sub-prefix (under the catalog) holding one record per entry.
+pub const SERVICE_CATALOG_ENTRIES_DIR: &str = "entries";
+
+/// Name of the whole-tree snapshot under the catalog prefix.
+pub const SERVICE_CATALOG_SNAPSHOT: &str = "snapshot.json";
+
 fn check_key_len(key: &str) -> Result<(), MappingError> {
     if key.len() > MAX_KEY_BYTES {
         return Err(MappingError::KeyTooLong {
@@ -323,6 +337,68 @@ impl ManagedConfig {
     #[must_use]
     pub fn directory_index_key(&self, id: EntryId) -> String {
         format!("{}{}", self.directory_index_prefix(), id)
+    }
+
+    /// `<prefix>/catalog/` — where the namespace catalog lives.
+    #[must_use]
+    pub fn catalog_prefix(&self) -> String {
+        format!("{}/{}/", self.service_prefix, SERVICE_CATALOG_DIR)
+    }
+
+    /// `<prefix>/catalog/entries/` — one JSON record per entry.
+    #[must_use]
+    pub fn catalog_entries_prefix(&self) -> String {
+        format!("{}{}/", self.catalog_prefix(), SERVICE_CATALOG_ENTRIES_DIR)
+    }
+
+    /// The catalog record key for one entry id.
+    #[must_use]
+    pub fn catalog_entry_key(&self, id: EntryId) -> String {
+        format!("{}{}.json", self.catalog_entries_prefix(), id)
+    }
+
+    /// `<prefix>/catalog/snapshot.json` — the whole tree, written when a mount
+    /// lets go.
+    #[must_use]
+    pub fn catalog_snapshot_key(&self) -> String {
+        format!("{}{}", self.catalog_prefix(), SERVICE_CATALOG_SNAPSHOT)
+    }
+
+    /// Is this key a catalog object (an entry record or the snapshot)?
+    #[must_use]
+    pub fn is_catalog_key(&self, key: &str) -> bool {
+        let prefix = self.catalog_prefix();
+        match self.case_policy {
+            CasePolicy::Sensitive => key.starts_with(&prefix),
+            CasePolicy::Insensitive => key.to_lowercase().starts_with(&prefix.to_lowercase()),
+        }
+    }
+
+    /// The entry id a catalog record key names (`…/entries/<id>.json`).
+    ///
+    /// # Errors
+    ///
+    /// [`MappingError::InvalidServiceKey`] for the snapshot object, a key
+    /// outside the catalog, or a name that carries no valid id.
+    pub fn entry_id_from_catalog_key(&self, key: &str) -> Result<EntryId, MappingError> {
+        if !self.is_catalog_key(key) {
+            return Err(MappingError::InvalidServiceKey {
+                key: key.to_owned(),
+                reason: format!("expected a key under {}", self.catalog_prefix()),
+            });
+        }
+        let tail = key.rsplit('/').next().unwrap_or_default();
+        let stem = tail
+            .strip_suffix(".json")
+            .ok_or_else(|| MappingError::InvalidServiceKey {
+                key: key.to_owned(),
+                reason: "catalog records end in .json".to_owned(),
+            })?;
+        stem.parse::<EntryId>()
+            .map_err(|e| MappingError::InvalidServiceKey {
+                key: key.to_owned(),
+                reason: e.to_string(),
+            })
     }
 
     /// Does this key sit under the service prefix (compared per policy)?
@@ -683,5 +759,36 @@ mod tests {
             m.key_to_path("plain.txt"),
             Err(MappingError::NotManagedKey { .. })
         ));
+    }
+
+    #[test]
+    fn catalog_keys_are_service_objects_the_snapshot_included() {
+        let cfg = ManagedConfig::default();
+        let id = EntryId::new();
+        assert_eq!(
+            cfg.catalog_entry_key(id),
+            format!(".s3drive/catalog/entries/{id}.json")
+        );
+        assert_eq!(cfg.catalog_snapshot_key(), ".s3drive/catalog/snapshot.json");
+        assert!(cfg.is_service_key(&cfg.catalog_entry_key(id)));
+        assert!(cfg.is_catalog_key(&cfg.catalog_snapshot_key()));
+        assert_eq!(
+            cfg.entry_id_from_catalog_key(&cfg.catalog_entry_key(id))
+                .unwrap(),
+            id
+        );
+
+        // the snapshot is not an entry record, and a foreign key is not catalog
+        assert!(
+            cfg.entry_id_from_catalog_key(&cfg.catalog_snapshot_key())
+                .is_err()
+        );
+        assert!(cfg.entry_id_from_catalog_key("projects/a.json").is_err());
+        // a custom service prefix moves the catalog with it
+        let nested = ManagedConfig::new("sys/s3drive").unwrap();
+        assert_eq!(
+            nested.catalog_entry_key(id),
+            format!("sys/s3drive/catalog/entries/{id}.json")
+        );
     }
 }

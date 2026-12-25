@@ -38,15 +38,26 @@ pub(crate) use unmount::{resolve_name, resolve_targets};
 /// Mount one configured mount.
 ///
 /// `listen` asks for a `/metrics` endpoint inside this process; it is a build
-/// with the `metrics` feature that can honour it.
+/// with the `metrics` feature that can honour it. `rebuild_index` asks for a
+/// bucket walk that imports what the index does not know yet, before recovery
+/// and before the drive letter exists.
 pub fn mount(
     config_path: &Path,
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    rebuild_index: bool,
     listen: Option<ListenOptions>,
 ) -> Result<MountReport, CliError> {
-    mount_in(config_path, name, all, recovery, listen, RunMode::detect())
+    mount_in(
+        config_path,
+        name,
+        all,
+        recovery,
+        rebuild_index,
+        listen,
+        RunMode::detect(),
+    )
 }
 
 /// What `s3drive mount` did: the text to print and the exit code.
@@ -67,6 +78,7 @@ fn mount_in(
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    rebuild_index: bool,
     listen: Option<ListenOptions>,
     mode: RunMode,
 ) -> Result<MountReport, CliError> {
@@ -82,10 +94,18 @@ fn mount_in(
         )));
     }
     if all {
+        // one pass per volume, each in its own process: a flag that silently
+        // means "every volume" would index a tree nobody asked about
+        if rebuild_index {
+            return Err(CliError::message(
+                "--rebuild-index walks one volume's bucket; mount the volume by name instead \
+                 (or run `s3drive namespace rebuild <name>` per volume)",
+            ));
+        }
         return mount_all(&config, config_path, recovery, listen);
     }
     let name = resolve_name(&config, config_path, name)?;
-    let text = live::mount(&config, &name, recovery, listen)?;
+    let text = live::mount(&config, &name, recovery, rebuild_index, listen)?;
     Ok(MountReport {
         text,
         outcome: Outcome::DONE,
@@ -113,7 +133,7 @@ fn mount_all(
     }
     let targets = supervisor_targets(config, config_path)?;
     if targets.len() == 1 {
-        let text = live::mount(config, &targets[0].name, recovery, listen)?;
+        let text = live::mount(config, &targets[0].name, recovery, false, listen)?;
         return Ok(MountReport {
             text,
             outcome: Outcome::DONE,
@@ -196,6 +216,7 @@ mod live {
         config: &Config,
         name: &str,
         recovery: Recovery,
+        rebuild_index: bool,
         listen: Option<ListenOptions>,
     ) -> Result<String, CliError> {
         let mount = &config.mounts[name];
@@ -238,11 +259,24 @@ mod live {
                 "settling the work an earlier run left behind in {name} (Ctrl+C gives up)\n"
             ));
         }
+        if rebuild_index {
+            print_line(&format!(
+                "walking the bucket behind {name} to import what the index does not know yet \
+                 (Ctrl+C stops the walk; the import so far stays)\n"
+            ));
+        }
 
         // the volume appears only once `open` has settled the journal: a drive
         // letter that shows a size nobody can back up is worse than a mount
         // that took a second longer
-        let mut opened = runtime.block_on(engine::open(name, config, mount, &layout, recovery))?;
+        let mut opened = runtime.block_on(engine::open(
+            name,
+            config,
+            mount,
+            &layout,
+            recovery,
+            rebuild_index,
+        ))?;
         print_line(&opened.startup.render());
         for notice in &opened.live.notices {
             print_line(notice);
@@ -250,6 +284,9 @@ mod live {
         // the lock belongs to this process, not to the engine the adapter
         // drives: it is taken out here so an unmount can give it back
         let lock = opened.live.lock.take();
+        // the clean-close half of the catalog needs the engine after the
+        // adapter is done with it
+        let engine = std::sync::Arc::clone(&opened.live.engine);
 
         let request = MountRequest {
             mount_name: name.to_owned(),
@@ -289,6 +326,7 @@ mod live {
         let note = release_lock(&runtime, lock);
         #[cfg(feature = "metrics")]
         stop_endpoint(endpoint);
+        let catalog = close_catalog(&runtime, name, &engine);
         let mut text = format!(
             "unmounted {name} ({letter}) after {}{note}",
             reason.describe()
@@ -296,6 +334,7 @@ mod live {
         if !outcome.drained {
             text.push_str("; work was still inside the store and will finish on its own");
         }
+        text.push_str(&catalog);
         text.push('\n');
         if reason == StopReason::Failed {
             // the letter is released either way, but the run failed: a wrapper
@@ -324,6 +363,35 @@ mod live {
         crate::exclusive::release_note(&key, outcome)
             .map(|note| format!("\n  {note}"))
             .unwrap_or_default()
+    }
+
+    /// Snapshot the namespace catalog, now that the volume is down.
+    ///
+    /// This is the clean-close half of the control plane: one object a restore
+    /// can read the whole managed tree from. A native mount has no catalog, and
+    /// says nothing; a failed snapshot is worth a line, because the catalog is
+    /// then only as fresh as the last mutation that landed.
+    fn close_catalog(
+        runtime: &tokio::runtime::Runtime,
+        name: &str,
+        engine: &s3drive_fs::FileEngine,
+    ) -> String {
+        let misses = engine
+            .catalog()
+            .and_then(|catalog| catalog.summary())
+            .map(|summary| format!("\n  {summary}"))
+            .unwrap_or_default();
+        match runtime.block_on(engine.catalog_snapshot()) {
+            Ok(count) => format!(
+                "{misses}\n  namespace catalog: snapshot of {} written",
+                s3drive_catalog::count(count as u64, "entry", "entries")
+            ),
+            Err(s3drive_catalog::CatalogError::NotWired) => misses,
+            Err(error) => format!(
+                "{misses}\n  warning: {name}'s namespace snapshot did not land ({error}); the \
+                 per-entry records still describe the last mutation of each entry"
+            ),
+        }
     }
 
     /// How long unmount waits for admitted work: the commit class plus a
@@ -401,6 +469,7 @@ mod live {
         config: &Config,
         name: &str,
         _recovery: Recovery,
+        _rebuild_index: bool,
         _listen: Option<ListenOptions>,
     ) -> Result<String, CliError> {
         let letter = config.mounts[name].normalized_drive_letter();

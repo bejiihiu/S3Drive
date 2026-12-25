@@ -163,4 +163,26 @@ pub trait NamespaceStore {
         accessed_at: Option<SystemTime>,
         modified_at: Option<SystemTime>,
     ) -> Result<EntryRecord>;
+
+    /// Insert an entry exactly as recorded — id, size, revision and times
+    /// included.
+    ///
+    /// This is the one write that does not mint an id, and it exists for the
+    /// catalog restoration in `s3drive-catalog`: a recovered namespace has to
+    /// keep its entry ids, because managed data objects are keyed by them. The
+    /// bindings are checked like any create (parent is an active directory, the
+    /// name is a legal segment and free, the id is unused), the record is
+    /// stored `Active`, and `object_key` is recomputed from this store's
+    /// mapper — a catalog written under another service prefix cannot smuggle
+    /// a foreign key into the index.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Validation`] for a bad name,
+    /// [`IndexError::ParentNotFound`] for an unknown parent,
+    /// [`IndexError::InvalidState`] when the id is already taken,
+    /// [`IndexError::AlreadyExists`] / [`IndexError::CaseCollision`] when the
+    /// name is taken, [`IndexError::CannotModifyRoot`] for the root (it
+    /// already exists), [`IndexError::Mapping`] for an illegal key.
+    fn restore_entry(&mut self, record: EntryRecord) -> Result<EntryRecord>;
 }

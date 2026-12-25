@@ -85,6 +85,40 @@ and it mounts nothing yet. Doing it by hand is still possible — the
 configuration file is TOML and the [installer page](installer.md) documents
 every field — but it is the long way round.
 
+## Bringing an existing bucket in
+
+A bucket that already has objects in it — an S3 workflow that predates
+S3Drive, another tool's uploads, last year's archive — is not visible through
+the volume until something indexes it. The volume starts from an empty local
+index on purpose: guessing what a bucket means is how a filesystem silently
+renames somebody's files.
+
+Native mounts map keys to paths, so indexing is a bucket walk away:
+
+```
+s3drive namespace rebuild production
+s3drive mount production
+```
+
+or, in one command on the first mount:
+
+```
+s3drive mount production --rebuild-index
+```
+
+Managed mounts are index-authoritative: their object keys are ids, so a key
+walk cannot rebuild their tree. They come back from the catalog in the bucket
+(`s3drive namespace restore production`) — see
+[consistency and recovery](architecture/consistency-and-recovery.md#recovery-after-a-reinstall).
+The [namespace architecture](architecture/namespace.md#discovery-a-bucket-that-existed-before-the-volume)
+page has the details: what each mode maps, how a walk reads a bucket, and what
+the catalog holds.
+
+Two things the pass will not do: it does not rewrite entries the index already
+holds (an object another client overwrote is noticed at the next open, not by a
+rebuild), and it does not run while the volume is mounted — two processes
+writing one index is what `consistency = "exclusive"` exists to prevent.
+
 ## Building from source
 
 ```

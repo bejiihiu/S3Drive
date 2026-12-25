@@ -397,3 +397,51 @@ pub(super) fn set_times(
     )?;
     db.get_required(id)
 }
+
+/// Insert a record exactly as recorded (see
+/// [`NamespaceStore::restore_entry`]). The id is the caller's, which is the
+/// whole point; everything else is validated like a create.
+pub(super) fn restore_entry(db: &mut MetadataDb, record: EntryRecord) -> Result<EntryRecord> {
+    validate_segment(&record.name).map_err(|e| MetadataError::Index(e.into()))?;
+    if record.id.is_root() {
+        return idx(IndexError::CannotModifyRoot { id: record.id });
+    }
+    let Some(parent_id) = record.parent_id else {
+        // a non-root entry with no parent is a broken record, not a root
+        return idx(IndexError::CannotModifyRoot { id: record.id });
+    };
+    db.require_active_dir(parent_id)?;
+    if db.get_entry(record.id)?.is_some() {
+        return idx(IndexError::InvalidState {
+            id: record.id,
+            state: EntryState::Active,
+            expected: "an entry id the index does not know yet".to_owned(),
+        });
+    }
+    db.check_name_free(parent_id, &record.name, None)?;
+
+    let path = queries::path_of(db, parent_id)?
+        .join(&record.name)
+        .map_err(|e| MetadataError::Index(e.into()))?;
+    let object_key = db
+        .mapper()
+        .entry_key(&path, record.kind, record.id)
+        .map_err(|e| MetadataError::Index(IndexError::from(e)))?;
+
+    let stored = EntryRecord {
+        object_key,
+        // a restore brings entries back *usable*: a delete-pending state has
+        // no journal row behind it after a recovery, so keeping it would be a
+        // frozen entry nothing can finish
+        state: EntryState::Active,
+        size: if record.kind == EntryKind::Directory {
+            0
+        } else {
+            record.size
+        },
+        ..record
+    };
+    let fold = db.fold(&stored.name);
+    insert_entry_on(db.conn(), &stored, &fold)?;
+    db.get_required(stored.id)
+}

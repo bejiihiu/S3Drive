@@ -228,6 +228,7 @@ fn both_verbs_refuse_a_service_session() {
         None,
         false,
         Recovery::default(),
+        false,
         None,
         RunMode::Service,
     )

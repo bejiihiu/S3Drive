@@ -486,6 +486,58 @@ network drop possible. Each settled operation is atomic on its own, so
 a pass that dies halfway leaves a strictly smaller mess, never a
 half-settled one.
 
+### Recovery after a reinstall
+
+The journal and the staging registry live in the local index
+(`%ProgramData%\S3Drive\mounts\<name>\index.db`), so a wiped machine loses
+more than a crash does: the tree itself. What survives is in the bucket.
+
+**Native mounts** lose nothing that needs recovering: their keys *are* their
+paths. The first mount on the new machine indexes the bucket again.
+
+```console
+s3drive namespace rebuild production
+production: indexed 41207 objects on 44 pages: 40986 files and 221 directories added, 0 already known
+```
+
+Sizes, etags and file times come from the listing, so the volume shows what the
+bucket holds, and the first write of every file still has the base revision for
+its condition. What is *not* recovered is local-only state: pins, the conflict
+area, and the staging files a crash left behind (which are not in the bucket at
+all — an uncommitted write was, by definition, never durable).
+
+**Managed mounts** need the catalog, because their data objects are opaque
+blobs named by entry id and only the index knew which id was which name. Every
+namespace mutation wrote a record to `<prefix>/catalog/entries/<id>.json`, and
+a clean unmount wrote the whole tree to `<prefix>/catalog/snapshot.json`.
+
+```console
+s3drive namespace restore production
+production: restored 41207 entries from the snapshot: 40986 files and 221 directories now resolve; data objects were not touched
+```
+
+The restore keeps the entry ids it reads (the data objects are keyed by them),
+inserts parents first, and rebuilds paths from the parent links — so a directory
+that was renamed after its descendants' records were written still comes back
+under its current name. It writes into an empty index only: unmount the volume
+(or move `index.db` aside) first, because a tree that already exists is
+somebody's namespace and merging two trees is not a restore.
+
+When the snapshot and the per-entry records disagree — a catalog write that
+failed, a half-written upload of the catalog, a bucket somebody cleaned with
+another tool — the command refuses with an `Inconsistent` error that names how
+many entries each side knows and writes nothing. Two ways forward, both honest:
+restore again after the missing records are recovered, or index the bucket from
+scratch (a managed bucket cannot be re-indexed from its keys, so the second
+option there is a new managed tree and a copy of the data objects).
+
+The catalog is written where the mutation happens, so the freshest it can be is
+"every change that landed". A mount killed with `taskkill` loses nothing that
+the index had already written: each create, rename, commit and purge wrote its
+record before the call returned. A catalog write that failed is reported at
+unmount (`the namespace catalog is N write(s) behind the index …`) — that line
+is the warning that a restore would see a gap.
+
 ## Conflicts
 
 A conditional commit fails with 412 or 409 exactly when the object moved since

@@ -71,6 +71,10 @@ pub enum Command {
     },
     /// What is mounted in this session: one line per configured mount.
     Mounts,
+    /// Look after the namespace index: import what the bucket holds, or
+    /// recover the tree from the catalog in the bucket.
+    #[command(subcommand)]
+    Namespace(NamespaceCommand),
     /// Print this process's metric surface, or serve it for a scraper.
     Metrics(MetricsArgs),
     /// Install, remove and drive the Windows service.
@@ -92,6 +96,12 @@ pub enum Command {
         /// sweep finds instead of only counting them.
         #[arg(long)]
         sweep: bool,
+        /// Walk the bucket and import what the index does not know yet, before
+        /// recovery and before the drive letter exists. Explicit because a
+        /// large bucket means a slow mount; `s3drive namespace rebuild` does
+        /// the same pass on its own and can be re-run after Ctrl+C.
+        #[arg(long)]
+        rebuild_index: bool,
         /// Serve this volume's metric surface at `/metrics` on this address,
         /// from inside the mounting process. Needs a build with the `metrics`
         /// feature; loopback only unless `--allow-remote` is given.
@@ -108,6 +118,25 @@ pub enum Command {
         /// Every configured mount.
         #[arg(long)]
         all: bool,
+    },
+}
+
+/// `s3drive namespace`: the two directions between the index and the bucket.
+#[derive(Debug, Subcommand)]
+pub enum NamespaceCommand {
+    /// Walk the bucket and import what the index does not know yet.
+    Rebuild {
+        /// Mount to rebuild; optional when only one is configured.
+        name: Option<String>,
+        /// Print one JSON object instead of the text report (no progress).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild a managed tree from the catalog in the bucket. Writes into an
+    /// empty index only; `mount --rebuild-index` covers the native direction.
+    Restore {
+        /// Mount to restore; optional when only one is configured.
+        name: Option<String>,
     },
 }
 
@@ -585,6 +614,7 @@ mod tests {
                 sweep,
                 metrics_listen,
                 allow_remote,
+                rebuild_index,
             } => {
                 assert_eq!(name.as_deref(), Some("work"));
                 assert!(!all, "one volume at a time stays the default");
@@ -592,9 +622,19 @@ mod tests {
                 assert!(!sweep);
                 assert!(metrics_listen.is_none(), "no endpoint unless asked");
                 assert!(!allow_remote);
+                assert!(!rebuild_index, "indexing a bucket is opt-in");
             }
             other => panic!("expected mount, got {other:?}"),
         }
+
+        let indexing = Cli::try_parse_from(["s3drive", "mount", "--rebuild-index"]).unwrap();
+        assert!(matches!(
+            indexing.command,
+            Command::Mount {
+                rebuild_index: true,
+                ..
+            }
+        ));
 
         let sweeping = Cli::try_parse_from(["s3drive", "mount", "--sweep"]).unwrap();
         assert!(matches!(
@@ -658,6 +698,41 @@ mod tests {
             Command::Mount { allow_remote, .. } => assert!(allow_remote),
             other => panic!("expected mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn namespace_rebuild_and_restore_parse() {
+        let rebuild = Cli::try_parse_from(["s3drive", "namespace", "rebuild"]).unwrap();
+        match rebuild.command {
+            Command::Namespace(NamespaceCommand::Rebuild { name, json }) => {
+                assert!(name.is_none());
+                assert!(!json);
+            }
+            other => panic!("expected namespace rebuild, got {other:?}"),
+        }
+        let named =
+            Cli::try_parse_from(["s3drive", "namespace", "rebuild", "work", "--json"]).unwrap();
+        match named.command {
+            Command::Namespace(NamespaceCommand::Rebuild { name, json }) => {
+                assert_eq!(name.as_deref(), Some("work"));
+                assert!(json);
+            }
+            other => panic!("expected namespace rebuild, got {other:?}"),
+        }
+        let restore = Cli::try_parse_from(["s3drive", "namespace", "restore", "work"]).unwrap();
+        match restore.command {
+            Command::Namespace(NamespaceCommand::Restore { name }) => {
+                assert_eq!(name.as_deref(), Some("work"));
+            }
+            other => panic!("expected namespace restore, got {other:?}"),
+        }
+        // a verb that is neither is a usage error, not a silent rebuild
+        assert_eq!(
+            Cli::try_parse_from(["s3drive", "namespace", "frobnicate"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidSubcommand
+        );
     }
 
     #[test]

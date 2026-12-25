@@ -2471,12 +2471,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-catalog"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "s3drive-core",
+ "s3drive-metadata",
+ "s3drive-namespace",
+ "s3drive-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "s3drive-cli"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
  "s3drive-cache",
+ "s3drive-catalog",
  "s3drive-config",
  "s3drive-consistency",
  "s3drive-core",
@@ -2579,6 +2597,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "s3drive-cache",
+ "s3drive-catalog",
  "s3drive-consistency",
  "s3drive-core",
  "s3drive-metadata",
@@ -2587,6 +2606,7 @@ dependencies = [
  "s3drive-telemetry",
  "s3drive-testkit",
  "s3drive-utils",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

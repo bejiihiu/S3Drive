@@ -316,6 +316,9 @@ pub(crate) struct Inner {
     /// When each entry was last checked against the bucket (see
     /// [`crate::revalidate`]).
     pub(crate) revalidated: Mutex<crate::revalidate::Stamps>,
+    /// The namespace catalog this mount mirrors into, when it has one. Managed
+    /// mounts wire it; a native mount leaves it out (its keys are its paths).
+    pub(crate) catalog: Option<Arc<s3drive_catalog::CatalogMirror>>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -354,6 +357,7 @@ impl FileEngine {
                 block_size,
                 entries: Mutex::new(HashMap::new()),
                 revalidated: Mutex::new(crate::revalidate::Stamps::default()),
+                catalog: None,
                 cancel,
             }),
         })
@@ -384,17 +388,73 @@ impl FileEngine {
                 block_size,
                 entries: Mutex::new(HashMap::new()),
                 revalidated: Mutex::new(crate::revalidate::Stamps::default()),
+                catalog: None,
                 cancel,
             }),
         })
     }
-
     /// The shared metadata handle this engine drives.
     #[must_use]
     pub fn index(&self) -> SharedIndex {
         Arc::clone(&self.inner.index)
     }
 
+    /// Mirror namespace mutations into the bucket's catalog.
+    ///
+    /// Managed mounts wire this in; a native mount has nothing to mirror (its
+    /// keys *are* its paths) and leaves it out. Call it on a fresh engine,
+    /// before it is shared: the inner state is moved into an `Arc` at
+    /// construction.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::InvalidConfig`] when the engine was already shared, which
+    /// means the catalog would be silently dropped.
+    pub fn with_catalog(mut self, catalog: Arc<s3drive_catalog::CatalogMirror>) -> Result<Self> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            FsError::InvalidConfig(
+                "the catalog has to be wired in before the engine is shared".to_owned(),
+            )
+        })?;
+        inner.catalog = Some(catalog);
+        Ok(self)
+    }
+
+    /// The catalog this engine mirrors into, if any.
+    #[must_use]
+    pub fn catalog(&self) -> Option<&Arc<s3drive_catalog::CatalogMirror>> {
+        self.inner.catalog.as_ref()
+    }
+
+    /// Write the whole tree to the bucket's catalog snapshot.
+    ///
+    /// The clean-close half of the catalog: one object a restore can read the
+    /// whole namespace from. Returns how many entries the snapshot holds.
+    ///
+    /// # Errors
+    ///
+    /// [`s3drive_catalog::CatalogError::NotWired`] when this engine has no
+    /// catalog, index failures while walking the tree, storage failures.
+    pub async fn catalog_snapshot(
+        &self,
+    ) -> std::result::Result<usize, s3drive_catalog::CatalogError> {
+        let Some(catalog) = self.inner.catalog.as_ref() else {
+            return Err(s3drive_catalog::CatalogError::NotWired);
+        };
+        let entries = self
+            .inner
+            .catalog_entries()
+            .await
+            .map_err(|error| match error {
+                FsError::Index(error) => s3drive_catalog::CatalogError::Metadata(
+                    s3drive_metadata::MetadataError::Index(error),
+                ),
+                other => s3drive_catalog::CatalogError::Worker(other.to_string()),
+            })?;
+        let count = entries.len();
+        catalog.write_snapshot(entries, SystemTime::now()).await?;
+        Ok(count)
+    }
     /// Engine configuration.
     #[must_use]
     pub fn config(&self) -> &EngineConfig {
@@ -529,8 +589,12 @@ impl FileEngine {
     /// [`FsError::Index`] for collisions or a bad parent.
     pub async fn create_file(&self, parent_path: &str, name: &str) -> Result<EntryRecord> {
         let parent = self.inner.resolve(parent_path).await?;
-        let mut index = self.inner.index.lock().await;
-        Ok(index.create_file(parent.id, name, 0, Revision::none(), SystemTime::now())?)
+        let created = {
+            let mut index = self.inner.index.lock().await;
+            index.create_file(parent.id, name, 0, Revision::none(), SystemTime::now())?
+        };
+        self.inner.mirror_entry(created.id).await;
+        Ok(created)
     }
 
     /// Create a directory.
@@ -540,8 +604,12 @@ impl FileEngine {
     /// [`FsError::Index`] for collisions or a bad parent.
     pub async fn create_dir(&self, parent_path: &str, name: &str) -> Result<EntryRecord> {
         let parent = self.inner.resolve(parent_path).await?;
-        let mut index = self.inner.index.lock().await;
-        Ok(index.create_dir(parent.id, name, SystemTime::now())?)
+        let created = {
+            let mut index = self.inner.index.lock().await;
+            index.create_dir(parent.id, name, SystemTime::now())?
+        };
+        self.inner.mirror_entry(created.id).await;
+        Ok(created)
     }
 
     /// Delete a path. files are marked delete-pending, then finished right

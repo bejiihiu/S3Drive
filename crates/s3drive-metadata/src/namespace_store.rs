@@ -148,4 +148,8 @@ impl NamespaceStore for MetadataDb {
     ) -> Result<EntryRecord> {
         mutate::set_times(self, id, created_at, accessed_at, modified_at)
     }
+
+    fn restore_entry(&mut self, record: EntryRecord) -> Result<EntryRecord> {
+        mutate::restore_entry(self, record)
+    }
 }
