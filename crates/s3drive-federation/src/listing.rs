@@ -69,7 +69,6 @@ use s3drive_catalog::federation::ledger::{
 use s3drive_catalog::federation::objects::{self, CommittedLocation, CommittedPut};
 use s3drive_catalog::federation::{
     FederationError, JournalOp, LocationRole, LocationRow, LocationState, ObjectOrigin, ObjectRow,
-    PoolCatalog,
 };
 use s3drive_core::{ByteRange, Checksum, ObjectKey, ObjectMetadata, WriteCondition};
 use s3drive_pool::{
@@ -83,7 +82,7 @@ use s3drive_storage::{
 use tokio_util::sync::CancellationToken;
 
 use crate::router::Route;
-use crate::{CapacityView, CatalogHandle, FederatedStore, StoreError, read, revision, router};
+use crate::{CapacityView, FederatedStore, StoreError, read, revision, router};
 
 /// What every continuation token this store issues starts with.
 ///
@@ -931,19 +930,22 @@ async fn reserve(
     let limit = member_limit(store, &plan.member, now).await?;
     let key = plan.physical.clone();
     let bytes = plan.size;
-    let taken = with_pool(store.catalog(), move |catalog| {
-        catalog.reserve(
-            NewReservation {
-                member_id: &member,
-                object_key: &key,
-                bytes,
-                owner: Some(owner),
-            },
-            limit,
-            now,
-        )
-    })
-    .await?;
+    let taken = store
+        .catalog()
+        .with_pool(move |catalog| {
+            catalog.reserve(
+                NewReservation {
+                    member_id: &member,
+                    object_key: &key,
+                    bytes,
+                    owner: Some(owner),
+                },
+                limit,
+                now,
+            )
+        })
+        .await
+        .map_err(|error| catalog_failed(&error))?;
     match taken {
         Ok(id) => Ok(id.as_str().to_owned()),
         Err(LedgerError::NoRoom { member, need, free }) => {
@@ -960,16 +962,22 @@ async fn reserve(
 /// Give a claim back when the write it guarded did not happen.
 async fn release(store: &FederatedStore, reservation: &str) {
     let raw = reservation.to_owned();
-    let released = with_pool(store.catalog(), move |catalog| {
-        ReservationId::parse(raw).and_then(|id| catalog.release(&id))
-    })
-    .await;
-    if let Ok(Err(error)) = released {
-        tracing::warn!(
+    let released = store
+        .catalog()
+        .with_pool(move |catalog| ReservationId::parse(raw).and_then(|id| catalog.release(&id)))
+        .await;
+    match released {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(
             reservation,
             error = %error,
             "could not release a copy's reservation; the expiry sweep will"
-        );
+        ),
+        Err(error) => tracing::warn!(
+            reservation,
+            error = %error,
+            "the task that releases a copy's reservation died; the expiry sweep will"
+        ),
     }
 }
 
@@ -1004,26 +1012,6 @@ fn journal_failed(key: &str, error: journal::JournalError) -> StoreError {
             reason: other.to_string(),
         }),
     }
-}
-
-/// Run one call against the catalog's own connection, on the blocking pool.
-///
-/// The two doors in [`CatalogHandle`] hand out a `&Connection` and a `&mut Transaction`; a
-/// reservation needs the connection *mutably* because it opens its own `IMMEDIATE`
-/// transaction. The threading rule is the same one: the lock is taken and released inside
-/// the blocking closure and never travels across an `.await`.
-async fn with_pool<R, F>(handle: &CatalogHandle, f: F) -> Result<R, StorageError>
-where
-    F: FnOnce(&mut PoolCatalog) -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let inner = Arc::clone(&handle.inner);
-    tokio::task::spawn_blocking(move || {
-        let mut catalog = crate::lock(&inner);
-        f(&mut catalog)
-    })
-    .await
-    .map_err(|error| catalog_failed(&StoreError::CatalogTask(error.to_string())))
 }
 
 // ---------------------------------------------------------------------------

@@ -792,14 +792,12 @@ fn sql_int(value: u64, field: &str) -> Result<i64, StoreError> {
 /// Give the claim back. Idempotent by the ledger's own contract, so a double release is a
 /// no-op rather than an error.
 async fn release(store: &FederatedStore, reservation: &ReservationId) {
-    let inner = Arc::clone(&store.catalog().inner);
     let id = reservation.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let catalog = crate::lock(&inner);
-        catalog.release(&id)
-    })
-    .await;
-    match joined {
+    let answer = store
+        .catalog()
+        .with_pool(move |catalog| catalog.release(&id))
+        .await;
+    match answer {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => tracing::warn!(%error, "the ledger refused to give a claim back"),
         Err(error) => tracing::warn!(%error, "the claim's release task died"),
@@ -1196,27 +1194,24 @@ async fn reserve(
     limit: MemberLimit,
     now: u64,
 ) -> Result<ReservationId, StorageError> {
-    let inner = Arc::clone(&store.catalog().inner);
     let object_key = key.as_str().to_owned();
     let member_id = target.member.as_str().to_owned();
     let log_key = object_key.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut catalog = crate::lock(&inner);
-        let claim = NewReservation {
-            member_id: &member_id,
-            object_key: &object_key,
-            bytes: size,
-            owner: Some(intent),
-        };
-        catalog
-            .reserve(claim, limit, now)
-            .map_err(|error| reserve_refused(&log_key, error))
-    })
-    .await;
-    match joined {
-        Ok(answer) => answer,
-        Err(error) => Err(catalog_task(error.to_string())),
-    }
+    store
+        .catalog()
+        .with_pool(move |catalog| {
+            let claim = NewReservation {
+                member_id: &member_id,
+                object_key: &object_key,
+                bytes: size,
+                owner: Some(intent),
+            };
+            catalog
+                .reserve(claim, limit, now)
+                .map_err(|error| reserve_refused(&log_key, error))
+        })
+        .await
+        .map_err(catalog_failed)?
 }
 
 /// A member's store, or the honest refusal.
@@ -1289,10 +1284,6 @@ fn catalog_failed(error: StoreError) -> StorageError {
         code: Some("catalog".to_owned()),
         message: error.to_string(),
     }
-}
-
-fn catalog_task(reason: String) -> StorageError {
-    catalog_failed(StoreError::CatalogTask(reason))
 }
 
 /// A journal refusal inside our own commit is an invariant we broke, not a runtime

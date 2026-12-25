@@ -269,6 +269,42 @@ impl CatalogHandle {
         }
     }
 
+    /// Run one call that needs the catalog *mutably*, on the blocking pool.
+    ///
+    /// A `&Connection` (what [`Self::read`] hands out) is not enough for everything:
+    /// the ledger's `reserve` and `release` open their own `IMMEDIATE` transaction
+    /// and take `&mut PoolCatalog`, so a reservation cannot share a unit of work with
+    /// a `&mut Transaction` door. This is that third door, and it is *one* method for
+    /// the whole crate — a per-module answer to "we need the connection mutably" is
+    /// how the same rule ends up written three times. The threading rule is the same
+    /// one from the crate docs: the lock is taken and released inside the blocking
+    /// closure, so it never travels across an `.await`.
+    ///
+    /// `f`'s own answer comes back unchanged, so a caller that has a ledger error
+    /// type of its own maps it itself instead of funneling it through this crate's
+    /// error vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::CatalogTask`] when the blocking task died — a panic inside
+    /// sqlite work, which is not a refusal of the work but the loss of it.
+    pub async fn with_pool<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut PoolCatalog) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut catalog = lock(&inner);
+            f(&mut catalog)
+        })
+        .await;
+        match joined {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(StoreError::CatalogTask(error.to_string())),
+        }
+    }
+
     /// Make the catalog's `members` rows agree with the pool document.
     ///
     /// Synchronous, and deliberately not a `spawn_blocking` hop: this runs while a
