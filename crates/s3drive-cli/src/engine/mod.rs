@@ -299,12 +299,15 @@ pub(crate) async fn open_cache(
     store: Arc<dyn ObjectStore>,
 ) -> Result<Arc<CacheEngine>, CliError> {
     let disk_budget = config.cache.max_size.as_bytes();
+    // the document's read-ahead window: only `cache_mode = "aggressive"` uses
+    // it, and the cache crate caps it again on its own side
     let cache_config = CacheConfig::new(
         config.cache.block_size.as_bytes(),
         l1_budget(disk_budget),
         disk_budget,
         engine_cache_mode(mount.cache_mode),
-    )?;
+    )?
+    .with_read_ahead(config.cache.read_ahead_blocks)?;
     let fetcher: Arc<dyn s3drive_cache::BlockFetcher> = block_fetcher(index, store);
     let root = config.cache.directory.join(name);
     Ok(Arc::new(

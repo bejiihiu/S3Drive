@@ -292,6 +292,14 @@ staging tests assert that a refusal which really matters is still typed.
 Offline promises access to what was already downloaded; it does not
 promise that anything queued locally will sync later.
 
+The read-ahead window is `cache.read_ahead_blocks` in the document (default 2,
+`0` turns it off, `256` is the sanity cap), so `cache_mode = "aggressive"` costs
+as much latency per read as the operator asked for. The window is deliberately
+not a separate concurrency: it reuses the permit the triggering read already
+holds, so it can never deadlock on itself however small `fetch_concurrency` is.
+Warming a path *without* paying that latency on a read is what
+`s3drive cache prefetch` is for.
+
 `AggressivePrefetch` read-ahead is inline on purpose — deterministic
 and bounded, at the price of latency on that one read. Fire-and-forget
 warming belongs to the explicit `CacheEngine::prefetch` API: bounded by

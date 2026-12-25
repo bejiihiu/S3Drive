@@ -37,6 +37,11 @@ version bump and the tag ship together — see
   feature, on the process surface (`s3drive_cache_prefetch_fetches_total`,
   `s3drive_cache_prefetch_bytes_total`, and the `s3drive_cache_pinned_bytes`
   gauge).
+- Block cache (`s3drive-config`): `cache.read_ahead_blocks` is the inline
+  read-ahead window `cache_mode = "aggressive"` uses (default 2, `0` off,
+  capped at 256). It was a cache-crate field nothing could set, so aggressive
+  mode always read two blocks ahead; now the document decides, and the window
+  still runs inside the permit the triggering read holds.
 - Core value types and contracts (`s3drive-core`): object keys, file
   ids, revisions and etags, byte ranges, conditional read/write
   requests, checksums, multipart part types and listing outcomes.
