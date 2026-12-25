@@ -745,6 +745,14 @@ async fn begin_intent(
 }
 
 /// `commit_put` and the intent, in one transaction, then the watermark.
+///
+/// `IMMEDIATE`, not the deferred default: `commit_put` validates the caller's
+/// write condition against `objects.version` and then writes. A deferred
+/// transaction would read a snapshot and only then ask for the write lock, so a
+/// writer that committed in between would make the upgrade fail
+/// (`SQLITE_BUSY_SNAPSHOT`) instead of the version check seeing the new revision
+/// and answering with a condition refusal (§11: one writer per pool is a promise,
+/// not a mechanism).
 async fn commit_one(
     store: &FederatedStore,
     intent: u64,
@@ -753,7 +761,7 @@ async fn commit_one(
 ) -> Result<CommitOutcome, StorageError> {
     store
         .catalog()
-        .write(move |tx| {
+        .write_immediate(move |tx| {
             let outcome = objects::commit_put(tx, put)?;
             journal::finish_intent(tx, intent, IntentOutcome::Applied, now)
                 .map_err(|error| journal_refused(intent, error))?;

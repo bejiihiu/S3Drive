@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, params};
 use s3drive_catalog::federation::journal::{
     IntentDetail, IntentOutcome, JournalError, NewIntent, begin_intent, bump_attempts,
-    finish_intent, open_intents, open_intents_for_key,
+    finish_intent, open_intents, open_intents_for_key, set_intent_detail,
 };
 use s3drive_catalog::federation::{
     Checksum, JournalOp, JournalRow, JournalState, PoolCatalog, PoolMeta,
@@ -162,6 +162,86 @@ fn the_transition_table_is_exactly_the_table() {
             assert_eq!(stored_state(&conn, seq), from.as_str());
         }
     }
+}
+
+/// `detail` is written *after* the intent, because a streamed operation learns its
+/// upload id only once the destination answered. The row has to take it while it is
+/// open, and refuse it once it is settled: a detail behind a terminal row is a claim
+/// nobody can act on.
+#[test]
+fn detail_is_written_after_the_intent_and_only_while_the_row_is_open() {
+    let (_dir, path) = catalog("journal-detail");
+    let mut conn = open(&path);
+    let seq = begin(&mut conn, place_intent("projects/big.bin"), 1_000);
+
+    let upload = IntentDetail {
+        upload_id: Some("aws-u7".to_owned()),
+        ..IntentDetail::default()
+    };
+    let tx = conn.transaction().unwrap();
+    set_intent_detail(&tx, seq, &upload, 1_100).unwrap();
+    tx.commit().unwrap();
+
+    let row = open_intents_for_key(&conn, "projects/big.bin")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        IntentDetail::of_row(&row)
+            .unwrap()
+            .unwrap()
+            .upload_id
+            .as_deref(),
+        Some("aws-u7"),
+        "a resume reads the upload it should adopt from here"
+    );
+    assert_eq!(
+        row.touched_at_ms, 1_100,
+        "writing detail is the writer saying it is still working on the row"
+    );
+
+    // a second write replaces the column: the newest upload is the one to adopt
+    let replacement = IntentDetail {
+        upload_id: Some("aws-u9".to_owned()),
+        ..IntentDetail::default()
+    };
+    let tx = conn.transaction().unwrap();
+    set_intent_detail(&tx, seq, &replacement, 1_200).unwrap();
+    tx.commit().unwrap();
+    let row = open_intents_for_key(&conn, "projects/big.bin")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        IntentDetail::of_row(&row)
+            .unwrap()
+            .unwrap()
+            .upload_id
+            .as_deref(),
+        Some("aws-u9")
+    );
+
+    // and a settled row takes no detail at all
+    finish(&mut conn, seq, IntentOutcome::Abandoned, 1_300);
+    let tx = conn.transaction().unwrap();
+    let refused = set_intent_detail(&tx, seq, &upload, 1_400);
+    assert!(
+        matches!(
+            refused,
+            Err(JournalError::Settled {
+                state: JournalState::Abandoned,
+                ..
+            })
+        ),
+        "a terminal row must not take detail, got {refused:?}"
+    );
+    // a row that is not there is named, not created
+    let refused = set_intent_detail(&tx, seq + 1, &upload, 1_400);
+    assert!(
+        matches!(refused, Err(JournalError::UnknownIntent { .. })),
+        "got {refused:?}"
+    );
+    tx.rollback().unwrap();
 }
 
 /// A terminal row is not work: the scan never gets one, and neither call will

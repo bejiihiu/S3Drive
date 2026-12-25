@@ -288,8 +288,37 @@ impl CatalogHandle {
         }
     }
 
-    /// Run one call that needs the catalog *mutably*, on the blocking pool.
+    /// Run one write transaction under `BEGIN IMMEDIATE`, on the blocking pool.
     ///
+    /// Same as [`Self::write`] with the lock taken when the transaction opens
+    /// instead of at its first write. A commit that *validates a revision* and then
+    /// writes needs this one: with a deferred transaction the version it read came
+    /// from a snapshot another writer may already have moved past, so the write is
+    /// refused by sqlite with a lock answer instead of by the condition with a
+    /// `PreconditionFailed`. Read-only work stays on [`Self::write`].
+    ///
+    /// # Errors
+    ///
+    /// whatever `f` answers, or [`StoreError::CatalogTask`] when the blocking task
+    /// died.
+    pub async fn write_immediate<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Transaction<'_>) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let joined = tokio::task::spawn_blocking(move || {
+            let mut catalog = lock(&inner);
+            catalog.write_immediate(f)
+        })
+        .await;
+        match joined {
+            Ok(answer) => answer,
+            Err(error) => Err(StoreError::CatalogTask(error.to_string())),
+        }
+    }
+
+    /// Run one call that needs the catalog *mutably*, on the blocking pool.    ///
     /// A `&Connection` (what [`Self::read`] hands out) is not enough for everything:
     /// the ledger's `reserve` and `release` open their own `IMMEDIATE` transaction
     /// and take `&mut PoolCatalog`, so a reservation cannot share a unit of work with

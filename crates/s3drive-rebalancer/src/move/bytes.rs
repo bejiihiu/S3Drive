@@ -112,73 +112,16 @@ async fn copy_source(
 ) -> Result<(String, Vec<u8>), MoveError> {
     let capacity = usize::try_from(request.bytes).map_err(|_| MoveError::TooLarge {
         bytes: request.bytes,
-        ceiling: ctx.options().single_put_max,
+        ceiling: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
     })?;
     let mut buffer: Vec<u8> = Vec::with_capacity(capacity);
     let mut hasher = Sha256::new();
     let mut offset = 0_u64;
     while offset < request.bytes {
-        if cancel.is_cancelled() {
-            return Err(MoveError::Cancelled);
-        }
         let window = ctx.window(request.bytes - offset);
-        let permit = charge(throttle, window, cancel).await?;
-        let read = ends
-            .source
-            .get_range(
-                GetRangeRequest {
-                    key: ends.source_key.clone(),
-                    range: range_at(offset, window)?,
-                    condition: ends.source_condition.clone(),
-                    expected_checksum: None,
-                },
-                cancel.clone(),
-            )
-            .await;
-        drop(permit);
-        let read = match read {
-            Ok(read) => read,
-            Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
-            Err(StorageError::PreconditionFailed) => {
-                return Err(MoveError::SourceChanged {
-                    key: request.key.clone(),
-                    reason: format!(
-                        "member {} no longer holds the copy the plan read",
-                        request.from
-                    ),
-                });
-            }
-            Err(StorageError::NotFound { .. }) => {
-                return Err(MoveError::SourceCopyMissing {
-                    member: request.from.as_str().to_owned(),
-                });
-            }
-            Err(error) => return Err(MoveError::Storage(error)),
-        };
-        costs.requests += 1;
-        if let Some(total) = read.total_size
-            && total != request.bytes
-        {
-            return Err(MoveError::SourceChanged {
-                key: request.key.clone(),
-                reason: format!(
-                    "member {} holds {total} bytes, the plan says {}",
-                    request.from, request.bytes
-                ),
-            });
-        }
-        if read.data.len() as u64 != window {
-            return Err(MoveError::SourceChanged {
-                key: request.key.clone(),
-                reason: format!(
-                    "a {window}-byte window at {offset} came back as {} bytes",
-                    read.data.len()
-                ),
-            });
-        }
-        hasher.update(&read.data);
-        buffer.extend_from_slice(&read.data);
-        costs.bytes_read += window;
+        let data = read_window(request, ends, throttle, offset, window, costs, cancel).await?;
+        hasher.update(&data);
+        buffer.extend_from_slice(&data);
         offset += window;
     }
     let digest = hex(&hasher.finalize());
@@ -193,6 +136,83 @@ async fn copy_source(
         });
     }
     Ok((digest, buffer))
+}
+
+/// Read one window of the source under the source copy's own etag.
+///
+/// Every read a move makes goes through here, so the two things that decide whether
+/// the bytes are the ones the plan saw — the `If-Match` and the length — are checked
+/// in one place: a source that changed under the move fails the read loudly instead
+/// of being copied half-old, and a short range is never extended with whatever the
+/// member happened to send.
+pub(super) async fn read_window(
+    request: &MoveRequest,
+    ends: &Ends,
+    throttle: &Throttle,
+    offset: u64,
+    window: u64,
+    costs: &mut Costs,
+    cancel: &CancellationToken,
+) -> Result<bytes::Bytes, MoveError> {
+    if cancel.is_cancelled() {
+        return Err(MoveError::Cancelled);
+    }
+    let permit = charge(throttle, window, cancel).await?;
+    let read = ends
+        .source
+        .get_range(
+            GetRangeRequest {
+                key: ends.source_key.clone(),
+                range: range_at(offset, window)?,
+                condition: ends.source_condition.clone(),
+                expected_checksum: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    drop(permit);
+    let read = match read {
+        Ok(read) => read,
+        Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
+        Err(StorageError::PreconditionFailed) => {
+            return Err(MoveError::SourceChanged {
+                key: request.key.clone(),
+                reason: format!(
+                    "member {} no longer holds the copy the plan read",
+                    request.from
+                ),
+            });
+        }
+        Err(StorageError::NotFound { .. }) => {
+            return Err(MoveError::SourceCopyMissing {
+                member: request.from.as_str().to_owned(),
+            });
+        }
+        Err(error) => return Err(MoveError::Storage(error)),
+    };
+    costs.requests += 1;
+    if let Some(total) = read.total_size
+        && total != request.bytes
+    {
+        return Err(MoveError::SourceChanged {
+            key: request.key.clone(),
+            reason: format!(
+                "member {} holds {total} bytes, the plan says {}",
+                request.from, request.bytes
+            ),
+        });
+    }
+    if read.data.len() as u64 != window {
+        return Err(MoveError::SourceChanged {
+            key: request.key.clone(),
+            reason: format!(
+                "a {window}-byte window at {offset} came back as {} bytes",
+                read.data.len()
+            ),
+        });
+    }
+    costs.bytes_read += window;
+    Ok(read.data)
 }
 
 /// Prove the destination holds the bytes we wrote (§6.4).
@@ -267,7 +287,7 @@ pub(super) async fn verify(
 }
 
 /// Read one destination copy back in windows and hash it.
-async fn read_back(
+pub(super) async fn read_back(
     ctx: &MoveCtx,
     ends: &Ends,
     throttle: &Throttle,
@@ -346,7 +366,7 @@ pub(super) async fn drop_source(
 }
 
 /// Ask the throttle for `bytes`, holding one concurrency slot while it does.
-async fn charge(
+pub(super) async fn charge(
     throttle: &Throttle,
     bytes: u64,
     cancel: &CancellationToken,
@@ -376,7 +396,7 @@ pub(super) fn condition_of(etag: Option<String>) -> ReadCondition {
 }
 
 /// The digest a stored checksum names, when it is a sha256 one.
-fn known_sha256(checksum: &Option<StoredChecksum>) -> Option<&str> {
+pub(super) fn known_sha256(checksum: &Option<StoredChecksum>) -> Option<&str> {
     checksum
         .as_ref()
         .filter(|stored| stored.algorithm.eq_ignore_ascii_case("sha256"))
@@ -399,7 +419,7 @@ pub(super) fn stored_checksum(digest: &str) -> StoredChecksum {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");

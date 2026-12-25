@@ -14,6 +14,15 @@ use super::super::throttle::ThrottleError;
 /// through one put.
 pub const DEFAULT_READ_BUFFER: u64 = 8 * 1024 * 1024;
 
+/// Bytes per part of a streamed move, and the window the source is read in when
+/// the object is too big for one put.
+///
+/// 8 MiB is the smallest part size S3 accepts for every part but the last, so a cut
+/// with this default is accepted everywhere the pool can write. A smaller cut is
+/// allowed here and refused by a real member, which is honest; the tests cut at
+/// 4 MiB so a 20 MiB object forces five parts.
+pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
+
 /// How a move proves the destination holds the right bytes (§6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
@@ -44,9 +53,12 @@ pub struct MoveOptions {
     /// Bytes per ranged read inside a move, and per read-back window when
     /// verifying by re-read.
     pub read_buffer: u64,
-    /// The largest object this build moves through a single put. Above it the move
-    /// is refused rather than half-done — see the module doc.
+    /// The largest object this build moves through a single put. Above it the
+    /// object goes through the destination's multipart lifecycle, cut into parts
+    /// of [`Self::part_size`].
     pub single_put_max: u64,
+    /// Bytes per part of a streamed move, and the window its source is read in.
+    pub part_size: u64,
 }
 
 impl Default for MoveOptions {
@@ -55,6 +67,7 @@ impl Default for MoveOptions {
             verify: VerifyMode::default(),
             read_buffer: DEFAULT_READ_BUFFER,
             single_put_max: DEFAULT_READ_BUFFER,
+            part_size: DEFAULT_PART_SIZE,
         }
     }
 }
@@ -181,6 +194,44 @@ pub enum MoveError {
         /// the destination member.
         member: String,
     },
+    /// The destination takes the parts but would not guard the complete, so a
+    /// multipart copy cannot be created-new there either.
+    #[error(
+        "{member} accepts the parts of a multipart upload but does not honour a \
+         condition on complete, so the copy could not be created-new"
+    )]
+    CompleteNotGuarded {
+        /// the destination member.
+        member: String,
+    },
+    /// The object needs a multipart upload and the destination has none.
+    #[error(
+        "{member} cannot take a {bytes}-byte object: it has not confirmed multipart \
+         uploads, and one put carries at most {ceiling} bytes"
+    )]
+    DestinationLacksMultipart {
+        /// the destination member.
+        member: String,
+        /// the object's size.
+        bytes: u64,
+        /// the single-put ceiling the destination is stuck with.
+        ceiling: u64,
+    },
+    /// A cut of the object would need more parts than a provider accepts.
+    #[error(
+        "the object is {bytes} bytes, which at {part_size} bytes per part needs {needed} \
+         parts; a provider accepts at most {max}"
+    )]
+    TooManyParts {
+        /// the object's size.
+        bytes: u64,
+        /// the part size it would be cut at.
+        part_size: u64,
+        /// the last part number a provider takes.
+        max: u32,
+        /// the smallest part size that would fit.
+        needed: u64,
+    },
     /// Verification is not possible the way this run was configured, so the move
     /// does not start (§6.4).
     #[error("cannot verify with {mode}: {reason}")]
@@ -190,25 +241,27 @@ pub enum MoveError {
         /// what is missing, in one sentence a caller can print.
         reason: String,
     },
-    /// The object does not fit this build's single-put path.
+    /// The object does not fit the buffer this build holds it in.
     #[error(
-        "the object is {bytes} bytes, over this build's single-put ceiling of {ceiling}; \
-         a multipart move would have to journal its upload id and does not yet"
+        "the object is {bytes} bytes, more than this build can address in one buffer \
+         on this target ({ceiling})"
     )]
     TooLarge {
         /// the object's size.
         bytes: u64,
-        /// the ceiling this build moves through one put.
+        /// the largest size one buffer can carry here.
         ceiling: u64,
     },
-    /// The configured read window is not something the throttle can admit.
+    /// A configured window is not something the throttle can admit.
     #[error(
-        "a read buffer of {buffer} bytes is not admissible: it must be between 1 and the \
+        "a {knob} of {bytes} bytes is not admissible: it must be between 1 and the \
          throttle's burst of {burst} bytes"
     )]
-    BufferNotAdmissible {
-        /// the configured window.
-        buffer: u64,
+    WindowNotAdmissible {
+        /// which knob it was, spelled as the caller sets it.
+        knob: &'static str,
+        /// the configured value.
+        bytes: u64,
         /// the throttle's burst.
         burst: u64,
     },
@@ -306,6 +359,24 @@ pub enum MoveError {
     Task(String),
 }
 
+impl MoveError {
+    /// Did the caller ask to stop, rather than the world saying no?
+    ///
+    /// A cancelled run is the one outcome that leaves work worth resuming: a streamed
+    /// move keeps its upload and the parts the member holds for the next run, where a
+    /// refusal throws them away.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Throttle(error) => {
+                matches!(error, super::super::throttle::ThrottleError::Cancelled)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What `execute_move` works against: the pool's catalog, the members' stores, and
 /// the knobs one run reads.
 ///
@@ -370,8 +441,9 @@ impl MoveCtx {
     /// Run one closure against the catalog on a blocking thread.
     ///
     /// The catalog is sqlite: every call is blocking, so it never runs on the
-    /// reactor. One transaction per closure, opened by [`PoolCatalog::write`]; a
-    /// refusal rolls it back.
+    /// reactor. The closure opens the transaction itself — [`PoolCatalog::write`]
+    /// for a bookkeeping row, [`PoolCatalog::write_immediate`] for the one commit
+    /// that validates a revision — and a refusal rolls it back.
     pub(super) async fn catalog_call<T, E, F>(&self, f: F) -> Result<T, MoveError>
     where
         T: Send + 'static,
