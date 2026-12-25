@@ -78,6 +78,14 @@ pub enum Command {
         /// sweep finds instead of only counting them.
         #[arg(long)]
         sweep: bool,
+        /// Serve this volume's metric surface at `/metrics` on this address,
+        /// from inside the mounting process. Needs a build with the `metrics`
+        /// feature; loopback only unless `--allow-remote` is given.
+        #[arg(long, value_name = "ADDR")]
+        metrics_listen: Option<SocketAddr>,
+        /// Let `--metrics-listen` bind an address other machines can reach.
+        #[arg(long, requires = "metrics_listen")]
+        allow_remote: bool,
     },
     /// Take a mounted drive down again.
     Unmount {
@@ -459,11 +467,15 @@ mod tests {
                 all,
                 no_recover,
                 sweep,
+                metrics_listen,
+                allow_remote,
             } => {
                 assert_eq!(name.as_deref(), Some("work"));
                 assert!(!all, "one volume at a time stays the default");
                 assert!(!no_recover);
                 assert!(!sweep);
+                assert!(metrics_listen.is_none(), "no endpoint unless asked");
+                assert!(!allow_remote);
             }
             other => panic!("expected mount, got {other:?}"),
         }
@@ -487,6 +499,56 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// `--allow-remote` alone says nothing: it only qualifies `--metrics-listen`.
+    #[test]
+    fn mount_allow_remote_without_a_listen_address_is_a_usage_error() {
+        let error = Cli::try_parse_from(["s3drive", "mount", "--allow-remote"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn mount_takes_a_metrics_address() {
+        let cli = Cli::try_parse_from([
+            "s3drive",
+            "mount",
+            "work",
+            "--metrics-listen",
+            "127.0.0.1:9100",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Mount {
+                metrics_listen,
+                allow_remote,
+                ..
+            } => {
+                assert_eq!(metrics_listen, Some("127.0.0.1:9100".parse().unwrap()));
+                assert!(!allow_remote);
+            }
+            other => panic!("expected mount, got {other:?}"),
+        }
+        let public = Cli::try_parse_from([
+            "s3drive",
+            "mount",
+            "--metrics-listen",
+            "0.0.0.0:9100",
+            "--allow-remote",
+        ])
+        .unwrap();
+        match public.command {
+            Command::Mount { allow_remote, .. } => assert!(allow_remote),
+            other => panic!("expected mount, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_mount_metrics_address_has_to_parse() {
+        let error = Cli::try_parse_from(["s3drive", "mount", "--metrics-listen", "not-an-address"])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 
     /// Removing leftovers on top of a journal nobody settled is not a thing:

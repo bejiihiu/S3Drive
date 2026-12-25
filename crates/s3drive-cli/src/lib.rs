@@ -75,10 +75,13 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
             all,
             no_recover,
             sweep,
+            metrics_listen,
+            allow_remote,
         } => run_mount(
             name.as_deref(),
             all,
             Recovery::from_flags(no_recover, sweep),
+            metrics_listen.map(|addr| crate::metrics::ListenOptions { addr, allow_remote }),
             &config_path,
         ),
         Cmd::Unmount { name, all } => run_unmount(name.as_deref(), all, &config_path),
@@ -220,6 +223,7 @@ fn run_mount(
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    listen: Option<crate::metrics::ListenOptions>,
     config_path: &Path,
 ) -> Result<Outcome, CliError> {
     // a mount is the one long-running thing this binary does, so it is the one
@@ -227,7 +231,7 @@ fn run_mount(
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    let report = mount::mount(config_path, name, all, recovery)?;
+    let report = mount::mount(config_path, name, all, recovery, listen)?;
     print!("{}", report.text);
     Ok(report.outcome)
 }

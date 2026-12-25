@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::{doctor, stop};
 use std::path::PathBuf;
 
 const TWO_MOUNTS: &str = r#"
@@ -222,7 +223,15 @@ fn two_free_letters() -> Option<(String, String)> {
 #[test]
 fn both_verbs_refuse_a_service_session() {
     let path = temp_config("session", ONE_MOUNT);
-    let mounting = mount_in(&path, None, false, Recovery::default(), RunMode::Service).unwrap_err();
+    let mounting = mount_in(
+        &path,
+        None,
+        false,
+        Recovery::default(),
+        None,
+        RunMode::Service,
+    )
+    .unwrap_err();
     let unmounting = unmount_in(&path, None, false, RunMode::Service).unwrap_err();
     for error in [mounting, unmounting] {
         assert!(
@@ -234,5 +243,31 @@ fn both_verbs_refuse_a_service_session() {
             "the message says what is wrong: {error}"
         );
     }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// One endpoint means one process, and `--all` is several: the flag is refused
+/// before anything is started rather than quietly folded into one volume.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_metrics_endpoint_names_one_volume_under_all() {
+    let path = temp_config("all-listen", TWO_MOUNTS);
+    let listen = ListenOptions {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        allow_remote: false,
+    };
+    let error = mount_in(
+        &path,
+        None,
+        true,
+        Recovery::default(),
+        Some(listen),
+        RunMode::Interactive,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("mount a volume by name"),
+        "{error}"
+    );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
