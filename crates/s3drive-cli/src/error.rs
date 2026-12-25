@@ -62,6 +62,9 @@ pub enum CliError {
     #[error("consistency error: {0}")]
     Consistency(#[from] s3drive_consistency::ConsistencyError),
 
+    #[error("namespace error: {0}")]
+    Catalog(#[from] s3drive_catalog::CatalogError),
+
     #[error("file engine error: {0}")]
     Engine(#[from] s3drive_fs::FsError),
 

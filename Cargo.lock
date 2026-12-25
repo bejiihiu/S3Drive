@@ -2493,6 +2493,7 @@ dependencies = [
  "bytes",
  "clap",
  "s3drive-cache",
+ "s3drive-catalog",
  "s3drive-config",
  "s3drive-consistency",
  "s3drive-core",

@@ -63,7 +63,14 @@ fn the_engine_gets_the_values_the_document_names() {
     let layout = Layout::under(&root);
 
     let opened = runtime()
-        .block_on(open("work", &config, &mount, &layout, Recovery::default()))
+        .block_on(open(
+            "work",
+            &config,
+            &mount,
+            &layout,
+            Recovery::default(),
+            false,
+        ))
         .unwrap();
 
     let engine = opened.live.engine.config();
@@ -135,7 +142,14 @@ fn an_unconfirmed_profile_refuses_the_first_commit() {
     let layout = Layout::under(&root);
     let rt = runtime();
     let opened = rt
-        .block_on(open("work", &config, &mount, &layout, Recovery::default()))
+        .block_on(open(
+            "work",
+            &config,
+            &mount,
+            &layout,
+            Recovery::default(),
+            false,
+        ))
         .unwrap();
 
     rt.block_on(opened.live.engine.create_file("", "first.txt"))
@@ -188,7 +202,14 @@ fn a_missing_key_file_stops_the_mount_instead_of_guessing() {
     let layout = Layout::under(&root);
 
     let error = runtime()
-        .block_on(open("work", &config, &mount, &layout, Recovery::default()))
+        .block_on(open(
+            "work",
+            &config,
+            &mount,
+            &layout,
+            Recovery::default(),
+            false,
+        ))
         .err()
         .expect("a missing key file stops the mount");
     let text = error.to_string();
@@ -235,7 +256,14 @@ fn the_installers_key_file_is_what_the_mount_reads() {
 
     // and the whole mount opens over that file
     let layout = Layout::under(&root);
-    let live = runtime().block_on(open("work", &config, &mount, &layout, Recovery::default()));
+    let live = runtime().block_on(open(
+        "work",
+        &config,
+        &mount,
+        &layout,
+        Recovery::default(),
+        false,
+    ));
     assert!(live.is_ok(), "{:?}", live.err().map(|e| e.to_string()));
     drop(live);
     let _ = std::fs::remove_dir_all(&root);
@@ -391,7 +419,14 @@ fn the_mount_path_settles_the_journal_before_the_engine_takes_the_index() {
     assert_eq!(crash.open_before, 3);
 
     let opened = runtime()
-        .block_on(open("work", &config, &mount, &layout, Recovery::default()))
+        .block_on(open(
+            "work",
+            &config,
+            &mount,
+            &layout,
+            Recovery::default(),
+            false,
+        ))
         .unwrap();
 
     let journal = opened.startup.journal().expect("the journal pass ran");
@@ -425,7 +460,7 @@ fn mounting_without_recovery_leaves_every_journal_row_open() {
     let layout = Layout::under(&crash.root);
 
     let opened = runtime()
-        .block_on(open("work", &config, &mount, &layout, Recovery::Off))
+        .block_on(open("work", &config, &mount, &layout, Recovery::Off, false))
         .unwrap();
 
     assert!(opened.startup.journal().is_none());
@@ -474,6 +509,7 @@ fn a_sweep_at_mount_removes_what_no_longer_belongs() {
                 &mount,
                 &layout,
                 Recovery::On { sweep },
+                false,
             ))
             .unwrap();
 

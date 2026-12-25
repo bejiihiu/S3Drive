@@ -112,6 +112,7 @@ struct Wiring<'a> {
     mount: &'a MountConfig,
     layout: &'a Layout,
     recovery: Recovery,
+    rebuild_index: bool,
     now: SystemTime,
 }
 
@@ -121,7 +122,10 @@ struct Wiring<'a> {
 /// settled on the raw index *before* the index is shared with the cache and
 /// the engine, and the engine's own scan runs once the engine exists. A volume
 /// therefore never appears on top of a half-settled journal, which is what
-/// makes the size Windows shows the size a user wrote.
+/// makes the size Windows shows the size a user wrote. `rebuild_index` runs
+/// first of all: a bucket walk imports what the index does not know yet, and
+/// settling a journal against a tree that is still being discovered would
+/// answer for entries the pass has not reached.
 ///
 /// An `exclusive` mount takes its namespace lock before any of that: a second
 /// writer has to be turned away before it settles a journal that is not its
@@ -136,22 +140,23 @@ struct Wiring<'a> {
 /// a directory that cannot be created, an index that cannot be opened or is
 /// from a newer schema, an unwritable cache directory, a provider configuration
 /// the store refuses, an engine configuration the engine refuses, a namespace
-/// an exclusive mount may not have ([`exclusive::LockError`]), or an index
+/// an exclusive mount may not have ([`exclusive::LockError`]), an index
 /// whose journal cannot be read (a mount would be a volume that lies about
-/// what is durable).
+/// what is durable), or a requested bucket walk that failed.
 pub async fn open(
     name: &str,
     config: &Config,
     mount: &MountConfig,
     layout: &Layout,
     recovery: Recovery,
+    rebuild_index: bool,
 ) -> Result<Opened, CliError> {
     let mount_dir = layout.mount_dir(name);
     std::fs::create_dir_all(&mount_dir)?;
 
     let now = SystemTime::now();
     let mode = namespace_mode(name, mount)?;
-    let index = MetadataDb::open(&layout.index(name), mode, now)?;
+    let index = MetadataDb::open(&layout.index(name), mode.clone(), now)?;
 
     // the store comes before the pass: settling a stale multipart upload and
     // the upload half of the orphan report both need a bucket handle, and a
@@ -169,9 +174,10 @@ pub async fn open(
         mount,
         layout,
         recovery,
+        rebuild_index,
         now,
     };
-    match build(&wiring, index, store, cancel).await {
+    match build(&wiring, index, store, mode, cancel).await {
         Ok(mut opened) => {
             if let Some(taken) = taken {
                 if let Some(stale) = taken.stale {
@@ -193,12 +199,13 @@ pub async fn open(
     }
 }
 
-/// The rest of `open`: settle, cache, engine, scan. Kept apart so the lock is
-/// given back when any of it fails.
+/// The rest of `open`: discover, settle, cache, engine, scan. Kept apart so
+/// the lock is given back when any of it fails.
 async fn build(
     wiring: &Wiring<'_>,
     mut index: MetadataDb,
     store: Arc<dyn ObjectStore>,
+    mode: NamespaceMode,
     cancel: CancellationToken,
 ) -> Result<Opened, CliError> {
     let Wiring {
@@ -207,8 +214,38 @@ async fn build(
         mount,
         layout,
         recovery,
+        rebuild_index,
         now,
     } = *wiring;
+
+    // a bucket walk comes first: it is a statement about what the volume is,
+    // and settling a journal against a half-discovered tree would answer for
+    // entries the pass has not reached yet
+    let mut notices: Vec<String> = Vec::new();
+    if rebuild_index {
+        let report = crate::namespace::rebuild_into(
+            &mut index,
+            Arc::clone(&store),
+            &mode,
+            true,
+            &cancel,
+        )
+        .await
+        .map_err(|error| {
+            CliError::message(format!(
+                "--rebuild-index failed: {error}; mount without it to start from the index as it \
+                 is, or run `s3drive namespace rebuild {name}` later"
+            ))
+        })?;
+        notices.push(format!("{}\n", report.render()));
+        if mode.is_managed() {
+            notices.push(
+                "  a managed mount imports nothing from a key walk; `s3drive namespace restore` \
+                 is how its tree comes back\n"
+                    .to_owned(),
+            );
+        }
+    }
 
     // recovery is the owner of the raw index: it writes the journal and the
     // staging registry, and this is the last moment a `&mut` handle exists
@@ -227,12 +264,25 @@ async fn build(
 
     let engine = FileEngine::with_shared_index(
         index.clone(),
-        store,
+        Arc::clone(&store),
         Arc::clone(&cache),
         engine_config(name, mount, layout),
         cancel.clone(),
     )
     .await?;
+    // the catalog belongs to managed mounts: their data objects are named by
+    // entry id, so the tree only lives where the index (and now the bucket's
+    // catalog) says it does
+    let engine = match &mode {
+        NamespaceMode::Managed(managed) => {
+            engine.with_catalog(Arc::new(s3drive_catalog::CatalogMirror::new(
+                Arc::clone(&store),
+                managed.clone(),
+                cancel.clone(),
+            )))?
+        }
+        NamespaceMode::Native(_) => engine,
+    };
 
     // the engine's own scan finishes what the pass above handed back: a put
     // whose bytes are still staged is uploaded here, so the size a user sees
@@ -247,8 +297,7 @@ async fn build(
     // the mount is the one moment the cache can go and get it. Runs after
     // recovery, because a crash-settled journal is the more urgent work, and
     // before the letter exists, so a read never races the warm-up.
-    let mut notices: Vec<String> =
-        crate::pins::apply(name, mount, config, &cache, &index, &cancel).await;
+    notices.extend(crate::pins::apply(name, mount, config, &cache, &index, &cancel).await);
     notices.extend(provider::unproven_notice(name, mount));
 
     // the volume date Windows shows is the root entry's creation time, which is

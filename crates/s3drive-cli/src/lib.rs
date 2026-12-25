@@ -18,6 +18,7 @@ pub mod error;
 pub mod exclusive;
 pub mod metrics;
 pub mod mount;
+pub mod namespace;
 pub mod paths;
 pub mod pins;
 pub mod presence;
@@ -30,8 +31,8 @@ pub mod stop;
 pub mod supervise;
 
 pub use cli::{
-    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, ServiceCommand,
-    StartMode,
+    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, NamespaceCommand,
+    ServiceCommand, StartMode,
 };
 #[cfg(feature = "update")]
 pub use cli::{UpdateArgs, UpdateCommand};
@@ -71,6 +72,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Doctor => run_doctor(&config_path),
         Cmd::Probe { mount, write } => probe::run(&config_path, mount.as_deref(), write),
         Cmd::Mounts => run_mounts(&config_path),
+        Cmd::Namespace(command) => namespace::run(&config_path, command),
         Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
         Cmd::Mount {
@@ -78,12 +80,14 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
             all,
             no_recover,
             sweep,
+            rebuild_index,
             metrics_listen,
             allow_remote,
         } => run_mount(
             name.as_deref(),
             all,
             Recovery::from_flags(no_recover, sweep),
+            rebuild_index,
             metrics_listen.map(|addr| crate::metrics::ListenOptions { addr, allow_remote }),
             &config_path,
         ),
@@ -196,6 +200,15 @@ fn configured_names(config: &s3drive_config::Config) -> String {
         return "none".to_owned();
     }
     config.mounts.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+
+/// Print and flush: a long pass has to say what it is doing before it blocks
+/// on the next listing, or the terminal looks dead.
+pub(crate) fn print_flushed(text: &str) {
+    use std::io::Write as _;
+
+    print!("{text}");
+    let _ = std::io::stdout().flush();
 }
 
 /// `cache pin` / `cache unpin`. Both work straight on the block directory, so
@@ -346,6 +359,7 @@ fn run_mount(
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    rebuild_index: bool,
     listen: Option<crate::metrics::ListenOptions>,
     config_path: &Path,
 ) -> Result<Outcome, CliError> {
@@ -354,7 +368,7 @@ fn run_mount(
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    let report = mount::mount(config_path, name, all, recovery, listen)?;
+    let report = mount::mount(config_path, name, all, recovery, rebuild_index, listen)?;
     print!("{}", report.text);
     Ok(report.outcome)
 }
