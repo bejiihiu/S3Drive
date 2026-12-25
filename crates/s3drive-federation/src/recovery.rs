@@ -89,7 +89,8 @@ use s3drive_catalog::federation::{
 use s3drive_core::{Checksum as CoreChecksum, Etag, ObjectKey, UploadId, WriteCondition};
 use s3drive_pool::MemberId;
 use s3drive_storage::{
-    HeadRequest, ListPartsRequest, ListRequest, ListUploadsRequest, StorageError,
+    AbortMultipartRequest, HeadRequest, ListPartsRequest, ListRequest, ListUploadsRequest,
+    StorageError,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -678,6 +679,11 @@ async fn settle_move(
     let head = match head(member, &physical, cancel).await? {
         Head::Found(head) => head,
         Head::NotFound => {
+            // §3.5's mid-write row: the parts a crashed streamed move left are ours
+            // and nothing will complete them, so they are ended before the intent
+            // gives up on the move. Best effort — a member that cannot be asked
+            // leaves them for the upload sweep, and losing the id would be worse
+            end_journaled_upload(member, row, cancel).await;
             abandon(store, row, now_ms).await?;
             return Ok((
                 Decision::Abandoned,
@@ -726,6 +732,47 @@ async fn settle_move(
         .write(move |tx| forward_move(tx, &row, &landing, now_ms))
         .await
         .map_err(Settle::Failed)
+}
+
+/// End the multipart upload a rolled-back move left at its destination.
+///
+/// A streamed move journals its upload id into the intent's `detail`; when the
+/// destination holds no completed object, nothing will ever complete that upload, and
+/// its parts are ours. NoSuchUpload is the desired end state; any other refusal is a
+/// warning, because the row is about to be abandoned and this pass is the last thing
+/// that knows the id.
+async fn end_journaled_upload(member: &MemberStore, row: &JournalRow, cancel: &CancellationToken) {
+    let Some(detail) = journal::IntentDetail::of_row(row).ok().flatten() else {
+        return;
+    };
+    let Some(raw) = detail.upload_id else {
+        return;
+    };
+    let Some(physical) = row.dst_physical.clone() else {
+        return;
+    };
+    let (Ok(upload_id), Ok(key)) = (UploadId::new(raw.clone()), ObjectKey::new(physical)) else {
+        tracing::warn!(
+            seq = row.seq,
+            upload = %raw,
+            "the intent names a multipart upload this pass cannot address; its parts are left"
+        );
+        return;
+    };
+    let answer = member
+        .object_store()
+        .abort_multipart(AbortMultipartRequest { key, upload_id }, cancel.clone())
+        .await;
+    match answer {
+        Ok(()) | Err(StorageError::NoSuchUpload(_)) | Err(StorageError::Cancelled) => {}
+        Err(error) => tracing::warn!(
+            seq = row.seq,
+            upload = %raw,
+            %error,
+            "a rolled-back move could not end its multipart upload; the parts are left for a \
+             pass that can reach the member"
+        ),
+    }
 }
 
 /// Where a move intent lands: the source copy, the destination facts the member reported.
