@@ -2464,6 +2464,7 @@ dependencies = [
 name = "s3drive-cli"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "s3drive-cache",
  "s3drive-config",

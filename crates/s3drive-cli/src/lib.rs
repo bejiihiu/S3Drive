@@ -15,6 +15,7 @@ pub mod doctor;
 pub mod engine;
 pub mod engine_state;
 pub mod error;
+pub mod exclusive;
 pub mod metrics;
 pub mod mount;
 pub mod paths;
