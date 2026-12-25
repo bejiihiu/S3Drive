@@ -13,6 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use rusqlite::{Connection, params};
+use s3drive_capacity::{
+    CapacityPolicy, MemberCapacity, MemberId, PoolLimits, ReportedUsage, UsageSource, free_of,
+};
 use s3drive_catalog::federation::ledger::{
     LedgerError, MemberCapacityRow, MemberLimit, MemberReconciliation, NewReservation,
     RESERVATION_TTL_MS, ReservationId,
@@ -23,6 +26,15 @@ use s3drive_testkit::TestDir;
 /// A fixed, late timestamp: big enough that `now - 24 h` is still positive, so the
 /// sweep's boundary is arithmetic a reader can check by hand.
 const NOW: u64 = 1_700_000_000_000;
+
+/// Room nobody can exhaust: a member with a stated ceiling far above every byte
+/// this file asks for. A member with *no* ceiling is a different thing now — see
+/// `a_member_that_states_no_ceiling_admits_nothing`.
+const PLENTY: u64 = 1 << 40;
+
+fn plenty() -> MemberLimit {
+    MemberLimit::of(PLENTY)
+}
 
 fn claim<'a>(member: &'a str, key: &'a str, bytes: u64) -> NewReservation<'a> {
     NewReservation {
@@ -205,17 +217,116 @@ fn the_room_takes_the_larger_used_number_and_never_their_sum() {
 }
 
 #[test]
-fn a_member_without_a_ceiling_never_runs_out() {
-    let dir = TestDir::new("fed-ledger-unlimited");
+fn the_ledger_refuses_with_the_number_the_capacity_arithmetic_computes() {
+    const TOTAL: u64 = 1_000;
+    const POOL_RESERVE: u64 = 300;
+
+    let dir = TestDir::new("fed-ledger-agrees");
+    let path = dir.join("catalog.db");
+    let mut catalog = PoolCatalog::open(&path, PoolMeta::new("pool"), NOW).unwrap();
+    add_member(&path, "aws");
+    // every input of the sum has a value: our count below the provider's, one
+    // reservation in flight, one unfinished upload, and both floors
+    set_capacity(&path, "aws", 200, Some(400), 100);
+    add_multipart(&path, "fed1:aws:u1", "aws", "big.bin", 50);
+    catalog
+        .reserve(claim("aws", "held.bin", 70), MemberLimit::of(TOTAL), NOW)
+        .unwrap();
+
+    // the same facts in the capacity crate's shape, assembled here by hand so this
+    // is an agreement with the arithmetic, not with this crate's own reader
+    let facts = MemberCapacity {
+        limit: Some(TOTAL),
+        indexed_used: 200,
+        reported_usage: Some(ReportedUsage {
+            value: 400,
+            source: UsageSource::ProviderMetrics,
+            at_ms: 42,
+        }),
+        reserved: 70,
+        pending_uploads: 50,
+        reserve_floor: 100,
+        ..MemberCapacity::new(MemberId::new("aws").unwrap())
+    };
+    let limits = PoolLimits::new(CapacityPolicy::quota()).with_reserve(POOL_RESERVE);
+    // 1000 - max(200, 400) - 70 - 50 - max(100, 300) = 180
+    let expected = free_of(&facts, &limits);
+    assert_eq!(expected, 180);
+
+    // the ledger's own row reading of the same facts answers the same
+    let rows = catalog.member_capacities().unwrap();
+    let mut read_back = rows[0].as_capacity().unwrap();
+    read_back.limit = Some(TOTAL);
+    assert_eq!(free_of(&read_back, &limits), expected);
+
+    // one byte over that number is refused, and the refusal carries it verbatim
+    let refused = catalog
+        .reserve(
+            claim("aws", "over.bin", expected + 1),
+            MemberLimit::of(TOTAL).with_reserve(POOL_RESERVE),
+            NOW,
+        )
+        .unwrap_err();
+    match refused {
+        LedgerError::NoRoom {
+            member,
+            need,
+            free: reported,
+        } => {
+            assert_eq!(member, "aws");
+            assert_eq!(need, expected + 1);
+            assert_eq!(
+                reported, expected,
+                "the ledger's free figure and the capacity arithmetic must not disagree"
+            );
+        }
+        other => panic!("expected NoRoom, got {other:?}"),
+    }
+
+    // exactly that many bytes is taken ...
+    catalog
+        .reserve(
+            claim("aws", "exact.bin", expected),
+            MemberLimit::of(TOTAL).with_reserve(POOL_RESERVE),
+            NOW,
+        )
+        .unwrap();
+    // ... and one more byte is not
+    let refused = catalog
+        .reserve(
+            claim("aws", "late.bin", 1),
+            MemberLimit::of(TOTAL).with_reserve(POOL_RESERVE),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(refused, LedgerError::NoRoom { free: 0, .. }));
+}
+
+#[test]
+fn a_member_that_states_no_ceiling_admits_nothing() {
+    let dir = TestDir::new("fed-ledger-no-ceiling");
     let path = dir.join("catalog.db");
     let mut catalog = PoolCatalog::open(&path, PoolMeta::new("pool"), NOW).unwrap();
     add_member(&path, "r2");
 
+    // no total is not a generous default: the arithmetic answers zero free, which
+    // is the same number `pool status` prints for this member and the same rule a
+    // quota-mode member with no `capacity_limit` gets
+    let refused = catalog
+        .reserve(claim("r2", "a.bin", 1), MemberLimit::undeclared(), NOW)
+        .unwrap_err();
+    match refused {
+        LedgerError::NoRoom { member, need, free } => {
+            assert_eq!(member, "r2");
+            assert_eq!(need, 1);
+            assert_eq!(free, 0);
+        }
+        other => panic!("expected NoRoom, got {other:?}"),
+    }
+
+    // and the same member with a stated ceiling takes the same write
     catalog
-        .reserve(claim("r2", "a.bin", 1 << 40), MemberLimit::unlimited(), NOW)
-        .unwrap();
-    catalog
-        .reserve(claim("r2", "b.bin", 1 << 40), MemberLimit::unlimited(), NOW)
+        .reserve(claim("r2", "a.bin", 1), MemberLimit::of(1), NOW)
         .unwrap();
 }
 
@@ -249,17 +360,13 @@ fn releasing_by_key_takes_every_claim_a_crashed_writer_left() {
 
     // a two-copy write: one claim per member, same object
     catalog
-        .reserve(claim("aws", "a.bin", 100), MemberLimit::unlimited(), NOW)
+        .reserve(claim("aws", "a.bin", 100), plenty(), NOW)
         .unwrap();
     catalog
-        .reserve(claim("r2", "a.bin", 100), MemberLimit::unlimited(), NOW)
+        .reserve(claim("r2", "a.bin", 100), plenty(), NOW)
         .unwrap();
     catalog
-        .reserve(
-            claim("aws", "other.bin", 100),
-            MemberLimit::unlimited(),
-            NOW,
-        )
+        .reserve(claim("aws", "other.bin", 100), plenty(), NOW)
         .unwrap();
 
     assert_eq!(catalog.release_for_key("a.bin").unwrap(), 2);
@@ -277,10 +384,10 @@ fn touching_a_claim_keeps_it_through_the_sweep() {
     add_member(&path, "aws");
 
     let untouched = catalog
-        .reserve(claim("aws", "a.bin", 300), MemberLimit::unlimited(), NOW)
+        .reserve(claim("aws", "a.bin", 300), plenty(), NOW)
         .unwrap();
     let long_upload = catalog
-        .reserve(claim("aws", "b.bin", 300), MemberLimit::unlimited(), NOW)
+        .reserve(claim("aws", "b.bin", 300), plenty(), NOW)
         .unwrap();
     assert!(
         catalog
@@ -309,7 +416,7 @@ fn a_stamp_in_the_future_survives_the_sweep() {
     add_member(&path, "aws");
 
     let id = catalog
-        .reserve(claim("aws", "a.bin", 500), MemberLimit::unlimited(), NOW)
+        .reserve(claim("aws", "a.bin", 500), plenty(), NOW)
         .unwrap();
     // a clock that jumped forward: the writer's own stamp is ahead of ours
     catalog.touch(&id, NOW + 10 * RESERVATION_TTL_MS).unwrap();
@@ -327,7 +434,7 @@ fn a_clock_younger_than_the_grace_releases_nothing() {
     let mut catalog = PoolCatalog::open(&path, PoolMeta::new("pool"), 1_000).unwrap();
     add_member(&path, "aws");
     catalog
-        .reserve(claim("aws", "a.bin", 500), MemberLimit::unlimited(), 1_000)
+        .reserve(claim("aws", "a.bin", 500), plenty(), 1_000)
         .unwrap();
 
     assert_eq!(catalog.expire(1_000).unwrap(), 0);
@@ -377,7 +484,7 @@ fn member_capacities_reports_held_promised_and_reported_per_member() {
     set_capacity(&path, "aws", 400, Some(900), 100);
     add_multipart(&path, "fed1:aws:u1", "aws", "big.bin", 50);
     catalog
-        .reserve(claim("aws", "a.bin", 70), MemberLimit::unlimited(), NOW)
+        .reserve(claim("aws", "a.bin", 70), plenty(), NOW)
         .unwrap();
 
     assert_eq!(
@@ -386,9 +493,13 @@ fn member_capacities_reports_held_promised_and_reported_per_member() {
             MemberCapacityRow {
                 member_id: "aws".to_owned(),
                 indexed_used: 400,
+                // 70 promised by hand plus 50 by the upload in flight, and the
+                // upload's half is shown on its own too
                 reserved_bytes: 120,
+                pending_uploads: 50,
                 reported_used: Some(900),
                 reported_at_ms: Some(42),
+                reported_source: "none".to_owned(),
                 reserve_floor: 100,
             },
             // a member with no capacity row and nothing promised
@@ -396,8 +507,10 @@ fn member_capacities_reports_held_promised_and_reported_per_member() {
                 member_id: "r2".to_owned(),
                 indexed_used: 0,
                 reserved_bytes: 0,
+                pending_uploads: 0,
                 reported_used: None,
                 reported_at_ms: None,
+                reported_source: "none".to_owned(),
                 reserve_floor: 0,
             },
         ]

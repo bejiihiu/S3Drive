@@ -2616,6 +2616,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rusqlite",
+ "s3drive-capacity",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",

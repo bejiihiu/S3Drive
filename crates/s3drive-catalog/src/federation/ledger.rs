@@ -8,22 +8,32 @@
 //! provider's own figure, daily, physically inclusive of versions and unfinished
 //! uploads) never replaces the admission budget.
 //!
-//! ## The arithmetic of [`PoolCatalog::reserve`]
+//! ## The arithmetic of [`PoolCatalog::reserve`] is not written here
 //!
-//! Read and write inside one `IMMEDIATE` transaction, so two writers in two
-//! processes cannot both see the last free block:
+//! The sum is `s3drive_capacity::free_of` — the same call `pool status`, the
+//! volume's free figure and the admission decision make, so two writers racing the
+//! same space cannot disagree with the number the user is shown. This file feeds it
+//! the rows and holds the transaction; it does not own a formula:
 //!
 //! ```text
-//! used = max(capacity.indexed_used, capacity.reported_used)  -- the larger, never the sum
-//! held = Σ reservations.bytes + Σ multipart.bytes_reserved    -- a row present is a live claim
-//! free = total - used - reserve_floor - held                  -- saturating, never below zero
+//! used     = max(capacity.indexed_used, capacity.reported_used)  -- the larger, never the sum
+//! reserved = Σ reservations.bytes                               -- plain claims
+//! pending  = Σ multipart.bytes_reserved                         -- unfinished uploads
+//! floor    = max(capacity.reserve_floor, the pool's reserve)     -- the larger, never the sum
+//! free     = total - used - reserved - pending - floor           -- saturating, never below zero
 //! refused when bytes > free, and the refusal carries { member, need, free }
 //! ```
 //!
-//! `total` is the caller's number: the catalog does not know the configured
-//! limit (`[pool.capacity]`, a member's `capacity_limit`, a virtual pool total),
-//! so [`MemberLimit`] carries it in. [`MemberLimit::unlimited`] is a member with
-//! no ceiling at all: every request fits and nothing is ever refused on room.
+//! Read and write inside one `IMMEDIATE` transaction, so two writers in two
+//! processes cannot both see the last free block.
+//!
+//! `total` is the caller's number: the catalog does not know the configured limit
+//! (`[pool.capacity]`, a member's `capacity_limit`, a virtual pool total), so
+//! [`MemberLimit`] carries it in. [`MemberLimit::undeclared`] is a member that
+//! states no ceiling in this mode: the arithmetic answers zero free for it, and
+//! every request is refused until a number is set — the same answer `free_of`
+//! gives a member with no total, which is what keeps `status` and admission
+//! honest about a member nobody bounded.
 //!
 //! Taking the larger of the two used numbers only ever shrinks admission: a
 //! stale reported figure can make the pool more careful, never less, and a figure
@@ -70,6 +80,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use s3drive_capacity::{
+    CapacityPolicy, MemberCapacity, MemberId, PoolLimits, ReportedUsage, UsageSource, free_of,
+};
 use uuid::Uuid;
 
 use super::db::PoolCatalog;
@@ -202,42 +215,52 @@ impl fmt::Display for ReservationId {
     }
 }
 
-/// The ceiling the caller knows about for one member.
+/// The ceiling the caller knows about for one member, and the pool-wide floor.
 ///
 /// The catalog stores a `capacity_limit` but is not the thing that decides the
 /// number: quota mode sums configured limits, a virtual pool has its own total,
 /// and an attach-mode bucket has none. So the decision-maker passes it in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberLimit {
-    /// Total bytes the member may hold; `None` for "no ceiling was configured".
+    /// Total bytes the member may hold; `None` for "nothing states a total in
+    /// this mode", which the arithmetic answers as zero free.
     pub total: Option<u64>,
+    /// The pool-wide reserve (`[pool.capacity] reserve`): bytes kept out of every
+    /// member's free figure so a pool never fills a member to the last byte. The
+    /// member's own `reserve_floor` can keep more; the larger of the two wins and
+    /// they are never added, because the pool reserve is not a per-member number.
+    pub reserve: u64,
 }
 
 impl MemberLimit {
-    /// A member with no ceiling at all: every request fits.
+    /// A member nothing states a total for in this mode.
+    ///
+    /// Not a generous default: it is the shape of `member_total`'s `None`, and
+    /// the arithmetic answers zero free for it, so every request is refused until
+    /// a number is set. A member nobody bounded has no promise to keep.
     #[must_use]
-    pub const fn unlimited() -> Self {
-        Self { total: None }
+    pub const fn undeclared() -> Self {
+        Self {
+            total: None,
+            reserve: 0,
+        }
     }
 
     /// A member that may hold at most `total` bytes.
     #[must_use]
     pub const fn of(total: u64) -> Self {
-        Self { total: Some(total) }
+        Self {
+            total: Some(total),
+            reserve: 0,
+        }
     }
 
-    /// Room left after everything held, kept free and already promised.
-    ///
-    /// Saturating everywhere: a member that is already over its ceiling has zero
-    /// room, not a negative number that a later subtraction could turn positive.
+    /// The same limit with the pool's reserve floor attached.
     #[must_use]
-    pub fn room(self, used: u64, reserve_floor: u64, held: u64) -> u64 {
-        match self.total {
-            Some(total) => total
-                .saturating_sub(used)
-                .saturating_sub(reserve_floor)
-                .saturating_sub(held),
-            None => u64::MAX,
+    pub const fn with_reserve(self, reserve: u64) -> Self {
+        Self {
+            total: self.total,
+            reserve,
         }
     }
 }
@@ -265,15 +288,54 @@ pub struct MemberCapacityRow {
     /// Σ size of the live locations here — derived, maintained by the objects
     /// side through [`PoolCatalog::adjust_indexed`].
     pub indexed_used: u64,
-    /// Σ live reservations plus Σ `multipart.bytes_reserved` for this member: the
-    /// bytes already promised to writes that have not landed.
+    /// Everything already promised on this member: Σ live `reservations.bytes`
+    /// plus Σ `multipart.bytes_reserved`. The two parts are kept apart below and
+    /// summed here, because a status line shows one reserved number.
     pub reserved_bytes: u64,
+    /// The unfinished-multipart part of [`Self::reserved_bytes`]: bytes held by
+    /// parts of uploads that have not completed and may still be aborted.
+    pub pending_uploads: u64,
     /// What the provider said it stores, when it says anything at all.
     pub reported_used: Option<u64>,
     /// When that figure was measured, ms since the epoch.
     pub reported_at_ms: Option<u64>,
+    /// Where that figure came from, in the schema's own spelling (`none`,
+    /// `cloudwatch`, `r2-graphql`, `b2-usage`, `minio-admin`). The catalog keeps
+    /// provider names rather than the arithmetic crate's vocabulary so a new usage
+    /// source does not need a schema migration.
+    pub reported_source: String,
     /// Bytes kept free on purpose before the member is called full.
     pub reserve_floor: u64,
+}
+
+impl MemberCapacityRow {
+    /// The same facts in the shape the capacity arithmetic takes.
+    ///
+    /// `None` when the stored id is not one `s3drive-pool` would accept — a row
+    /// written by hand rather than through this crate. `limit` is left empty on
+    /// purpose: the total is the caller's number (it comes from the pool's mode),
+    /// not something the `capacity` table knows.
+    #[must_use]
+    pub fn as_capacity(&self) -> Option<MemberCapacity> {
+        let id = MemberId::new(self.member_id.clone()).ok()?;
+        Some(MemberCapacity {
+            id,
+            limit: None,
+            provider_total: None,
+            indexed_used: self.indexed_used,
+            reported_usage: self.reported_used.map(|value| ReportedUsage {
+                value,
+                source: usage_source_of(&self.reported_source),
+                at_ms: self.reported_at_ms.unwrap_or(0),
+            }),
+            // the plain reservations are what is left of the promised total once
+            // the unfinished uploads are taken out; `pending_uploads ⊆ total` by
+            // construction, so nothing can go negative here
+            reserved: self.reserved_bytes.saturating_sub(self.pending_uploads),
+            pending_uploads: self.pending_uploads,
+            reserve_floor: self.reserve_floor,
+        })
+    }
 }
 
 /// One member's stored number against the number its location rows add up to.
@@ -321,6 +383,11 @@ impl PoolCatalog {
     /// Check the member's room and, if the bytes fit, take the claim — one
     /// `IMMEDIATE` transaction, so the number that was checked cannot move
     /// underneath the insert.
+    ///
+    /// The room is [`s3drive_capacity::free_of`]'s answer, the same call the
+    /// status line and admission make, over the rows this transaction just read:
+    /// reservations and unfinished multipart uploads are counted apart, and the
+    /// kept-back floor is the larger of the member's own and the pool's.
     ///
     /// The claim is durable when this returns and the caller owns it: settle it
     /// with [`PoolCatalog::release`] (or [`PoolCatalog::release_for_key`] from a
@@ -508,10 +575,13 @@ pub(crate) fn reserve_in(
     validate_member_id(new.member_id)?;
     validate_key("object key", new.object_key)?;
     let now_ms = ms_of(now_ms)?;
-    let room = room_of(tx, new.member_id)?.ok_or_else(|| LedgerError::UnknownMember {
+    let mut facts = facts_of(tx, new.member_id)?.ok_or_else(|| LedgerError::UnknownMember {
         member: new.member_id.to_owned(),
     })?;
-    let free = limit.room(room.used(), room.reserve_floor, room.held);
+    // the total is the caller's decision (mode-dependent); everything else is the
+    // rows. `free_of` is the same call the status line and admission make
+    facts.limit = limit.total;
+    let free = free_of(&facts, &limits_of(limit.reserve));
     if new.bytes > free {
         return Err(LedgerError::NoRoom {
             member: new.member_id.to_owned(),
@@ -611,93 +681,110 @@ pub(crate) fn adjust_indexed_in(
 
 /// [`PoolCatalog::member_capacities`] on a plain connection.
 pub(crate) fn member_capacities_in(conn: &Connection) -> LedgerResult<Vec<MemberCapacityRow>> {
-    let mut statement = conn.prepare(
-        "SELECT m.id AS member_id,
-                COALESCE(c.indexed_used, 0) AS indexed_used,
-                c.reported_used AS reported_used,
-                c.reported_at_ms AS reported_at_ms,
-                COALESCE(c.reserve_floor, 0) AS reserve_floor,
-                COALESCE(r.bytes, 0) + COALESCE(u.bytes, 0) AS reserved_bytes
-         FROM members m
-         LEFT JOIN capacity c ON c.member_id = m.id
-         LEFT JOIN (SELECT member_id, SUM(bytes) AS bytes FROM reservations
-                    GROUP BY member_id) r ON r.member_id = m.id
-         LEFT JOIN (SELECT member_id, SUM(bytes_reserved) AS bytes FROM multipart
-                    GROUP BY member_id) u ON u.member_id = m.id
-         ORDER BY m.id",
-    )?;
+    let mut statement = conn.prepare(&format!("SELECT {ROW_COLUMNS} {ROW_FROM} ORDER BY m.id"))?;
     let mut rows = statement.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let member_id: String = row.get("member_id")?;
-        out.push(MemberCapacityRow {
-            indexed_used: non_negative(row.get("indexed_used")?, &member_id, "indexed_used")?,
-            reserved_bytes: non_negative(row.get("reserved_bytes")?, &member_id, "reserved bytes")?,
-            reported_used: match row.get::<_, Option<i64>>("reported_used")? {
-                Some(value) => Some(non_negative(value, &member_id, "reported_used")?),
-                None => None,
-            },
-            reported_at_ms: match row.get::<_, Option<i64>>("reported_at_ms")? {
-                Some(value) => Some(non_negative(value, &member_id, "reported_at_ms")?),
-                None => None,
-            },
-            reserve_floor: non_negative(row.get("reserve_floor")?, &member_id, "reserve_floor")?,
-            member_id,
-        });
+        out.push(capacity_row_from(row)?);
     }
     Ok(out)
 }
 
 // the numbers, read
 
-/// The four figures a `reserve` decision is made on, read in one query.
-struct Room {
-    indexed_used: u64,
-    reported_used: Option<u64>,
-    reserve_floor: u64,
-    held: u64,
-}
+/// The columns a [`MemberCapacityRow`] is read from, in one place so the
+/// single-member read and the whole-ledger read cannot drift apart.
+const ROW_COLUMNS: &str = "m.id AS member_id,
+        COALESCE(c.indexed_used, 0) AS indexed_used,
+        c.reported_used AS reported_used,
+        c.reported_at_ms AS reported_at_ms,
+        COALESCE(c.reported_source, 'none') AS reported_source,
+        COALESCE(c.reserve_floor, 0) AS reserve_floor,
+        COALESCE(r.bytes, 0) AS reserved,
+        COALESCE(u.bytes, 0) AS pending_uploads";
 
-impl Room {
-    /// What is already on the member: the larger of the two used numbers, never
-    /// their sum (they answer different questions, and one of them may include
-    /// versions and other clients' objects).
-    fn used(&self) -> u64 {
-        self.indexed_used.max(self.reported_used.unwrap_or(0))
+/// Where those columns come from: a member row, its ledger row, its live claims
+/// and its unfinished uploads. A member with no capacity row answers zeros, not a
+/// missing member.
+const ROW_FROM: &str = "FROM members m
+         LEFT JOIN capacity c ON c.member_id = m.id
+         LEFT JOIN (SELECT member_id, SUM(bytes) AS bytes FROM reservations
+                    GROUP BY member_id) r ON r.member_id = m.id
+         LEFT JOIN (SELECT member_id, SUM(bytes_reserved) AS bytes FROM multipart
+                    GROUP BY member_id) u ON u.member_id = m.id";
+
+/// One member's numbers, `None` when the catalog does not hold that member.
+fn capacity_row_of(conn: &Connection, member_id: &str) -> LedgerResult<Option<MemberCapacityRow>> {
+    let mut statement =
+        conn.prepare(&format!("SELECT {ROW_COLUMNS} {ROW_FROM} WHERE m.id = ?1"))?;
+    let mut rows = statement.query([member_id])?;
+    match rows.next()? {
+        Some(row) => capacity_row_from(row).map(Some),
+        None => Ok(None),
     }
 }
 
-/// One member's numbers, `None` when the catalog does not hold that member.
-fn room_of(conn: &Connection, member_id: &str) -> LedgerResult<Option<Room>> {
-    let row: Option<(i64, Option<i64>, i64, i64)> = conn
-        .query_row(
-            "SELECT COALESCE(c.indexed_used, 0),
-                    c.reported_used,
-                    COALESCE(c.reserve_floor, 0),
-                    COALESCE(r.bytes, 0) + COALESCE(u.bytes, 0)
-             FROM members m
-             LEFT JOIN capacity c ON c.member_id = m.id
-             LEFT JOIN (SELECT member_id, SUM(bytes) AS bytes FROM reservations
-                        GROUP BY member_id) r ON r.member_id = m.id
-             LEFT JOIN (SELECT member_id, SUM(bytes_reserved) AS bytes FROM multipart
-                        GROUP BY member_id) u ON u.member_id = m.id
-             WHERE m.id = ?1",
-            [member_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    row.map(|(indexed, reported, floor, held)| {
-        Ok(Room {
-            indexed_used: non_negative(indexed, member_id, "indexed_used")?,
-            reported_used: match reported {
-                Some(value) => Some(non_negative(value, member_id, "reported_used")?),
-                None => None,
-            },
-            reserve_floor: non_negative(floor, member_id, "reserve_floor")?,
-            held: non_negative(held, member_id, "reserved bytes")?,
-        })
+/// One member's numbers in the shape the arithmetic takes, `None` when the
+/// catalog does not hold that member.
+fn facts_of(conn: &Connection, member_id: &str) -> LedgerResult<Option<MemberCapacity>> {
+    let Some(row) = capacity_row_of(conn, member_id)? else {
+        return Ok(None);
+    };
+    let facts = row
+        .as_capacity()
+        .ok_or_else(|| FederationError::InvalidMemberId {
+            value: shown(member_id),
+            reason: "the stored member id is not one the pool crate accepts",
+        })?;
+    Ok(Some(facts))
+}
+
+/// The limits the arithmetic needs for one member's room.
+///
+/// The caller already decided this member's total (mode, configured limit, pool
+/// claim), so the pool's own mode is not a second decision here: it is quota mode
+/// over the number handed in. The one pool-wide number left is the reserve floor.
+fn limits_of(reserve: u64) -> PoolLimits {
+    PoolLimits::new(CapacityPolicy::quota()).with_reserve(reserve)
+}
+
+/// Map a stored usage provenance to the arithmetic crate's vocabulary.
+///
+/// The catalog keeps the provider's own names (see the schema's comment on
+/// `capacity.reported_source`), and the arithmetic reads only the value — the
+/// source decides nothing about room. So an unfamiliar name is read as the
+/// provider's own figure, which is what a future physical source would be.
+fn usage_source_of(stored: &str) -> UsageSource {
+    match stored {
+        "minio-admin" => UsageSource::ProviderQuota,
+        "listing" => UsageSource::Listing,
+        "operator" => UsageSource::Operator,
+        _ => UsageSource::ProviderMetrics,
+    }
+}
+
+/// One row of [`ROW_COLUMNS`], with every count refused rather than wrapped when
+/// it is negative.
+fn capacity_row_from(row: &rusqlite::Row<'_>) -> LedgerResult<MemberCapacityRow> {
+    let member_id: String = row.get("member_id")?;
+    let reserved = non_negative(row.get("reserved")?, &member_id, "reserved bytes")?;
+    let pending = non_negative(row.get("pending_uploads")?, &member_id, "pending uploads")?;
+    Ok(MemberCapacityRow {
+        indexed_used: non_negative(row.get("indexed_used")?, &member_id, "indexed_used")?,
+        reserved_bytes: reserved.saturating_add(pending),
+        pending_uploads: pending,
+        reported_used: match row.get::<_, Option<i64>>("reported_used")? {
+            Some(value) => Some(non_negative(value, &member_id, "reported_used")?),
+            None => None,
+        },
+        reported_at_ms: match row.get::<_, Option<i64>>("reported_at_ms")? {
+            Some(value) => Some(non_negative(value, &member_id, "reported_at_ms")?),
+            None => None,
+        },
+        reported_source: row.get("reported_source")?,
+        reserve_floor: non_negative(row.get("reserve_floor")?, &member_id, "reserve_floor")?,
+        member_id,
     })
-    .transpose()
 }
 
 /// Does this catalog hold that member? A clear refusal beats a foreign-key text.
