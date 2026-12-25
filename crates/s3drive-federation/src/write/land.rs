@@ -124,7 +124,8 @@ async fn land(
     limits: &PoolLimits,
     cancel: CancellationToken,
 ) -> Result<PutReport, StorageError> {
-    let entry = sha256_entry(&request.data);
+    let digest = sha256_digest(&request.data)?;
+    let entry = StoredChecksum::from_core(&digest);
     let primary_member = plan.targets.first().map(|target| target.member.clone());
     let policy_fails = store.pool().replication.on_replica_failure == OnReplicaFailure::Fail;
 
@@ -139,7 +140,7 @@ async fn land(
             primary_member.as_ref()
         };
         let answer = write_copy(
-            store, &plan, target, source, condition, &request, &entry, size, now, view, limits,
+            store, &plan, target, source, condition, &request, &digest, size, now, view, limits,
             &cancel,
         )
         .await;
@@ -235,7 +236,7 @@ async fn land(
             key,
             revision: revision::revision_of(version),
             size,
-            checksum: Some(entry_core(&entry)?),
+            checksum: Some(digest),
         },
         copies_expected: plan.copies_expected,
         copies_present,
@@ -253,7 +254,7 @@ async fn write_copy(
     source: Option<&MemberId>,
     condition: WriteCondition,
     request: &PutRequest,
-    entry: &StoredChecksum,
+    digest: &Checksum,
     size: u64,
     now: u64,
     view: &CapacityView,
@@ -268,7 +269,8 @@ async fn write_copy(
     let mut member_request = request.clone();
     member_request.key = physical_key(&target.physical_key)?;
     member_request.condition = condition;
-    member_request.checksum = Some(entry_core(entry)?);
+    member_request.checksum = Some(digest.clone());
+    let entry = StoredChecksum::from_core(digest);
 
     // step 2 for this copy: the chosen member's own room, refused with its numbers
     admit(&AdmissionRequest {
@@ -280,7 +282,7 @@ async fn write_copy(
     .map_err(|error| admission_refused(&request.key, size, &error))?;
 
     // step 4: the intent, in the transaction that does nothing else
-    let intent = begin_intent(store, plan, target, source, entry, size, now).await?;
+    let intent = begin_intent(store, plan, target, source, &entry, size, now).await?;
 
     // step 5: the claim, immediately after. Not the same transaction: `begin_intent`
     // takes a `&Transaction` and the ledger's `reserve` opens its own `IMMEDIATE` one on
@@ -530,23 +532,14 @@ fn etag_of(version: u64) -> Result<Etag, StorageError> {
     })
 }
 
-/// The content digest of the bytes, in the catalog's `algorithm:value` spelling.
+/// The whole-object digest of the bytes, in the one spelling the project uses.
 ///
-/// Base64 because that is the value the S3 `x-amz-checksum-sha256` header carries, and
-/// [`crate::read`]'s verifier accepts either spelling, so nothing has to agree on a second
-/// convention.
-fn sha256_entry(data: &[u8]) -> StoredChecksum {
+/// Base64 because that is what the S3 `x-amz-checksum-sha256` header carries and
+/// therefore what the catalog stores: a producer that spelled it any other way would
+/// be handing a second convention to every reader (see `s3drive_core::Checksum`).
+fn sha256_digest(data: &[u8]) -> Result<Checksum, StorageError> {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(data);
-    StoredChecksum {
-        algorithm: "sha256".to_owned(),
-        value: s3drive_utils::base64_encode(&digest),
-    }
-}
-
-/// The same digest in the provider type a member's put carries.
-fn entry_core(entry: &StoredChecksum) -> Result<Checksum, StorageError> {
-    Checksum::new(ChecksumAlgorithm::Sha256, entry.value.clone()).map_err(|error| {
+    Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha2::Sha256::digest(data)).map_err(|error| {
         StorageError::InvalidRequest(format!("a computed checksum is not a checksum: {error}"))
     })
 }

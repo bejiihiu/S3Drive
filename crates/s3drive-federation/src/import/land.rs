@@ -46,7 +46,9 @@ use std::sync::Arc;
 
 use s3drive_catalog::federation::objects::{self, CommittedLocation, CommittedPut};
 use s3drive_catalog::federation::{Checksum as StoredChecksum, LocationRole};
-use s3drive_core::{ByteRange, Etag, ObjectKey, ReadCondition, WriteCondition};
+use s3drive_core::{
+    ByteRange, Checksum, ChecksumAlgorithm, Etag, ObjectKey, ReadCondition, WriteCondition,
+};
 use s3drive_pool::{MemberLifecycle, MemberMode, MemberSpec};
 use s3drive_storage::{
     GetRangeRequest, HeadRequest, PutRequest, StorageError, ensure_not_cancelled,
@@ -383,7 +385,7 @@ async fn move_bytes(
         return Ok(None);
     }
     report.copied_bytes += read;
-    let checksum = sha256(&outcome.data);
+    let checksum = sha256(&outcome.data)?;
 
     let mut deposited = false;
     if pending.deposit {
@@ -480,7 +482,9 @@ async fn adopt_leftover(
     else {
         return Ok(None);
     };
-    if sha256(&bytes.data) != expected {
+    // wire against wire: both sides are the algorithm's base64 spelling, so "the same
+    // digest" is a comparison, not a guess
+    if sha256(&bytes.data)? != expected {
         return Ok(None);
     }
     Ok(Some(Landed {
@@ -662,17 +666,17 @@ struct RowPlan {
     modified: u64,
 }
 
-/// The whole-object digest, stored the way the catalog spells a checksum.
-fn sha256(data: &[u8]) -> StoredChecksum {
+/// The whole-object digest, stored the way the catalog spells a checksum: the
+/// algorithm's wire form (base64), which is the one spelling every reader compares
+/// against. Hex here would make every later move of an imported object refuse.
+fn sha256(data: &[u8]) -> Result<StoredChecksum, ImportError> {
     use sha2::Digest as _;
 
-    let digest = sha2::Sha256::digest(data);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    StoredChecksum {
-        algorithm: "sha256".to_owned(),
-        value: hex,
-    }
+    let digest = Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha2::Sha256::digest(data))
+        .map_err(|error| {
+            ImportError::Storage(StorageError::InvalidRequest(format!(
+                "a computed checksum is not a checksum: {error}"
+            )))
+        })?;
+    Ok(StoredChecksum::from_core(&digest))
 }
