@@ -6,12 +6,17 @@
 //! directory and cut its ACL down to SYSTEM, Administrators and -- in
 //! logon-task mode -- the user whose session does the mounting.
 //!
+//! Two shapes, one per identity and never one file with a map: the single
+//! mount's `credentials.dpapi`, and, for a pool, `credentials\<member>.dpapi`
+//! per member. The second is what [`write_members`] writes and
+//! [`read_member`] checks.
+//!
 //! Scope follows the autostart mode: the service runs as LocalSystem, which
 //! cannot open a `CurrentUser` blob, so a service install uses the machine
 //! scope (still DPAPI, still bound to this machine). A per-user install uses
 //! the user scope, where the blob is bound to that user's profile.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use s3drive_service::{CommandOutput, CommandRunner};
 
@@ -21,6 +26,40 @@ use crate::layout::Layout;
 use crate::plan::{AutostartMode, Credentials};
 
 pub use s3drive_credentials::Scope;
+
+/// The keys of one pool member, and what its sealed file is bound to.
+///
+/// A pool has one of these per member and therefore one sealed file per member.
+/// Never one file holding a map: one leaked backup would be every provider's
+/// keys at once, and the ACL of a single file cannot be different for one
+/// member than for the rest.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MemberCredentials {
+    pub member: String,
+    pub endpoint: String,
+    pub keys: Credentials,
+}
+
+impl MemberCredentials {
+    pub fn new(member: impl Into<String>, endpoint: impl Into<String>, keys: Credentials) -> Self {
+        Self {
+            member: member.into(),
+            endpoint: endpoint.into(),
+            keys,
+        }
+    }
+}
+
+impl std::fmt::Debug for MemberCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // the endpoint is not a secret and the member id is its name; the keys
+        // are, and `Keys`'s own Debug is the thing that redacts them
+        f.debug_struct("MemberCredentials")
+            .field("member", &self.member)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Which scope a blob gets for a given autostart mode.
 pub const fn scope_for(mode: AutostartMode) -> Scope {
@@ -64,6 +103,69 @@ pub fn read(layout: &Layout) -> Result<Credentials, InstallerError> {
 /// already holds).
 pub fn remove(layout: &Layout) -> Result<bool, InstallerError> {
     let path = layout.credentials();
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path).map_err(|e| InstallerError::io("could not remove", &path, e))?;
+    Ok(true)
+}
+
+/// Seal one file per member, named after the member id, each with the same file
+/// ACL the single mount's key file gets.
+///
+/// Returns the paths that were written, so the report can name them instead of
+/// saying "the credentials". A member whose id is not a legal file name is
+/// refused by the credentials crate before anything is written.
+pub fn write_members(
+    layout: &Layout,
+    members: &[MemberCredentials],
+    scope: Scope,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<PathBuf>, InstallerError> {
+    let mut written = Vec::with_capacity(members.len());
+    for member in members {
+        let blob = s3drive_credentials::encrypt_for_member(
+            &member.keys,
+            &member.member,
+            &member.endpoint,
+            scope,
+        )?;
+        let path = layout.member_credentials(&member.member)?;
+        fsutil::write_atomic(&path, &blob)?;
+        apply_acl(&path, scope, runner)?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// One member's keys, checked against the member and endpoint the document
+/// names.
+///
+/// The two refusals this can produce are the point: a file that belongs to
+/// another member, and a file whose endpoint is no longer the one in the
+/// document. Both are `Credentials` here, with the reader's own sentence
+/// attached.
+pub fn read_member(
+    layout: &Layout,
+    member: &str,
+    endpoint: &str,
+) -> Result<Credentials, InstallerError> {
+    let path = layout.member_credentials(member)?;
+    s3drive_credentials::read_member_file(&path, member, endpoint).map_err(|error| match error {
+        s3drive_credentials::CredentialsError::Missing { .. } => InstallerError::Credentials {
+            message: format!(
+                "member {member} has no sealed credentials at {}; run `s3drive setup \
+                 reconfigure` (or `pool member add` again) to store them",
+                path.display()
+            ),
+        },
+        other => InstallerError::from(other),
+    })
+}
+
+/// Remove one member's sealed file. Missing counts as success.
+pub fn remove_member(layout: &Layout, member: &str) -> Result<bool, InstallerError> {
+    let path = layout.member_credentials(member)?;
     if !path.exists() {
         return Ok(false);
     }
@@ -126,7 +228,10 @@ fn apply_acl(path: &Path, scope: Scope, runner: &dyn CommandRunner) -> Result<()
     })
 }
 
-fn describe(output: &CommandOutput) -> String {
+/// `describe` is shared with the directory ACL code, which reports a refusal the
+/// same way: the command's own sentence when it has one, the exit code
+/// otherwise.
+pub(crate) fn describe(output: &CommandOutput) -> String {
     let stderr = output.stderr.trim();
     if stderr.is_empty() {
         format!("exit code {:?}", output.exit_code)
@@ -279,5 +384,147 @@ mod tests {
         std::fs::write(layout.credentials(), &blob).unwrap();
         assert!(read(&layout).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn member(name: &str, endpoint: &str, access: &str, secret: &str) -> MemberCredentials {
+        MemberCredentials::new(name, endpoint, Credentials::new(access, secret))
+    }
+
+    /// C1 on the installer side: one sealed file per member, named after the
+    /// member, never one file holding a map of every provider's keys.
+    #[cfg(windows)]
+    #[test]
+    fn one_sealed_file_per_member() {
+        let dir = s3drive_testkit::TestDir::new("installer-members");
+        let layout = Layout::rooted(&dir);
+        layout.create_dirs().unwrap();
+        let members = [
+            member(
+                "aws-primary",
+                "https://s3.example",
+                "AKIAAWSKEY",
+                "aws-secret-value",
+            ),
+            member(
+                "r2-secondary",
+                "https://r2.example",
+                "AKIAR2KEY",
+                "r2-secret-value",
+            ),
+        ];
+
+        let written = write_members(&layout, &members, Scope::CurrentUser, &ok_runner()).unwrap();
+        assert_eq!(written.len(), members.len());
+        assert_eq!(
+            written[0],
+            layout.member_credentials("aws-primary").unwrap(),
+            "the name comes from the member id"
+        );
+        assert!(
+            !layout.credentials().exists(),
+            "a pool install must not also write one file with every member's keys"
+        );
+        for member in &members {
+            assert_eq!(
+                read_member(&layout, &member.member, &member.endpoint).unwrap(),
+                member.keys
+            );
+            let bytes = std::fs::read(layout.member_credentials(&member.member).unwrap()).unwrap();
+            for needle in [
+                member.keys.access_key().as_bytes(),
+                member.keys.secret_key().as_bytes(),
+            ] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|window| window == needle),
+                    "{} is readable on disk",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_member_blob_on_another_members_path_names_both() {
+        let dir = s3drive_testkit::TestDir::new("installer-member-copy");
+        let layout = Layout::rooted(&dir);
+        layout.create_dirs().unwrap();
+        let members = [
+            member(
+                "aws-primary",
+                "https://s3.example",
+                "AKIAAWSKEY",
+                "aws-secret-value",
+            ),
+            member(
+                "r2-secondary",
+                "https://r2.example",
+                "AKIAR2KEY",
+                "r2-secret-value",
+            ),
+        ];
+        write_members(&layout, &members, Scope::LocalMachine, &ok_runner()).unwrap();
+        // the attack: move one member's file onto another member's name
+        let stolen = std::fs::read(layout.member_credentials("aws-primary").unwrap()).unwrap();
+        std::fs::write(layout.member_credentials("r2-secondary").unwrap(), &stolen).unwrap();
+
+        let error = read_member(&layout, "r2-secondary", "https://r2.example").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("aws-primary"), "{text}");
+        assert!(text.contains("r2-secondary"), "{text}");
+        assert!(!text.contains("aws-secret-value"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_endpoint_is_refused_for_that_member() {
+        let dir = s3drive_testkit::TestDir::new("installer-member-endpoint");
+        let layout = Layout::rooted(&dir);
+        layout.create_dirs().unwrap();
+        let members = [member(
+            "aws-primary",
+            "https://s3.example",
+            "AKIAAWSKEY",
+            "aws-secret-value",
+        )];
+        write_members(&layout, &members, Scope::LocalMachine, &ok_runner()).unwrap();
+
+        let error = read_member(&layout, "aws-primary", "https://attacker.example").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("endpoint changed"), "{text}");
+        assert!(!text.contains("aws-secret-value"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_member_file_says_how_to_fix_it() {
+        let dir = s3drive_testkit::TestDir::new("installer-member-missing");
+        let layout = Layout::rooted(&dir);
+        let error = read_member(&layout, "aws-primary", "https://s3.example").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("aws-primary"), "{text}");
+        assert!(text.contains("s3drive setup reconfigure"), "{text}");
+    }
+
+    #[test]
+    fn a_member_id_that_cannot_be_a_file_name_is_refused_before_a_write() {
+        let dir = s3drive_testkit::TestDir::new("installer-member-bad-id");
+        let layout = Layout::rooted(&dir);
+        layout.create_dirs().unwrap();
+        for bad in ["con", "../aws", "AWS"] {
+            let members = [member(bad, "https://s3.example", "AKIA", "secret")];
+            let error =
+                write_members(&layout, &members, Scope::CurrentUser, &ok_runner()).unwrap_err();
+            assert!(
+                matches!(error, InstallerError::KeyFile(_)),
+                "{bad}: {error:?}"
+            );
+            assert!(
+                std::fs::read_dir(layout.credentials_dir())
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "{bad} wrote a file"
+            );
+        }
     }
 }

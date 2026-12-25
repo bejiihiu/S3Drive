@@ -67,6 +67,23 @@ impl Layout {
         self.data_dir.join(CREDENTIALS_FILE_NAME)
     }
 
+    /// One sealed credentials file per pool member lives here, so a copy of one
+    /// member's file is one provider's keys and not the whole pool's.
+    pub fn credentials_dir(&self) -> PathBuf {
+        self.data_dir
+            .join(s3drive_credentials::CREDENTIALS_DIR_NAME)
+    }
+
+    /// `<data>\credentials\<member>.dpapi`, the one place a member's keys live.
+    /// The name is derived from the member id by the credentials crate, so a
+    /// writer and a reader cannot disagree about it.
+    pub fn member_credentials(
+        &self,
+        member: &str,
+    ) -> Result<PathBuf, s3drive_credentials::CredentialsError> {
+        s3drive_credentials::member_file_path(&self.data_dir, member)
+    }
+
     pub fn manifest(&self) -> PathBuf {
         self.data_dir.join(MANIFEST_FILE_NAME)
     }
@@ -76,7 +93,11 @@ impl Layout {
     }
 
     pub fn create_dirs(&self) -> Result<(), InstallerError> {
-        for dir in [self.data_dir.clone(), self.bin_dir()] {
+        for dir in [
+            self.data_dir.clone(),
+            self.bin_dir(),
+            self.credentials_dir(),
+        ] {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| InstallerError::io("could not create", &dir, e))?;
         }

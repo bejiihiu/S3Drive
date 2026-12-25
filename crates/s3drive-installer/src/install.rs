@@ -93,6 +93,10 @@ pub struct Context {
     pub source_binary: PathBuf,
     /// How the wizard measures the endpoint before it writes the document.
     pub probe: Arc<dyn Prober>,
+    /// Who owns the data directory, and which account this process is. Injected
+    /// because the real answer needs Win32 and a test cannot create a directory
+    /// owned by another account.
+    pub ownership: Arc<dyn crate::datadir::Ownership>,
 }
 
 impl Context {
@@ -109,6 +113,7 @@ impl Context {
             is_admin: crate::privilege::is_admin(),
             source_binary,
             probe: Arc::new(Unavailable),
+            ownership: Arc::new(crate::datadir::SystemOwnership),
         }
     }
 
@@ -131,6 +136,21 @@ pub struct InstallRequest {
 }
 
 pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, InstallerError> {
+    install_with(ctx, request, &[])
+}
+
+/// The same install, plus one sealed credentials file per pool member.
+///
+/// A pool has no single mount to hold a key file for, so the members replace it:
+/// either `request.credentials` lands in `credentials.dpapi`, or every member
+/// lands in its own file under `credentials\`. Never both -- writing both would
+/// put every provider's keys behind one file again, which is the thing the
+/// per-member layout exists to prevent.
+pub fn install_with(
+    ctx: &Context,
+    request: &InstallRequest,
+    members: &[secret::MemberCredentials],
+) -> Result<Report, InstallerError> {
     let plan = &request.plan;
     plan.validate()?;
     if plan.autostart == AutostartMode::Service && !ctx.is_admin {
@@ -141,25 +161,46 @@ pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, Instal
         return Err(InstallerError::AlreadyConfigured { path: config_path });
     }
 
-    ctx.layout.create_dirs()?;
     let mut report = Report::default();
+    // the directory comes first: it is the boundary the keys, the config and
+    // (soon) the pool state live behind, and a directory we are not allowed to
+    // own is a reason to write nothing at all, not a warning
+    crate::datadir::adopt(ctx, secret::scope_for(plan.autostart), &mut report)?;
 
     place_binary(ctx, &mut report)?;
     write_config(ctx, plan, &mut report)?;
-    secret::write(
-        &ctx.layout,
-        &request.credentials,
-        secret::scope_for(plan.autostart),
-        ctx.runner.as_ref(),
-    )?;
-    report.push(
-        State::Done,
-        "credentials",
-        format!(
-            "encrypted with DPAPI at {}",
-            ctx.layout.credentials().display()
-        ),
-    );
+    let scope = secret::scope_for(plan.autostart);
+    if members.is_empty() {
+        secret::write(
+            &ctx.layout,
+            &request.credentials,
+            scope,
+            ctx.runner.as_ref(),
+        )?;
+        report.push(
+            State::Done,
+            "credentials",
+            format!(
+                "encrypted with DPAPI at {}",
+                ctx.layout.credentials().display()
+            ),
+        );
+    } else {
+        let written = secret::write_members(&ctx.layout, members, scope, ctx.runner.as_ref())?;
+        report.push(
+            State::Done,
+            "credentials",
+            format!(
+                "{} sealed file(s), one per member: {}",
+                written.len(),
+                written
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
     // the manifest goes down before the autostart step: an autostart that the
     // machine refuses (no elevation) leaves a state repair can finish, instead
     // of an install nobody can recognise.
@@ -589,9 +630,92 @@ mod tests {
             is_admin: false,
             source_binary: Path::new("C:/nope/s3drive.exe").to_path_buf(),
             probe: Arc::new(crate::install::Unavailable),
+            ownership: Arc::new(crate::testkit::TestOwnership::default()),
         };
         let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
         assert!(error.to_string().contains("nope"), "{error}");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// A pool install seals one file per member and no single key file: the
+    /// point of the layout is that a leaked copy is one provider, not all of
+    /// them.
+    #[test]
+    fn a_pool_install_writes_one_sealed_file_per_member() {
+        let (_dir, layout, source) = temp_layout("install-pool-members");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let members = [
+            crate::secret::MemberCredentials::new(
+                "aws-primary",
+                "https://s3.example",
+                credentials(),
+            ),
+            crate::secret::MemberCredentials::new(
+                "r2-secondary",
+                "https://r2.example",
+                crate::plan::Credentials::new("AKIAR2", "r2-secret"),
+            ),
+        ];
+        let report = install_with(&ctx, &request(AutostartMode::LogonTask), &members).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(
+            !layout.credentials().exists(),
+            "a pool installed one file with every member's keys"
+        );
+        for member in &members {
+            let path = layout.member_credentials(&member.member).unwrap();
+            assert!(path.is_file(), "{} was not written", path.display());
+            assert_eq!(
+                crate::secret::read_member(&layout, &member.member, &member.endpoint).unwrap(),
+                member.keys
+            );
+            assert!(
+                report.render().contains(&path.display().to_string()),
+                "the report does not say which files hold keys: {}",
+                report.render()
+            );
+        }
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// C4 at the install level: a directory another account created is refused
+    /// before the binary, the config or the keys are written, so a squatter
+    /// never gets to see them.
+    #[test]
+    fn a_squatted_data_directory_stops_the_install_before_anything_is_written() {
+        let (_dir, layout, source) = temp_layout("install-squatted");
+        let host = Arc::new(FakeHost::new());
+        let mut ctx = context(&layout, &source, &host, true);
+        ctx.ownership = crate::testkit::squatting_ownership("S-1-5-21-11-22-33-1001");
+        let error = install(&ctx, &request(AutostartMode::Service)).unwrap_err();
+        assert!(
+            matches!(error, InstallerError::DataDirectorySquatted { .. }),
+            "{error:?}"
+        );
+        assert!(!layout.config().exists(), "the document was written anyway");
+        assert!(
+            !layout.credentials().exists(),
+            "the keys were written into a directory we do not control"
+        );
+        assert!(!layout.binary().exists(), "the binary was written anyway");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// C3 at the install level: if the directory cannot be restricted, there is
+    /// no second place to put the keys and nothing is written.
+    #[test]
+    fn a_directory_that_cannot_be_secured_stops_the_install() {
+        let (_dir, layout, source) = temp_layout("install-acl-refused");
+        let mut host = FakeHost::new();
+        host.fail_acl = true;
+        let host = Arc::new(host);
+        let ctx = context(&layout, &source, &host, false);
+        let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("elevated"), "{text}");
+        assert!(!layout.config().exists(), "{text}");
+        assert!(!layout.credentials().exists(), "{text}");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 }

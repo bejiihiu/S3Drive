@@ -20,6 +20,7 @@
 
 pub mod cli;
 pub mod console;
+pub mod datadir;
 pub mod error;
 pub mod fsutil;
 pub mod install;
