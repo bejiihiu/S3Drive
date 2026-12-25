@@ -11,7 +11,9 @@ why it was chosen.
   layout, dependency direction, configuration shape and the planned
   binary layout.
 - [Namespace core](architecture/namespace.md) — Windows path ↔ S3 key
-  mapping, name validation, case policy, native and managed modes.
+  mapping, name validation, case policy, native and managed modes, the
+  bucket walk that indexes an existing bucket, and the catalog that keeps a
+  managed tree recoverable.
 - [WinFsp adapter](architecture/winfsp-adapter.md) — callback
   ownership, NTSTATUS mapping, volume parameters, threads, cancellation
   and the test strategy.

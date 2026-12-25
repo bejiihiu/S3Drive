@@ -66,8 +66,10 @@ overrides apply on top of the document, never instead of it).
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |
 | `s3drive service autostart enable\|disable\|status` | Control the per-user logon task | the logon task is the only mode that can mount a drive letter; session 0 has none |
-| `s3drive mount [NAME] [--all] [--sweep] [--no-recover] [--metrics-listen ADDR [--allow-remote]]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); `--metrics-listen` serves the live volume's `/metrics` from this process (see [Reading metrics](#reading-metrics)); needs the `winfsp-host` feature |
+| `s3drive mount [NAME] [--all] [--sweep] [--no-recover] [--rebuild-index] [--metrics-listen ADDR [--allow-remote]]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); `--rebuild-index` imports what the index does not know yet before recovery (see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files)); `--metrics-listen` serves the live volume's `/metrics` from this process (see [Reading metrics](#reading-metrics)); needs the `winfsp-host` feature |
 | `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; `--all` does that for every configured mount, one line each; same feature requirement as `mount` |
+| `s3drive namespace rebuild [NAME] [--json]` | Walk the bucket and import what the index does not know yet | works without a mounted volume (it opens the index file directly); progress every 25 pages, Ctrl+C stops the walk and keeps what was imported (exit `4`); `--json` prints one document for a script — see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
+| `s3drive namespace restore [NAME]` | Rebuild a managed tree from the catalog in the bucket | the recovery path when the local index is gone; writes into an empty index only and refuses a snapshot that disagrees with the per-entry records — see [Recovery after a reinstall](architecture/consistency-and-recovery.md#recovery-after-a-reinstall) |
 | `s3drive mounts` | What is mounted in this session: name, letter, `up` / `not mounted` / `broken`, and one line per configured mount | read-only, asks the per-mount stop event and the drive letter; no thread, no timer |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
 
@@ -363,6 +365,7 @@ off).
 | (none) | settle the journal, count the leftovers, finish the interrupted writes |
 | `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
 | `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
+| `--rebuild-index` | walk the bucket and import what the index does not know yet, before the recovery passes and before the drive letter exists. Explicit by design: a large bucket makes a mount slow, and a pass that fails is a mount error (mount without the flag to start from the index as it is). Refused with `--all` — one pass belongs to one volume. See [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
 | `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Refused together with `--all`, whatever the mount count: a supervised run spawns children and none of them owns the endpoint; see [Reading metrics](#reading-metrics) |
 
 The bucket is optional throughout: everything except aborting remote
@@ -399,8 +402,86 @@ or the volume failed — releases its letter and exits `1` instead of
 sitting there looking alive. That is what `mounts` reports as `broken` in
 the seconds before the process is gone.
 
-## Several volumes at once
+## Indexing a bucket that already has files
 
+A mount starts from an empty local index. That is the honest default, but it
+means a bucket somebody else filled — an existing S3 workflow, another tool,
+last year's uploads — looks like an empty drive. Nothing guesses on your
+behalf: the index is built by an explicit pass.
+
+```console
+s3drive namespace rebuild production
+  1000 objects on 1 page, 987 files and 13 directories so far
+  1043 objects on 2 pages, 1030 files and 13 directories so far
+  ...
+production: indexed 41207 objects on 44 pages: 40986 files and 221 directories added, 0 already known
+```
+
+Native mounts get the tree: paths from keys, sizes and etags from the listing,
+the bucket's `LastModified` as the file time. A key Windows cannot represent is
+counted (and a few are named) rather than renamed. A managed mount gets a
+report and no entries — its keys are ids, not paths, and `namespace restore`
+is how its tree comes back:
+
+```console
+s3drive namespace rebuild production
+production: indexed 41207 objects on 44 pages: 0 files and 0 directories added, 0 already known; 40986 service objects skipped, 221 foreign objects left alone
+```
+
+Rules the verb keeps:
+
+- **idempotent.** Every name is looked up before it is created; a second run
+  imports nothing and says so (`… already known`). Running it again after an
+  interrupted pass is the expected way to finish one.
+- **stoppable.** Ctrl+C stops the walk between pages, keeps what was already
+  imported, and exits `4` — the same "ran, did not reach the target" code the
+  rest of the CLI uses.
+- **it does not mount.** The index file is opened directly, so the pass works
+  on a machine where the volume cannot be mounted right now. Do not run it
+  against a volume that is up: two processes writing one index is exactly what
+  the lock in `consistency = "exclusive"` exists to prevent.
+- **it does not rewrite what it knows.** A file another client overwrote keeps
+  its indexed size until the next open (with `revalidate_on_open`) or the next
+  commit. A rebuild answers "what is missing", not "what moved".
+
+The same pass, run as part of a mount — useful on the first mount of an
+existing bucket, when you would rather not run two commands:
+
+```console
+s3drive mount production --rebuild-index
+walking the bucket behind production to import what the index does not know yet (Ctrl+C stops the walk; the import so far stays)
+  1000 objects on 1 page, 987 files and 13 directories so far
+production: indexed 41207 objects on 44 pages: 40986 files and 221 directories added, 0 already known
+mounted production on S: (8 dispatcher threads, 64 concurrent operations)
+```
+
+Here the walk happens first, then the recovery passes, then the letter. A walk
+that fails fails the mount (with the reason and a hint to mount without the
+flag), because a volume that silently skips the indexing you asked for is
+worse than one that did not start. `--rebuild-index` and `--all` are refused
+together: one pass belongs to one volume.
+
+`--json` prints the report as one document, for a script:
+
+```console
+s3drive namespace rebuild production --json
+{
+  "mount": "production",
+  "mode": "native",
+  "pages": 44,
+  "objects": 41207,
+  "files": 40986,
+  "dirs": 221,
+  "already_known": 0,
+  "service": 0,
+  "foreign": 0,
+  "unsafe_names": 0,
+  "unsafe_examples": [],
+  "cancelled": false
+}
+```
+
+## Several volumes at once
 `s3drive mount --all` is a launcher, not a second kind of mount. It starts
 one `s3drive mount <name>` process per **enabled** configured mount, holds
 them all in one job object, and blocks in a single wait call until they are

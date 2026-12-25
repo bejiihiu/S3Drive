@@ -62,6 +62,7 @@ level description in the code:
 | `s3drive-metadata` | SQLite (WAL) local index via `rusqlite`, ordered migrations gated by `PRAGMA user_version`; also holds the persistent transaction journal for staged writes and crash recovery |
 | `s3drive-cache` | L1 in-memory cache (byte-weighed, capped by config) and L2 disk cache backed by the metadata index; dirty staged data is never evicted |
 | `s3drive-consistency` | Revision checks, conflict surfacing, crash recovery over the journal, orphan sweeps |
+| `s3drive-catalog` | The two directions between the local index and the bucket's objects: discovery (`namespace rebuild`, a delimiter walk that imports what the index does not know) and the managed control plane (one catalog record per mutation, a whole-tree snapshot on a clean close, `namespace restore`) |
 | `s3drive-fs` | The file engine: Windows file semantics over namespace, cache and store; staging, conditional commits, delete-pending, rename |
 | `s3drive-winfsp` | WinFsp adapter bridging dispatcher callbacks to `s3drive-fs`; the only crate depending on the `winfsp` bindings, and the home of the live-mount compatibility tests |
 | `s3drive-service` | Windows service lifecycle, the logon autostart task and the interactive-session guard for mount commands |

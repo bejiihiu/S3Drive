@@ -15,6 +15,32 @@ version bump and the tag ship together — see
 
 ### Added
 
+- Namespace discovery and the catalog in the bucket (`s3drive-catalog`,
+  `s3drive-cli`, `s3drive-fs`, `s3drive-metadata`): the engine never listed a
+  bucket, so a mount of a bucket that already had objects in it looked like an
+  empty volume and another client's new names never appeared. Two verbs now
+  close that gap. `s3drive namespace rebuild [NAME]` walks the bucket (one
+  listing per directory prefix, four in flight, one writer) and imports what
+  the index does not know yet — native mounts get the tree with each object's
+  size, etag and `LastModified`; managed mounts get a count of service and
+  foreign objects and no entries. It is idempotent (a second pass imports
+  nothing), reports progress every 25 pages, stops between pages on Ctrl+C
+  (exit 4, the import so far stays) and counts Windows-unusable keys instead of
+  renaming them; `mount --rebuild-index` runs the same pass before recovery and
+  before the drive letter exists, and refuses `--all`. `--json` prints the
+  report as one document. Managed trees gain a control plane in the bucket:
+  every create, rename, commit and purge writes
+  `<service prefix>/catalog/entries/<id>.json`, a clean unmount writes
+  `<service prefix>/catalog/snapshot.json`, and `s3drive namespace restore
+  [NAME]` rebuilds an empty index from them — keeping the entry ids the data
+  objects are keyed by, inserting parents first, and refusing with a typed
+  `Inconsistent` error when the snapshot and the records disagree. A catalog
+  write that fails never fails the filesystem operation; it is counted and
+  reported at unmount. See
+  [docs/architecture/namespace.md](docs/architecture/namespace.md#discovery-a-bucket-that-existed-before-the-volume)
+  and
+  [docs/cli.md](docs/cli.md#indexing-a-bucket-that-already-has-files).
+
 - `s3drive probe` (`s3drive-cli`, `s3drive-provider-s3`): a live capability
   measurement for one mount's endpoint. `HeadBucket` in both addressing styles,
   a conditional create on a scratch key under the mount's prefix

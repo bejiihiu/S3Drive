@@ -50,6 +50,11 @@ design goals from the architecture docs.
   transparent compatibility with existing buckets and other S3 tools)
   and **managed** (index-authoritative layout that makes renames cheap
   and empty directories possible) *(landed)*
+- An existing bucket is indexed on demand: `s3drive namespace rebuild`
+  (or `mount --rebuild-index`) walks the bucket and imports what the
+  local index does not know yet, with the size, etag and time each object
+  already has; a managed mount keeps a catalog of its tree in the bucket
+  (`namespace restore` brings it back after a reinstall) *(landed)*
 - Windows-honest namespace: reserved device names, trailing dots and
   spaces, case rules and path limits are validated explicitly — names
   are never silently renamed or truncated *(landed)*
@@ -80,9 +85,10 @@ into object operations against one bucket:
 - **Writes** go to a staging file first. On commit, the file is pushed
   as a single conditional put or as a multipart upload, with the local
   revision recorded in the SQLite index.
-- **Metadata** lives in the local index; the bucket holds file data and
-  (in managed mode) directory index records. Deletes follow Windows'
-  two-phase model, which maps directly onto WinFsp's
+- **Metadata** lives in the local index; the bucket holds the file data
+  plus, in managed mode, a catalog of the tree
+  (`<service prefix>/catalog/`) so a lost index can be rebuilt. Deletes
+  follow Windows' two-phase model, which maps directly onto WinFsp's
   `set_delete`/`cleanup` pair.
 
 Detailed design lives in the documentation
