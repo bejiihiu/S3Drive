@@ -291,6 +291,7 @@ mod tests {
             use_installer_credentials: true,
             credentials_file: None,
             pins: Vec::new(),
+            on_conflict: s3drive_config::OnConflict::Manual,
         }
     }
 

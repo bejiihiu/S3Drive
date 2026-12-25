@@ -9,10 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use s3drive_consistency::conflict::{ConflictPolicy, ConflictResolver};
 use s3drive_fs::{Access, DeleteOutcome, FsError, SetTimes};
 use s3drive_metadata::MetadataError;
 use s3drive_namespace::IndexError;
 use support::{CompleteFault, FakeStore, Harness};
+
+/// The mount's conflict area, read the way the CLI reads it.
+fn resolver(h: &Harness) -> ConflictResolver {
+    ConflictResolver::new(h.dir.join("conflicts"), ConflictPolicy::Manual)
+}
 
 #[tokio::test]
 async fn write_is_readable_through_another_handle_before_commit() {
@@ -221,13 +227,17 @@ async fn a_moved_object_turns_a_commit_into_a_conflict() {
     // file: the open adopted nothing (a live write keeps its base), so the
     // commit is based on the revision we committed and must be refused
     let writer = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
-    h.store.external_put(&file.object_key, &theirs);
+    let their_etag = h.store.external_put(&file.object_key, &theirs);
     writer.write_at(0, &local).await.unwrap();
     let error = writer.flush().await.unwrap_err();
-    assert!(
-        matches!(error, FsError::Conflict { .. }),
-        "expected a typed conflict, got {error:?}"
-    );
+    let (record, preserved) = match error {
+        FsError::Conflict {
+            copies: Some(copies),
+            ..
+        } => (copies.record, copies.preserved),
+        other => panic!("expected a catalogued conflict, got {other:?}"),
+    };
+    assert!(record.is_file(), "the record is on disk");
 
     // the other writer's bytes are untouched, our revision is unchanged, and
     // the local bytes are still readable through the handle
@@ -237,9 +247,36 @@ async fn a_moved_object_turns_a_commit_into_a_conflict() {
     assert_eq!(still.size, support::BLOCK);
     assert_eq!(
         writer.read_at(0, support::BLOCK as usize).await.unwrap(),
-        Bytes::from(local)
+        Bytes::from(local.clone())
     );
     assert_eq!(h.store.upload_count(), 0, "the failed upload was aborted");
+
+    // ...and the decision is now visible: a copy of the local bytes in the
+    // conflict area, one record, the staging bytes still held
+    assert_eq!(
+        std::fs::read(&preserved).unwrap(),
+        local,
+        "the conflict area holds exactly the bytes the user wrote"
+    );
+    assert!(
+        h.dir
+            .join("staging")
+            .join(format!("{}.stage", file.id))
+            .exists(),
+        "a parked conflict keeps the staging copy"
+    );
+    let open = resolver(&h).open_conflicts().await.unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    let record = &open[0];
+    assert_eq!(record.object_key, file.object_key);
+    assert_eq!(record.size, support::BLOCK, "the record knows the size");
+    assert_eq!(
+        record.remote_revision.etag.as_deref(),
+        Some(their_etag.trim_matches('"')),
+        "the record names the revision the bucket holds"
+    );
+    assert_eq!(record.preserved, preserved);
+    assert!(record.is_open(), "manual is the default policy");
 }
 
 #[tokio::test]

@@ -15,6 +15,24 @@ version bump and the tag ship together — see
 
 ### Added
 
+- Conflicts are a product feature instead of a dead end (`s3drive-config`,
+  `s3drive-fs`, `s3drive-cli`, `s3drive-consistency`). A commit that loses its
+  conditional write now copies the local bytes into
+  `mounts/<name>/conflicts` before anything else happens, writes the JSON record
+  that `status` and `doctor` already read, and acts on the new
+  `[mounts.<name>] on_conflict` policy (`manual`, the default: park the file and
+  return `FsError::Conflict` with both paths; `local`: copy the bucket's version
+  to `<id>.remote`, then overwrite under the revision just read; `remote`: adopt
+  the bucket's revision and release staging). `s3drive conflicts list` shows the
+  parked writes (text or `--json`), `s3drive conflicts resolve <NAME> <ID>
+  --keep local|remote` decides one through the same commit machinery a mount
+  uses, and a policy that cannot see the bucket's side — a dead endpoint, a
+  vanished object, a second writer between the look and the put — parks the
+  record instead of guessing. A crash-resumed put takes the same path, and a
+  record written before the `size` field existed still parses.
+  See [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#conflicts)
+  and [docs/cli.md](docs/cli.md#resolving-conflicts).
+
 - `s3drive probe` (`s3drive-cli`, `s3drive-provider-s3`): a live capability
   measurement for one mount's endpoint. `HeadBucket` in both addressing styles,
   a conditional create on a scratch key under the mount's prefix

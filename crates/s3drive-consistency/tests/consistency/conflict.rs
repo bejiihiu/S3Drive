@@ -123,6 +123,55 @@ async fn manual_parks_a_record_that_shows_up_as_open() {
         record.preserved, outcome.preserved,
         "the record points at the copy that exists"
     );
+    assert_eq!(record.size, 7, "the record says how many bytes it kept");
+    assert_eq!(
+        resolver.remote_copy(record.id),
+        record.preserved.with_extension("remote"),
+        "the bucket's copy would sit next to the local one, same id"
+    );
+}
+
+/// A decision applied later (a person said which side wins) rewrites the
+/// record in place: the bytes stay, the file stops showing up as open.
+#[tokio::test]
+async fn marking_a_record_decided_keeps_the_copy_and_closes_it() {
+    let mut fx = Fixture::new("conflict-mark");
+    let now = fx.now;
+    let entry = fx.file("doc.txt");
+    let local = fx.bytes("doc.txt");
+    let (local_revision, remote_revision) = revisions();
+    let resolver = resolver(&fx, ConflictPolicy::Manual);
+    let outcome = resolver
+        .resolve(
+            Conflict {
+                entry,
+                local: &local,
+                local_revision: &local_revision,
+                remote_revision: &remote_revision,
+                object_key: "docs/doc.txt",
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolver.open_conflicts().await.unwrap().len(), 1);
+
+    let decided = resolver
+        .mark_decided(&outcome.record, Resolution::LocalWins)
+        .await
+        .unwrap();
+    assert_eq!(decided.resolution, Resolution::LocalWins);
+    assert!(decided.preserved.exists(), "the audit copy is untouched");
+    assert!(
+        resolver.open_conflicts().await.unwrap().is_empty(),
+        "a resolved conflict is no longer waiting"
+    );
+
+    // and the rewrite is idempotent from the caller's point of view: reading
+    // it back says the same thing
+    let records = resolver.records().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].resolution, Resolution::LocalWins);
 }
 
 #[tokio::test]
@@ -256,6 +305,38 @@ async fn a_malformed_record_is_reported_with_its_path() {
 /// The record form of a revision, without depending on private conversions.
 fn revision_record(revision: &Revision) -> s3drive_consistency::conflict::RevisionRecord {
     s3drive_consistency::conflict::RevisionRecord::from_revision(revision)
+}
+
+/// A record written before the size field existed still parses: an area is a
+/// log, and an upgrade must not turn yesterday's records into "unreadable".
+#[tokio::test]
+async fn a_record_without_the_size_field_still_parses() {
+    let fx = Fixture::new("conflict-legacy");
+    let area = fx.dir.join("conflicts");
+    std::fs::create_dir_all(&area).unwrap();
+    let legacy = area.join("0000.json");
+    std::fs::write(
+        &legacy,
+        r#"{
+            "id": "018f0000-0000-7000-8000-000000000000",
+            "entry": "018f0000-0000-7000-8000-000000000001",
+            "object_key": "docs/doc.txt",
+            "local_revision": { "etag": "a", "version_id": null },
+            "remote_revision": { "etag": "b", "version_id": null },
+            "preserved": "C:/conflicts/018f0000-0000-7000-8000-000000000000.local",
+            "resolution": "parked",
+            "created_ms": 1700000000000
+        }"#,
+    )
+    .unwrap();
+
+    let records = resolver(&fx, ConflictPolicy::Manual)
+        .records()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].size, 0, "unrecorded, not a claim of zero bytes");
+    assert!(records[0].is_open());
 }
 
 #[tokio::test]

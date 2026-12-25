@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use s3drive_cache::{BlockFetcher, CacheConfig, CacheEngine, CacheMode};
+use s3drive_consistency::conflict::ConflictPolicy;
 use s3drive_core::{
     Checksum, ChecksumAlgorithm, Etag, ObjectKey, ObjectMetadata, Revision, UploadId,
     WriteCondition,
@@ -89,6 +90,9 @@ pub struct FakeStore {
     parts_peak: AtomicUsize,
     /// Part number `upload_part` refuses with a provider error (0 = none).
     part_fault: AtomicU32,
+    /// `put` number that loses its condition check (0 = none): somebody else
+    /// wrote between the caller's `head` and its conditional write.
+    lose_put_at: AtomicU64,
     put_checksums: Mutex<Vec<Option<Checksum>>>,
     complete_checksums: Mutex<Vec<Option<Checksum>>>,
 }
@@ -125,6 +129,7 @@ impl FakeStore {
             parts_in_flight: AtomicUsize::new(0),
             parts_peak: AtomicUsize::new(0),
             part_fault: AtomicU32::new(0),
+            lose_put_at: AtomicU64::new(0),
             put_checksums: Mutex::new(Vec::new()),
             complete_checksums: Mutex::new(Vec::new()),
         }
@@ -166,6 +171,13 @@ impl FakeStore {
     /// part it lost (`0` disables the fault).
     pub fn fail_part(&self, number: u32) {
         self.part_fault.store(number, Ordering::SeqCst);
+    }
+
+    /// Make `put` number `number` (1-based, counting every put this store
+    /// answered) lose its condition check: somebody else wrote between our
+    /// `head` and our conditional write.
+    pub fn lose_put_number(&self, number: u64) {
+        self.lose_put_at.store(number, Ordering::SeqCst);
     }
 
     /// The checksums every put carried, in order.
@@ -358,11 +370,16 @@ impl ObjectStore for FakeStore {
     ) -> BoxFuture<'a, StoreResult<PutOutcome>> {
         Box::pin(async move {
             self.puts.fetch_add(1, Ordering::SeqCst);
+            let number = self.puts.load(Ordering::SeqCst) as u64;
             self.put_checksums
                 .lock()
                 .unwrap()
                 .push(request.checksum.clone());
             self.wait().await;
+            if self.lose_put_at.load(Ordering::SeqCst) == number {
+                self.lose_put_at.store(0, Ordering::SeqCst);
+                return Err(StorageError::PreconditionFailed);
+            }
             // a commit's last call may land and lose its answer, or fail
             // before it lands -- one call for a single put, `complete` for a
             // multipart. the crash window is the same either way.
@@ -713,6 +730,25 @@ impl Harness {
         Self::over_tuned(shared_index(db), Arc::new(FakeStore::new()), dir, tune).await
     }
 
+    /// A fresh engine whose conflict area decides by `policy`: the
+    /// `on_conflict = "local" | "remote"` cases.
+    pub async fn with_conflict_policy(policy: ConflictPolicy) -> Self {
+        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let db = MetadataDb::open_in_memory(
+            NamespaceMode::Managed(ManagedConfig::default()),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let area = dir.join("conflicts");
+        Self::over_tuned(
+            shared_index(db),
+            Arc::new(FakeStore::new()),
+            dir,
+            move |config| config.with_conflicts(area, policy),
+        )
+        .await
+    }
+
     /// The volume root id (what a Windows handle to `\` carries).
     pub async fn root_id(&self) -> EntryId {
         self.index.lock().await.root_id()
@@ -743,7 +779,10 @@ impl Harness {
             index.clone(),
             store.clone(),
             cache,
-            tune(EngineConfig::new(dir.join("staging"))),
+            tune(
+                EngineConfig::new(dir.join("staging"))
+                    .with_conflicts(dir.join("conflicts"), ConflictPolicy::Manual),
+            ),
             CancellationToken::new(),
         )
         .await

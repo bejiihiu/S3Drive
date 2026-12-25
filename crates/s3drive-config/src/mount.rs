@@ -63,6 +63,29 @@ pub enum ConsistencyMode {
     Readonly,
 }
 
+/// What a commit does when the bucket rejects it because somebody else moved
+/// the object first (a 412 or 409 on the conditional write).
+///
+/// Every branch copies the local bytes into the mount's `conflicts` area
+/// before anything is overwritten or dropped, so no edit disappears without a
+/// copy on disk. What differs is who wins without asking:
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnConflict {
+    /// Park the file: keep the local copy, hold the staging bytes, and wait
+    /// for `s3drive conflicts resolve` to pick a side. The default, because a
+    /// conflict is a human decision, not a guess.
+    #[default]
+    Manual,
+    /// Keep the local edit. The bucket's version is downloaded into the
+    /// conflict area first, then the local bytes overwrite it under the
+    /// freshly seen revision.
+    Local,
+    /// Keep the bucket's version. The local bytes go to the conflict area and
+    /// the entry adopts what the object holds now.
+    Remote,
+}
+
 /// Disk-cache behaviour for the mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -425,6 +448,12 @@ pub struct MountConfig {
     /// budget is reported at mount, not silently half-applied.
     #[serde(default)]
     pub pins: Vec<String>,
+    /// What a commit does when the bucket says the object moved (412/409).
+    /// `manual` (the default) parks the file in the conflict area until a
+    /// person decides; `local` and `remote` decide on the spot. Every branch
+    /// copies the local bytes into the area before anything is lost.
+    #[serde(default)]
+    pub on_conflict: OnConflict,
 }
 
 impl MountConfig {
@@ -665,6 +694,7 @@ mod tests {
             use_installer_credentials: true,
             credentials_file: None,
             pins: Vec::new(),
+            on_conflict: OnConflict::Manual,
         }
     }
 
@@ -1023,5 +1053,39 @@ mod tests {
             mount.consistency = mode;
             assert!(mount.validate("m").is_ok(), "{mode:?}");
         }
+    }
+
+    /// A conflict is a human decision unless the document says otherwise, and
+    /// a policy this build does not know is a parse error, not a silent
+    /// default: the whole point of the key is to decide where an edit goes.
+    #[test]
+    fn on_conflict_defaults_to_manual_and_refuses_a_word_it_does_not_know() {
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert_eq!(
+            bare.on_conflict,
+            OnConflict::Manual,
+            "nobody decided for you"
+        );
+        assert!(bare.validate("m").is_ok());
+
+        for (word, expected) in [
+            ("manual", OnConflict::Manual),
+            ("local", OnConflict::Local),
+            ("remote", OnConflict::Remote),
+        ] {
+            let mount: MountConfig = toml::from_str(&format!(
+                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\non_conflict = \"{word}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(mount.on_conflict, expected, "{word}");
+            assert!(mount.validate("m").is_ok(), "{word}");
+        }
+
+        let error = toml::from_str::<MountConfig>(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\non_conflict = \"merge\"\n",
+        )
+        .expect_err("a fourth policy is not a policy");
+        assert!(error.to_string().contains("on_conflict"), "{error}");
     }
 }

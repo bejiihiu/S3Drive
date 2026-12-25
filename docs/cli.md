@@ -57,6 +57,8 @@ overrides apply on top of the document, never instead of it).
 | `s3drive cache pin <path> [--mount NAME]` | Keep a path's cached blocks: eviction stops at them | works on the block directory, so the volume does not have to be mounted; see [Pinning and prefetching](#pinning-and-prefetching) |
 | `s3drive cache unpin <path> [--mount NAME]` | Hand a path's pinned blocks back to eviction | the bytes become reclaimable in the same call |
 | `s3drive cache prefetch <path> [--mount NAME]` | Fetch a path's blocks into the cache before something reads them | needs the bucket and an unmounted volume; Ctrl+C stops it and keeps what was fetched |
+| `s3drive conflicts list [NAME] [--json]` | The writes that found somebody else's version: id, file, both copies, size, age | read-only, opens no engine; only parked records are open — see [Resolving conflicts](#resolving-conflicts) |
+| `s3drive conflicts resolve <NAME> <ID> --keep local\|remote` | Keep one side of a conflict and settle the file | needs the bucket and an unmounted volume; `local` re-uploads the copy under the revision the bucket reports, `remote` adopts it; the copies stay in the area |
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
 | `s3drive doctor` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line |
 | `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
@@ -245,6 +247,45 @@ Exit codes: `0` when nothing failed — a WARN is a machine working correctly
 with something worth knowing — and `1` when at least one check failed, with the
 same findings already printed. The summary line counts both:
 `9 checks, 1 failed, 0 warnings`.
+
+## Resolving conflicts
+
+A commit that finds somebody else's version is never a silent overwrite. With
+the default `on_conflict = "manual"` the volume parks the write, copies the
+local bytes into `%ProgramData%\S3Drive\mounts\<name>\conflicts`, and hands the
+application `STATUS_FILE_LOCK_CONFLICT`. `status` and `doctor` report the count;
+`conflicts list` shows the details:
+
+```console
+s3drive conflicts list
+```
+
+```text
+1 open conflict in C:\ProgramData\S3Drive\mounts\production\conflicts
+  0193ab7e-4f2c-7c31-9a55-6a0b2f7c1d40
+    file:    .s3drive/data/0193ab7e-4f2c-7c31-9a55-6a0b2f7c1d40
+    yours:   C:\ProgramData\S3Drive\mounts\production\conflicts\0193ab7e-...local (48.0 KiB)
+    theirs:  revision 5f2c9d... in the bucket
+    opened:  2h 5m ago
+
+decide with: s3drive conflicts resolve <NAME> <ID> --keep local|remote
+```
+
+`--keep local` uploads the `.local` copy over the object, guarded by the revision
+the bucket reports now, and lands that revision in the index. `--keep remote`
+adopts what the bucket holds and releases the staging copy. In both cases the
+`.local` copy stays in the area, and `--keep local` first writes a `.remote` copy
+of the version it replaces — a decision never deletes the losing version. The
+record is closed last: if the upload or the adoption fails, the conflict is still
+listed.
+
+Resolving needs an unmounted volume: the command opens the mount's engine for one
+operation and changes the index, which a live mount holds in memory. Unmount,
+resolve, mount again.
+
+`on_conflict = "local"` and `on_conflict = "remote"` make the same decision
+without a person, and a record still shows up in `status` when an automatic
+policy could not see the bucket's side and stopped instead of guessing.
 
 ## Pinning and prefetching
 

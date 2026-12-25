@@ -31,6 +31,10 @@ pub enum FsError {
     /// The block cache failed.
     #[error(transparent)]
     Cache(#[from] CacheError),
+    /// The conflict area could not be read or written: no copy of the local
+    /// bytes exists, so a commit is refused rather than guessed at.
+    #[error(transparent)]
+    ConflictArea(Box<s3drive_consistency::ConsistencyError>),
     /// A core value type rejected its input.
     #[error(transparent)]
     Core(#[from] CoreError),
@@ -112,15 +116,19 @@ pub enum FsError {
     },
     /// The remote object moved under a write. local bytes are preserved in
     /// staging and the journal stays open: nothing is overwritten silently.
+    /// When the mount has a conflict area, the bytes are also copied there and
+    /// `copies` names both files.
     #[error(
         "commit conflict on entry {entry}: the object no longer matches base revision {base:?}; \
-         local changes are kept in staging"
+         local changes are kept in staging and in the conflict area"
     )]
     Conflict {
         /// The entry being committed.
         entry: EntryId,
         /// The revision the write was based on.
         base: Revision,
+        /// The record and the copy, when the mount catalogues conflicts.
+        copies: Option<Box<ConflictCopies>>,
     },
     /// The commit needs a conditional write and the provider never confirmed
     /// conditional writes. Opting into unconditional commits is explicit
@@ -195,6 +203,24 @@ impl FsError {
     }
 }
 
+/// Where a catalogued conflict put the two files a person may need to look
+/// at: the JSON that says what happened, and the copy of the local bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictCopies {
+    /// The JSON record in the conflict area.
+    pub record: PathBuf,
+    /// The copy of the bytes the user wrote.
+    pub preserved: PathBuf,
+}
+
+impl From<s3drive_consistency::ConsistencyError> for FsError {
+    fn from(error: s3drive_consistency::ConsistencyError) -> Self {
+        // boxed: the consistency error carries paths, and FsError is already
+        // the widest `Err` of every engine call
+        Self::ConflictArea(Box::new(error))
+    }
+}
+
 /// Attach the staging path to an io failure so the message says which local
 /// file broke.
 pub(crate) fn staging_io(path: &std::path::Path, source: std::io::Error) -> FsError {
@@ -208,9 +234,11 @@ pub(crate) fn staging_io(path: &std::path::Path, source: std::io::Error) -> FsEr
 /// typed so the caller can offer the user a choice.
 pub(crate) fn classify_commit(entry: EntryId, base: Revision, error: StorageError) -> FsError {
     match error {
-        StorageError::PreconditionFailed | StorageError::ConditionalConflict => {
-            FsError::Conflict { entry, base }
-        }
+        StorageError::PreconditionFailed | StorageError::ConditionalConflict => FsError::Conflict {
+            entry,
+            base,
+            copies: None,
+        },
         other => FsError::Storage(other),
     }
 }

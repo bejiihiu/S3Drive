@@ -33,6 +33,7 @@ use crate::error::{FsError, Result};
 use crate::handle::{Access, FileHandle};
 use crate::metadata::{SharedIndex, shared_index};
 use crate::staging::Staging;
+use s3drive_consistency::conflict::ConflictPolicy;
 
 /// Smallest part a provider accepts for everything but the final part of a
 /// multipart upload.
@@ -102,6 +103,13 @@ pub struct EngineConfig {
     /// [`Duration::ZERO`] asks on every open (and on every `getattr`), which
     /// is one `head` per call — the honest cost, not the default.
     pub revalidate_ttl: Duration,
+    /// Where a conflict's copies and records are written. `None` keeps the
+    /// bare-engine shape: a conflict is typed and staging keeps the bytes, but
+    /// nothing is catalogued anywhere.
+    pub conflict_area: Option<PathBuf>,
+    /// Who wins a commit conflict once an area is configured. Meaningless
+    /// without one.
+    pub conflict_policy: ConflictPolicy,
 }
 
 impl EngineConfig {
@@ -117,6 +125,8 @@ impl EngineConfig {
             store_timeout: None,
             revalidate_on_open: true,
             revalidate_ttl: DEFAULT_REVALIDATE_TTL,
+            conflict_area: None,
+            conflict_policy: ConflictPolicy::Manual,
         }
     }
 
@@ -168,6 +178,14 @@ impl EngineConfig {
     #[must_use]
     pub fn with_unconditional_commits(mut self, allow: bool) -> Self {
         self.unconditional_commits = allow;
+        self
+    }
+
+    /// Catalogue commit conflicts in `area`, deciding by `policy`.
+    #[must_use]
+    pub fn with_conflicts(mut self, area: impl Into<PathBuf>, policy: ConflictPolicy) -> Self {
+        self.conflict_area = Some(area.into());
+        self.conflict_policy = policy;
         self
     }
 

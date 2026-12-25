@@ -96,6 +96,12 @@ pub struct ConflictRecord {
     pub local_revision: RevisionRecord,
     /// Revision the bucket holds.
     pub remote_revision: RevisionRecord,
+    /// Bytes of the preserved local copy.
+    ///
+    /// Missing in records written before the field existed: a reader treats
+    /// that as "not recorded", never as zero bytes.
+    #[serde(default)]
+    pub size: u64,
     /// Copy of the local bytes, inside the conflict area.
     pub preserved: PathBuf,
     /// Which way the resolver decided.
@@ -206,6 +212,13 @@ impl ConflictResolver {
         let id = Uuid::now_v7();
         let preserved = self.area.join(format!("{id}.local"));
         copy_bytes(conflict.local, &preserved).await?;
+        let size = tokio::fs::metadata(&preserved)
+            .await
+            .map(|meta| meta.len())
+            .map_err(|source| ConsistencyError::Preserve {
+                path: preserved.clone(),
+                source,
+            })?;
 
         let resolution = match self.policy {
             ConflictPolicy::LocalWins => Resolution::LocalWins,
@@ -218,11 +231,12 @@ impl ConflictResolver {
             object_key: conflict.object_key.to_owned(),
             local_revision: RevisionRecord::from_revision(conflict.local_revision),
             remote_revision: RevisionRecord::from_revision(conflict.remote_revision),
+            size,
             preserved: preserved.clone(),
             resolution,
             created_ms: millis(now),
         };
-        let record_path = self.area.join(format!("{id}.json"));
+        let record_path = self.record_path(id);
         write_record(&record_path, &record).await?;
 
         Ok(ConflictOutcome {
@@ -298,6 +312,53 @@ impl ConflictResolver {
         let mut records = self.records().await?;
         records.retain(ConflictRecord::is_open);
         Ok(records)
+    }
+
+    /// Where the JSON record for `id` lives. Also names the file the record
+    /// was written to, so a caller can hand it to
+    /// [`ConflictResolver::mark_decided`].
+    #[must_use]
+    pub fn record_path(&self, id: Uuid) -> PathBuf {
+        self.area.join(format!("{id}.json"))
+    }
+
+    /// Where the copy of the bucket's version of conflict `id` belongs, for a
+    /// policy that overwrites the object (`local`). It is a sibling of the
+    /// `.local` copy: same id, `.remote` extension, written before anything
+    /// is replaced.
+    #[must_use]
+    pub fn remote_copy(&self, id: Uuid) -> PathBuf {
+        self.area.join(format!("{id}.remote"))
+    }
+
+    /// Rewrite a record to show which side won, keeping its bytes and its
+    /// history. Used when a decision is applied after the fact (`s3drive
+    /// conflicts resolve`) or when a policy that meant to decide had to fall
+    /// back to parking the file.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsistencyError::ConflictArea`] on io failures,
+    /// [`ConsistencyError::CorruptConflict`] when the file does not parse.
+    pub async fn mark_decided(
+        &self,
+        record_path: &Path,
+        resolution: Resolution,
+    ) -> Result<ConflictRecord> {
+        let text = tokio::fs::read_to_string(record_path)
+            .await
+            .map_err(|source| ConsistencyError::ConflictArea {
+                path: record_path.to_path_buf(),
+                source,
+            })?;
+        let mut record: ConflictRecord =
+            serde_json::from_str(&text).map_err(|error| ConsistencyError::CorruptConflict {
+                path: record_path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        record.resolution = resolution;
+        write_record(record_path, &record).await?;
+        Ok(record)
     }
 
     async fn ensure_area(&self) -> Result<()> {

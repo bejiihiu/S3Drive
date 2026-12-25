@@ -102,11 +102,35 @@ impl Inner {
         entry: &EntryRecord,
         state: &mut OpenState,
     ) -> Result<EntryRecord> {
-        let upload = {
+        let staged = {
             let Some(staging) = state.staging.as_mut() else {
                 return Ok(entry.clone());
             };
-            self.stage_upload(entry, staging).await?
+            self.stage_upload(entry, staging).await
+        };
+        let upload = match staged {
+            Ok(upload) => upload,
+            // the bucket refused the base revision. what happens next is the
+            // mount's conflict policy, and it starts with a copy of the local
+            // bytes -- see `conflict`
+            Err(FsError::Conflict { base, .. }) => {
+                let settled = {
+                    let Some(staging) = state.staging.as_mut() else {
+                        return Err(FsError::Conflict {
+                            entry: entry.id,
+                            base,
+                            copies: None,
+                        });
+                    };
+                    self.settle_commit_conflict(entry, staging, &base).await?
+                };
+                self.discard_staging(state).await?;
+                return match settled {
+                    crate::conflict::Settled::Committed(entry)
+                    | crate::conflict::Settled::Adopted(entry) => Ok(entry),
+                };
+            }
+            Err(other) => return Err(other),
         };
 
         let committed = {
@@ -164,7 +188,11 @@ impl Inner {
     /// matters: a second operation would carry a fresher base revision and
     /// quietly defeat the conflict check the first one was founded on -- and it
     /// would also forget the multipart upload the first one already started.
-    async fn journal_for_put(&self, entry: &EntryRecord, path: &Path) -> Result<JournalOperation> {
+    pub(crate) async fn journal_for_put(
+        &self,
+        entry: &EntryRecord,
+        path: &Path,
+    ) -> Result<JournalOperation> {
         let mut index = self.index.lock().await;
         let pending = index.list_pending_journal()?;
         if let Some(operation) = pending.into_iter().rfind(|operation| {
@@ -408,6 +436,7 @@ impl Inner {
                 Err(FsError::Conflict {
                     entry,
                     base: base.clone(),
+                    copies: None,
                 })
             }
             other => Err(FsError::Storage(other)),

@@ -2495,6 +2495,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
  "windows 0.101.0",
 ]
 
@@ -2575,6 +2576,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "s3drive-cache",
+ "s3drive-consistency",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",

@@ -293,6 +293,7 @@ impl InstallPlan {
             use_installer_credentials: true,
             credentials_file: None,
             pins: Vec::new(),
+            on_conflict: s3drive_config::OnConflict::Manual,
         };
         let mut mounts = std::collections::BTreeMap::new();
         mounts.insert(self.mount_name.clone(), mount);

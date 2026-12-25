@@ -291,6 +291,46 @@ fn only_parked_conflicts_count_as_open() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The record the engine actually writes is the record this probe reads: the
+/// on-disk format cannot drift between `s3drive-fs` and `status`/`doctor`
+/// without this test going red.
+#[tokio::test]
+async fn a_record_written_by_the_engine_reads_as_an_open_conflict() {
+    use s3drive_consistency::conflict::{Conflict, ConflictPolicy, ConflictResolver};
+    use s3drive_namespace::{EntryId, Revision};
+
+    let root = scratch("engine-conflict");
+    let layout = Layout::under(&root);
+    let area = layout.conflicts("work");
+    std::fs::create_dir_all(&area).unwrap();
+    // a copy that really exists: the record is about bytes, not about paths
+    let local = root.join("bytes.bin");
+    std::fs::write(&local, b"payload").unwrap();
+    ConflictResolver::new(&area, ConflictPolicy::Manual)
+        .resolve(
+            Conflict {
+                entry: EntryId::from_uuid(uuid::Uuid::now_v7()),
+                local: &local,
+                local_revision: &Revision::new(Some("\"a\""), None),
+                remote_revision: &Revision::new(Some("\"b\""), None),
+                object_key: "workspace/a.txt",
+            },
+            std::time::SystemTime::now(),
+        )
+        .await
+        .unwrap();
+
+    let state = collect("work", &mount(), &layout, &root.join("cache"), now());
+    assert_eq!(state.conflicts.total, 1);
+    assert_eq!(
+        state.conflicts.open, 1,
+        "a parked record is an open conflict"
+    );
+    assert_eq!(state.conflicts.corrupt, 0, "the engine's format parses");
+    assert_eq!(state.conflicts.problem, None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_block_directory_the_cli_cannot_read_is_degraded_not_an_error() {
     let root = scratch("cache");

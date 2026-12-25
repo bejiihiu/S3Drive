@@ -20,6 +20,6 @@ pub use edit::{render_capabilities_table, upsert_capabilities};
 pub use error::ConfigError;
 pub use mount::{
     CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,
-    RetryConfig,
+    OnConflict, RetryConfig,
 };
 pub use root::Config;
