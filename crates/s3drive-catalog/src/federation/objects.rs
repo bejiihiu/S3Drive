@@ -9,7 +9,9 @@
 //! Two rules that come from the schema and are not negotiable here: a member holds
 //! at most one copy of an object (`PRIMARY KEY (object_key, member_id)`), and every
 //! insert or delete of a location row adjusts `capacity.indexed_used` in the same
-//! transaction — the ledger is derived, never authored.
+//! transaction — the ledger is derived, never authored. There is exactly one hook
+//! that moves that number, [`super::ledger::adjust_indexed`], and these paths call
+//! it: a location row has no second way to change it.
 //!
 //! ## The condition is checked before the first write
 //!
@@ -40,6 +42,7 @@ use rusqlite::{Connection, Transaction, params};
 use s3drive_core::{Etag, WriteCondition};
 
 use super::error::{FederationError, Result as CatalogResult};
+use super::ledger::{LedgerError, adjust_indexed_in};
 use super::model::{
     Checksum, LocationRole, LocationRow, LocationState, ObjectOrigin, ObjectRow, shown,
     validate_key, validate_member_id,
@@ -96,6 +99,12 @@ pub enum ObjectError {
         /// The federation key, escaped for a log line.
         key: String,
     },
+    /// The ledger refused to move `capacity.indexed_used`: a delta that would take
+    /// it below zero (a double release, or a delta for a row this commit never
+    /// added) or a member the catalog does not hold. Refused, never clamped — a
+    /// clamp would hide exactly the drift `reconcile` exists to find.
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
 }
 
 impl ObjectError {
@@ -506,7 +515,7 @@ pub fn commit_put(
     // the ledger is derived, never authored: this is the only place its number
     // moves for a put, and it moves inside the same transaction
     for (member, delta) in &deltas {
-        adjust_indexed_used(tx, member, *delta)?;
+        adjust_indexed_in(tx, member, *delta)?;
     }
 
     for id in &put.release_reservations {
@@ -574,7 +583,7 @@ pub fn commit_delete(
     )?;
     tx.execute("DELETE FROM locations WHERE object_key = ?1", params![key])?;
     for (member, delta) in &deltas {
-        adjust_indexed_used(tx, member, *delta)?;
+        adjust_indexed_in(tx, member, *delta)?;
     }
 
     Ok(DeleteOutcome {
@@ -667,7 +676,7 @@ pub fn swap_location(tx: &mut Transaction<'_>, swap: LocationSwap) -> Result<(),
     )?;
     write_location(tx, &swap.key, &destination, swap.now_ms)?;
     for (member, delta) in &deltas {
-        adjust_indexed_used(tx, member, *delta)?;
+        adjust_indexed_in(tx, member, *delta)?;
     }
     Ok(())
 }
@@ -844,43 +853,6 @@ fn ledger_deltas(
         }
     }
     Ok(deltas)
-}
-
-/// Move one member's `indexed_used` by `delta` inside the caller's transaction.
-///
-/// A positive delta creates the ledger row when the member has none yet (a member
-/// added before the ledger caught up). A negative one that would go below zero, or
-/// lands on a member with no ledger row, means the ledger and the locations have
-/// drifted — the catalog must not clamp silently and hide that.
-fn adjust_indexed_used(conn: &Connection, member: &str, delta: i64) -> Result<(), ObjectError> {
-    if delta == 0 {
-        return Ok(());
-    }
-    if delta > 0 {
-        conn.execute(
-            "INSERT INTO capacity(member_id, indexed_used) VALUES (?1, ?2)
-             ON CONFLICT(member_id) DO UPDATE
-                 SET indexed_used = indexed_used + excluded.indexed_used",
-            params![member, delta],
-        )?;
-        return Ok(());
-    }
-    let decreased = conn.execute(
-        "UPDATE capacity SET indexed_used = indexed_used + ?2
-          WHERE member_id = ?1 AND indexed_used + ?2 >= 0",
-        params![member, delta],
-    )?;
-    if decreased == 0 {
-        return Err(ObjectError::Catalog(FederationError::CorruptRow {
-            table: "capacity",
-            id: shown(member),
-            reason: format!(
-                "indexed_used would drop by {} below zero: the ledger and the locations have drifted",
-                delta.unsigned_abs()
-            ),
-        }));
-    }
-    Ok(())
 }
 
 fn add_delta(
