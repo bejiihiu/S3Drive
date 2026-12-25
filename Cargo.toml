@@ -34,7 +34,10 @@ aws-sdk-s3 = "1.166.0"
 # same smithy-rs release as aws-sdk-s3 1.166.0; aws-config is the crate that
 # owns the default credential chain (env/shared config/SSO/IMDS).
 aws-config = "1.15.0"
-winfsp = "0.13.3+winfsp-2.1"
+# the crate's own version is `0.13.3+winfsp-2.1`, but cargo ignores semver
+# build metadata in a requirement and warns about it on every build, so the
+# requirement stays plain; the runtime it binds is pinned by docs/research/winfsp.md
+winfsp = "0.13.3"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
