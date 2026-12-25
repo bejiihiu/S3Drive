@@ -21,6 +21,13 @@ s3drive-storage = { path = "../s3drive-storage" }
 thiserror = { workspace = true }
 # the catalog is blocking sqlite: every call goes through spawn_blocking
 tokio = { workspace = true }
+# the read path's own integrity check: a whole-object read is hashed here, so a broken
+# or hostile adapter cannot be the last word on whether the bytes are the right ones
+sha2 = { workspace = true }
+s3drive-utils = { path = "../s3drive-utils" }
+# the token every ObjectStore call carries
+tokio-util = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 # the fake provider fleet: real ObjectStore members with fault knobs, so the read

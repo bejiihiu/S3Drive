@@ -2872,8 +2872,12 @@ dependencies = [
  "s3drive-replication",
  "s3drive-storage",
  "s3drive-testkit",
+ "s3drive-utils",
+ "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
