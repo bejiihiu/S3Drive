@@ -46,6 +46,10 @@ pub enum NamespaceMode {
     Native,
     /// Managed structure with stable ids and explicit directories. The
     /// internal metadata layout is owned by the namespace layer, not here.
+    ///
+    /// Ids come from the mount's own index, so this layout belongs to one
+    /// mount of a bucket: [`ConsistencyMode::Exclusive`] or
+    /// [`ConsistencyMode::Readonly`], never `optimistic`.
     #[default]
     Managed,
 }
@@ -56,7 +60,10 @@ pub enum NamespaceMode {
 pub enum ConsistencyMode {
     /// One writer at a time; other mounts read-only.
     Exclusive,
-    /// Many writers, conflicts detected via revision checks at commit.
+    /// Many writers, conflicts detected via revision checks at commit. Only a
+    /// `native` namespace, whose keys are the paths, can detect them: a managed
+    /// namespace's ids come from the local index and are not comparable across
+    /// mounts, so the pair is refused by `MountConfig::validate`.
     #[default]
     Optimistic,
     /// No writes at all.
@@ -495,6 +502,7 @@ impl MountConfig {
             ));
         }
         self.validate_credentials(&field)?;
+        self.validate_namespace(&field)?;
         self.validate_consistency(&field)?;
         self.validate_pins(&field)?;
         Ok(())
@@ -560,6 +568,33 @@ impl MountConfig {
         ))
     }
 
+    /// Managed mode addresses objects by entry id, and the ids come from this
+    /// mount's own index: `.s3drive/data/<entry-id>`, never the path. Two mounts
+    /// of one bucket each build their own index, so the same path becomes two
+    /// different keys -- nothing collides, nothing conflicts, and the volumes
+    /// recount the tree differently from the first write. `optimistic` promises
+    /// the opposite ("conflicts detected via revision checks"), so the pair is
+    /// refused: a shared namespace needs one writer (`exclusive`) or no writer
+    /// at all (`readonly`). `namespace = "native"` keeps `optimistic`, because
+    /// there the path *is* the key and a second writer is caught by the commit's
+    /// write condition.
+    fn validate_namespace(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        if self.namespace != NamespaceMode::Managed
+            || self.consistency != ConsistencyMode::Optimistic
+        {
+            return Ok(());
+        }
+        Err(ConfigError::invalid(
+            field("consistency"),
+            "namespace = \"managed\" addresses objects by entry id from this mount's own index, \
+             so a second writer on the same bucket maps the same path to a different key and the \
+             two volumes diverge with no conflict to report. Use consistency = \"exclusive\" \
+             (one writer, guarded by the namespace lock) or \"readonly\"; \"optimistic\" belongs \
+             to namespace = \"native\", where the path is the key and the commit carries a write \
+             condition",
+        ))
+    }
+
     /// `exclusive` is enforced by a conditional create of the namespace lock, so
     /// an endpoint that never confirmed conditional writes cannot provide it.
     ///
@@ -578,7 +613,7 @@ impl MountConfig {
             "exclusive needs capabilities.conditional_writes = \"confirmed\": the mount lock is \
              a conditional create, and an endpoint that ignores the condition would hand one \
              namespace to two machines at once. Probe the endpoint and record the answer, or use \
-             consistency = \"optimistic\"",
+             consistency = \"readonly\", or consistency = \"optimistic\" with namespace = \"native\"",
         ))
     }
 
@@ -643,6 +678,8 @@ mod tests {
     use super::*;
 
     fn valid_mount() -> MountConfig {
+        // the combination the installer writes: a dedicated managed namespace,
+        // one writer, and the profile that makes the lock takeable
         MountConfig {
             endpoint: "https://s3.example.com".to_owned(),
             region: "auto".to_owned(),
@@ -652,13 +689,16 @@ mod tests {
             drive_letter: "S:".to_owned(),
             volume_size: default_volume_size(),
             namespace: NamespaceMode::Managed,
-            consistency: ConsistencyMode::Optimistic,
+            consistency: ConsistencyMode::Exclusive,
             cache_mode: CacheMode::Standard,
             dispatcher_threads: default_dispatcher_threads(),
             deadlines: DeadlineConfig::default(),
             multipart: MultipartConfig::default(),
             retry: RetryConfig::default(),
-            capabilities: CapabilitiesConfig::default(),
+            capabilities: CapabilitiesConfig {
+                conditional_writes: CapabilityState::Confirmed,
+                ..CapabilitiesConfig::default()
+            },
             unconditional_commits: false,
             revalidate_on_open: true,
             revalidate_ttl_ms: default_revalidate_ttl_ms(),
@@ -756,23 +796,38 @@ mod tests {
         assert!(mount.validate("m").is_err(), "one byte more does not");
     }
 
-    /// Whatever the document leaves out has to pass its own validation.
+    /// Whatever the document leaves out has to pass its own validation -- but
+    /// the one thing it cannot leave out is which namespace it means: managed
+    /// (the default) plus optimistic (the default) is the silent-divergence
+    /// pair, so a bare table is refused and the sizes are checked on a document
+    /// that says `native`.
     #[test]
-    fn a_document_of_defaults_advertises_a_volume_it_can_fill() {
+    fn a_bare_mount_is_refused_by_the_defaults_it_would_inherit() {
         let bare: MountConfig =
             toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
-        assert!(bare.validate("m").is_ok());
-        assert_eq!(bare.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
-        assert_eq!(bare.multipart.max_concurrency, 2);
+        assert_eq!(bare.namespace, NamespaceMode::Managed);
+        assert_eq!(bare.consistency, ConsistencyMode::Optimistic);
+        let error = bare.validate("m").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("namespace"), "{text}");
+        assert!(text.contains("exclusive"), "{text}");
+
+        let native: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n",
+        )
+        .unwrap();
+        assert!(native.validate("m").is_ok());
+        assert_eq!(native.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
+        assert_eq!(native.multipart.max_concurrency, 2);
         assert!(
-            max_object_size_bytes(bare.multipart.part_size.as_bytes())
-                >= bare.volume_size.as_bytes(),
+            max_object_size_bytes(native.multipart.part_size.as_bytes())
+                >= native.volume_size.as_bytes(),
             "the default part size covers the default volume"
         );
         // and the small-size path is unaffected: a 1 MiB volume needs no
         // special cut
         let small: MountConfig = toml::from_str(
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n\
              volume_size = \"1MiB\"\n[multipart]\npart_size = \"5MiB\"\n",
         )
         .unwrap();
@@ -833,7 +888,7 @@ mod tests {
         assert_eq!(bare.revalidate_ttl_ms, 5_000);
 
         let tuned: MountConfig = toml::from_str(
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n\
              revalidate_on_open = false\nrevalidate_ttl_ms = 0\n",
         )
         .unwrap();
@@ -852,7 +907,8 @@ mod tests {
         );
 
         let off: MountConfig = toml::from_str(
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nenabled = false\n",
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n\
+             enabled = false\n",
         )
         .unwrap();
         assert!(!off.enabled);
@@ -885,7 +941,7 @@ mod tests {
     #[test]
     fn deadlines_parse_from_their_own_table_and_default_when_absent() {
         let mount: MountConfig = toml::from_str(
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n\
              [deadlines]\nmetadata_ms = 5000\nio_ms = 60000\ncommit_ms = 600000\n",
         )
         .unwrap();
@@ -932,7 +988,7 @@ mod tests {
     #[test]
     fn a_capability_profile_parses_from_its_own_table() {
         let mount: MountConfig = toml::from_str(
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n\
              [capabilities]\n\
              conditional_writes = \"confirmed\"\n\
              conditional_complete = \"unavailable\"\n\
@@ -1003,7 +1059,7 @@ mod tests {
     #[test]
     fn exclusive_needs_confirmed_conditional_writes() {
         let mut mount = valid_mount();
-        mount.consistency = ConsistencyMode::Exclusive;
+        mount.capabilities.conditional_writes = CapabilityState::Unknown;
         let error = mount.validate("m").unwrap_err();
         let text = error.to_string();
         assert!(text.contains("consistency"), "{text}");
@@ -1016,12 +1072,39 @@ mod tests {
 
         mount.capabilities.conditional_writes = CapabilityState::Confirmed;
         assert!(mount.validate("m").is_ok());
+    }
 
-        // the other two modes never ask about the lock
-        for mode in [ConsistencyMode::Optimistic, ConsistencyMode::Readonly] {
-            let mut mount = valid_mount();
-            mount.consistency = mode;
-            assert!(mount.validate("m").is_ok(), "{mode:?}");
-        }
+    /// Managed mode's ids come from the mount's own index, so two mounts of one
+    /// bucket write the same path to two keys and nothing reports a conflict.
+    /// That is the silent divergence the pair used to allow, and it is refused
+    /// with both ways out named.
+    #[test]
+    fn managed_refuses_optimistic_and_says_why() {
+        let mut mount = valid_mount();
+        mount.consistency = ConsistencyMode::Optimistic;
+        let error = mount.validate("m").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("mounts.m.consistency"), "{text}");
+        assert!(text.contains("managed"), "{text}");
+        assert!(text.contains("entry id"), "{text}");
+        assert!(text.contains("exclusive"), "{text}");
+        assert!(text.contains("readonly"), "{text}");
+        assert!(text.contains("native"), "{text}");
+
+        // readonly on the same dedicated layout is a legitimate setup: no
+        // writer, nothing to diverge
+        mount.consistency = ConsistencyMode::Readonly;
+        assert!(mount.validate("m").is_ok());
+
+        // and the paths that are the keys keep the many-writer mode
+        let mut native = valid_mount();
+        native.namespace = NamespaceMode::Native;
+        native.consistency = ConsistencyMode::Optimistic;
+        assert!(native.validate("m").is_ok());
+        native.capabilities.conditional_writes = CapabilityState::Unknown;
+        assert!(
+            native.validate("m").is_ok(),
+            "native optimistic never asked for the lock"
+        );
     }
 }

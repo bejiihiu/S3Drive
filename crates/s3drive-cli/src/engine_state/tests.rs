@@ -42,7 +42,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn mount() -> MountConfig {
     let document = "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-                    prefix = \"workspace\"\n";
+                    prefix = \"workspace\"\nnamespace = \"native\"\n";
     Config::from_toml_str(document)
         .unwrap()
         .mounts

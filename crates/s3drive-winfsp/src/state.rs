@@ -423,7 +423,7 @@ mod tests {
         let config = s3drive_config::Config::from_toml_str(
             "[global]\nmax_concurrent_requests = 7\n\
              [mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-             dispatcher_threads = 3\n\
+             namespace = \"native\"\ndispatcher_threads = 3\n\
              [mounts.work.deadlines]\nmetadata_ms = 5000\nio_ms = 60000\ncommit_ms = 600000\n",
         )
         .unwrap();
@@ -443,7 +443,8 @@ mod tests {
     #[test]
     fn the_defaults_match_what_the_config_layer_would_write() {
         let config = s3drive_config::Config::from_toml_str(
-            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             namespace = \"native\"\n",
         )
         .unwrap();
         let limits = AdapterLimits::defaults_for(&config.mounts["work"]);

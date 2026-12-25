@@ -430,7 +430,8 @@ fn the_lock_key_is_one_per_prefix() {
 #[test]
 fn only_an_exclusive_mount_looks_for_the_lock() {
     let config = s3drive_config::Config::from_toml_str(
-        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         namespace = \"native\"\n",
     )
     .unwrap();
     let mount = config.mounts["work"].clone();

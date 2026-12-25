@@ -61,6 +61,7 @@ block_size = "64KiB"
 endpoint = "https://s3.example.com"
 bucket = "b"
 prefix = "workspace"
+consistency = "readonly"
 use_installer_credentials = false
 {pins}
 "#,
@@ -315,6 +316,7 @@ block_size = "64KiB"
 endpoint = "https://s3.example.com"
 bucket = "b"
 prefix = "workspace"
+consistency = "readonly"
 use_installer_credentials = false
 pins = ["photos"]
 "#,

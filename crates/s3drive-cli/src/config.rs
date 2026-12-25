@@ -69,6 +69,7 @@ max_size = "1GiB"
 endpoint = "https://s3.example.com"
 bucket = "my-projects"
 drive_letter = "s:"
+namespace = "native"
 "#;
 
     /// A config file in the OS temp dir; the caller cleans up.

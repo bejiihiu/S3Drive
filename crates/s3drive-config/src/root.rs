@@ -425,8 +425,11 @@ bucket = "my-projects"
 prefix = "workspace"
 drive_letter = "S:"
 namespace = "managed"
-consistency = "optimistic"
+consistency = "exclusive"
 cache_mode = "standard"
+
+[mounts.production.capabilities]
+conditional_writes = "confirmed"
 
 [mounts.production.multipart]
 part_size = "128MiB"
@@ -448,7 +451,7 @@ max_backoff_ms = 30000
         assert_eq!(mount.bucket, "my-projects");
         assert_eq!(mount.prefix, "workspace");
         assert_eq!(mount.namespace, crate::mount::NamespaceMode::Managed);
-        assert_eq!(mount.consistency, crate::mount::ConsistencyMode::Optimistic);
+        assert_eq!(mount.consistency, crate::mount::ConsistencyMode::Exclusive);
         assert_eq!(mount.cache_mode, crate::mount::CacheMode::Standard);
         assert_eq!(mount.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
         assert_eq!(mount.retry.max_attempts, 5);
@@ -484,6 +487,7 @@ max_backoff_ms = 30000
 [mounts.work]
 endpoint = "https://s3.example.com"
 bucket = "b"
+namespace = "native"
 pins = ["photos/2024", "docs/report.pdf"]
 "#;
         let config = Config::from_toml_str(text).unwrap();
@@ -500,7 +504,8 @@ pins = ["photos/2024", "docs/report.pdf"]
             r#"pins = ["../outside"]"#,
         ] {
             let document = format!(
-                "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n{bad}\n"
+                "[mounts.work]\nendpoint = \"https://s3.example.com\"\n\
+                 bucket = \"b\"\nnamespace = \"native\"\n{bad}\n"
             );
             let error = Config::from_toml_str(&document)
                 .expect_err("a pin that is not a logical path has to be refused");
@@ -523,19 +528,57 @@ pins = ["photos/2024", "docs/report.pdf"]
 endpoint = "https://a.example.com"
 bucket = "b1"
 drive_letter = "S:"
+namespace = "native"
 
 [mounts.two]
 endpoint = "https://b.example.com"
 bucket = "b2"
 drive_letter = "s:"
+namespace = "native"
 "#;
         assert!(Config::from_toml_str(text).is_err());
         let bad_name = r#"
 [mounts."bad name"]
 endpoint = "https://a.example.com"
 bucket = "b1"
+namespace = "native"
 "#;
         assert!(Config::from_toml_str(bad_name).is_err());
+    }
+
+    /// The document is where a mount's table is actually read, so the
+    /// managed/optimistic refusal has to reach this layer with the mount and the
+    /// field in the message -- a document written by an older installer is
+    /// exactly the one that carries the pair.
+    #[test]
+    fn the_document_refuses_a_managed_mount_with_optimistic_writers() {
+        let text = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "my-projects"
+namespace = "managed"
+consistency = "optimistic"
+"#;
+        let error = Config::from_toml_str(text).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("mounts.production.consistency"),
+            "{message}"
+        );
+        assert!(message.contains("managed"), "{message}");
+        assert!(message.contains("exclusive"), "{message}");
+
+        // the same table with one writer is the document the installer writes
+        let fixed = text.replace("\"optimistic\"", "\"exclusive\"");
+        let config = Config::from_toml_str(&fixed).unwrap_err();
+        assert!(
+            config.to_string().contains("conditional_writes"),
+            "one writer still needs the confirmed profile: {config}"
+        );
+        let with_profile = format!(
+            "{fixed}[mounts.production.capabilities]\nconditional_writes = \"confirmed\"\n"
+        );
+        assert!(Config::from_toml_str(&with_profile).is_ok());
     }
 
     #[test]
@@ -664,11 +707,13 @@ bucket = "b1"
 [mounts.one]
 endpoint = "https://s3.example.com"
 bucket = "b1"
+namespace = "native"
 
 [mounts.two]
 endpoint = "https://s3.example.com"
 bucket = "b2"
 drive_letter = "T:"
+namespace = "native"
 "#;
         unsafe {
             std::env::set_var("S3DRIVE_CAP_CONDITIONAL_WRITES", "confirmed");

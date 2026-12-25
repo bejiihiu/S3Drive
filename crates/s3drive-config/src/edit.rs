@@ -195,6 +195,7 @@ directory = \"C:\\\\ProgramData\\\\S3Drive\\\\cache\"
 endpoint = \"https://s3.example.com\"
 bucket = \"b\"
 drive_letter = \"S:\"
+namespace = \"native\"
 
 # uploads
 [mounts.work.multipart]
@@ -267,7 +268,8 @@ part_size = \"128MiB\"
 
     #[test]
     fn a_table_at_the_end_of_the_file_keeps_its_trailing_newline() {
-        let doc = "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n";
+        let doc = "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+                   namespace = \"native\"\n";
         let edited = upsert_capabilities(doc, "work", &profile()).unwrap();
         assert!(edited.ends_with('\n'), "{edited:?}");
         assert!(!edited.ends_with("\n\n"), "{edited:?}");
@@ -277,7 +279,8 @@ part_size = \"128MiB\"
 
     #[test]
     fn windows_line_endings_stay_windows_line_endings() {
-        let doc = "[mounts.work]\r\nendpoint = \"https://s3.example.com\"\r\nbucket = \"b\"\r\n";
+        let doc = "[mounts.work]\r\nendpoint = \"https://s3.example.com\"\r\nbucket = \"b\"\r\n\
+                   namespace = \"native\"\r\n";
         let edited = upsert_capabilities(doc, "work", &profile()).unwrap();
         assert!(
             edited.contains("\r\n[mounts.work.capabilities]\r\n"),
@@ -297,7 +300,8 @@ part_size = \"128MiB\"
         let error = upsert_capabilities("this is not toml [[[\n", "work", &profile()).unwrap_err();
         assert!(!error.to_string().is_empty());
         // a mount written with dotted keys has no header to put a table under
-        let dotted = "[mounts]\nwork.endpoint = \"https://s3.example.com\"\nwork.bucket = \"b\"\n";
+        let dotted = "[mounts]\nwork.endpoint = \"https://s3.example.com\"\n\
+                      work.bucket = \"b\"\nwork.namespace = \"native\"\n";
         let error = upsert_capabilities(dotted, "work", &profile()).unwrap_err();
         assert!(error.to_string().contains("by hand"), "{error}");
     }
@@ -325,7 +329,8 @@ multipart = \"confirmed\"
 
     #[test]
     fn a_header_with_a_trailing_comment_still_counts() {
-        let doc = "[mounts.work] # mine\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n";
+        let doc = "[mounts.work] # mine\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+                   namespace = \"native\"\n";
         let edited = upsert_capabilities(doc, "work", &profile()).unwrap();
         assert!(edited.contains("[mounts.work.capabilities]"), "{edited}");
         assert_eq!(

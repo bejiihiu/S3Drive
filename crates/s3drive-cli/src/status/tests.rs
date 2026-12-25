@@ -65,7 +65,7 @@ fn config_with(root: &Path, mounts: &str) -> PathBuf {
 }
 
 const ONE_MOUNT: &str = "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-                         prefix = \"workspace\"\n";
+                         prefix = \"workspace\"\nnamespace = \"native\"\n";
 
 /// The mount the ONE_MOUNT document describes.
 fn config_mount() -> s3drive_config::MountConfig {
@@ -139,9 +139,9 @@ fn one_name_shows_one_mount() {
     let path = config_with(
         &root,
         "[mounts.first]\nendpoint = \"https://a.example.com\"\nbucket = \"a\"\n\
-         prefix = \"a\"\ndrive_letter = \"F:\"\n\
+         prefix = \"a\"\ndrive_letter = \"F:\"\nnamespace = \"native\"\n\
          [mounts.second]\nendpoint = \"https://b.example.com\"\nbucket = \"b\"\n\
-         prefix = \"b\"\ndrive_letter = \"G:\"\n",
+         prefix = \"b\"\ndrive_letter = \"G:\"\nnamespace = \"native\"\n",
     );
     let layout = Layout::under(&root);
     let text = report(&path, &layout, &running(), Some("second")).unwrap();
