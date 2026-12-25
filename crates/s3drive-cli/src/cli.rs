@@ -54,7 +54,13 @@ pub enum Command {
         json: bool,
     },
     /// Pre-flight: config, drive letters, endpoints, on-disk engine state.
-    Doctor,
+    Doctor {
+        /// Also write a support bundle into this directory: version, the config
+        /// without its secrets, `status --json`, the report above, the mount
+        /// list, logs, metrics and the install manifest.
+        #[arg(long, value_name = "DIR")]
+        bundle: Option<PathBuf>,
+    },
     /// Measure what this endpoint supports, and record the answer.
     Probe {
         /// Mount to probe; optional when only one is configured.
@@ -467,6 +473,19 @@ mod tests {
                 assert!(json);
             }
             other => panic!("expected status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_takes_an_optional_bundle_directory() {
+        let plain = Cli::try_parse_from(["s3drive", "doctor"]).unwrap();
+        assert!(matches!(plain.command, Command::Doctor { bundle: None }));
+        let bundled = Cli::try_parse_from(["s3drive", "doctor", "--bundle", "d:/report"]).unwrap();
+        match bundled.command {
+            Command::Doctor { bundle } => {
+                assert_eq!(bundle, Some(PathBuf::from("d:/report")));
+            }
+            other => panic!("expected doctor, got {other:?}"),
         }
     }
 

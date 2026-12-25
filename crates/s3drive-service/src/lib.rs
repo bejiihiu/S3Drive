@@ -40,5 +40,9 @@ pub const DISPLAY_NAME: &str = "S3Drive virtual filesystem";
 /// Machine-wide configuration document read by the service.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Record of what setup put on the machine, read by repair and uninstall.
+/// Lives here so the CLI can find it without the installer crate.
+pub const INSTALL_MANIFEST_FILE_NAME: &str = "install-manifest.toml";
+
 /// Folder under `%ProgramData%` holding the config and the default cache.
 pub const DATA_DIR_NAME: &str = "S3Drive";

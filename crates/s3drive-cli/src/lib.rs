@@ -6,6 +6,7 @@
 //! background thread -- the binary is a short-lived process that talks to the
 //! SCM, the cache directory and the config document.
 
+pub mod bundle;
 pub mod cache;
 pub mod cli;
 pub mod config;
@@ -68,7 +69,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Config(command) => run_config(command, &config_path),
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
-        Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Doctor { bundle } => run_doctor(&config_path, bundle.as_deref()),
         Cmd::Probe { mount, write } => probe::run(&config_path, mount.as_deref(), write),
         Cmd::Mounts => run_mounts(&config_path),
         Cmd::Metrics(args) => metrics::run(&args),
@@ -279,7 +280,7 @@ fn run_mounts(config_path: &Path) -> Result<Outcome, CliError> {
     Ok(Outcome::DONE)
 }
 
-fn run_doctor(config_path: &Path) -> Result<Outcome, CliError> {
+fn run_doctor(config_path: &Path, bundle: Option<&Path>) -> Result<Outcome, CliError> {
     let layout = engine::Layout::machine();
     let report = doctor::run(
         config_path,
@@ -292,6 +293,28 @@ fn run_doctor(config_path: &Path) -> Result<Outcome, CliError> {
         },
     );
     print!("{}", report.render());
+    // the bundle is written before the exit code is decided: the machine that
+    // needs one most is the one whose checks failed. The service is only asked
+    // for here, because only the `status --json` file needs it.
+    if let Some(dir) = bundle {
+        let service = service_manager()?;
+        let data_dir = paths::data_dir();
+        let written = bundle::write(
+            dir,
+            &bundle::Inputs {
+                config_path,
+                data_dir: &data_dir,
+                layout: &layout,
+                service: &service,
+                drive_letter_free: &|letter| !doctor::drive_letter_in_use(letter),
+                probe_endpoint: &|endpoint| doctor::probe_endpoint(endpoint, ENDPOINT_TIMEOUT),
+                engine_state: &|name, mount, cache_root| {
+                    engine_state::collect(name, mount, &layout, cache_root, SystemTime::now())
+                },
+            },
+        )?;
+        print!("{}", written.render());
+    }
     if report.all_ok() {
         Ok(Outcome::DONE)
     } else {
@@ -468,6 +491,82 @@ mod tests {
         let error = run(cli).unwrap_err();
         assert!(error.to_string().contains("service start"), "{error}");
         assert_eq!(error.exit_code(), EXIT_FAILURE);
+    }
+
+    /// `doctor --bundle` writes the folder and answers with the doctor's own
+    /// code: 0 when every check passed, 1 when one failed -- with the bundle on
+    /// disk in both cases, because the run that needs it most is the failing
+    /// one. The endpoint is a loopback port this test holds open, so nothing
+    /// leaves the machine and nothing has to be mocked.
+    #[test]
+    fn a_bundle_run_answers_with_the_doctors_code() {
+        let dir = scrub("bundle-ok");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = dir.join("report");
+        let cli = Cli {
+            config: Some(bundle_config(&dir, &format!("http://127.0.0.1:{port}"))),
+            command: Cmd::Doctor {
+                bundle: Some(out.clone()),
+            },
+        };
+        let outcome = run(cli).expect("a healthy machine is a clean run");
+        assert_eq!(outcome.code(), 0);
+        assert!(out.join("doctor.txt").is_file(), "{:?}", out);
+        drop(listener);
+
+        // the same document against a port nobody listens on: a failed check,
+        // exit 1, and still a folder to send
+        let failed_out = dir.join("failed");
+        let cli = Cli {
+            config: Some(bundle_config(&dir, "http://127.0.0.1:1")),
+            command: Cmd::Doctor {
+                bundle: Some(failed_out.clone()),
+            },
+        };
+        let error = run(cli).expect_err("a dead endpoint is a failed check");
+        assert_eq!(error.exit_code(), EXIT_FAILURE);
+        assert!(failed_out.join("doctor.txt").is_file(), "{:?}", failed_out);
+        assert!(
+            std::fs::read_to_string(failed_out.join("doctor.txt"))
+                .unwrap()
+                .contains("FAIL endpoint")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch directory per test, cleaned up by the caller.
+    fn scrub(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "s3drive-cli-run-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One mount on a free drive letter, pointed at `endpoint`.
+    fn bundle_config(dir: &Path, endpoint: &str) -> PathBuf {
+        let letter = ('D'..='Z')
+            .rev()
+            .map(|letter| format!("{letter}:"))
+            .find(|letter| !doctor::drive_letter_in_use(letter))
+            .unwrap_or_else(|| "S:".to_owned());
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[mounts.work]\nendpoint = \"{endpoint}\"\nbucket = \"b\"\n\
+                 drive_letter = \"{letter}\"\nnamespace = \"native\"\n"
+            ),
+        )
+        .unwrap();
+        path
     }
 
     /// A dry run nobody can answer stays a typed setup failure, with the
