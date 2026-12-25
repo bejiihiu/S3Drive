@@ -179,7 +179,8 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
                     Ok(outcome) => {
                         assert_eq!(outcome.size, bytes.len() as u64, "a put says what it wrote");
                         model.objects.insert(raw.to_owned(), bytes.clone());
-                        let revision = revision_of(outcome.revision.etag.as_ref().unwrap().as_str());
+                        let revision =
+                            revision_of(outcome.revision.etag.as_ref().unwrap().as_str());
                         let seen = model.revisions.entry(raw.to_owned()).or_insert(0);
                         assert!(
                             revision >= *seen,
@@ -212,7 +213,13 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
                         "read {raw} served other bytes (seed {seed}, step {step})"
                     );
                     assert_eq!(
-                        outcome.revision.etag.as_ref().unwrap().as_str().trim_matches('"'),
+                        outcome
+                            .revision
+                            .etag
+                            .as_ref()
+                            .unwrap()
+                            .as_str()
+                            .trim_matches('"'),
                         format!("p{}", model.revisions[raw]),
                         "a read reports the pool revision the model saw (seed {seed}, step {step})"
                     );
@@ -238,7 +245,9 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
                         .get_range(request, CancellationToken::new())
                         .await
                         .unwrap_or_else(|error| {
-                            panic!("slice of {raw} failed with {error:?} (seed {seed}, step {step})")
+                            panic!(
+                                "slice of {raw} failed with {error:?} (seed {seed}, step {step})"
+                            )
                         });
                     assert_eq!(
                         &outcome.data[..],
@@ -364,9 +373,9 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
                             revision_of(outcome.revision.etag.as_ref().unwrap().as_str());
                         model.revisions.insert(raw.to_owned(), revision);
                     }
-                    Err(error) => panic!(
-                        "complete of {raw} failed with {error:?} (seed {seed}, step {step})"
-                    ),
+                    Err(error) => {
+                        panic!("complete of {raw} failed with {error:?} (seed {seed}, step {step})")
+                    }
                 }
             }
             Op::MultipartAbort => {
@@ -387,7 +396,10 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
                         panic!("abort of {raw} failed with {error:?} (seed {seed}, step {step})")
                     });
                 assert!(
-                    session.list_parts(&key(raw), &upload.upload_id).await.is_err(),
+                    session
+                        .list_parts(&key(raw), &upload.upload_id)
+                        .await
+                        .is_err(),
                     "an aborted upload is gone from the catalog (seed {seed}, step {step})"
                 );
             }
@@ -490,10 +502,17 @@ async fn a_control_key_lives_outside_the_catalog_and_the_listing() {
         )
         .await
         .unwrap();
-    assert_eq!(session.live_objects().len(), 0, "a control key is not a pool object");
+    assert_eq!(
+        session.live_objects().len(),
+        0,
+        "a control key is not a pool object"
+    );
     assert_eq!(session.listing("").await.unwrap(), Vec::<String>::new());
     assert_eq!(
-        session.calls(fed_support::CONTROL, s3drive_fault_tests::fleet::Method::Put),
+        session.calls(
+            fed_support::CONTROL,
+            s3drive_fault_tests::fleet::Method::Put
+        ),
         1,
         "the control key went to the pinned member"
     );
@@ -510,7 +529,10 @@ async fn a_paged_listing_shows_every_live_key_exactly_once() {
     let mut model = Vec::new();
     for index in 0..37u64 {
         let raw = format!("pages/{index:02}.txt");
-        session.put(creating(&raw, &payload(index, 8))).await.unwrap();
+        session
+            .put(creating(&raw, &payload(index, 8)))
+            .await
+            .unwrap();
         model.push(raw);
     }
     let mut seen = Vec::new();

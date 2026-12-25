@@ -19,7 +19,8 @@ mod fed_support;
 use std::sync::Arc;
 
 use s3drive_catalog::federation::{
-    JournalOp, LocationRole, LocationState, ObjectOrigin, journal::NewIntent, multipart,
+    JournalOp, LocationRole, LocationState, ObjectOrigin,
+    journal::NewIntent,
     objects::{self, CommittedLocation, CommittedPut},
 };
 use s3drive_core::{CompletedPart, WriteCondition};
@@ -72,7 +73,9 @@ fn holder(session: &fed_support::Session, raw: &str) -> String {
 async fn a_put_that_landed_but_lost_its_answer_is_not_a_failed_write() {
     let fixture = Fixture::four("fed-crash-lost", 31);
     let session = fixture.session();
-    fixture.fleet.for_each(|_id, member| member.set_lose_put_response(true));
+    fixture
+        .fleet
+        .for_each(|_id, member| member.set_lose_put_response(true));
 
     let bytes = payload(1, 64);
     let answer = session.put(creating("docs/a.txt", &bytes)).await;
@@ -87,9 +90,7 @@ async fn a_put_that_landed_but_lost_its_answer_is_not_a_failed_write() {
         .into_iter()
         .filter_map(|id| {
             let member = fixture.member(&id);
-            member
-                .object("docs/a.txt")
-                .map(|held| (id, held.len()))
+            member.object("docs/a.txt").map(|held| (id, held.len()))
         })
         .collect();
     let held_bytes: u64 = landed.iter().map(|(_, len)| *len as u64).sum();
@@ -218,9 +219,7 @@ async fn bytes_that_landed_before_a_kill_are_committed_by_recovery() {
     let member_id = "r2";
 
     // what a killed process leaves: the bytes on the member, the intent open
-    fixture
-        .member(member_id)
-        .put_external("docs/a.txt", &bytes);
+    fixture.member(member_id).put_external("docs/a.txt", &bytes);
     let checksum = fed_support::sha256_entry(&bytes);
     let intent = NewIntent::new(JournalOp::Place, "docs/a.txt")
         .destination(member_id)
@@ -231,9 +230,7 @@ async fn bytes_that_landed_before_a_kill_are_committed_by_recovery() {
         .shared
         .lock()
         .unwrap()
-        .write(|tx| {
-            s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms())
-        })
+        .write(|tx| s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms()))
         .unwrap();
 
     let report = recover(&session).await;
@@ -250,7 +247,10 @@ async fn bytes_that_landed_before_a_kill_are_committed_by_recovery() {
 
     // idempotent: a second pass finds nothing
     let again = recover(&session).await;
-    assert_eq!(again.intents_seen, 0, "the settled row is terminal: {again:?}");
+    assert_eq!(
+        again.intents_seen, 0,
+        "the settled row is terminal: {again:?}"
+    );
 }
 
 /// **The §3.5 row "after intent, before the member write"**: nothing landed, so
@@ -268,9 +268,7 @@ async fn an_intent_whose_bytes_never_left_is_abandoned_and_its_claim_released() 
         .shared
         .lock()
         .unwrap()
-        .write(|tx| {
-            s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms())
-        })
+        .write(|tx| s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms()))
         .unwrap();
     let claim = session
         .shared
@@ -334,10 +332,7 @@ async fn a_completed_upload_that_never_reached_the_catalog_is_not_lost() {
             outcome.etag,
         ));
     }
-    let target = session
-        .upload_row("media/big.bin")
-        .unwrap()
-        .member_id;
+    let target = session.upload_row("media/big.bin").unwrap().member_id;
 
     // the kill: the member completes, and the store never writes the object row
     let (raw_member, raw_upload) =
@@ -425,10 +420,8 @@ async fn a_move_killed_after_its_write_is_settled_by_one_pass() {
         src_etag: Some(etag),
         crosses_domain: true,
     };
-    let throttle = s3drive_rebalancer::Throttle::new(
-        s3drive_rebalancer::ThrottleConfig::default(),
-    )
-    .unwrap();
+    let throttle =
+        s3drive_rebalancer::Throttle::new(s3drive_rebalancer::ThrottleConfig::default()).unwrap();
     let token = kill.token();
     let outcome = s3drive_rebalancer::execute_move(
         &rebuilt,
@@ -507,7 +500,9 @@ async fn a_version_race_surfaces_as_a_refusal_not_a_lost_update() {
     // member, its own commit
     let rival_bytes = payload(7, 32);
     let rival = Arc::new(std::sync::Mutex::new(fixture.rival()));
-    let rival_etag = fixture.member(&holder).put_external("docs/a.txt", &rival_bytes);
+    let rival_etag = fixture
+        .member(&holder)
+        .put_external("docs/a.txt", &rival_bytes);
     {
         let mut put = CommittedPut::new("docs/a.txt", 32, ObjectOrigin::Created, host_now_ms());
         put.checksum = Some(fed_support::sha256_entry(&rival_bytes));

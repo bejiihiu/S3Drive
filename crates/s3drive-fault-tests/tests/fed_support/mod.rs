@@ -37,7 +37,7 @@ use s3drive_pool::{
 use s3drive_storage::{
     AbortMultipartRequest, CompleteMultipartOutcome, CompleteMultipartRequest, CopyOutcome,
     CopyRequest, CreateMultipartOutcome, CreateMultipartRequest, DeleteRequest, GetRangeOutcome,
-    GetRangeRequest, HeadRequest, ListPartsOutcome, ListPartsRequest, ListPageOutcome, ListRequest,
+    GetRangeRequest, HeadRequest, ListPageOutcome, ListPartsOutcome, ListPartsRequest, ListRequest,
     ListUploadsRequest, ObjectMetadata, ObjectStore, PutRequest, StorageError, UploadPartRequest,
 };
 use s3drive_testkit::TestDir;
@@ -296,11 +296,7 @@ impl CapacitySource for CatalogCapacity {
                     .get(&row.member_id)
                     .copied()
                     .unwrap_or(MemberHealth::Healthy);
-                Some(PoolMember::new(
-                    capacity,
-                    state,
-                    MemberLifecycle::Attached,
-                ))
+                Some(PoolMember::new(capacity, state, MemberLifecycle::Attached))
             })
             .collect())
     }
@@ -333,7 +329,10 @@ impl Session {
     /// The drain path is the other writer of this pool, and §3.5 is the one
     /// decision procedure for both — so a test that kills a move and then runs
     /// recovery must use both against one catalog.
-    pub fn move_ctx(&self, options: s3drive_rebalancer::MoveOptions) -> s3drive_rebalancer::MoveCtx {
+    pub fn move_ctx(
+        &self,
+        options: s3drive_rebalancer::MoveOptions,
+    ) -> s3drive_rebalancer::MoveCtx {
         let mut ctx = s3drive_rebalancer::MoveCtx::new(Arc::clone(&self.shared), options);
         for (id, store) in &self.stores {
             ctx = ctx.with_member(id.clone(), Arc::clone(store));
@@ -543,7 +542,11 @@ pub struct Violation {
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: found {}, expected {}", self.rule, self.found, self.expected)
+        write!(
+            f,
+            "{}: found {}, expected {}",
+            self.rule, self.found, self.expected
+        )
     }
 }
 
@@ -620,11 +623,7 @@ impl Session {
     /// while the accounting is being checked.
     pub fn location_count_matches_members(&self) -> Vec<Violation> {
         let mut out = Vec::new();
-        let live: BTreeSet<String> = self
-            .live_objects()
-            .into_iter()
-            .map(|row| row.key)
-            .collect();
+        let live: BTreeSet<String> = self.live_objects().into_iter().map(|row| row.key).collect();
         let copies = self.all_locations();
         for id in self.fleet.member_ids() {
             let named: Vec<&LocationRow> = copies
@@ -635,8 +634,10 @@ impl Session {
             let member = self.fleet.member(&id);
             let held = member.object_count();
             if held != named.len() {
-                let named_keys: BTreeSet<&str> =
-                    named.iter().map(|copy| copy.physical_key.as_str()).collect();
+                let named_keys: BTreeSet<&str> = named
+                    .iter()
+                    .map(|copy| copy.physical_key.as_str())
+                    .collect();
                 out.push(Violation {
                     rule: "the catalog's copies are the member's objects",
                     found: format!(
@@ -689,14 +690,7 @@ impl Session {
             rule: "a settled operation leaves no open intent",
             found: rows
                 .iter()
-                .map(|row| {
-                    format!(
-                        "seq {} {} {:?}",
-                        row.seq,
-                        row.object_key,
-                        row.state
-                    )
-                })
+                .map(|row| format!("seq {} {} {:?}", row.seq, row.object_key, row.state))
                 .collect::<Vec<_>>()
                 .join(", "),
             expected: "no pending/applied/failed rows".to_owned(),
@@ -782,7 +776,10 @@ impl Session {
     }
 
     /// `put` through the trait.
-    pub async fn put(&self, request: PutRequest) -> Result<s3drive_storage::PutOutcome, StorageError> {
+    pub async fn put(
+        &self,
+        request: PutRequest,
+    ) -> Result<s3drive_storage::PutOutcome, StorageError> {
         self.seam().put(request, CancellationToken::new()).await
     }
 
@@ -975,7 +972,10 @@ pub fn assert_clean(violations: Vec<Violation>, step: usize, seed: u64) {
         .map(|violation| format!("  - {violation}"))
         .collect::<Vec<_>>()
         .join("\n");
-    panic!("{} invariant violation(s) at step {step} (seed {seed}):\n{body}", violations.len());
+    panic!(
+        "{} invariant violation(s) at step {step} (seed {seed}):\n{body}",
+        violations.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,16 +1037,210 @@ impl Kill {
     }
 
     fn fires(&self, wanted: Stop) -> bool {
-        self.stop == wanted
-            && !self
-                .fired
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        self.stop == wanted && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
     fn next_part(&self) -> u32 {
-        self.parts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1
+        self.parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+}
+
+/// One member that parks a call until the test lets it go.
+///
+/// A snapshot has to be taken *while* something is in flight, and a sleep would be
+/// a coin toss. This makes the window exact: the write says "I am here", waits, the
+/// test snapshots, then lets it finish.
+pub struct Pause {
+    inner: Arc<dyn ObjectStore>,
+    handshake: Arc<Handshake>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+/// The two-way signal between a parked call and the test.
+///
+/// Both edges are a flag *and* a notification, in the order the `Notify` docs
+/// prescribe (`notified()` first, then the flag), so a signal that lands before the
+/// other side starts waiting is not lost.
+pub struct Handshake {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    reached_flag: std::sync::atomic::AtomicBool,
+    open_flag: std::sync::atomic::AtomicBool,
+}
+
+impl Handshake {
+    /// A fresh handshake, for a test that wraps several members on one signal.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            reached_flag: std::sync::atomic::AtomicBool::new(false),
+            open_flag: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Wait until a parked call reached its member.
+    pub async fn reached(&self) {
+        let notified = self.started.notified();
+        if self.reached_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Let every parked call go, now and later.
+    pub fn open(&self) {
+        self.open_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    async fn park(&self) {
+        self.reached_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.started.notify_waiters();
+        let waited = self.release.notified();
+        if self.open_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        waited.await;
+    }
+}
+
+impl Pause {
+    /// Wrap `inner`. Nothing is parked until [`Self::arm`] is called, so the setup
+    /// writes of a test go through untouched.
+    pub fn new(inner: Arc<dyn ObjectStore>) -> (Arc<Self>, Arc<Handshake>) {
+        let handshake = Handshake::new();
+        let wrapper = Self::sharing(inner, Arc::clone(&handshake));
+        (wrapper, handshake)
+    }
+
+    /// Wrap `inner` on a handshake its siblings share, so one "go" releases
+    /// whichever member the pool happened to choose.
+    pub fn sharing(inner: Arc<dyn ObjectStore>, handshake: Arc<Handshake>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            handshake,
+            armed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Park the next `put` only.
+    pub fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ObjectStore for Pause {
+    fn capabilities(&self) -> &s3drive_storage::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        request: GetRangeRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<GetRangeOutcome, StorageError>> {
+        self.inner.get_range(request, cancel)
+    }
+
+    fn put<'a>(
+        &'a self,
+        request: PutRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::PutOutcome, StorageError>> {
+        let inner = Arc::clone(&self.inner);
+        let handshake = Arc::clone(&self.handshake);
+        let armed = self.armed.swap(false, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if armed {
+                handshake.park().await;
+            }
+            inner.put(request, cancel).await
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        request: HeadRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
+        self.inner.head(request, cancel)
+    }
+
+    fn list_page<'a>(
+        &'a self,
+        request: ListRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
+        self.inner.list_page(request, cancel)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        request: DeleteRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.delete(request, cancel)
+    }
+
+    fn copy<'a>(
+        &'a self,
+        request: CopyRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CopyOutcome, StorageError>> {
+        self.inner.copy(request, cancel)
+    }
+
+    fn create_multipart<'a>(
+        &'a self,
+        request: CreateMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CreateMultipartOutcome, StorageError>> {
+        self.inner.create_multipart(request, cancel)
+    }
+
+    fn upload_part<'a>(
+        &'a self,
+        request: UploadPartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::UploadPartOutcome, StorageError>>
+    {
+        self.inner.upload_part(request, cancel)
+    }
+
+    fn complete_multipart<'a>(
+        &'a self,
+        request: CompleteMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CompleteMultipartOutcome, StorageError>> {
+        self.inner.complete_multipart(request, cancel)
+    }
+
+    fn abort_multipart<'a>(
+        &'a self,
+        request: AbortMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.abort_multipart(request, cancel)
+    }
+
+    fn list_parts<'a>(
+        &'a self,
+        request: ListPartsRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ListPartsOutcome, StorageError>> {
+        self.inner.list_parts(request, cancel)
+    }
+
+    fn list_uploads<'a>(
+        &'a self,
+        request: ListUploadsRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::ListUploadsOutcome, StorageError>>
+    {
+        self.inner.list_uploads(request, cancel)
     }
 }
 
@@ -1071,10 +1265,12 @@ impl ObjectStore for Kill {
     ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::PutOutcome, StorageError>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fires(Stop::Refuse) {
-            return Box::pin(async { Err(StorageError::Unavailable {
-                member: "(killed)".to_owned(),
-                reason: "the process died before the write".to_owned(),
-            }) });
+            return Box::pin(async {
+                Err(StorageError::Unavailable {
+                    member: "(killed)".to_owned(),
+                    reason: "the process died before the write".to_owned(),
+                })
+            });
         }
         let inner = Arc::clone(&self.inner);
         let fire = self.fires(Stop::LandThenDie);

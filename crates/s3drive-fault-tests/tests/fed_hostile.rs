@@ -95,10 +95,7 @@ async fn a_slice_from_a_lying_copy_is_not_returned_as_content() {
     let answer = session
         .seam()
         .get_range(
-            GetRangeRequest::new(
-                key("docs/a.txt"),
-                ByteRange::from_start_len(0, 32).unwrap(),
-            ),
+            GetRangeRequest::new(key("docs/a.txt"), ByteRange::from_start_len(0, 32).unwrap()),
             CancellationToken::new(),
         )
         .await
@@ -147,10 +144,7 @@ async fn a_slice_that_comes_back_short_is_refused_by_the_store() {
     let answer = session
         .seam()
         .get_range(
-            GetRangeRequest::new(
-                key("docs/a.txt"),
-                ByteRange::from_start_len(0, 32).unwrap(),
-            ),
+            GetRangeRequest::new(key("docs/a.txt"), ByteRange::from_start_len(0, 32).unwrap()),
             CancellationToken::new(),
         )
         .await;
@@ -283,9 +277,7 @@ async fn a_head_that_lies_about_size_does_not_strand_a_committed_write() {
         .shared
         .lock()
         .unwrap()
-        .write(|tx| {
-            s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms())
-        })
+        .write(|tx| s3drive_catalog::federation::journal::begin_intent(tx, intent, host_now_ms()))
         .unwrap();
 
     // the member tells the truth about the bytes and a lie about the size
