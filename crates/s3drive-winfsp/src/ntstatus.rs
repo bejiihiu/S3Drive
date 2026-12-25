@@ -86,6 +86,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         FsError::NotWritable { .. } => STATUS_ACCESS_DENIED,
         FsError::WriteOverflow { .. } => STATUS_INVALID_PARAMETER,
         FsError::Conflict { .. } => STATUS_FILE_LOCK_CONFLICT,
+        // the conflict copy itself could not be written: whatever the cause,
+        // the local bytes are still in staging and the commit did not land
+        FsError::ConflictArea(_) => STATUS_IO_DEVICE_ERROR,
         FsError::ConditionalWritesUnavailable { .. } => STATUS_MEDIA_WRITE_PROTECTED,
         // the endpoint has nowhere to put an object this size: windows has a
         // status for exactly that, and an app can act on it (split, or skip)
@@ -368,6 +371,7 @@ mod tests {
         let conflict = FsError::Conflict {
             entry: entry(),
             base: s3drive_namespace::Revision::none(),
+            copies: None,
         };
         assert_eq!(status_for(&conflict), STATUS_FILE_LOCK_CONFLICT);
     }
