@@ -17,7 +17,7 @@ use crate::support::Fixture;
 #[test]
 fn two_fixtures_never_share_a_store() {
     let mut first = Fixture::new("hygiene-same-tag");
-    let mut second = Fixture::new("hygiene-same-tag");
+    let second = Fixture::new("hygiene-same-tag");
 
     assert_ne!(first.dir.path(), second.dir.path());
 
@@ -30,7 +30,9 @@ fn two_fixtures_never_share_a_store() {
         .list_children(root)
         .expect("list children of the second fixture");
     assert!(
-        entries.iter().all(|entry| entry.name != "only-in-the-first.txt"),
+        entries
+            .iter()
+            .all(|entry| entry.name != "only-in-the-first.txt"),
         "the second fixture sees the first one's rows"
     );
 }
