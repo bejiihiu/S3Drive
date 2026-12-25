@@ -9,12 +9,14 @@
 
 pub mod byte_size;
 pub mod capability;
+pub mod edit;
 pub mod error;
 pub mod mount;
 pub mod root;
 
 pub use byte_size::ByteSize;
 pub use capability::{Addressing, CapabilitiesConfig, CapabilityState, checksum_by_name};
+pub use edit::{render_capabilities_table, upsert_capabilities};
 pub use error::ConfigError;
 pub use mount::{
     CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,
