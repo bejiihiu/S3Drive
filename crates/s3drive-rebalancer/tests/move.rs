@@ -66,7 +66,13 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let fleet = Arc::new(Fleet::builder(7).extend(profiles()).build());
+        Self::with_profiles(profiles())
+    }
+
+    /// The same fixture over a different set of member profiles, for a test whose
+    /// members have to advertise something the default ones do not.
+    fn with_profiles(profiles: Vec<MemberProfile>) -> Self {
+        let fleet = Arc::new(Fleet::builder(7).extend(profiles).build());
         let specs: Vec<MemberSpec> = fleet
             .member_ids()
             .iter()
@@ -153,9 +159,20 @@ impl Session {
     /// Put `bytes` at `key` on the source member and record the copy, which is what a
     /// completed write leaves behind. Returns the member's etag for the copy.
     fn seed(&self, key: &str, bytes: &[u8]) -> String {
+        self.seed_with(key, bytes, Some(stored_checksum(&digest(bytes))))
+    }
+
+    /// The same, with the catalog's digest left to the caller — the way a row written by
+    /// a build that spelled it differently looks.
+    fn seed_with(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        checksum: Option<s3drive_catalog::federation::Checksum>,
+    ) -> String {
         let etag = self.member(AWS).put_external(key, bytes);
         let mut put = CommittedPut::new(key, bytes.len() as u64, ObjectOrigin::Created, 2_000);
-        put.checksum = Some(stored_checksum(&digest(bytes)));
+        put.checksum = checksum;
         let mut location = CommittedLocation::new(AWS, key, LocationRole::Primary);
         location.member_etag = Some(etag.clone());
         location.member_size = Some(bytes.len() as u64);
@@ -185,6 +202,22 @@ impl Session {
                 Ok(row.get::<_, i64>(0)? as u64)
             })
         })
+    }
+
+    /// The digest the catalog stores for `key`, read the way a later run would.
+    fn stored_checksum(&self, key: &str) -> Option<s3drive_catalog::federation::Checksum> {
+        let key = key.to_owned();
+        let text = self.query(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            conn.query_row(
+                "SELECT checksum FROM objects WHERE key = ?1",
+                [key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        });
+        s3drive_catalog::federation::Checksum::parse_optional(text.as_deref()).unwrap()
     }
 
     fn locations(&self, key: &str) -> Vec<(String, String, String)> {
@@ -597,7 +630,20 @@ fn request(key: &str, bytes: &[u8], etag: &str) -> MoveRequest {
     }
 }
 
+/// The object's digest in the one spelling this project uses: base64, which is what the
+/// provider header carries and what the catalog stores.
 fn digest(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    s3drive_core::Checksum::from_digest(ChecksumAlgorithm::Sha256, &hasher.finalize())
+        .unwrap()
+        .value()
+        .to_owned()
+}
+
+/// The same digest in hex: a *display* form, and the shape a row written by an older
+/// build carries. Nothing in the move is allowed to compare it with anything.
+fn hex_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let mut out = String::new();
@@ -727,6 +773,121 @@ async fn a_source_that_changed_under_the_move_stops_it_before_a_write() {
         session.journal(KEY),
         vec!["pending".to_owned()],
         "the intent is left open for recovery, not quietly abandoned"
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_digest_in_another_spelling_is_refused_by_name() {
+    let world = World::new();
+    let session = world.session_with(reread(), plain);
+    // a row written by a build that spelled the digest in hex: the shape `copy_source`
+    // used to compute itself, which is why the two were compared as strings and a real
+    // pool refused its own bytes
+    let etag = session.seed_with(KEY, PAYLOAD, Some(stored_checksum(&hex_digest(PAYLOAD))));
+    let mut file = request(KEY, PAYLOAD, &etag);
+    file.checksum = Some(stored_checksum(&hex_digest(PAYLOAD)));
+    let writes = session.writes();
+
+    let error = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    match &error {
+        MoveError::ChecksumNotWire { key, reason } => {
+            assert_eq!(key, KEY);
+            assert!(
+                reason.contains(&hex_digest(PAYLOAD)),
+                "the refusal names the stored value: {reason}"
+            );
+            assert!(
+                reason.contains("base64 of a 32-byte SHA256 digest"),
+                "and the shape it had to have: {reason}"
+            );
+        }
+        other => panic!(
+            "a digest in another spelling is a typed refusal, never a silent \
+             SourceChanged and never a comparison: {other:?}"
+        ),
+    }
+    // refused in preflight: no bytes read, nothing written, no intent to settle
+    assert_eq!(
+        session.calls(AWS, Method::GetRange),
+        0,
+        "a plan this build cannot check costs no read"
+    );
+    assert_eq!(session.writes(), writes, "nothing reached the destination");
+    assert!(
+        session.journal(KEY).is_empty(),
+        "and no intent was recorded"
+    );
+    assert_eq!(session.locations(KEY).len(), 1);
+    assert_eq!(session.locations(KEY)[0].0, AWS, "the source is untouched");
+    assert_eq!(
+        session.member(R2).object(KEY),
+        None,
+        "and the destination holds nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_move_proven_by_the_members_own_checksum_needs_no_read_back() {
+    // the design's default (`verify = "checksum"`) over members that can answer one: the
+    // value the put carried is verified by the member against the body it received, and
+    // the head that follows reports the same string back
+    let world = World::with_profiles(
+        profiles()
+            .into_iter()
+            .map(|profile| profile.checksums(vec![ChecksumAlgorithm::Sha256]))
+            .collect(),
+    );
+    let session = world.session();
+    let etag = session.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+
+    let outcome = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        outcome.verified,
+        Verification::ProviderChecksum,
+        "the member's own answer proves the copy"
+    );
+    assert_eq!(
+        outcome.bytes_read,
+        PAYLOAD.len() as u64,
+        "the source read, and no read-back: the checksum replaced it"
+    );
+    assert!(outcome.source_removed);
+    let held = session
+        .member(R2)
+        .object_checksum(KEY)
+        .expect("the copy's digest");
+    assert_eq!(
+        held.value(),
+        digest(PAYLOAD),
+        "the destination holds the very digest the move wrote"
+    );
+    let stored = session
+        .stored_checksum(KEY)
+        .expect("the catalog keeps a digest");
+    assert_eq!(
+        stored.value,
+        digest(PAYLOAD),
+        "and the catalog stores it in the same spelling, which is what makes a real \
+         rebalance possible at all"
     );
 }
 

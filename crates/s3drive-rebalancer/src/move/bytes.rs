@@ -1,13 +1,12 @@
 //! The byte-moving half of a move: read the source in windows, write it
 //! created-new, prove it arrived, drop the source.
 
-use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use s3drive_catalog::federation::Checksum as StoredChecksum;
+use s3drive_catalog::federation::{Checksum as StoredChecksum, DigestShape};
 use s3drive_core::{ByteRange, Checksum, ChecksumAlgorithm, Etag, ReadCondition, WriteCondition};
 use s3drive_storage::{DeleteRequest, GetRangeRequest, HeadRequest, PutRequest, StorageError};
 
@@ -68,7 +67,9 @@ pub(super) async fn land(
         key: ends.key.clone(),
         data: buffer.into(),
         condition: WriteCondition::CreateNew,
-        checksum: Some(core_checksum(&digest)?),
+        // already the algorithm's wire form: the provider header and the catalog row
+        // this commit writes take the same string
+        checksum: Some(digest.clone()),
         content_type: None,
     };
     let permit = charge(throttle, request.bytes, cancel).await?;
@@ -102,6 +103,10 @@ pub(super) async fn land(
 
 /// Read the whole source in windows, hashing as it goes, and hand back the digest
 /// and the bytes.
+///
+/// The digest is a [`Checksum`] from the moment it exists: the comparison below is one
+/// wire value against another, so the encoding a stored row happens to use can only
+/// ever be *refused* ([`known_digest`]), never silently reconciled.
 async fn copy_source(
     ctx: &MoveCtx,
     request: &MoveRequest,
@@ -109,7 +114,7 @@ async fn copy_source(
     throttle: &Throttle,
     costs: &mut Costs,
     cancel: &CancellationToken,
-) -> Result<(String, Vec<u8>), MoveError> {
+) -> Result<(Checksum, Vec<u8>), MoveError> {
     let capacity = usize::try_from(request.bytes).map_err(|_| MoveError::TooLarge {
         bytes: request.bytes,
         ceiling: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
@@ -124,14 +129,16 @@ async fn copy_source(
         buffer.extend_from_slice(&data);
         offset += window;
     }
-    let digest = hex(&hasher.finalize());
-    if let Some(known) = known_sha256(&request.checksum)
+    let digest = digest_of(&hasher.finalize())?;
+    if let Some(known) = known_digest(&request.checksum, &request.key)?
         && known != digest
     {
         return Err(MoveError::SourceChanged {
             key: request.key.clone(),
             reason: format!(
-                "the bytes hash to {digest}, the catalog recorded {known}; nothing was written"
+                "the bytes hash to {}, the catalog recorded {}; nothing was written",
+                describe(&digest),
+                describe(&known)
             ),
         });
     }
@@ -263,12 +270,8 @@ pub(super) async fn verify(
                 });
             }
             match head.checksum.as_ref() {
-                Some(seen)
-                    if seen.clone().algorithm() == ChecksumAlgorithm::Sha256
-                        && seen.value() == landed.digest =>
-                {
-                    Ok(Verification::ProviderChecksum)
-                }
+                // one wire value against another: same algorithm, same spelling
+                Some(seen) if *seen == landed.digest => Ok(Verification::ProviderChecksum),
                 Some(_) => Err(MoveError::DestinationDiffers {
                     key: request.key.clone(),
                     expected: request.bytes,
@@ -294,7 +297,7 @@ pub(super) async fn read_back(
     copy: &LandedCopy,
     costs: &mut Costs,
     cancel: &CancellationToken,
-) -> Result<String, MoveError> {
+) -> Result<Checksum, MoveError> {
     let condition = condition_of(copy.etag.clone());
     let mut hasher = Sha256::new();
     let mut offset = 0_u64;
@@ -334,7 +337,7 @@ pub(super) async fn read_back(
         hasher.update(&read.data);
         offset += window;
     }
-    Ok(hex(&hasher.finalize()))
+    digest_of(&hasher.finalize())
 }
 
 /// Delete the source copy under its own etag, and say honestly what happened.
@@ -395,36 +398,57 @@ pub(super) fn condition_of(etag: Option<String>) -> ReadCondition {
     }
 }
 
-/// The digest a stored checksum names, when it is a sha256 one.
-pub(super) fn known_sha256(checksum: &Option<StoredChecksum>) -> Option<&str> {
-    checksum
-        .as_ref()
-        .filter(|stored| stored.algorithm.eq_ignore_ascii_case("sha256"))
-        .map(|stored| stored.value.as_str())
+/// The digest the catalog recorded for this object, in the spelling both sides use.
+///
+/// A hint in another shape — a hex digest stored by an older build or by a producer
+/// that has since been fixed — is a **typed refusal**, not a comparison. Re-encoding it
+/// here would make a real difference between the bytes and the catalog look like a
+/// match, and the move would delete the source of an object nobody verified.
+///
+/// # Errors
+///
+/// [`MoveError::ChecksumNotWire`] naming the stored value and the shape it had to have.
+pub(super) fn known_digest(
+    checksum: &Option<StoredChecksum>,
+    key: &str,
+) -> Result<Option<Checksum>, MoveError> {
+    let Some(stored) = checksum else {
+        return Ok(None);
+    };
+    match stored.to_core() {
+        Ok(known) if known.clone().algorithm() == ChecksumAlgorithm::Sha256 => Ok(Some(known)),
+        // a digest in another algorithm is not something this move can compare with the
+        // sha256 it computes; a hint nobody can use is not a broken row
+        Ok(_) | Err(DigestShape::UnknownAlgorithm(_)) => Ok(None),
+        Err(shape) => Err(MoveError::ChecksumNotWire {
+            key: key.to_owned(),
+            reason: shape.to_string(),
+        }),
+    }
 }
 
-fn core_checksum(digest: &str) -> Result<Checksum, MoveError> {
-    Checksum::new(ChecksumAlgorithm::Sha256, digest.to_owned()).map_err(|error| {
+/// A raw sha256 digest as the one value everything else compares against.
+pub(super) fn digest_of(digest: &[u8]) -> Result<Checksum, MoveError> {
+    Checksum::from_digest(ChecksumAlgorithm::Sha256, digest).map_err(|error| {
         MoveError::InvalidKey {
-            reason: error.to_string(),
+            reason: format!("a computed digest is not a checksum: {error}"),
         }
     })
 }
 
-/// A checksum as the catalog stores it: the tag travels with the value.
-pub(super) fn stored_checksum(digest: &str) -> StoredChecksum {
-    StoredChecksum {
-        algorithm: "sha256".to_owned(),
-        value: digest.to_owned(),
+/// A digest written for a human: the wire value, and the hex a reader can compare
+/// against an older log line.
+pub(super) fn describe(checksum: &Checksum) -> String {
+    let algorithm = checksum.clone().algorithm();
+    match checksum.hex() {
+        Some(hex) => format!("{algorithm}:{} (hex {hex})", checksum.value()),
+        None => format!("{algorithm}:{}", checksum.value()),
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+/// A checksum as the catalog stores it: the value goes in exactly as the wire spells it.
+pub(super) fn stored_checksum(digest: &Checksum) -> StoredChecksum {
+    StoredChecksum::from_core(digest)
 }
 
 /// The wall clock, for the catalog's stamps. The *planner* never reads a clock; the

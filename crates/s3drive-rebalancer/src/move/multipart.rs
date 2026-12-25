@@ -62,7 +62,7 @@ use s3drive_storage::{
 
 use super::super::plan::MoveRequest;
 use super::super::throttle::Throttle;
-use super::bytes::{charge, hex, known_sha256, read_back, read_window};
+use super::bytes::{self, charge, read_back, read_window};
 use super::{Costs, Ends, Landed, LandedCopy, MoveCtx, MoveError};
 
 /// What a streamed write answered when it could not land: the caller's error, and
@@ -331,8 +331,8 @@ async fn stream(
         }
     }
 
-    let digest = hex(&hasher.finalize());
-    if let Some(known) = known_sha256(&request.checksum)
+    let digest = bytes::digest_of(&hasher.finalize())?;
+    if let Some(known) = bytes::known_digest(&request.checksum, &request.key)?
         && known != digest
     {
         // too late to refuse before the write (the parts are already up), so the
@@ -340,7 +340,9 @@ async fn stream(
         return Err(MoveError::SourceChanged {
             key: request.key.clone(),
             reason: format!(
-                "the bytes hash to {digest}, the catalog recorded {known}; nothing was completed"
+                "the bytes hash to {}, the catalog recorded {}; nothing was completed",
+                bytes::describe(&digest),
+                bytes::describe(&known)
             ),
         });
     }

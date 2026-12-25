@@ -70,7 +70,7 @@ pub use types::{
 };
 
 use s3drive_core::{
-    ChecksumAlgorithm, Etag, MAX_PART_NUMBER, ObjectKey, ReadCondition, WriteCondition,
+    Checksum, ChecksumAlgorithm, Etag, MAX_PART_NUMBER, ObjectKey, ReadCondition, WriteCondition,
 };
 use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
@@ -105,7 +105,9 @@ pub(super) struct Costs {
 /// A copy that is at the destination, with the digest of the bytes it should hold.
 pub(super) struct Landed {
     pub(super) info: LandedCopy,
-    pub(super) digest: String,
+    /// The object's digest, in the one spelling every producer and consumer uses
+    /// (base64 for sha256): this is what goes to the member's put and to the catalog.
+    pub(super) digest: Checksum,
     /// Did an earlier attempt write these bytes (so this run read them back to learn
     /// their digest)?
     pub(super) adopted: bool,
@@ -329,6 +331,10 @@ fn preflight(
             member: request.from.as_str().to_owned(),
         });
     }
+    // the plan's digest has to be comparable before a byte is read: a row in another
+    // spelling fails the check only *after* the copy, and a refusal that late looks
+    // exactly like a source that really changed under the move (`SourceChanged`)
+    bytes::known_digest(&request.checksum, &request.key)?;
     if !ends
         .destination
         .capabilities()
