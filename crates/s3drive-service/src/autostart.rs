@@ -113,6 +113,26 @@ impl Autostart {
         }
     }
 
+    /// Ask the scheduler to start the task now, so the mount is up without a
+    /// sign-out. The scheduler says no when the task runs elevated and this
+    /// process does not; that is an answer, not a broken task -- the logon
+    /// trigger still fires.
+    pub fn run_now(&self) -> Result<(), ServiceError> {
+        let output = self.run(vec![
+            "/Run".to_owned(),
+            "/TN".to_owned(),
+            self.task_name.clone(),
+        ])?;
+        if output.success {
+            return Ok(());
+        }
+        Err(ServiceError::Command {
+            command: format!("schtasks.exe /Run /TN {}", self.task_name),
+            code: output.exit_code,
+            stderr: output.stderr.trim().to_owned(),
+        })
+    }
+
     /// Remove the task. Missing counts as success (desired end state holds).
     pub fn disable(&self) -> Result<bool, ServiceError> {
         let output = self.run(vec![
@@ -219,5 +239,30 @@ mod tests {
             autostart.enable(Path::new("C:/nope/s3drive.exe"), MOUNT_TASK_ARGS),
             Err(ServiceError::MissingBinary { .. })
         ));
+    }
+
+    #[test]
+    fn a_refused_run_now_is_reported_and_not_swallowed() {
+        let fake = FakeTasks::new(reply(false, "ERROR: Access is denied."));
+        let autostart = Autostart::new(MOUNT_TASK_NAME, fake.clone());
+        let error = autostart.run_now().unwrap_err();
+        assert!(error.to_string().contains("Access is denied"), "{error}");
+        assert_eq!(fake.calls.lock().unwrap()[0][0], "/Run");
+    }
+
+    #[test]
+    fn run_now_asks_for_the_task_by_name() {
+        let fake = FakeTasks::new(reply(true, ""));
+        let autostart = Autostart::new(MOUNT_TASK_NAME, fake.clone());
+        autostart.run_now().unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            vec![
+                "/Run".to_owned(),
+                "/TN".to_owned(),
+                MOUNT_TASK_NAME.to_owned()
+            ]
+        );
     }
 }
