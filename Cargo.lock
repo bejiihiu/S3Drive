@@ -2570,6 +2570,7 @@ dependencies = [
  "s3drive-capacity",
  "s3drive-catalog",
  "s3drive-pool",
+ "s3drive-testkit",
  "serde",
  "serde_json",
  "thiserror",

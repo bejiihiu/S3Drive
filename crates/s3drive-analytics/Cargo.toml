@@ -20,5 +20,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+s3drive-testkit = { path = "../s3drive-testkit" }
 # the report types carry what a `--json` surface prints; the test pins the shape
 serde_json = { workspace = true }
