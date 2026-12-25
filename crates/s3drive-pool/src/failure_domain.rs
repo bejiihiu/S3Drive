@@ -62,10 +62,13 @@ pub enum FailureDomain {
 ///
 /// This is the rule, not a member's label: the label itself comes from
 /// [`FailureDomain::derive`] or from what the operator wrote on the member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DomainScope {
     /// copies must sit with different providers.
+    #[default]
     Provider,
     /// copies must sit in different buckets.
     Bucket,

@@ -29,6 +29,7 @@ pub mod member_set;
 pub mod path;
 pub mod placement;
 pub mod provider;
+pub mod replication;
 pub mod runtime;
 
 pub use capacity::{
@@ -57,4 +58,7 @@ pub use placement::{
     PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis, Strategy,
 };
 pub use provider::ProviderKind;
+pub use replication::{
+    OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,
+};
 pub use runtime::MemberRuntime;
