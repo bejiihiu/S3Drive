@@ -11,6 +11,7 @@ use crate::byte_size::{ByteSize, parse_env};
 use crate::capability::{Addressing, CapabilityState, checksum_by_name};
 use crate::error::ConfigError;
 use crate::mount::MountConfig;
+use crate::pool::PoolConfig;
 
 fn default_log_level() -> String {
     "info".to_owned()
@@ -152,6 +153,12 @@ impl CacheConfig {
 }
 
 /// The whole configuration document.
+///
+/// `[pool]` is one federated volume: the members, the placement and replication
+/// policy and the control member, described once. It is optional, so every
+/// document written before the pool existed still loads unchanged, and it is a
+/// single table rather than a map because one machine mounts one pool today --
+/// see [`crate::pool`] for what several would change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -160,6 +167,8 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub mounts: BTreeMap<String, MountConfig>,
+    #[serde(default)]
+    pub pool: Option<PoolConfig>,
 }
 
 impl Config {
@@ -224,6 +233,33 @@ impl Config {
                 ));
             }
         }
+        if let Some(pool) = &self.pool {
+            pool.validate()?;
+            // the name is the pool's identity in the drive-letter table and in
+            // its catalog directory, so it may not also be a mount's.
+            if let Some(volume) = self.mounts.get(&pool.name) {
+                return Err(ConfigError::invalid(
+                    "pool.name",
+                    format!(
+                        "pool name {:?} is also a [mounts.<name>] table (bucket {:?}); the name \
+                         identifies the volume in the drive-letter table and the catalog \
+                         directory, so it has to be unique",
+                        pool.name, volume.bucket
+                    ),
+                ));
+            }
+            let letter = pool.normalized_drive_letter();
+            if let Some(other) = drive_letters.get(&letter) {
+                return Err(ConfigError::invalid(
+                    "mounts",
+                    format!(
+                        "drive letter {letter} is used by both the mount {other:?} and the pool \
+                         {:?}",
+                        pool.name
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -240,6 +276,13 @@ impl Config {
     /// `S3DRIVE_CAP_CHECKSUMS` (comma-separated names), `S3DRIVE_CAP_ADDRESSING`,
     /// `S3DRIVE_UNCONDITIONAL_COMMITS`, `S3DRIVE_USE_INSTALLER_CREDENTIALS`,
     /// `S3DRIVE_CREDENTIALS_FILE`. Anything else in the environment is ignored.
+    ///
+    /// Mount-level names reach `[mounts.<name>]` and nothing else: a pool's
+    /// member set is not an environment decision. Which buckets a pool writes to
+    /// is the threat model's T4 (an endpoint the attacker controls gets the
+    /// member's signature), so it is decided by the document, and a variable
+    /// that quietly re-pointed a member would be the exact hole the endpoint
+    /// policy exists to close.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         if let Some(value) = env_var("S3DRIVE_LOG_LEVEL") {
             self.global.log_level = value;

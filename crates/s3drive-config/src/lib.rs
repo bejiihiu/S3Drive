@@ -12,6 +12,7 @@ pub mod capability;
 pub mod edit;
 pub mod error;
 pub mod mount;
+pub mod pool;
 pub mod root;
 pub mod shape;
 
@@ -22,6 +23,10 @@ pub use error::ConfigError;
 pub use mount::{
     CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,
     OnConflict, RetryConfig,
+};
+pub use pool::{
+    CapacitySection, CostSection, MetadataSection, Micros, PlacementRuleSection, PlacementSection,
+    PoolConfig, PoolMember, ReplicationRuleSection, ReplicationSection, UsageSection, UsageSource,
 };
 pub use root::Config;
 pub use shape::VolumeShape;
