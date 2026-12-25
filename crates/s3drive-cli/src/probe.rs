@@ -84,8 +84,9 @@ pub fn run(config_path: &Path, mount: Option<&str>, write: bool) -> Result<Outco
         ))
         .map_err(|error| {
             CliError::message(format!(
-                "the endpoint {} was not probed, so nothing was recorded: {error}",
-                mount.endpoint
+                "the endpoint {} was not probed, so nothing was recorded: {}",
+                mount.endpoint,
+                failure(&error)
             ))
         })?;
 
@@ -106,6 +107,35 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
         .enable_all()
         .build()
         .map_err(|error| CliError::message(format!("the local runtime could not start: {error}")))
+}
+
+/// The probe's failure, in the sentence a person can act on.
+///
+/// `StorageError`'s own `Display` prints the derived form (`provider errorSome`);
+/// what belongs on this screen is the provider's own sentence, its code when
+/// there is one, and -- for the one failure that is a configuration mistake
+/// rather than an endpoint's answer -- where the keys should come from.
+fn failure(error: &s3drive_storage::StorageError) -> String {
+    let mut text = match error {
+        s3drive_storage::StorageError::Provider {
+            code: Some(code),
+            message,
+        } => format!("{code}: {message}"),
+        s3drive_storage::StorageError::Provider {
+            code: None,
+            message,
+        } => message.clone(),
+        other => other.to_string(),
+    };
+    if text.contains("SdkCredentialsNotLoaded") {
+        text.push_str(
+            " -- this mount signs with the SDK's own chain (use_installer_credentials = false) \
+             and it found no keys: store them with `s3drive setup reconfigure`, point \
+             `credentials_file` at the file they are in, or export AWS_ACCESS_KEY_ID and \
+             AWS_SECRET_ACCESS_KEY",
+        );
+    }
+    text
 }
 
 /// The probe the setup wizard asks for.
