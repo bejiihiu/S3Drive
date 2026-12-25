@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use s3drive_cache::{CacheConfig, CacheEngine, CacheMode as EngineCacheMode};
-use s3drive_config::{CacheMode, Config, MountConfig};
+use s3drive_config::{CacheMode, Config, MountConfig, OnConflict};
+use s3drive_consistency::conflict::ConflictPolicy;
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
 use s3drive_namespace::{EntryId, ManagedConfig, NamespaceMode, NativeConfig};
@@ -267,9 +268,44 @@ async fn build(
     })
 }
 
+/// Open the engine for a one-shot maintenance command: same index, store,
+/// cache and engine settings a mount would use, without the start-up passes,
+/// the pin warm-up or a drive letter.
+///
+/// This is what `s3drive conflicts resolve` needs: the decision is applied with
+/// the commit machinery, but nothing about the mount is settled or warmed, and
+/// no volume appears. The caller owns the runtime; the returned token cancels
+/// the engine's store calls when the process is done.
+///
+/// # Errors
+///
+/// the index cannot be opened, the provider configuration is refused, the cache
+/// or the engine cannot be built.
+pub async fn open_maintenance(
+    name: &str,
+    config: &Config,
+    mount: &MountConfig,
+    layout: &Layout,
+) -> Result<Arc<FileEngine>, CliError> {
+    let mode = namespace_mode(name, mount)?;
+    let index = MetadataDb::open(&layout.index(name), mode, SystemTime::now())?;
+    let store = open_store(name, mount, config)?;
+    let cancel = CancellationToken::new();
+    let index = shared_index(index);
+    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
+    let engine = FileEngine::with_shared_index(
+        index,
+        store,
+        cache,
+        engine_config(name, mount, layout),
+        cancel,
+    )
+    .await?;
+    Ok(Arc::new(engine))
+}
+
 /// The bucket client for one mount: endpoint, region, credentials, the stated
 /// provider profile, one retry budget and the global concurrency cap.
-///
 /// The profile is not a detail: an endpoint nobody confirmed refuses every
 /// write that needs a condition, so what the document says here decides
 /// whether the volume can write at all.
@@ -321,8 +357,8 @@ pub(crate) async fn open_cache(
     ))
 }
 
-/// The engine's own settings: staging, part size, part concurrency, and the
-/// ceiling on one store call.
+/// The engine's own settings: staging, part size, part concurrency, the
+/// ceiling on one store call, and where a commit conflict is catalogued.
 fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConfig {
     EngineConfig::new(layout.staging(name))
         .with_part_size(mount.multipart.part_size.as_bytes())
@@ -339,6 +375,19 @@ fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConf
         // the ttl is what keeps this from being one head per file open
         .with_revalidate_on_open(mount.revalidate_on_open)
         .with_revalidate_ttl(std::time::Duration::from_millis(mount.revalidate_ttl_ms))
+        // a conflict is copied here before anything is dropped or overwritten,
+        // and the document says who wins when nobody is asked
+        .with_conflicts(layout.conflicts(name), conflict_policy(mount.on_conflict))
+}
+
+/// The document's conflict policy in the engine's terms.
+#[must_use]
+pub fn conflict_policy(mode: OnConflict) -> ConflictPolicy {
+    match mode {
+        OnConflict::Manual => ConflictPolicy::Manual,
+        OnConflict::Local => ConflictPolicy::LocalWins,
+        OnConflict::Remote => ConflictPolicy::RemoteWins,
+    }
 }
 
 /// The RAM tier: a tenth of the disk budget, kept between the floor and the
