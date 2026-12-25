@@ -189,7 +189,7 @@ fn physical_key(raw: &str) -> Result<ObjectKey, StorageError> {
 ///
 /// A clock before the epoch answers `0`: the catalog reads it as 1970, which is stale
 /// rather than fatal, and every consumer of the number is a timestamp.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {

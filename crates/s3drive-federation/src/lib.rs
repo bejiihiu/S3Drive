@@ -77,8 +77,8 @@ use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
 use s3drive_catalog::federation::control::{ControlArea, ControlRecord};
 use s3drive_catalog::federation::{
-    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport, journal,
-    objects::ObjectError, snapshot,
+    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport, counters,
+    journal, objects::ObjectError, snapshot,
 };
 use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_pool::{
@@ -588,6 +588,10 @@ pub struct FederatedStore {
     control: Option<Arc<ControlArea>>,
     /// Committed operations since the last snapshot the control area took.
     since_snapshot: AtomicU64,
+    /// Reads served since the last flush, keyed by (UTC day, member). A read costs no
+    /// transaction here: the next commit (or the clean close) adds the batch to
+    /// `counters_daily` in a transaction that already exists.
+    pending_traffic: Mutex<BTreeMap<(String, String), counters::Traffic>>,
 }
 
 impl FederatedStore {
@@ -778,6 +782,11 @@ impl FederatedStore {
     /// The clean-close half: one snapshot of the catalog, once, when the mount goes
     /// down without a crash.
     ///
+    /// The day's read counters go first: they live in memory (a read must not cost a
+    /// transaction), and this is the last moment they can reach the catalog. A session
+    /// that ends by a crash loses them, which is why the count is labelled as the
+    /// store's own.
+    ///
     /// `Ok(())` when there is no control area to write to (nothing owed), `Err` with
     /// the sentence to print when there was one and it refused.
     ///
@@ -785,10 +794,68 @@ impl FederatedStore {
     ///
     /// as [`Self::write_control_snapshot`].
     pub async fn close(&self) -> Result<(), String> {
+        self.flush_traffic().await;
         if self.control.is_none() {
             return Ok(());
         }
         self.write_control_snapshot().await
+    }
+
+    /// Count one served read against the member that answered it.
+    ///
+    /// In memory, never a transaction: a counter that cost a write per read would put a
+    /// sqlite commit behind every `GetObject`. [`Self::flush_traffic`] adds the batch
+    /// to `counters_daily` in the next commit's transaction or at the clean close.
+    pub fn note_read(&self, member: &MemberId, bytes: u64, now_ms: u64) {
+        let Some(day) = s3drive_utils::utc_day(now_ms) else {
+            return;
+        };
+        let key = (day, member.as_str().to_owned());
+        let mut pending = self
+            .pending_traffic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = pending.entry(key).or_default();
+        *entry = entry.plus(counters::Traffic::read(bytes));
+    }
+
+    /// Take what [`Self::note_read`] collected. Nothing is left behind: a failed flush
+    /// loses at most the reads since the last successful one, and says so in the log.
+    fn take_pending(&self) -> Vec<((String, String), counters::Traffic)> {
+        let mut pending = self
+            .pending_traffic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *pending).into_iter().collect()
+    }
+
+    /// Add the reads collected since the last flush to `counters_daily`, in one
+    /// transaction.
+    ///
+    /// This is where the batch is paid for: once per commit (the write paths call it at
+    /// the end of an operation) and once at the clean close, never per read.
+    pub async fn flush_traffic(&self) {
+        let pending = self.take_pending();
+        if pending.is_empty() {
+            return;
+        }
+        let answer = self
+            .catalog
+            .write(move |tx| {
+                for ((day, member), traffic) in &pending {
+                    counters::add(tx, day, member, traffic)?;
+                }
+                Ok(())
+            })
+            .await;
+        match answer {
+            Ok(()) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "the day's read counters could not be recorded; the next flush covers the reads \
+                 after this one"
+            ),
+        }
     }
 
     /// Record what one call to a member observed, and write the catalogue row when the
@@ -1148,6 +1215,7 @@ impl FederatedStoreBuilder {
             caps,
             control: self.control,
             since_snapshot: AtomicU64::new(0),
+            pending_traffic: Mutex::new(BTreeMap::new()),
         })
     }
 }

@@ -13,6 +13,9 @@ workspace = true
 # the control area's record chain: blake3::keyed_hash over prev_mac || seq || payload
 blake3 = { workspace = true }
 bytes = { workspace = true }
+# the one UTC day spelling the counters column takes; the workspace keeps the date maths
+# in one place (this is not a date crate)
+s3drive-utils = { path = "../s3drive-utils" }
 # the pool catalog is its own sqlite file, migrated by the same hand-rolled
 # runner the metadata store uses (a migration crate would pin another rusqlite)
 rusqlite = { workspace = true }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::objects;
-use s3drive_catalog::federation::{JournalOp, JournalState, LocationRow};
+use s3drive_catalog::federation::{JournalOp, JournalState, LocationRow, counters};
 use s3drive_core::{Etag, ReadCondition, WriteCondition};
 use s3drive_pool::MemberId;
 use s3drive_storage::{DeleteRequest, StorageError, ensure_not_cancelled};
@@ -230,6 +230,7 @@ async fn object_delete(
     // one record for the whole delete, whatever the member count: the record carries a
     // row per member and costs one extra PUT, the same as a put's
     store.record_control(&committed_seqs, now).await;
+    store.flush_traffic().await;
     Ok(())
 }
 
@@ -286,9 +287,13 @@ async fn confirm_deleted(
 ) -> Result<(), StorageError> {
     let key = key.to_owned();
     let member = member.to_owned();
+    let day = s3drive_utils::utc_day(now);
     store
         .catalog()
         .write(move |tx| {
+            if let Some(day) = &day {
+                counters::add(tx, day, &member, &counters::Traffic::delete())?;
+            }
             objects::commit_deleted_copy(tx, &key, &member)?;
             commit::mark_committed(tx, intent, JournalState::Pending, now)?;
             Ok(())

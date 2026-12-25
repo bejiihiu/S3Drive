@@ -35,6 +35,7 @@
 //! | `multipart` | the upload map and the `fed1:<member>:<raw>` codec |
 //! | `snapshot` | snapshot write and restore |
 //! | `control` | the control area over `Arc<dyn ObjectStore>`: records, snapshot lookup, compaction |
+//! | [`counters`] | the day's traffic per member: the only writer of `counters_daily`'s traffic columns |
 //! | [`registry`] | the `members` table: `sync_members` from the pool document, `members`, `member` |
 //!
 //! Row structs are row *mappers* and nothing else: `from_row` takes a
@@ -60,6 +61,7 @@
 //!   is [`control`]'s job.
 
 pub mod control;
+pub mod counters;
 pub mod db;
 pub mod error;
 pub mod journal;

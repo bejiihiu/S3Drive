@@ -49,7 +49,7 @@
 mod format;
 mod parse;
 
-pub use format::format_rfc3339_secs;
+pub use format::{format_rfc3339_secs, utc_day};
 pub use parse::{TimestampError, parse_rfc3339, parse_rfc3339_strict};
 
 #[cfg(test)]

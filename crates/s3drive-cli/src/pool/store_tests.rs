@@ -605,3 +605,72 @@ fn write_config_records_the_new_mode() {
     );
     assert!(world.dir.join("config.toml.bak").is_file(), "a .bak first");
 }
+
+// ---------------------------------------------------------------------------
+// analytics
+// ---------------------------------------------------------------------------
+
+/// `pool analytics` fills the day it prints and prunes the days it no longer keeps.
+///
+/// Before this wiring, neither `rollup` nor `prune` had a caller: the history table
+/// said "no day has a recorded sample" forever and nothing ever left the table.
+#[test]
+fn analytics_rolls_today_up_and_prunes_the_window_out() {
+    let world = World::new("analytics-day");
+    world.seed("a.bin", b"1234", &["aws"], 1);
+    // a row from before the retention window, as an old session would have left it
+    world
+        .catalog()
+        .write::<(), rusqlite::Error>(|tx| {
+            tx.execute(
+                "INSERT INTO counters_daily(day, member_id, puts) VALUES ('2000-01-01', 'aws', 3)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = world
+        .run(PoolCommand::Analytics {
+            name: Some("prod".to_owned()),
+            days: 7,
+            json: false,
+        })
+        .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        report.text.contains("history:    1 day"),
+        "today's sample was rolled up and printed: {}",
+        report.text
+    );
+    assert!(
+        !report.text.contains("no day has a recorded sample"),
+        "{}",
+        report.text
+    );
+
+    let old: i64 = world
+        .catalog()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM counters_daily WHERE day = '2000-01-01'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(old, 0, "the day outside the window was pruned");
+
+    // and the day the report printed is the day the catalog now holds
+    let today: i64 = world
+        .catalog()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM counters_daily WHERE objects > 0",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(today >= 1, "the rollup wrote its own sample for today");
+}

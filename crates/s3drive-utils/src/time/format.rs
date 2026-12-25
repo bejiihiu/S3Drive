@@ -50,6 +50,31 @@ pub fn format_rfc3339_secs(time: SystemTime) -> String {
     )
 }
 
+/// The UTC calendar day an instant falls in, as `YYYY-MM-DD`.
+///
+/// This is the shape `counters_daily.day` stores and `s3drive_analytics::Day` parses:
+/// one spelling for the column and for everybody who reads it. `None` outside years
+/// 1..=9999, which is the range both sides understand — a caller with an impossible
+/// clock gets no day rather than a string nobody can read back.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(s3drive_utils::time::utc_day(0).as_deref(), Some("1970-01-01"));
+/// assert_eq!(
+///     s3drive_utils::time::utc_day(1_797_724_800_000).as_deref(),
+///     Some("2026-12-20")
+/// );
+/// ```
+#[must_use]
+pub fn utc_day(ms: u64) -> Option<String> {
+    let days = i64::try_from(ms / 86_400_000).ok()?;
+    let (year, month, day) = civil_from_days(days);
+    (1..=9999)
+        .contains(&year)
+        .then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
 /// Days since the Unix epoch to a proleptic Gregorian date. This is Howard
 /// Hinnant's `civil_from_days`; it is here because the alternative is a date
 /// crate for one line of output.
@@ -81,6 +106,25 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_day_is_the_utc_calendar_day() {
+        assert_eq!(utc_day(0).as_deref(), Some("1970-01-01"));
+        // 2026-12-20T00:00:00Z is 1_797_724_800 seconds
+        let start = 1_797_724_800_000;
+        assert_eq!(utc_day(start).as_deref(), Some("2026-12-20"));
+        assert_eq!(
+            utc_day(start + 86_400_000 - 1).as_deref(),
+            Some("2026-12-20"),
+            "the last millisecond of a day still belongs to it"
+        );
+        assert_eq!(utc_day(start + 86_400_000).as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            utc_day(u64::MAX),
+            None,
+            "a clock past year 9999 has no day the column can hold"
+        );
+    }
 
     #[test]
     fn the_timestamp_is_rfc3339_utc() {

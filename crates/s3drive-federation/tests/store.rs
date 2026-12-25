@@ -228,6 +228,37 @@ impl Harness {
             );
         }
     }
+
+    /// One member's traffic summed over every day: puts, gets, deletes, bytes written,
+    /// bytes read.
+    async fn traffic(&self, member: &str) -> (u64, u64, u64, u64, u64) {
+        let member = member.to_owned();
+        self.store
+            .catalog()
+            .read(move |catalog| {
+                catalog.read(|conn| {
+                    conn.query_row(
+                        "SELECT COALESCE(SUM(puts), 0), COALESCE(SUM(gets), 0),
+                                COALESCE(SUM(deletes), 0), COALESCE(SUM(bytes_written), 0),
+                                COALESCE(SUM(bytes_read), 0)
+                           FROM counters_daily WHERE member_id = ?1",
+                        rusqlite::params![member],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                row.get::<_, i64>(1)? as u64,
+                                row.get::<_, i64>(2)? as u64,
+                                row.get::<_, i64>(3)? as u64,
+                                row.get::<_, i64>(4)? as u64,
+                            ))
+                        },
+                    )
+                    .map_err(Into::into)
+                })
+            })
+            .await
+            .unwrap()
+    }
 }
 
 fn key(raw: &str) -> ObjectKey {
@@ -1021,6 +1052,78 @@ async fn a_pool_missing_an_adapter_is_refused_at_construction() {
         Err(StoreError::MissingStore { member }) => assert_eq!(member, "ghost"),
         Err(other) => panic!("expected MissingStore, got {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// the day's traffic
+// ---------------------------------------------------------------------------
+
+/// Puts and deletes are counted in the transaction that commits them; reads are held
+/// in memory and added by the next commit — never a transaction per read.
+///
+/// Before this wiring, `counters_daily` had no writer at all and `pool analytics`
+/// could never fill its history.
+#[tokio::test]
+async fn traffic_is_counted_in_the_commit_and_reads_ride_the_next_one() {
+    let harness = Harness::new(21, Shape::default()).await;
+    assert_eq!(harness.traffic(CONTROL).await, (0, 0, 0, 0, 0));
+
+    let seam: &dyn ObjectStore = &harness.store;
+    seam.put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    let (puts, gets, _, written, read) = harness.traffic(CONTROL).await;
+    assert_eq!(
+        (puts, written),
+        (1, 5),
+        "the commit counted the put and its bytes"
+    );
+    assert_eq!((gets, read), (0, 0), "nothing was read yet");
+
+    seam.get_range(whole("docs/a.txt"), cancel()).await.unwrap();
+    let (_, gets, _, _, read) = harness.traffic(CONTROL).await;
+    assert_eq!(
+        (gets, read),
+        (0, 0),
+        "a read costs no transaction: the count sits in memory"
+    );
+
+    // the next commit carries the read, in its own transaction
+    seam.put(creating("docs/b.txt", b"world!"), cancel())
+        .await
+        .unwrap();
+    let (puts, gets, _, written, read) = harness.traffic(CONTROL).await;
+    assert_eq!((puts, written), (2, 11));
+    assert_eq!((gets, read), (1, 5), "the next commit flushed the read");
+
+    seam.delete(DeleteRequest::new(key("docs/a.txt")), cancel())
+        .await
+        .unwrap();
+    let (_, _, deletes, _, _) = harness.traffic(CONTROL).await;
+    assert_eq!(deletes, 1, "the delete was counted with its commit");
+}
+
+/// Below the snapshot interval nothing reads the counters back into a snapshot — and a
+/// clean close flushes what memory still holds.
+#[tokio::test]
+async fn a_clean_close_flushes_the_reads_that_no_commit_carried() {
+    let harness = Harness::new(22, Shape::default()).await;
+    let seam: &dyn ObjectStore = &harness.store;
+    seam.put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    seam.get_range(whole("docs/a.txt"), cancel()).await.unwrap();
+    assert_eq!(
+        harness.traffic(CONTROL).await.1,
+        0,
+        "still in memory before the close"
+    );
+    harness.store.close().await.unwrap();
+    assert_eq!(
+        harness.traffic(CONTROL).await.1,
+        1,
+        "the clean close added the day's reads to the catalog"
+    );
 }
 
 // ---------------------------------------------------------------------------
