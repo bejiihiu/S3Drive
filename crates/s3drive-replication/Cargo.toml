@@ -1,0 +1,15 @@
+[package]
+name = "s3drive-replication"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Copy accounting for a pool: which copies satisfy a policy, what is degraded, what to repair, in which order to read"
+
+[lints]
+workspace = true
+
+[dependencies]
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-pool = { path = "../s3drive-pool" }
+thiserror = { workspace = true }
