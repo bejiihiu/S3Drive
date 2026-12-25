@@ -839,6 +839,32 @@ pub async fn open_maintenance(
     Ok(Arc::new(engine))
 }
 
+/// The options every bucket client gets, whichever document described it.
+///
+/// A single mount and one pool member differ in exactly one thing: which keys
+/// they sign with. Everything else -- endpoint, region, request style, the
+/// stated provider profile, one retry budget, the global concurrency cap -- is
+/// this function, so the two paths cannot drift into two different ideas of
+/// what an adapter is configured with.
+pub(crate) fn bucket_client(
+    config: &Config,
+    bucket: &str,
+    region: &str,
+    endpoint: &str,
+    path_style: bool,
+    capabilities: s3drive_storage::Capabilities,
+    retry: s3drive_utils::RetryPolicy,
+) -> S3StoreConfig {
+    let limit = usize::try_from(config.global.max_concurrent_requests).unwrap_or(usize::MAX);
+    S3StoreConfig::new(bucket)
+        .with_region(region)
+        .with_endpoint_url(endpoint)
+        .with_force_path_style(path_style)
+        .with_capabilities(capabilities)
+        .with_max_concurrent_requests(limit.max(1))
+        .with_retry_policy(retry)
+}
+
 /// The bucket client for one mount: endpoint, region, credentials, the stated
 /// provider profile, one retry budget and the global concurrency cap.
 /// The profile is not a detail: an endpoint nobody confirmed refuses every
@@ -849,14 +875,15 @@ pub(crate) fn open_store(
     mount: &MountConfig,
     config: &Config,
 ) -> Result<Arc<dyn ObjectStore>, CliError> {
-    let limit = usize::try_from(config.global.max_concurrent_requests).unwrap_or(usize::MAX);
-    let mut builder = S3StoreConfig::new(&mount.bucket)
-        .with_region(&mount.region)
-        .with_endpoint_url(&mount.endpoint)
-        .with_force_path_style(mount.capabilities.addressing.is_path_style())
-        .with_capabilities(provider::capabilities(&mount.capabilities))
-        .with_max_concurrent_requests(limit.max(1))
-        .with_retry_policy(mount.retry.to_policy());
+    let mut builder = bucket_client(
+        config,
+        &mount.bucket,
+        &mount.region,
+        &mount.endpoint,
+        mount.capabilities.addressing.is_path_style(),
+        provider::capabilities(&mount.capabilities),
+        mount.retry.to_policy(),
+    );
     if mount.use_installer_credentials {
         // the keys the install wrote; a missing file is an error, never a
         // silent fall back to the SDK chain -- that would sign as a different

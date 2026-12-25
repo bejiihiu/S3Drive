@@ -34,7 +34,6 @@ use s3drive_fs::SharedIndex;
 use s3drive_namespace::{EntryId, ManagedConfig};
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle, MemberSpec, PlacementError, Pool};
-use s3drive_provider_s3::S3StoreConfig;
 use s3drive_storage::ObjectStore;
 use s3drive_winfsp::volume::{POOL_VOLUME_INFO_TIMEOUT_MS, VolumeCapacity};
 
@@ -160,7 +159,6 @@ pub(crate) fn members(
     config: &Config,
     data_dir: &Path,
 ) -> Result<Vec<Member>, CliError> {
-    let limit = usize::try_from(config.global.max_concurrent_requests).unwrap_or(usize::MAX);
     let retry = RetryConfig::default().to_policy();
     let mut fleet = Vec::with_capacity(document.members.len());
     for entry in &document.members {
@@ -176,13 +174,16 @@ pub(crate) fn members(
             })?
             .clone();
 
-        let mut builder = S3StoreConfig::new(&spec.bucket)
-            .with_region(&spec.region)
-            .with_endpoint_url(spec.endpoint.as_str())
-            .with_force_path_style(entry.addressing.is_path_style())
-            .with_capabilities(provider::capabilities(&entry.capabilities))
-            .with_max_concurrent_requests(limit.max(1))
-            .with_retry_policy(retry.clone());
+        // the same options a single mount gets, filled from the member's row
+        let mut builder = super::bucket_client(
+            config,
+            &spec.bucket,
+            &spec.region,
+            spec.endpoint.as_str(),
+            entry.addressing.is_path_style(),
+            provider::capabilities(&entry.capabilities),
+            retry.clone(),
+        );
         if entry.use_installer_credentials {
             // the keys this member was set up with; a missing file is an error
             // and never a quiet fall back to whatever the SDK chain finds
