@@ -144,14 +144,21 @@ for building from source.
 ## Quick start
 
 ```
-s3drive setup             # install: bucket, drive letter and autostart
+s3drive setup             # wizard: bucket, letter, autostart, keys, endpoint check
+s3drive probe --mount default --write   # measure the endpoint, record the profile
 s3drive config validate   # check the configuration document
-s3drive doctor            # pre-flight: config, drive letters, endpoints
+s3drive doctor            # pre-flight: config, drive letters, profile, endpoints
 s3drive status            # config, service and cache on one screen
 s3drive cache inspect     # what the disk cache holds right now
 s3drive service install   # register the Windows service
 s3drive service autostart status   # is the logon task in the scheduler?
 ```
+
+The wizard measures the endpoint before it writes the configuration, so a
+fresh install can save: `[mounts.<name>.capabilities]` is a measurement,
+not an empty table. If you configure the document by hand, `s3drive
+probe --mount <name> --write` fills it in; until it does, the volume mounts
+read-only and `s3drive doctor` says so.
 
 These commands exist and are tested. The mount commands work too, in a
 build compiled with `--features winfsp-host` (and WinFsp 2.2
@@ -159,9 +166,9 @@ installed): `s3drive mount` runs a volume in the foreground until
 `s3drive unmount` or Ctrl+C takes it down, `s3drive mount --all` starts
 one such process per enabled mount and supervises them, and
 `s3drive mounts` says what is live. Without the feature the mount
-commands exit with a distinct "engine not linked" code. The installer
-wizard exists as a separate `installer` binary, not yet as an
-`s3drive install` subcommand. The exact flags are documented in
+commands exit with a distinct "engine not linked" code. The setup wizard
+ships in the same executable (`s3drive setup`, and a copy named
+`installer.exe` reaches it too). The exact flags are documented in
 [docs/cli.md](docs/cli.md), the multi-volume design in
 [docs/architecture/multi-mount.md](docs/architecture/multi-mount.md), and
 the configuration file format with an annotated example lives in

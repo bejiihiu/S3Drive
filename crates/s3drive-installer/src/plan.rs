@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use s3drive_config::mount::{MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES};
 use s3drive_config::root::{CacheConfig, GlobalConfig};
 use s3drive_config::{
-    ByteSize, CacheMode, Config, MountConfig, MultipartConfig, NamespaceMode, RetryConfig,
+    ByteSize, CacheMode, CapabilitiesConfig, Config, MountConfig, MultipartConfig, NamespaceMode,
+    RetryConfig,
 };
 
 use crate::error::InstallerError;
@@ -150,6 +151,16 @@ pub struct InstallPlan {
     pub retry_attempts: u32,
     pub autostart: AutostartMode,
     pub telemetry: TelemetryLevel,
+    /// What this endpoint supports. The mount refuses every conditional write a
+    /// profile does not confirm, so an install that leaves this empty hands over
+    /// a volume that mounts and cannot save -- which is what [`Self::probe`] is
+    /// for.
+    pub capabilities: CapabilitiesConfig,
+    /// Measure the endpoint before the document is written, and record what it
+    /// answers here. On by default for an install; off in an unattended file
+    /// unless it says `probe = true`, because a fleet job that talks to the
+    /// network on its own is a surprise nobody asked for.
+    pub probe: bool,
 }
 
 impl InstallPlan {
@@ -172,6 +183,10 @@ impl InstallPlan {
             retry_attempts: 5,
             autostart,
             telemetry: TelemetryLevel::Info,
+            capabilities: CapabilitiesConfig::default(),
+            // an install that nobody scripted measures its endpoint: leaving
+            // this off is how the first save turns into a support ticket
+            probe: true,
         }
     }
 
@@ -267,11 +282,11 @@ impl InstallPlan {
                 max_attempts: self.retry_attempts,
                 ..RetryConfig::default()
             },
-            // the wizard has no way to probe an endpoint yet, and guessing a
-            // capability is how a write silently loses data: the document says
-            // nothing, so the mount warns and the first commit refuses until a
-            // profile is stated (or a probe fills it in)
-            capabilities: s3drive_config::CapabilitiesConfig::default(),
+            // the measured profile, or nothing. A probe that never ran or never
+            // got an answer leaves the honest default in place: the mount
+            // warns, and the first commit refuses with the reason instead of
+            // overwriting somebody else's version
+            capabilities: self.capabilities.clone(),
             unconditional_commits: false,
             revalidate_on_open: true,
             revalidate_ttl_ms: s3drive_config::mount::DEFAULT_REVALIDATE_TTL_MS,
@@ -325,6 +340,10 @@ impl InstallPlan {
             autostart: AutostartMode::LogonTask,
             telemetry: TelemetryLevel::parse(&config.global.log_level)
                 .unwrap_or(TelemetryLevel::Info),
+            // what the machine already recorded: a reconfigure that dropped it
+            // would turn a working volume back into a read-only one
+            capabilities: mount.capabilities.clone(),
+            probe: true,
         })
     }
 
@@ -372,6 +391,7 @@ impl InstallPlan {
                 self.autostart.description().to_owned(),
             ),
             ("Telemetry".to_owned(), self.telemetry.to_string()),
+            ("Provider".to_owned(), self.provider_summary()),
             ("Access key".to_owned(), credentials.masked_access_key()),
         ]
     }
@@ -394,6 +414,23 @@ impl InstallPlan {
                  `s3drive mount --all` yourself."
                     .to_owned(),
             ],
+        }
+    }
+
+    /// One line about what the endpoint is known to support, in the words the
+    /// confirmation screen has room for.
+    pub fn provider_summary(&self) -> String {
+        if !self.capabilities.is_unproven() {
+            return format!(
+                "conditional writes {} ({})",
+                self.capabilities.conditional_writes.as_str(),
+                if self.probe { "measured" } else { "stated" }
+            );
+        }
+        if self.probe {
+            "not measured yet: a read-only volume unless the check passes".to_owned()
+        } else {
+            "not probed: the volume will mount and refuse to write".to_owned()
         }
     }
 }
@@ -634,6 +671,11 @@ mod tests {
             retry_attempts: 5,
             autostart: AutostartMode::Service,
             telemetry: TelemetryLevel::Info,
+            capabilities: CapabilitiesConfig {
+                conditional_writes: s3drive_config::CapabilityState::Confirmed,
+                ..CapabilitiesConfig::default()
+            },
+            probe: true,
         }
     }
 
@@ -808,6 +850,50 @@ mod tests {
         }
         assert_eq!(parse_autostart("NONE").unwrap(), AutostartMode::None);
         assert!(parse_autostart("sometimes").is_err());
+    }
+
+    #[test]
+    fn a_measured_profile_lands_in_the_document_and_a_reconfigure_keeps_it() {
+        let plan = plan();
+        let config = plan.to_config().unwrap();
+        assert_eq!(
+            config.mounts[DEFAULT_MOUNT_NAME].capabilities,
+            plan.capabilities
+        );
+        assert!(!config.mounts[DEFAULT_MOUNT_NAME].capabilities.is_unproven());
+
+        // a reconfigure reads the document back: dropping the profile there
+        // would turn a working volume into a read-only one
+        let rebuilt = InstallPlan::from_config(&config, None).unwrap();
+        assert_eq!(rebuilt.capabilities, plan.capabilities);
+        assert!(rebuilt.probe, "a reconfigure measures the endpoint again");
+    }
+
+    #[test]
+    fn the_provider_line_says_what_is_known_and_how() {
+        let mut stated = plan();
+        stated.probe = false;
+        assert!(stated.provider_summary().contains("stated"));
+        assert!(stated.provider_summary().contains("confirmed"));
+
+        let measured = plan();
+        assert!(measured.provider_summary().contains("measured"));
+
+        // a plan that has not been measured yet is not the same promise as one
+        // that opted out of measuring
+        let mut unproven = plan();
+        unproven.capabilities = CapabilitiesConfig::default();
+        assert!(
+            unproven.provider_summary().contains("read-only"),
+            "{}",
+            unproven.provider_summary()
+        );
+        unproven.probe = false;
+        assert!(
+            unproven.provider_summary().contains("refuse to write"),
+            "{}",
+            unproven.provider_summary()
+        );
     }
 
     #[test]

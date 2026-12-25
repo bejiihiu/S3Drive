@@ -125,8 +125,10 @@ mod error;
 mod listing;
 mod multipart;
 mod objects;
+pub mod probe;
 mod response;
 mod store;
 
 pub use config::S3StoreConfig;
+pub use probe::{ProbeCheck, ProbeCredentials, ProbeReport, ProbeRequest, ProbeState};
 pub use store::S3Store;

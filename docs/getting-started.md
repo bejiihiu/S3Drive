@@ -27,16 +27,27 @@ where the remaining pieces stand).
 
 Build from source (below), then:
 
-1. Write a configuration file. The format — global settings, cache,
-   per-mount sections with multipart and retry subsections — is
-   documented with an annotated example in the
+1. Set it up: `s3drive setup` asks for the bucket, the drive letter, the
+   cache and the autostart, stores the keys with DPAPI, registers the
+   service or the logon task — and, before it writes the configuration,
+   asks the endpoint what it supports, so the volume it installs can
+   actually save. If the check cannot run (no network, keys refused) the
+   wizard says so and offers a read-only volume instead of one that fails
+   at the first save.
+2. Write or edit a configuration file by hand? The format — global
+   settings, cache, per-mount sections with multipart and retry
+   subsections — is documented with an annotated example in the
    [workspace architecture](architecture/workspace.md#configuration-shape).
    The `s3drive-config` crate validates it, including the
    `S3DRIVE_*` environment overrides.
-2. Check it: `s3drive config validate` prints what it found and every
+3. Check it: `s3drive config validate` prints what it found and every
    problem; `s3drive doctor` additionally checks drive-letter
-   availability and endpoint reachability.
-3. Inspect or trim the cache: `s3drive cache inspect` is read-only;
+   availability, the provider profile and endpoint reachability.
+4. Measure the provider: `s3drive probe --mount production --write`
+   records what the endpoint honours (conditional writes, multipart,
+   checksums, addressing) in the document. That is the one answer a
+   commit depends on; `s3drive doctor` warns while it is missing.
+5. Inspect or trim the cache: `s3drive cache inspect` is read-only;
    `s3drive cache clear --yes` removes clean blocks and never touches
    dirty or pinned data.
 
@@ -66,11 +77,11 @@ mount host in it.
 
 The setup wizard is part of the same executable: `s3drive setup` asks for the
 bucket, the drive letter, the cache and the autostart, stores the keys with
-DPAPI and registers the logon task — the default, and the only mode that puts
-the drive back at sign-in; the service is the other choice, and it mounts
-nothing yet. Doing it by hand is still possible — the configuration file is
-TOML and the [installer page](installer.md) documents every field — but it is
-the long way round.
+DPAPI, checks the endpoint and registers the logon task — the default, and the
+only mode that puts the drive back at sign-in; the service is the other choice,
+and it mounts nothing yet. Doing it by hand is still possible — the
+configuration file is TOML and the [installer page](installer.md) documents
+every field — but it is the long way round.
 
 ## Building from source
 

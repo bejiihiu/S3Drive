@@ -21,6 +21,7 @@ pub mod mount;
 pub mod paths;
 pub mod pins;
 pub mod presence;
+pub mod probe;
 pub mod provider;
 pub mod recovery;
 pub mod service;
@@ -68,6 +69,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Probe { mount, write } => probe::run(&config_path, mount.as_deref(), write),
         Cmd::Mounts => run_mounts(&config_path),
         Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
@@ -93,7 +95,10 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
 /// failed steps.
 #[cfg(feature = "setup")]
 fn run_setup(args: &s3drive_installer::cli::SetupArgs) -> Result<Outcome, CliError> {
-    let failed = s3drive_installer::cli::run(args)?;
+    // the wizard carries no S3 client; this binary does, so the endpoint check
+    // the install depends on is handed in rather than compiled in twice
+    let failed =
+        s3drive_installer::cli::run_with_prober(args, std::sync::Arc::new(probe::EndpointProber))?;
     Ok(if failed == 0 {
         Outcome::DONE
     } else {
@@ -145,7 +150,7 @@ fn run_cache(command: CacheCommand, config_path: &Path) -> Result<Outcome, CliEr
 }
 
 /// The mount a cache verb acts on: the named one, or the only one configured.
-fn pick_mount(
+pub(crate) fn pick_mount(
     config: &s3drive_config::Config,
     config_path: &Path,
     name: Option<&str>,
@@ -428,6 +433,7 @@ mod tests {
             2,
             EXIT_ENGINE_NOT_LINKED,
             EXIT_INCOMPLETE_STEPS,
+            crate::probe::EXIT_PROFILE_UNPROVEN,
         ] {
             assert!(seen.insert(code), "{code} is claimed by two outcomes");
             assert_ne!(code, 0, "{code} would read as success");

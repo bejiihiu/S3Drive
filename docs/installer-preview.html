@@ -578,6 +578,40 @@ html { background: #0c0c0c; }
 </div>
 </figure>
 <figure>
+<h3>Checking the endpoint — the probe runs before the document is written</h3>
+<div class="win">
+<div class="bar">Command Prompt - installer<span>S3Drive Setup</span></div>
+<pre><span class="t">S3Drive Setup 0.1.0</span>
+
+<span class="b">Checking the endpoint</span>
+
+  reaching the bucket and asking whether it is there
+  a conditional create on a scratch key, then a ranged read
+  the scratch object is deleted again
+
+  <span class="d">this runs on its own; the result follows</span></pre>
+</div>
+</figure>
+<figure>
+<h3>The endpoint was not checked — this build carries no probe, so the choice is a read-only volume or a stop</h3>
+<div class="win">
+<div class="bar">Command Prompt - installer<span>S3Drive Setup</span></div>
+<pre><span class="t">S3Drive Setup 0.1.0</span>
+
+<span class="b">The endpoint was not checked</span>
+
+  The endpoint was not checked: this program carries no endpoint probe; run `s3drive probe --mount &lt;name&gt; --write` afterwards to record what the bucket supports
+  
+  Without a profile the volume mounts and refuses to write.
+  
+  <span class="sel">&gt; 1. Continue: the volume will be read-only until it is probed</span>
+    2. Stop: fix the endpoint first
+
+  <span class="d">the install still works; only saving is refused</span>
+  <span class="d">up/down moves, Enter picks, q quits</span></pre>
+</div>
+</figure>
+<figure>
 <h3>Ready to go — the summary, and the one question before the machine is touched</h3>
 <div class="win">
 <div class="bar">Command Prompt - installer<span>S3Drive Setup</span></div>
@@ -597,6 +631,7 @@ html { background: #0c0c0c; }
   Retries        5
   Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
+  Provider       not measured yet: a read-only volume unless the check passes
   Access key     AKIA…
   
   <span class="sel">&gt; 1. No, go back</span>
@@ -626,6 +661,7 @@ html { background: #0c0c0c; }
   Retries        5
   Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
+  Provider       not measured yet: a read-only volume unless the check passes
   Access key     AKIA…
   
     1. No, go back

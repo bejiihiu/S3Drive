@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use crate::console::{Key, Terminal, Theme};
 use crate::error::InstallerError;
-use crate::install::{Context, InstallRequest, install};
+use crate::install::{Context, InstallRequest, ProbeQuestion, install};
 use crate::manifest::Manifest;
 use crate::plan::{
     AutostartMode, Credentials, InstallPlan, TelemetryLevel, cache_mode_name, format_bytes,
@@ -24,7 +24,7 @@ use crate::plan::{
 };
 use crate::reconfigure::reconfigure;
 use crate::repair::repair;
-use crate::report::Report;
+use crate::report::{Report, State};
 use crate::secret;
 use crate::unattended;
 use crate::uninstall::{UninstallOptions, uninstall};
@@ -279,6 +279,14 @@ impl Field {
     }
 }
 
+/// A plan whose endpoint was checked (or deliberately not), plus what the check
+/// did not manage to do. `failed` is `Some` only when the plan asked for a
+/// measurement and got no answer.
+struct Checked {
+    plan: InstallPlan,
+    failed: Option<String>,
+}
+
 /// The wizard itself. Holds the terminal and the machine context; the caller
 /// owns the exit code.
 pub struct Wizard<'a> {
@@ -383,6 +391,10 @@ impl<'a> Wizard<'a> {
                 &[],
             ))?;
         }
+        let Some(checked) = self.check_endpoint(plan, &credentials)? else {
+            return Ok(self.cancelled());
+        };
+        let plan = checked.plan;
         if !self.confirm(&plan, &credentials)? {
             return Ok(self.cancelled());
         }
@@ -401,7 +413,13 @@ impl<'a> Wizard<'a> {
             // what the user just reviewed
             replace_existing: true,
         };
-        let report = install(self.ctx, &request)?;
+        let mut report = install(self.ctx, &request)?;
+        if from_file && let Some(reason) = checked.failed {
+            // nobody was watching a screen: a file that asked for a measurement
+            // and did not get one says so in the report, and the run answers
+            // "finished with failed steps"
+            report.push(State::Failed, "probe", reason);
+        }
         self.show_report("Installed", &report)?;
         Ok(report)
     }
@@ -429,6 +447,10 @@ impl<'a> Wizard<'a> {
         let Some(credentials) = self.ask_credentials(stored.as_ref())? else {
             return Ok(self.cancelled());
         };
+        let Some(checked) = self.check_endpoint(plan, &credentials)? else {
+            return Ok(self.cancelled());
+        };
+        let plan = checked.plan;
         if !self.confirm(&plan, &credentials)? {
             return Ok(self.cancelled());
         }
@@ -445,6 +467,8 @@ impl<'a> Wizard<'a> {
             replace_existing: true,
         };
         let report = reconfigure(self.ctx, &request)?;
+        // an interactive reconfigure already showed the endpoint screen; the
+        // report is about the machine, and the install did reach its target
         self.show_report("Configuration changed", &report)?;
         Ok(report)
     }
@@ -491,6 +515,102 @@ impl<'a> Wizard<'a> {
         let report = uninstall(self.ctx, &options)?;
         self.show_report("Uninstalled", &report)?;
         Ok(report)
+    }
+
+    /// Measure the endpoint the plan names and put what it answered into the
+    /// plan, before the document is written.
+    ///
+    /// The order matters: `[mounts.<name>.capabilities]` decides whether the
+    /// volume can save at all, so an install that writes it empty hands over a
+    /// volume that mounts and refuses the first save. A probe that cannot run
+    /// (no network, no keys accepted, a provider that answers nothing usable) is
+    /// the operator's call: a read-only volume is a legitimate result, and a
+    /// silent one is not.
+    fn check_endpoint(
+        &mut self,
+        mut plan: InstallPlan,
+        credentials: &Credentials,
+    ) -> Result<Option<Checked>, InstallerError> {
+        if !plan.probe {
+            self.terminal.draw(&frame(
+                &self.theme,
+                "Endpoint check",
+                &[
+                    "Skipped: this plan does not measure the endpoint (probe = false).".to_owned(),
+                    format!("Provider: {}", plan.provider_summary()),
+                ],
+                &[],
+            ))?;
+            return Ok(Some(Checked { plan, failed: None }));
+        }
+        self.working(
+            "Checking the endpoint",
+            &[
+                "reaching the bucket and asking whether it is there",
+                "a conditional create on a scratch key, then a ranged read",
+                "the scratch object is deleted again",
+            ],
+        )?;
+        let question = ProbeQuestion {
+            endpoint: &plan.endpoint,
+            region: &plan.region,
+            bucket: &plan.bucket,
+            prefix: &plan.prefix,
+            access_key: credentials.access_key(),
+            secret_key: credentials.secret_key(),
+        };
+        match self.ctx.probe.probe(&question) {
+            Ok(answer) => {
+                plan.capabilities = answer.capabilities.clone();
+                let confirms = answer.confirms_writes();
+                let mut body = answer.summary;
+                body.push(String::new());
+                body.push(plan.provider_summary());
+                if !confirms {
+                    body.push(
+                        "The endpoint does not guard writes: the volume will mount and refuse to \
+                         save, and `s3drive probe --write` records that as a deliberate answer."
+                            .to_owned(),
+                    );
+                }
+                self.terminal
+                    .draw(&frame(&self.theme, "Endpoint check", &body, &[]))?;
+                Ok(Some(Checked { plan, failed: None }))
+            }
+            Err(reason) => {
+                // nothing is claimed: an empty profile is what the document
+                // gets, and the mount says so at start-up
+                plan.capabilities = s3drive_config::CapabilitiesConfig::default();
+                let body = vec![
+                    format!("The endpoint was not checked: {reason}"),
+                    String::new(),
+                    "Without a profile the volume mounts and refuses to write.".to_owned(),
+                ];
+                let failed = Some(format!(
+                    "not checked ({reason}); the volume is read-only until `s3drive probe --mount \
+                     {} --write` records a profile",
+                    plan.mount_name
+                ));
+                if self.assume_yes {
+                    self.terminal.draw(&frame(
+                        &self.theme,
+                        "Endpoint check",
+                        &body,
+                        &["--yes: continuing; the volume will be read-only"],
+                    ))?;
+                    return Ok(Some(Checked { plan, failed }));
+                }
+                let options = [
+                    "Continue: the volume will be read-only until it is probed".to_owned(),
+                    "Stop: fix the endpoint first".to_owned(),
+                ];
+                let hints = ["the install still works; only saving is refused"];
+                match self.menu("The endpoint was not checked", &body, &options, 0, &hints)? {
+                    Some(0) => Ok(Some(Checked { plan, failed })),
+                    Some(_) | None => Ok(None),
+                }
+            }
+        }
     }
 
     fn ask_unattended_path(&mut self) -> Result<Option<PathBuf>, InstallerError> {
@@ -929,7 +1049,9 @@ mod tests {
 
     use super::*;
     use crate::console::Key;
-    use crate::testkit::{FakeHost, Scripted, context, temp_layout};
+    use crate::testkit::{
+        FakeHost, FakeProber, Scripted, context, context_with_probe, temp_layout,
+    };
     use std::sync::Arc;
 
     fn write_lines(interactive: bool, lines: &[&str]) -> Scripted {
@@ -985,6 +1107,101 @@ mod tests {
         let stored = secret::read(&layout).unwrap();
         assert_eq!(stored.access_key(), "AKIAEXAMPLE");
         assert!(!terminal.drawn_text().contains("secret-value"));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_wizard_measures_the_endpoint_before_the_document_is_written() {
+        let (layout, source) = temp_layout("wizard-probe");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::confirming());
+        let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(
+            probe.asked(),
+            1,
+            "the wizard asks the endpoint exactly once"
+        );
+
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        let profile = &config.mounts["default"].capabilities;
+        assert_eq!(
+            profile.conditional_writes,
+            s3drive_config::CapabilityState::Confirmed
+        );
+        assert_eq!(
+            profile.multipart,
+            s3drive_config::CapabilityState::Confirmed
+        );
+        assert!(!profile.is_unproven(), "the volume can save");
+        assert!(
+            terminal.drawn_text().contains("conditional create"),
+            "{}",
+            terminal.drawn_text()
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_probe_that_cannot_run_asks_and_installs_a_read_only_volume() {
+        let (layout, source) = temp_layout("wizard-probe-failed");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::failing("connection refused"));
+        let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        // the probe question (Enter keeps "Continue") and the confirmation ("2")
+        answers.push("");
+        answers.push("2");
+        let mut terminal = write_lines(false, &answers);
+
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(probe.asked(), 1);
+
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert!(
+            config.mounts["default"].capabilities.is_unproven(),
+            "no answer was invented for the endpoint"
+        );
+        let drawn = terminal.drawn_text();
+        assert!(drawn.contains("connection refused"), "{drawn}");
+        assert!(drawn.contains("read-only"), "{drawn}");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn stopping_at_the_probe_question_installs_nothing() {
+        let (layout, source) = temp_layout("wizard-probe-stop");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::failing("timed out"));
+        let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        answers.push("2"); // "Stop: fix the endpoint first"
+        let mut terminal = write_lines(false, &answers);
+
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(!layout.config().exists(), "nothing was written");
+        assert!(!layout.binary().exists());
+        assert!(report.lines().is_empty(), "{}", report.render());
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
@@ -1115,6 +1332,75 @@ mod tests {
         assert!(report.all_ok(), "{}", report.render());
         let stored = secret::read(&layout).unwrap();
         assert_eq!(stored.access_key(), "from-file");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn an_unattended_file_that_asks_for_a_probe_gets_the_measured_profile() {
+        let (layout, source) = temp_layout("wizard-unattended-probe");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::confirming());
+        let ctx = context_with_probe(&layout, &source, &host, true, Arc::clone(&probe));
+        let keys = layout.data_dir().join("keys.toml");
+        std::fs::write(&keys, "access_key = \"from-file\"\nsecret_key = \"s\"\n").unwrap();
+        let file = layout.data_dir().join("unattended.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "probe = true\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+                 autostart = \"logon-task\"\n\n[cache]\ndirectory = '{}'\n\n\
+                 [credentials]\nfile = \"keys.toml\"\n",
+                layout.default_cache_dir().display()
+            ),
+        )
+        .unwrap();
+
+        let mut terminal = write_lines(false, &[]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run_unattended(file.clone()).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(probe.asked(), 1);
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert_eq!(
+            config.mounts["default"].capabilities.conditional_writes,
+            s3drive_config::CapabilityState::Confirmed
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn an_unattended_probe_that_fails_is_a_failed_step_not_a_silent_install() {
+        let (layout, source) = temp_layout("wizard-unattended-probe-failed");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::failing("no route to host"));
+        let ctx = context_with_probe(&layout, &source, &host, true, Arc::clone(&probe));
+        let keys = layout.data_dir().join("keys.toml");
+        std::fs::write(&keys, "access_key = \"from-file\"\nsecret_key = \"s\"\n").unwrap();
+        let file = layout.data_dir().join("unattended.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "probe = true\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+                 autostart = \"logon-task\"\n\n[cache]\ndirectory = '{}'\n\n\
+                 [credentials]\nfile = \"keys.toml\"\n",
+                layout.default_cache_dir().display()
+            ),
+        )
+        .unwrap();
+
+        let mut terminal = write_lines(false, &[]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run_unattended(file).unwrap();
+        assert_eq!(report.failed(), 1, "{}", report.render());
+        assert!(
+            report.render().contains("no route to host"),
+            "{}",
+            report.render()
+        );
+        // the install itself still landed: the machine is usable read-only
+        assert!(layout.config().is_file());
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert!(config.mounts["default"].capabilities.is_unproven());
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

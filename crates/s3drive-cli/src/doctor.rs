@@ -173,6 +173,10 @@ pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     }
 
     for (name, mount) in &config.mounts {
+        checks.push(capabilities_check(name, mount));
+    }
+
+    for (name, mount) in &config.mounts {
         let probe = (probes.probe_endpoint)(&mount.endpoint);
         let detail = format!("{}: {}", mount.endpoint, probe.detail);
         let label = format!("endpoint ({name})");
@@ -189,6 +193,44 @@ pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     }
 
     Report { checks }
+}
+
+/// Does the document say what this endpoint supports? Everything about a commit
+/// depends on that answer: an unproven profile refuses every conditional write,
+/// which is how a volume ends up mounted and unable to save.
+///
+/// A warning, not a failure: a read-only volume is a legitimate setup (an
+/// archive bucket, a drive somebody only reads), and doctor cannot tell that
+/// from an install nobody finished. The line names the command that settles it.
+fn capabilities_check(name: &str, mount: &MountConfig) -> Check {
+    let label = format!("capabilities ({name})");
+    let profile = &mount.capabilities;
+    if !profile.is_unproven() {
+        return Check::pass(
+            label,
+            format!(
+                "conditional writes {}: a commit can be guarded",
+                profile.conditional_writes.as_str()
+            ),
+        );
+    }
+    if mount.consistency == s3drive_config::ConsistencyMode::Readonly {
+        return Check::pass(label, "no profile, and the mount is read-only anyway");
+    }
+    if mount.unconditional_commits {
+        return Check::pass(
+            label,
+            "no profile, but unconditional_commits = true: saves go out unguarded",
+        );
+    }
+    Check::warn(
+        label,
+        format!(
+            "no profile: the volume will mount and refuse to write. Run `s3drive probe --mount \
+             {name} --write` to measure the endpoint, or set `unconditional_commits = true` to \
+             accept last-writer-wins"
+        ),
+    )
 }
 
 /// The five state probes, as PASS/WARN/FAIL lines.

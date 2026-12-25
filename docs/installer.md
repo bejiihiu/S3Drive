@@ -71,6 +71,29 @@ so there is no per-step progress to show.
   duplicating it: a second run finds the logon task in the scheduler and leaves
   it alone, and never creates a second task, config or key file.
 
+#### The endpoint check
+
+Before the configuration is written, setup asks the endpoint what it supports:
+`HeadBucket` in both addressing styles, a conditional create on a scratch key
+under the mount's prefix, and a ranged read. The scratch object is deleted
+again. This is the same measurement `s3drive probe` runs ([CLI
+reference](cli.md#provider-capabilities-and-keys)), and it is what makes the
+installed volume able to save: `[mounts.<name>.capabilities]` is no longer
+written empty.
+
+There are three outcomes, and the screen always says which one happened:
+
+| Outcome | What setup does |
+| --- | --- |
+| the endpoint answered | the measured profile goes into the document; the confirmation screen shows `Provider  conditional writes confirmed (measured)` |
+| the endpoint said no (it ignores the condition headers) | the profile records `unavailable`, which is an answer: the volume mounts read-only and does not pretend otherwise |
+| the check could not run — no network, keys refused, a permission error | a screen names the reason and asks: continue with a read-only volume, or stop and fix the endpoint. Nothing is invented for the endpoint |
+
+The check is read-side only; a two-part upload during somebody's install
+would spend 10 MiB of their bucket unasked. Run `s3drive probe --mount
+<name> --write` once the machine is up to measure multipart and the checksum
+round-trip as well.
+
 ### Change the configuration (reconfigure)
 
 Same questions, starting from what is installed, and the keys are offered with
@@ -245,6 +268,20 @@ namespace = "managed"
 autostart = "logon-task"        # or "service", "none"
 telemetry = "info"
 
+# measure the endpoint during the install and record what it answers.
+# off by default: an imaging job that reaches the network on its own is a
+# surprise. A failing check is a failed step in the report (exit 4) and the
+# install still stands, read-only.
+probe = false
+
+# ...or state the profile instead (never both): the same table the document
+# carries, so a fleet that already knows can hand it over.
+# [capabilities]
+# conditional_writes = "confirmed"
+# multipart = "confirmed"
+# checksums = ["sha256"]
+# addressing = "path"
+
 [cache]
 directory = 'C:\ProgramData\S3Drive\cache'
 max_size = "100GiB"
@@ -258,6 +295,15 @@ retry_attempts = 5
 [credentials]
 file = "keys.toml"             # relative to this file
 ```
+
+`probe = true` and a `[capabilities]` table together are refused: one of them
+fills the table, and a file that says both would have its stated answer
+overwritten by whatever the endpoint replied.
+
+Without either, the install writes an empty `[capabilities]` table — the volume
+mounts and refuses every save until `s3drive probe --mount <name> --write` runs.
+That is a deliberate shape (a read-only archive, a bucket somebody only reads),
+which is why it is a warning from `s3drive doctor` rather than an error here.
 
 Unknown keys are refused: `endpiont = …` is an error, not a silently ignored
 line, because the file is usually written once and shipped.

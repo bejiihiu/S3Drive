@@ -21,10 +21,11 @@ branch on them:
 | Code | Meaning |
 | --- | --- |
 | `0` | success |
-| `1` | plain failure: configuration, I/O, a refused operation, `doctor` findings |
+| `1` | plain failure: configuration, I/O, a refused operation, `doctor` findings, a probe that never reached the endpoint |
 | `2` | the command line did not parse (clap prints its own usage error) |
 | `3` | "engine not linked" — the mount needs a build with `winfsp-host`; only reachable in a build without it |
 | `4` | the command ran to the end, but part of what it was asked for did not reach its target: `setup` steps that failed, a `mount --all` run where some mount did not come up, an `unmount --all` where a letter held on, `cache pin` that matched no cached block, `cache prefetch` with failed or cancelled blocks |
+| `5` | `s3drive probe` ran and the endpoint is not proven to write (`conditional_writes` did not come back confirmed) |
 | `10` | `s3drive update check` found a newer release |
 
 `2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
@@ -32,7 +33,10 @@ from "it ran and something failed". `setup` uses `0` for "everything done" and
 `4` for a run that finished with failed steps; it never answers `2` itself.
 `metrics` follows the same rule: `0` whether it printed the scrape, served
 until interrupted, or said that this build has no metric surface at all; `1`
-when `--serve` was refused or the port would not bind.
+when `--serve` was refused or the port would not bind. `5` is its own code
+for the same reason `3` is: "the probe ran and this endpoint cannot guard a
+write" is neither a successful run nor a broken one, and a script that sets up
+a read-only archive bucket branches on exactly that number.
 
 ## Commands
 
@@ -54,7 +58,8 @@ overrides apply on top of the document, never instead of it).
 | `s3drive cache unpin <path> [--mount NAME]` | Hand a path's pinned blocks back to eviction | the bytes become reclaimable in the same call |
 | `s3drive cache prefetch <path> [--mount NAME]` | Fetch a path's blocks into the cache before something reads them | needs the bucket and an unmounted volume; Ctrl+C stops it and keeps what was fetched |
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
-| `s3drive doctor` | Pre-flight: version, config, free drive letters, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run |
+| `s3drive doctor` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line |
+| `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
 | `s3drive service install [--start auto\|demand] [--autostart]` | Register the Windows service with the SCM | `--autostart` also installs the logon task that mounts drives for interactive users; `s3drive setup` installs the logon task by default, because the service itself mounts nothing yet |
 | `s3drive service uninstall` | Remove the service registration | |
@@ -570,11 +575,76 @@ checksums = ["sha256"]              # algorithms the endpoint accepts
 addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style)
 ```
 
+That table is a measurement, not a guess, and `s3drive probe` is what
+takes the measurement:
+
+```console
+> s3drive probe --mount production              # print the profile, write nothing
+probe: production -> https://s3.eu-central-1.amazonaws.com bucket "my-projects" prefix ""
+ok   head bucket: path-style and virtual-hosted both answer
+ok   conditional create: 412 PreconditionFailed
+ok   range get: bytes=8-23 returned 16 bytes
+skip checksum round-trip: needs --write: it uploads and deletes the scratch object
+skip multipart: needs --write: it uploads two 5 MiB parts and deletes them
+skip conditional complete: needs --write: a multipart upload is the only way to ask
+
+[mounts.production.capabilities]
+addressing = "auto"
+checksums = []
+conditional_complete = "unknown"
+conditional_writes = "confirmed"
+multipart = "unknown"
+
+conditional writes are confirmed: the volume can save files.
+```
+
+`--write` is the other half: it also measures the write side (a SHA256
+round-trip and a two-part, 5 MiB-per-part multipart upload — about 10 MiB
+written and deleted again) **and** puts the measured table into the
+document: the previous file is copied to `<config>.bak` first, the edit
+touches only `[mounts.<name>.capabilities]` (comments and ordering
+survive), and the new text lands by rename so a crash cannot leave half a
+document. The diff is printed.
+
+```console
+> s3drive probe --mount production --write
+ok   head bucket: path-style and virtual-hosted both answer
+ok   conditional create: 412 PreconditionFailed
+ok   range get: bytes=8-23 returned 16 bytes
+ok   checksum round-trip: SHA256 accepted on write and verified on read
+ok   multipart: two 5 MiB parts uploaded
+no   conditional complete: the endpoint completed over an existing key, so the condition was ignored
+...
+wrote C:\ProgramData\S3Drive\config.toml (the previous file is config.toml.bak)
+ drive_letter = "S:"
+ 
++[mounts.production.capabilities]
++addressing = "auto"
++checksums = ["sha256"]
++conditional_complete = "unavailable"
++conditional_writes = "confirmed"
++multipart = "confirmed"
++
+ [mounts.production.multipart]
+```
+
+The probe writes one object under `<prefix>/.s3drive/probe/<uuid>` and a
+two-part upload when `--write` is given, and deletes both again. It never
+touches anything else in the bucket.
+
+Exit codes: `0` when `conditional_writes` came back confirmed, `5` when
+the probe ran and the endpoint is not proven to write (an endpoint that
+ignores the headers answers `unavailable`, which is an answer, not a
+failure — but the volume will refuse to save, so a script has to be able
+to tell). An endpoint that never answered — wrong keys, no network — is
+exit `1` and nothing is recorded.
+
 `conditional_complete` left at `unknown` follows `conditional_writes`, so
 a profile that only answers the put question keeps working. A mount whose
 document states nothing about the three write capabilities prints a note
 before it starts serving, and every commit refuses until the profile or
-the escape hatch below says otherwise.
+the escape hatch below says otherwise. `s3drive doctor` says the same
+thing as a WARN, with the command that settles it.
 
 `unconditional_commits = true` is the documented escape hatch: it commits
 without a condition and accepts the provider's last-writer-wins

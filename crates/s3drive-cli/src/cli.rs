@@ -55,6 +55,17 @@ pub enum Command {
     },
     /// Pre-flight: config, drive letters, endpoints, on-disk engine state.
     Doctor,
+    /// Measure what this endpoint supports, and record the answer.
+    Probe {
+        /// Mount to probe; optional when only one is configured.
+        #[arg(long, value_name = "NAME")]
+        mount: Option<String>,
+        /// Also probe the write side: a SHA256 round-trip and a two-part
+        /// multipart upload (about 10 MiB written and deleted again), and put
+        /// the measured profile into the configuration.
+        #[arg(long)]
+        write: bool,
+    },
     /// What is mounted in this session: one line per configured mount.
     Mounts,
     /// Print this process's metric surface, or serve it for a scraper.
@@ -610,6 +621,27 @@ mod tests {
         match public.command {
             Command::Mount { allow_remote, .. } => assert!(allow_remote),
             other => panic!("expected mount, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_takes_a_mount_and_the_write_flag() {
+        let plain = Cli::try_parse_from(["s3drive", "probe"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::Probe {
+                mount: None,
+                write: false
+            }
+        ));
+        let writing =
+            Cli::try_parse_from(["s3drive", "probe", "--mount", "work", "--write"]).unwrap();
+        match writing.command {
+            Command::Probe { mount, write } => {
+                assert_eq!(mount.as_deref(), Some("work"));
+                assert!(write);
+            }
+            other => panic!("expected probe, got {other:?}"),
         }
     }
 

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use s3drive_config::ByteSize;
+use s3drive_config::{ByteSize, CapabilitiesConfig};
 use serde::Deserialize;
 
 use crate::error::InstallerError;
@@ -82,6 +82,14 @@ struct UnattendedFile {
     autostart: String,
     #[serde(default = "default_telemetry")]
     telemetry: String,
+    /// Measure the endpoint during the install. Off by default: an imaging job
+    /// that reaches the network on its own is a surprise.
+    #[serde(default)]
+    probe: bool,
+    /// The profile, when the fleet already knows it. Mutually exclusive with
+    /// `probe`: one of them fills the table.
+    #[serde(default)]
+    capabilities: Option<CapabilitiesConfig>,
     #[serde(default)]
     cache: CacheSection,
     #[serde(default)]
@@ -182,6 +190,16 @@ pub fn parse(
             message: source.to_string(),
         })?;
 
+    if file.probe && file.capabilities.is_some() {
+        return Err(InstallerError::Unattended {
+            path: base_dir.to_path_buf(),
+            message: "`probe = true` measures the endpoint and writes what it finds, so a \
+                      [capabilities] table next to it would be overwritten. Keep one: `probe = \
+                      true` to measure, or the table to state the answer yourself"
+                .to_owned(),
+        });
+    }
+
     let plan = InstallPlan {
         mount_name: parse_mount_name(&file.mount)?,
         endpoint: parse_endpoint(&file.endpoint)?,
@@ -201,6 +219,8 @@ pub fn parse(
         retry_attempts: file.transfer.retry_attempts,
         autostart: parse_autostart(&file.autostart)?,
         telemetry: parse_telemetry(&file.telemetry)?,
+        capabilities: file.capabilities.unwrap_or_default(),
+        probe: file.probe,
     };
     plan.validate()?;
 
@@ -355,6 +375,66 @@ secret_key = "s"
             InstallerError::InvalidField { field, .. } => assert_eq!(field, "autostart"),
             other => panic!("expected a field error, got {other}"),
         }
+    }
+
+    #[test]
+    fn a_fleet_that_knows_its_provider_state_the_profile_and_one_that_asks_the_probe_does_not() {
+        let stated = r#"
+endpoint = "https://s3.example.com"
+bucket = "b"
+
+[capabilities]
+conditional_writes = "confirmed"
+multipart = "confirmed"
+checksums = ["sha256"]
+addressing = "path"
+
+[credentials]
+access_key = "k"
+secret_key = "s"
+"#;
+        let unattended = parse(stated, Path::new("C:\\setup"), &default_cache()).unwrap();
+        let plan = unattended.plan;
+        assert_eq!(
+            plan.capabilities.conditional_writes,
+            s3drive_config::CapabilityState::Confirmed
+        );
+        assert_eq!(
+            plan.capabilities.addressing,
+            s3drive_config::Addressing::Path
+        );
+        assert!(!plan.capabilities.is_unproven());
+        assert!(!plan.probe, "a file that states the profile does not probe");
+
+        // asking the probe is the other way round
+        let asking = format!(
+            "probe = true\n{}",
+            stated.replace(
+                "[capabilities]\nconditional_writes = \"confirmed\"\nmultipart = \"confirmed\"\nchecksums = [\"sha256\"]\naddressing = \"path\"\n\n",
+                "",
+            )
+        );
+        let unattended = parse(&asking, Path::new("C:\\setup"), &default_cache()).unwrap();
+        assert!(unattended.plan.probe);
+        assert!(unattended.plan.capabilities.is_unproven());
+    }
+
+    #[test]
+    fn stating_the_profile_and_asking_the_probe_is_a_contradiction() {
+        let both = r#"
+probe = true
+endpoint = "https://s3.example.com"
+bucket = "b"
+
+[capabilities]
+conditional_writes = "confirmed"
+
+[credentials]
+access_key = "k"
+secret_key = "s"
+"#;
+        let error = parse(both, Path::new("C:\\setup"), &default_cache()).unwrap_err();
+        assert!(error.to_string().contains("probe"), "{error}");
     }
 
     #[test]
