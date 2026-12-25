@@ -11,7 +11,7 @@ use crate::db::ts_from_i64;
 use crate::error::{MetadataError, Result};
 use crate::staging::staging_path_text;
 
-use super::multipart::MultipartProgress;
+use super::multipart::{MultipartProgress, PartRecord};
 use super::state::{JournalOpType, JournalState};
 
 /// One journal row, start to finish.
@@ -47,7 +47,7 @@ pub struct JournalOperation {
 
 pub(crate) const JOURNAL_COLUMNS: &str = "id, entry_id, object_key, op_type, base_etag, \
     base_version_id, local_etag, local_version_id, staging_path, state, \
-    upload_id, parts_done, object_size, part_size, retry_count, created_at, updated_at";
+    upload_id, object_size, part_size, retry_count, created_at, updated_at";
 
 #[derive(Debug)]
 pub(crate) struct RawJournal {
@@ -62,7 +62,6 @@ pub(crate) struct RawJournal {
     pub staging_path: Option<String>,
     pub state: String,
     pub upload_id: Option<String>,
-    pub parts_done: String,
     pub object_size: Option<i64>,
     pub part_size: Option<i64>,
     pub retry_count: i64,
@@ -83,7 +82,6 @@ pub(crate) fn raw_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJourna
         staging_path: row.get("staging_path")?,
         state: row.get("state")?,
         upload_id: row.get("upload_id")?,
-        parts_done: row.get("parts_done")?,
         object_size: row.get("object_size")?,
         part_size: row.get("part_size")?,
         retry_count: row.get("retry_count")?,
@@ -92,7 +90,13 @@ pub(crate) fn raw_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJourna
     })
 }
 
-pub(crate) fn journal_from_raw(raw: RawJournal) -> Result<JournalOperation> {
+/// One row, plus the parts that row's upload has landed (read from
+/// `journal_parts` by the caller — one query for a single row, one for a whole
+/// scan).
+pub(crate) fn journal_from_raw(
+    raw: RawJournal,
+    parts: Vec<PartRecord>,
+) -> Result<JournalOperation> {
     let corrupt = |reason: String| MetadataError::CorruptRow {
         table: "journal_operations",
         id: raw.id.clone(),
@@ -136,7 +140,7 @@ pub(crate) fn journal_from_raw(raw: RawJournal) -> Result<JournalOperation> {
             upload_id: raw.upload_id,
             object_size: size_or(raw.object_size, "object_size")?,
             part_size: size_or(raw.part_size, "part_size")?,
-            parts: super::multipart::decode_parts(&raw.id, &raw.parts_done)?,
+            parts,
         },
         retry_count,
         created_at: ts_from_i64(raw.created_at),
@@ -149,7 +153,13 @@ pub(crate) fn fetch_journal_on(conn: &Connection, id: Uuid) -> Result<Option<Jou
     let raw = conn
         .query_row(&sql, params![id.to_string()], raw_journal)
         .optional()?;
-    raw.map(journal_from_raw).transpose()
+    match raw {
+        None => Ok(None),
+        Some(raw) => {
+            let parts = super::parts::fetch_on(conn, id)?;
+            Ok(Some(journal_from_raw(raw, parts)?))
+        }
+    }
 }
 
 pub(crate) fn fetch_required_on(conn: &Connection, id: Uuid) -> Result<JournalOperation> {

@@ -359,7 +359,7 @@ fn set_wal_mode(conn: &Connection) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::db::schema::{MIGRATION_V1, MIGRATION_V2};
+    use crate::db::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3};
     use crate::journal::JournalStore;
     use crate::namespace_store::NamespaceStore;
 
@@ -478,6 +478,130 @@ mod tests {
             "a row written before the columns existed has nothing to resume"
         );
         assert!(ops[0].multipart.parts.is_empty());
+        cleanup(&path);
+    }
+
+    /// The parts moved from a JSON column on the operation row (v3) to a row
+    /// each (v4). A database written by the previous build carries them in
+    /// `parts_done`, and the upgrade has to land them in the new table — a
+    /// resumed upload that forgot the parts it already sent would re-send the
+    /// whole object.
+    #[test]
+    fn schema_upgrades_from_v3_and_moves_the_parts() {
+        let path = unique_temp_db("v3tov4");
+        let now = ts_from_i64(6_000_000_000);
+        let entry_id = EntryId::root();
+        let op_id = uuid::Uuid::nil();
+        let stamp = ts_to_i64(now).unwrap();
+        let parts = r#"[{"part_number":2,"etag":"\"b\"","size":4},
+                        {"part_number":1,"etag":"\"a\"","size":5,"checksum":"c1"}]"#;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO entries(id, parent_id, name, name_fold, kind, size, \
+                 created_at, accessed_at, modified_at, etag, version_id, object_key, state) \
+                 VALUES (?1, NULL, '', '', 'directory', 0, ?2, ?2, ?2, NULL, NULL, 'root-key', 'active')",
+                params![entry_id.to_string(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO journal_operations(id, entry_id, object_key, op_type, base_etag, \
+                 base_version_id, local_etag, local_version_id, staging_path, state, retry_count, \
+                 created_at, updated_at, upload_id, parts_done, object_size, part_size) \
+                 VALUES (?1, ?2, 'root-key', 'put', NULL, NULL, NULL, NULL, NULL, 'uploading', 0, \
+                 ?3, ?3, 'u1', ?4, 9, 5)",
+                params![op_id.to_string(), entry_id.to_string(), stamp, parts],
+            )
+            .unwrap();
+        }
+
+        let db = MetadataDb::open(&path, NamespaceMode::Managed(Default::default()), now).unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        let op = db.get_journal(op_id).unwrap().unwrap();
+        assert!(
+            op.multipart.matches_layout(9, 5),
+            "the layout columns were already there and survive"
+        );
+        assert_eq!(
+            op.multipart
+                .parts
+                .iter()
+                .map(|record| record.part_number)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "the stored order does not matter, the read order does"
+        );
+        assert_eq!(op.multipart.part(1).unwrap().etag, "\"a\"");
+        assert_eq!(
+            op.multipart.part(1).unwrap().checksum.as_deref(),
+            Some("c1"),
+            "a checksum a part was sent with is part of the record"
+        );
+        assert_eq!(op.multipart.part(2).unwrap().checksum, None);
+
+        let legacy: String = db
+            .conn()
+            .query_row(
+                "SELECT parts_done FROM journal_operations WHERE id = ?1",
+                params![op_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy, "[]",
+            "the legacy list is emptied, so nothing can read it against the new table"
+        );
+        cleanup(&path);
+    }
+
+    /// A `parts_done` blob that is not JSON used to make the whole row a typed
+    /// corrupt-row error. It is now ignored by the upgrade instead: bricking
+    /// the mount over one unreadable list would cost every *other* operation,
+    /// and the parts are a hint — a resume re-checks them against the provider
+    /// and re-sends whatever does not match.
+    #[test]
+    fn a_corrupt_legacy_part_list_does_not_block_the_upgrade() {
+        let path = unique_temp_db("v3garbage");
+        let now = ts_from_i64(7_000_000_000);
+        let entry_id = EntryId::root();
+        let op_id = uuid::Uuid::nil();
+        let stamp = ts_to_i64(now).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO entries(id, parent_id, name, name_fold, kind, size, \
+                 created_at, accessed_at, modified_at, etag, version_id, object_key, state) \
+                 VALUES (?1, NULL, '', '', 'directory', 0, ?2, ?2, ?2, NULL, NULL, 'root-key', 'active')",
+                params![entry_id.to_string(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO journal_operations(id, entry_id, object_key, op_type, base_etag, \
+                 base_version_id, local_etag, local_version_id, staging_path, state, retry_count, \
+                 created_at, updated_at, upload_id, parts_done, object_size, part_size) \
+                 VALUES (?1, ?2, 'root-key', 'put', NULL, NULL, NULL, NULL, NULL, 'uploading', 0, \
+                 ?3, ?3, 'u1', 'not json', 9, 5)",
+                params![op_id.to_string(), entry_id.to_string(), stamp],
+            )
+            .unwrap();
+        }
+
+        let db = MetadataDb::open(&path, NamespaceMode::Managed(Default::default()), now).unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        let op = db.get_journal(op_id).unwrap().unwrap();
+        assert!(op.multipart.is_resumable(), "the upload id is still known");
+        assert!(
+            op.multipart.parts.is_empty(),
+            "the unreadable list contributes no parts"
+        );
         cleanup(&path);
     }
 

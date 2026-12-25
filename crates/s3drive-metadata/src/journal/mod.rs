@@ -18,6 +18,7 @@
 mod commit;
 mod model;
 mod multipart;
+mod parts;
 mod queries;
 mod state;
 mod transitions;
@@ -111,17 +112,14 @@ pub trait JournalStore {
     /// Remember one part the provider accepted, so a resumed attempt does not
     /// send it again. A record for the same part number is replaced.
     ///
+    /// One row per part: the call is `O(1)` in the number of parts already
+    /// recorded and returns nothing — a caller that wants the whole set reads
+    /// it with [`get_journal`](Self::get_journal) once, not per part.
+    ///
     /// # Errors
     ///
-    /// [`crate::error::MetadataError::JournalNotFound`], sqlite failures,
-    /// [`crate::error::MetadataError::CorruptRow`] when the stored part list
-    /// cannot be read.
-    fn record_journal_part(
-        &mut self,
-        id: Uuid,
-        part: &PartRecord,
-        now: SystemTime,
-    ) -> Result<JournalOperation>;
+    /// [`crate::error::MetadataError::JournalNotFound`], sqlite failures.
+    fn record_journal_part(&mut self, id: Uuid, part: &PartRecord, now: SystemTime) -> Result<()>;
     /// Forget the multipart state — the upload is aborted, expired, or
     /// superseded. Nothing about it can be resumed afterwards.
     ///
@@ -250,12 +248,7 @@ impl JournalStore for MetadataDb {
         multipart::set_journal_multipart(self, id, upload_id, object_size, part_size, now)
     }
 
-    fn record_journal_part(
-        &mut self,
-        id: Uuid,
-        part: &PartRecord,
-        now: SystemTime,
-    ) -> Result<JournalOperation> {
+    fn record_journal_part(&mut self, id: Uuid, part: &PartRecord, now: SystemTime) -> Result<()> {
         multipart::record_journal_part(self, id, part, now)
     }
 

@@ -369,7 +369,8 @@ fn multipart_progress_survives_a_reopen() {
     assert!(op.multipart.parts.is_empty(), "a new upload has no parts");
 
     db.record_journal_part(op.id, &part(1, 5), ts(21)).unwrap();
-    let op = db.record_journal_part(op.id, &part(2, 5), ts(22)).unwrap();
+    db.record_journal_part(op.id, &part(2, 5), ts(22)).unwrap();
+    let op = db.get_journal(op.id).unwrap().unwrap();
     assert_eq!(op.multipart.parts.len(), 2);
     drop(db);
 
@@ -424,30 +425,124 @@ fn recording_a_part_twice_keeps_one_record() {
         size: 5,
         checksum: None,
     };
-    let op = db.record_journal_part(op.id, &replaced, ts(13)).unwrap();
+    db.record_journal_part(op.id, &replaced, ts(13)).unwrap();
+    let op = db.get_journal(op.id).unwrap().unwrap();
     assert_eq!(op.multipart.parts, vec![replaced]);
     cleanup(&path);
 }
 
-/// A part list that cannot be read is a corrupt row, and reading the operation
-/// says so instead of pretending the upload has no parts.
+/// Ten thousand parts is what a 40 GiB object cut at 4 MiB looks like. The v3
+/// shape kept the list as one JSON array on the operation row and rewrote it per
+/// part: measured at 1000 parts, 1.4 s and a 71 KB blob per write, and the cost
+/// only grows from there (bytes written are quadratic — ~3.5 GB of JSON by part
+/// 10 000, the last single UPDATE over a megabyte). One row per part is a
+/// ~60-byte upsert, the legacy blob stays `[]`, and one read brings the whole
+/// set back for a resume.
 #[test]
-fn a_garbage_part_list_is_a_corrupt_row() {
-    let (mut db, path) = test_db("multipart-garbage");
+fn ten_thousand_parts_are_recorded_one_row_each() {
+    use std::time::{Duration, Instant};
+
+    // in memory on purpose: this detects the *shape* of the write (linear vs
+    // quadratic), it is not a disk benchmark. the file-backed default
+    // (synchronous=FULL) adds one fsync per part, which would dominate the
+    // number — and in production a part costs a network round trip before it is
+    // ever recorded anyway.
+    let mut db = MetadataDb::open_in_memory(
+        NamespaceMode::Managed(Default::default()),
+        ts(1_000_000_000),
+    )
+    .unwrap();
+    let file_id = put_file(&mut db, "huge.bin", ts(1));
+    let op = db
+        .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
+        .unwrap();
+    db.set_journal_multipart(
+        op.id,
+        "u-10k",
+        10_000 * 4 * 1024 * 1024,
+        4 * 1024 * 1024,
+        ts(11),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    for number in 1..=10_000 {
+        db.record_journal_part(op.id, &part(number, 4 * 1024 * 1024), ts(12))
+            .unwrap();
+    }
+    let elapsed = started.elapsed();
+    // a generous ceiling: linear lands in fractions of a second; the v3 shape
+    // extrapolates to minutes at this part count.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "10k parts took {elapsed:?}, which is not the O(1)-per-part shape"
+    );
+
+    let stored: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM journal_parts WHERE op_id = ?1",
+            rusqlite::params![op.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 10_000, "every part is its own row");
+
+    let legacy_len: i64 = db
+        .conn()
+        .query_row(
+            "SELECT length(parts_done) FROM journal_operations WHERE id = ?1",
+            rusqlite::params![op.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_len, 2, "the legacy list stays '[]', it never grows");
+
+    // the resume's read: the whole set, ascending, in one go
+    let op = db.get_journal(op.id).unwrap().unwrap();
+    assert_eq!(op.multipart.parts.len(), 10_000);
+    assert_eq!(op.multipart.parts[0].part_number, 1);
+    assert_eq!(op.multipart.parts[9_999].part_number, 10_000);
+}
+
+/// A part row belongs to its operation: discarding the operation takes its
+/// parts with it (the foreign key is ON on every connection), so no orphan rows
+/// accumulate for uploads nothing remembers.
+#[test]
+fn discarding_an_operation_takes_its_parts_along() {
+    let (mut db, path) = test_db("multipart-cascade");
     let file_id = put_file(&mut db, "big.bin", ts(1));
     let op = db
         .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
         .unwrap();
-    db.conn_mut()
-        .execute(
-            "UPDATE journal_operations SET parts_done = 'not json' WHERE id = ?1",
-            rusqlite::params![op.id.to_string()],
-        )
+    db.set_journal_multipart(op.id, "u1", 9, 5, ts(11)).unwrap();
+    db.record_journal_part(op.id, &part(1, 5), ts(12)).unwrap();
+    db.discard_journal(op.id).unwrap();
+
+    let orphans: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM journal_parts", [], |row| row.get(0))
         .unwrap();
-    let error = db.get_journal(op.id).unwrap_err();
+    assert_eq!(orphans, 0);
+    cleanup(&path);
+}
+
+/// A part belongs to an operation that exists: a row naming nobody is a typed
+/// not-found, and nothing is left behind for a foreign key to keep alive.
+#[test]
+fn recording_a_part_for_an_unknown_operation_is_not_found() {
+    let (mut db, path) = test_db("multipart-unknown");
+    let error = db
+        .record_journal_part(uuid::Uuid::nil(), &part(1, 5), ts(10))
+        .unwrap_err();
     assert!(
-        matches!(error, crate::error::MetadataError::CorruptRow { .. }),
+        matches!(error, crate::error::MetadataError::JournalNotFound { .. }),
         "got {error:?}"
     );
+    let orphans: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM journal_parts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(orphans, 0, "nothing was stored for a missing operation");
     cleanup(&path);
 }

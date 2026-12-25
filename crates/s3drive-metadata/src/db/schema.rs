@@ -5,7 +5,7 @@
 //! step that is inserted in the middle moves every later version with it.
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 // v1: the whole schema. entries mirrors the namespace crate's EntryRecord
 // field for field (plus the case-fold key the unique index needs), journal
@@ -92,7 +92,36 @@ ALTER TABLE journal_operations ADD COLUMN object_size INTEGER;
 ALTER TABLE journal_operations ADD COLUMN part_size INTEGER;
 ";
 
-pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
+// v4: the accepted parts of a multipart upload get their own table. v3 kept
+// them as a JSON array on the operation row, so recording part N rewrote the
+// whole list: quadratic writes, and a ~1 MB blob to update by part 10k. One
+// row per part is the same data at O(1) per part, read back with one SELECT.
+// `parts_done` stays as an empty legacy column -- the backfill below empties it
+// so nothing can read a stale list against the new one.
+pub(crate) const MIGRATION_V4: &str = "
+CREATE TABLE journal_parts (
+    op_id       TEXT NOT NULL REFERENCES journal_operations(id) ON DELETE CASCADE,
+    part_number INTEGER NOT NULL CHECK (part_number >= 1),
+    etag        TEXT NOT NULL,
+    size        INTEGER NOT NULL CHECK (size >= 0),
+    checksum    TEXT,
+    PRIMARY KEY (op_id, part_number)
+);
+INSERT OR REPLACE INTO journal_parts(op_id, part_number, etag, size, checksum)
+SELECT j.id,
+       json_extract(p.value, '$.part_number'),
+       json_extract(p.value, '$.etag'),
+       json_extract(p.value, '$.size'),
+       json_extract(p.value, '$.checksum')
+FROM journal_operations AS j,
+     json_each(CASE WHEN json_valid(j.parts_done) THEN j.parts_done ELSE '[]' END) AS p
+WHERE json_extract(p.value, '$.part_number') IS NOT NULL
+  AND json_extract(p.value, '$.etag') IS NOT NULL
+  AND json_extract(p.value, '$.size') IS NOT NULL;
+UPDATE journal_operations SET parts_done = '[]';
+";
+
+pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
 
 // The runner walks `MIGRATIONS` by version, so the table has to hold exactly
 // one step per version. Bumping `SCHEMA_VERSION` without appending its step is
