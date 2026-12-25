@@ -78,14 +78,18 @@
 //! journal row per member (`op = delete`), so a crash mid-way leaves a record per
 //! member instead of a surprising half-deleted object.
 //!
-//! The tombstone keeps the rows of the copies this delete will not even ask about: a member
-//! the pool has no adapter for, or one that is not provably reachable (offline, detached).
-//! Those bytes are still in that bucket, so dropping the row would take them out of the
-//! ledger and leave them as orphans no row can name again. The kept row stays
-//! `unverified` and stays in `capacity.indexed_used`; its journal row stays **open**
-//! (`failed`, which is not terminal) for the sweep that will one day reach that member. A
-//! member that *is* reached and fails anyway keeps only the open intent: the row is already
-//! gone with the tombstone, and recovery is what finds those bytes.
+//! The tombstone keeps **every** copy row, because only a *confirmed* delete may take one
+//! away: a member the pool has no adapter for, one that is not provably reachable (offline,
+//! detached), and one that answers and refuses are all cases where the bytes are still in
+//! that bucket. Dropping the row would take them out of the ledger and leave them as orphans
+//! no row can name again, so the row stays `unverified` and stays in `capacity.indexed_used`;
+//! it goes in the transaction that records the member's own confirmation
+//! ([`s3drive_catalog::federation::objects::commit_deleted_copy`]).
+//!
+//! The journal row says which of the two it was. A member nobody could reach leaves it
+//! `failed` — open — because a pass that *can* reach it later still owes this delete. A
+//! member that answered and refused leaves it terminal (`abandoned`): asking again gets the
+//! same answer, and an open row is what keeps a read-only mount refused.
 //!
 //! ## The clock
 //!

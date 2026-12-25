@@ -104,9 +104,11 @@ async fn object_delete(
         }
     }
 
-    // the copies this delete will not touch: a member nobody can prove is reachable keeps
-    // its row (unverified) and its bytes in the ledger, because the bytes are still there
-    // and a dropped row would turn them into orphans no row names again
+    // the copies this delete will not even ask about: a member nobody can prove is
+    // reachable keeps its row (unverified) and its bytes in the ledger. The tombstone
+    // keeps *every* row, though — a copy that is still there until a member confirms it
+    // deleted it has to stay counted, and a member that answers and refuses this delete is
+    // exactly that case. The confirmed ones lose their row below, one member at a time.
     let untouched: Vec<String> = object
         .copies
         .iter()
@@ -118,13 +120,17 @@ async fn object_delete(
     let tombstone = expectation;
     let name = key.clone();
     // the closure must own its strings: it runs on the blocking pool
-    let kept = untouched.clone();
+    let all: Vec<String> = object
+        .copies
+        .iter()
+        .map(|copy| copy.member_id.clone())
+        .collect();
     let outcome = store
         .catalog()
         .write(move |tx| {
-            let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+            let keep: Vec<&str> = all.iter().map(String::as_str).collect();
             Ok(objects::commit_delete_keeping(
-                tx, &name, &tombstone, &kept, now,
+                tx, &name, &tombstone, &keep, now,
             )?)
         })
         .await;
@@ -174,19 +180,39 @@ async fn object_delete(
         };
         match delete_at_member(member, copy, &cancel).await {
             Ok(()) => {
-                commit_intent(store, *seq, now).await?;
+                confirm_deleted(store, &key, &copy.member_id, *seq, now).await?;
+                highest_committed = highest_committed.max(*seq);
+            }
+            // a reachable member that answers "no such object" has confirmed the bytes are
+            // not there, which is the delete's whole aim: the row goes
+            Err(StorageError::NotFound { .. }) => {
+                confirm_deleted(store, &key, &copy.member_id, *seq, now).await?;
                 highest_committed = highest_committed.max(*seq);
             }
             Err(error) => {
-                // the bytes may still be there: the intent stays open so a sweep (or `pool
-                // verify`) meets them, rather than being declared gone
+                // the member answered, and its answer was not "deleted": the bytes are still
+                // there, so the row stays (unverified, counted by the ledger) and the attempt
+                // is over. A row left open here would name work a second pass cannot do — the
+                // same member will refuse the same delete — and an open journal row is what
+                // keeps a pool out of read-only use.
+                //
+                // `Unavailable` is the one exception, because it is not an answer: a member
+                // nobody could reach has said nothing, and a pass that can reach it later
+                // still owes this delete. That row stays `failed` on purpose.
                 tracing::warn!(
                     key = %key,
                     member = %copy.member_id,
                     %error,
-                    "a copy could not be deleted; its intent stays open"
+                    "a copy could not be deleted; its row stays where the bytes are"
                 );
-                finish_best_effort(store, *seq, IntentOutcome::Failed, now).await;
+                if matches!(
+                    error,
+                    StorageError::Unavailable { .. } | StorageError::Cancelled
+                ) {
+                    finish_best_effort(store, *seq, IntentOutcome::Failed, now).await;
+                } else {
+                    settle_abandoned(store, *seq, now).await;
+                }
             }
         }
     }
@@ -243,18 +269,33 @@ async fn delete_at_member(
     member.object_store().delete(request, cancel.clone()).await
 }
 
-/// Mark a delete intent settled: the member answered, the catalog records it.
-async fn commit_intent(store: &FederatedStore, intent: u64, now: u64) -> Result<(), StorageError> {
+/// The member confirmed the copy is gone: drop its row and the bytes it accounted for, and
+/// settle the intent in the same transaction.
+async fn confirm_deleted(
+    store: &FederatedStore,
+    key: &str,
+    member: &str,
+    intent: u64,
+    now: u64,
+) -> Result<(), StorageError> {
+    let key = key.to_owned();
+    let member = member.to_owned();
     store
         .catalog()
         .write(move |tx| {
-            // the marks only: the caller bumps the watermark once, to the highest seq this
-            // delete settled, instead of writing the same number per member
+            objects::commit_deleted_copy(tx, &key, &member)?;
             commit::mark_committed(tx, intent, JournalState::Pending, now)?;
             Ok(())
         })
         .await
         .map_err(catalog_failed)
+}
+
+/// The member refused the delete: the bytes are still there, so the row stays and the
+/// attempt is finished. Nothing is owed to a second pass — the same member will refuse the
+/// same delete — and the row is what says those bytes are still in that bucket.
+async fn settle_abandoned(store: &FederatedStore, intent: u64, now: u64) {
+    finish_best_effort(store, intent, IntentOutcome::Abandoned, now).await;
 }
 
 /// The catalog's expectation for a delete: the pool revision the caller named.
