@@ -12,6 +12,17 @@ const ONE_MOUNT: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b"
 drive_letter = "S:"
+
+[mounts.production.capabilities]
+conditional_writes = "confirmed"
+"#;
+
+/// The same mount with nobody having probed it.
+const UNPROVEN_MOUNT: &str = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "b"
+drive_letter = "S:"
 "#;
 
 fn temp_config(name: &str, text: &str) -> PathBuf {
@@ -90,14 +101,63 @@ fn a_healthy_machine_passes_every_check() {
     let report = run(&path, &probes(&free_letters, &reachable, &untouched));
     assert!(report.all_ok(), "{}", report.render());
     assert_eq!(report.warnings(), 0, "{}", report.render());
-    assert_eq!(report.checks.len(), 9, "4 probes plus 5 engine checks");
+    assert_eq!(
+        report.checks.len(),
+        10,
+        "version, config, letter, capabilities, endpoint, 5 engine checks"
+    );
     assert!(
         report
             .render()
             .contains("drive letter S: (production): free")
     );
-    assert!(report.render().contains("9 checks, 0 failed, 0 warnings"));
+    assert!(report.render().contains("10 checks, 0 failed, 0 warnings"));
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A mount nobody probed is a volume that will mount and refuse to save, so
+/// doctor says so -- with the command that settles it. A warning, not a
+/// failure: a read-only volume is a legitimate setup.
+#[test]
+fn an_unproven_profile_is_a_warning_with_the_recipe() {
+    let path = temp_config("unproven", UNPROVEN_MOUNT);
+    let report = run(&path, &probes(&free_letters, &reachable, &untouched));
+    assert!(report.all_ok(), "{}", report.render());
+    assert_eq!(report.warnings(), 1, "{}", report.render());
+    let check = check_named(&report, "capabilities");
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("refuse to write"), "{check:?}");
+    assert!(
+        check
+            .detail
+            .contains("s3drive probe --mount production --write"),
+        "{check:?}"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_read_only_mount_or_an_accepted_trade_is_not_a_warning() {
+    let readonly = temp_config(
+        "readonly",
+        "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         drive_letter = \"S:\"\nconsistency = \"readonly\"\n",
+    );
+    let report = run(&readonly, &probes(&free_letters, &reachable, &untouched));
+    assert_eq!(report.warnings(), 0, "{}", report.render());
+    let _ = std::fs::remove_dir_all(readonly.parent().unwrap());
+
+    let unguarded = temp_config(
+        "unconditional",
+        "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         drive_letter = \"S:\"\nunconditional_commits = true\n",
+    );
+    let report = run(&unguarded, &probes(&free_letters, &reachable, &untouched));
+    assert_eq!(report.warnings(), 0, "{}", report.render());
+    let check = check_named(&report, "capabilities");
+    assert_eq!(check.level, Level::Pass, "{check:?}");
+    assert!(check.detail.contains("unguarded"), "{check:?}");
+    let _ = std::fs::remove_dir_all(unguarded.parent().unwrap());
 }
 
 #[test]
@@ -109,7 +169,7 @@ fn a_taken_letter_and_a_dead_endpoint_are_both_reported() {
     let text = report.render();
     assert!(text.contains("FAIL drive letter S:"), "{text}");
     assert!(text.contains("timed out"), "{text}");
-    assert!(text.contains("9 checks, 2 failed, 0 warnings"), "{text}");
+    assert!(text.contains("10 checks, 2 failed, 0 warnings"), "{text}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
