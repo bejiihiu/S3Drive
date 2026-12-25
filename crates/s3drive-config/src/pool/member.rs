@@ -301,43 +301,41 @@ impl PoolMember {
         };
         let endpoint = Endpoint::parse(&self.endpoint, &policy)
             .map_err(|error| ConfigError::invalid(self.field("endpoint"), error.to_string()))?;
-        // built directly rather than through `MemberSpec::new`, because `new`
-        // validates the endpoint under the *strict* policy before there is any
-        // way to say "this member really is on 192.168.1.0/24". The flags are
-        // set here, then `validate` runs once, with them in place.
-        let spec = MemberSpec {
+        // the policy goes in first so the endpoint is judged once, with the
+        // member's own flags already in place; the rest is filled in and the
+        // builder validates the whole spec exactly once.
+        let mut builder = MemberSpec::builder(
             id,
-            provider: self.provider,
+            self.provider,
             endpoint,
-            allow_insecure: self.allow_insecure,
-            allow_private_addresses: self.allow_private_addresses,
-            region: self.region.clone(),
-            bucket: self.bucket.clone(),
-            prefix: normalize_prefix(&self.prefix)
-                .map_err(|error| ConfigError::invalid(self.field("prefix"), error.to_string()))?,
-            mode: self.mode,
-            weight: self.weight,
-            capacity_limit: self.capacity_limit.map(ByteSize::as_bytes),
-            failure_domain: self.failure_domain.clone(),
-            conditional_writes: match self.capabilities.conditional_writes {
+            policy,
+            self.region.clone(),
+            self.bucket.clone(),
+        );
+        {
+            let spec = builder.spec_mut();
+            spec.prefix = normalize_prefix(&self.prefix)
+                .map_err(|error| ConfigError::invalid(self.field("prefix"), error.to_string()))?;
+            spec.mode = self.mode;
+            spec.weight = self.weight;
+            spec.capacity_limit = self.capacity_limit.map(ByteSize::as_bytes);
+            spec.failure_domain = self.failure_domain.clone();
+            spec.conditional_writes = match self.capabilities.conditional_writes {
                 CapabilityState::Confirmed => ConditionalWriteSupport::Confirmed,
                 CapabilityState::Unavailable => ConditionalWriteSupport::Unavailable,
                 CapabilityState::Unknown => ConditionalWriteSupport::Unknown,
-            },
-            max_object_bytes: None,
-            max_parts: PROVIDER_MAX_PARTS,
+            };
+            spec.max_object_bytes = None;
+            spec.max_parts = PROVIDER_MAX_PARTS;
             // the member model has one bit for multipart: confirmed-or-assumed
             // is `true`, explicitly unavailable is `false`.
-            supports_multipart: !matches!(
-                self.capabilities.multipart,
-                CapabilityState::Unavailable
-            ),
-            cost: self.cost.to_cost(),
-        };
-        spec.validate().map_err(|error| {
+            spec.supports_multipart =
+                !matches!(self.capabilities.multipart, CapabilityState::Unavailable);
+            spec.cost = self.cost.to_cost();
+        }
+        builder.build().map_err(|error| {
             ConfigError::invalid(self.field(member_error_field(&error)), error.to_string())
-        })?;
-        Ok(spec)
+        })
     }
 }
 
