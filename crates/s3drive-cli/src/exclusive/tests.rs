@@ -21,6 +21,8 @@ struct Fake {
     /// a record another mount writes between our read and our write: `read`
     /// hands back the old object and installs this one behind it
     in_between: Mutex<Option<Vec<u8>>>,
+    /// make `remove` fail the way a bucket that will not take the delete does
+    refuses_remove: AtomicBool,
 }
 
 impl Fake {
@@ -111,6 +113,12 @@ impl LockIo for Fake {
         base: Etag,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
+            if self.refuses_remove.load(Ordering::Relaxed) {
+                return Err(StorageError::provider(
+                    None,
+                    "the bucket refused the delete",
+                ));
+            }
             let mut slot = self.object.lock().unwrap();
             let Some((etag, _)) = slot.as_ref() else {
                 return Err(StorageError::NotFound {
@@ -354,6 +362,42 @@ fn a_release_note_says_nothing_when_the_namespace_is_free() {
     let failed = release_note(&key, Err(StorageError::PreconditionFailed)).expect("a note is owed");
     assert!(failed.starts_with("warning:"), "{failed}");
     assert!(failed.contains("Delete it in the bucket"), "{failed}");
+}
+
+/// A mount that took the lock and then failed below it has to give the
+/// namespace back -- and a bucket that will not take the delete must not turn
+/// that into a silent line: the object keeps the namespace locked until its
+/// TTL runs out, so the operator hears it on the failure path too, in the same
+/// words the unmount path uses.
+#[test]
+fn a_mount_that_fails_after_taking_the_lock_gives_it_back_loudly() {
+    let now = SystemTime::now();
+    let fake = Arc::new(Fake::default());
+    let rt = runtime();
+
+    let taken = rt
+        .block_on(take(fake.clone(), key(), owner(now), now))
+        .unwrap();
+    assert!(
+        rt.block_on(give_back(Some(taken))).is_none(),
+        "a release that worked needs no sentence"
+    );
+    assert!(fake.record().is_none(), "the namespace is free again");
+
+    // the same path with a bucket that refuses the delete
+    let taken = rt
+        .block_on(take(fake.clone(), key(), owner(now), now))
+        .unwrap();
+    fake.refuses_remove.store(true, Ordering::Relaxed);
+    let note = rt
+        .block_on(give_back(Some(taken)))
+        .expect("a lock that stays behind is news");
+    assert!(note.starts_with("warning:"), "{note}");
+    assert!(note.contains(LOCK_TAIL), "{note}");
+    assert!(fake.record().is_some(), "the object is still in the bucket");
+
+    // an optimistic mount holds nothing, so there is nothing to give back
+    assert!(rt.block_on(give_back(None)).is_none());
 }
 
 /// The key is the namespace's, not the mount's: same bucket, same prefix,
