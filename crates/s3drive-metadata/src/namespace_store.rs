@@ -152,4 +152,16 @@ impl NamespaceStore for MetadataDb {
     fn restore_entry(&mut self, record: EntryRecord) -> Result<EntryRecord> {
         mutate::restore_entry(self, record)
     }
+
+    fn adopt_file(
+        &mut self,
+        parent_id: EntryId,
+        name: &str,
+        size: u64,
+        revision: Revision,
+        object_key: &str,
+        now: SystemTime,
+    ) -> Result<EntryRecord> {
+        mutate::adopt_file(self, parent_id, name, size, revision, object_key, now)
+    }
 }

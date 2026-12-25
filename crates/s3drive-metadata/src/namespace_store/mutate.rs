@@ -10,7 +10,8 @@ use std::time::SystemTime;
 
 use rusqlite::params;
 use s3drive_namespace::{
-    EntryId, EntryKind, EntryRecord, EntryState, IndexError, Revision, validate_segment,
+    EntryId, EntryKind, EntryRecord, EntryState, IndexError, MAX_KEY_BYTES, MappingError, Revision,
+    validate_segment,
 };
 
 use super::NamespaceStore;
@@ -137,27 +138,100 @@ impl MetadataDb {
             object_key,
             state: EntryState::Active,
         };
-        let fold = self.fold(name);
+        self.insert_entry(record)
+    }
+
+    /// Insert a freshly built record as a new entry. the unique index is the
+    /// backstop for a second writer racing us; translate a refusal back into
+    /// the typed collision error the in-memory index would have produced.
+    pub(crate) fn insert_entry(&mut self, record: EntryRecord) -> Result<EntryRecord> {
+        let fold = self.fold(&record.name);
+        let parent_id = record.parent_id;
+        let name = record.name.clone();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match insert_entry_on(&tx, &record, &fold) {
             Ok(()) => {}
             Err(MetadataError::Sqlite(e)) => {
-                // the unique index is the backstop for a second writer
-                // racing us; translate it back into the typed collision
-                // error the in-memory index would have produced.
                 drop(tx);
-                match self.check_name_free(parent_id, name, None) {
-                    Err(collision) => return Err(collision),
-                    Ok(()) => return Err(MetadataError::Sqlite(e)),
+                if let Some(parent_id) = parent_id
+                    && let Err(collision) = self.check_name_free(parent_id, &name, None)
+                {
+                    return Err(collision);
                 }
+                return Err(MetadataError::Sqlite(e));
             }
             Err(other) => return Err(other),
         }
         tx.commit()?;
         Ok(record)
     }
+}
+
+/// Create a file entry whose object key is supplied by the caller instead of
+/// derived from the entry id. See [`NamespaceStore::adopt_file`].
+pub(super) fn adopt_file(
+    db: &mut MetadataDb,
+    parent_id: EntryId,
+    name: &str,
+    size: u64,
+    revision: Revision,
+    object_key: &str,
+    now: SystemTime,
+) -> Result<EntryRecord> {
+    validate_segment(name).map_err(|e| MetadataError::Index(e.into()))?;
+    if !db.mode().is_managed() {
+        return Err(MetadataError::AdoptRequiresManaged);
+    }
+    if object_key.is_empty() {
+        return Err(MetadataError::Index(IndexError::Mapping(
+            MappingError::EmptyKey,
+        )));
+    }
+    if object_key.len() > MAX_KEY_BYTES {
+        return Err(MetadataError::Index(IndexError::Mapping(
+            MappingError::KeyTooLong {
+                len: object_key.len(),
+                max: MAX_KEY_BYTES,
+            },
+        )));
+    }
+    if db.mapper().is_service_key(object_key) {
+        return Err(MetadataError::Index(IndexError::Mapping(
+            MappingError::ServiceKey {
+                key: object_key.to_owned(),
+            },
+        )));
+    }
+    db.require_active_dir(parent_id)?;
+    db.check_name_free(parent_id, name, None)?;
+
+    let full_path = queries::path_of(db, parent_id)?
+        .join(name)
+        .map_err(|e| MetadataError::Index(e.into()))?;
+    let id = db.fresh_id()?;
+    // the mapper still owns the path rules (the service-prefix reservation);
+    // the key it would derive is thrown away, the stored one is the catalog's
+    let _ = db
+        .mapper()
+        .entry_key(&full_path, EntryKind::File, id)
+        .map_err(|e| MetadataError::Index(IndexError::from(e)))?;
+
+    let record = EntryRecord {
+        id,
+        parent_id: Some(parent_id),
+        name: name.to_owned(),
+        kind: EntryKind::File,
+        size,
+        created_at: now,
+        accessed_at: now,
+        modified_at: now,
+        revision,
+        object_key: object_key.to_owned(),
+        state: EntryState::Active,
+    };
+    db.insert_entry(record)
 }
 
 pub(super) fn create_file(
