@@ -17,10 +17,12 @@
 //! it *is* a metadata name or a metadata address. The federation layer's own
 //! redirect and egress rules have to carry the rest.
 
+pub mod endpoint;
 pub mod ids;
 pub mod path;
 pub mod provider;
 
+pub use endpoint::{Endpoint, EndpointError, HostPolicy};
 pub use ids::{IdError, MAX_MEMBER_ID_LEN, MAX_POOL_ID_LEN, MemberId, PoolId};
 pub use path::{
     DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
