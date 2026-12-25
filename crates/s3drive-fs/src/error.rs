@@ -148,6 +148,26 @@ pub enum FsError {
         /// Largest commit the engine sends as a single put.
         threshold: u64,
     },
+    /// The commit would need more parts than a provider numbers. Parts stop at
+    /// 10 000, so a file above `part_size * 10000` cannot be assembled at all:
+    /// starting the upload anyway sends 10 000 parts (a quarter of a terabyte at
+    /// the default cut) before failing on the next number, and the upload that
+    /// is kept for a resume fails the same way on every attempt.
+    #[error(
+        "a {size}-byte commit cut into {part_size}-byte parts needs more than {max} parts, which is \
+         the provider's last part number; raise multipart.part_size to at least {needed} bytes or \
+         commit a smaller file -- nothing was uploaded"
+    )]
+    TooManyParts {
+        /// Size of the commit that was refused.
+        size: u64,
+        /// Bytes per part the commit would have been cut into.
+        part_size: u64,
+        /// The provider's last part number.
+        max: u32,
+        /// Smallest part size that would fit this file.
+        needed: u64,
+    },
     /// The operation was cancelled through the engine's token.
     #[error("operation cancelled")]
     Cancelled,

@@ -337,6 +337,15 @@ version bump and the tag ship together — see
   (capped at 16, memory bounded by concurrency × part size); a part failure
   keeps the upload (it is what the resume continues from) instead of aborting
   it, and only a refused complete aborts.
+- Configuration (`s3drive-config`, `s3drive-installer`): `multipart.part_size`
+  defaults to `128MiB` (was `32MiB`) and `multipart.max_concurrency` to `2`
+  (was `8`), so a commit holds the same 256 MiB of part buffers in two bigger
+  parts. A provider numbers parts 1..=10000, so the old default could only
+  ever commit 312.5 GiB while the document advertised a 1 TiB volume; 128 MiB
+  reaches 1.22 TiB. **A document that keeps `32MiB` next to the default 1 TiB
+  volume is now refused at load** — raise `part_size` (128 MiB covers 1 TiB) or
+  lower `volume_size`. The installer offers the new defaults and refuses a part
+  size that cannot fill the volume it writes.
 
 ### Removed
 
@@ -369,6 +378,19 @@ version bump and the tag ship together — see
   failing the open, because the parts are a hint a resume re-checks against
   `ListParts`. See
   [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#where-the-parts-live).
+- A volume can no longer promise more than it can write (`s3drive-config`,
+  `s3drive-fs`): `volume_size` and `multipart.part_size` were independent
+  numbers, so a mount advertised 1 TiB through a cut that tops out at 312.5 GiB
+  — a bigger file uploaded 10 000 parts, failed on part 10001 with a bare
+  `InvalidPartNumber`, and left an upload the journal kept for a resume, so
+  every later attempt walked the same parts and failed the same way. The config
+  layer now refuses `volume_size > part_size × 10 000` with both numbers and the
+  cut that would cover the volume, and the engine refuses a commit whose size
+  would need part 10 001 with `FsError::TooManyParts`
+  (`STATUS_FILE_TOO_LARGE` on the volume) as the first thing the multipart path
+  does, before `CreateMultipartUpload`, naming the `part_size` that would fit.
+  Pinned by `mount::tests::a_volume_bigger_than_the_part_count_covers_is_refused`
+  and `multipart::tests::a_cut_past_the_last_part_number_is_refused`.
 - Timestamps are writable (`s3drive-winfsp`): `SetFileTime` /
   `File::set_modified` failed with `ERROR_ACCESS_DENIED` on every file, so
   `touch`, `tar -x`, `robocopy /COPY:T` and every tool that stamps an output

@@ -429,8 +429,8 @@ consistency = "optimistic"
 cache_mode = "standard"
 
 [mounts.production.multipart]
-part_size = "32MiB"
-max_concurrency = 8
+part_size = "128MiB"
+max_concurrency = 2
 
 [mounts.production.retry]
 max_attempts = 5
@@ -450,7 +450,7 @@ max_backoff_ms = 30000
         assert_eq!(mount.namespace, crate::mount::NamespaceMode::Managed);
         assert_eq!(mount.consistency, crate::mount::ConsistencyMode::Optimistic);
         assert_eq!(mount.cache_mode, crate::mount::CacheMode::Standard);
-        assert_eq!(mount.multipart.part_size.as_bytes(), 32 * 1024 * 1024);
+        assert_eq!(mount.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
         assert_eq!(mount.retry.max_attempts, 5);
     }
 

@@ -277,6 +277,16 @@ number, not a heuristic:
 An empty file is always a single put, threshold or not: providers reject a
 multipart upload with no parts.
 
+The number of parts is finite, and it is the largest object a volume can
+commit: providers take parts 1..=10 000 and reject 10 001, so
+`part_size × 10 000` is the ceiling — 1.22 TiB at the 128 MiB default. A
+commit above it is refused by `multipart::too_many_parts` as the first thing
+the multipart path does, with `FsError::TooManyParts` naming the size, the cut
+and a part size that would fit; the config layer refuses a `volume_size` past
+the same product at load. See
+[../providers.md](../providers.md#the-mounts-capability-profile) for the
+provider side.
+
 A conflict at step 2 stops the commit: staging keeps the user's bytes,
 the journal keeps the operation open, and the caller gets a typed
 `FsError::Conflict`. Nothing is retried against a fresh base behind the

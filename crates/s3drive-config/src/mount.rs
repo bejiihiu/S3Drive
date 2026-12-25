@@ -22,6 +22,22 @@ pub const MAX_PART_CONCURRENCY: u32 = 16;
 /// useless enough that the number is almost certainly a typo.
 pub const MIN_VOLUME_SIZE_BYTES: u64 = 1024 * 1024;
 
+/// Largest object a volume can commit at this part size.
+///
+/// Providers stop at part number 10 000, so `part_size * 10000` is the
+/// ceiling of the multipart lifecycle whatever the volume advertises: a bigger
+/// file needs a part the provider will not take. 128 MiB parts reach 1.22 TiB;
+/// 32 MiB parts only reach 312.5 GiB.
+pub fn max_object_size_bytes(part_size: u64) -> u64 {
+    part_size.saturating_mul(u64::from(s3drive_core::MAX_PART_NUMBER))
+}
+
+/// Smallest part size that keeps a volume of `volume_size` inside the
+/// part-number limit -- the number a document should raise `part_size` to.
+pub fn minimum_part_size_bytes(volume_size: u64) -> u64 {
+    volume_size.div_ceil(u64::from(s3drive_core::MAX_PART_NUMBER))
+}
+
 /// How bucket keys map onto the Windows namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,11 +75,15 @@ pub enum CacheMode {
 }
 
 fn default_part_size() -> ByteSize {
-    ByteSize::from_bytes(32 * 1024 * 1024)
+    // 128 MiB, not 32: 32 MiB x 10000 parts covers only 312.5 GiB, and the
+    // default document advertises a 1 TiB volume. 128 MiB reaches 1.22 TiB.
+    ByteSize::from_bytes(128 * 1024 * 1024)
 }
 
 fn default_max_concurrency() -> u32 {
-    8
+    // two parts of 128 MiB is the 256 MiB of part buffers that eight 32 MiB
+    // parts used to be: the part size grew, the commit's RAM bill did not
+    2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,6 +473,7 @@ impl MountConfig {
             ));
         }
         self.multipart.validate(&field("multipart"))?;
+        self.validate_part_budget(&field)?;
         self.retry.validate(&field("retry"))?;
         self.deadlines.validate(&field("deadlines"))?;
         self.capabilities.validate(&field("capabilities"))?;
@@ -503,6 +524,32 @@ impl MountConfig {
             }
         }
         Ok(())
+    }
+
+    /// A volume can only be as big as its part size can fill. Providers stop at
+    /// part number 10 000, so a document that advertises a volume past
+    /// `part_size * 10000` promises writes the engine cannot finish: the commit
+    /// would upload 10 000 parts and die on the next one. Refused at load, with
+    /// both numbers and the way out, instead of on the day the first big file
+    /// is saved.
+    fn validate_part_budget(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        let part = self.multipart.part_size.as_bytes();
+        let volume = self.volume_size.as_bytes();
+        let ceiling = max_object_size_bytes(part);
+        if volume <= ceiling {
+            return Ok(());
+        }
+        Err(ConfigError::invalid(
+            field("volume_size"),
+            format!(
+                "a {volume}-byte volume is past what multipart.part_size = {part} can commit: \
+                 {part} x {} parts = {ceiling} bytes, and providers reject part number {}. \
+                 Raise multipart.part_size to at least {} bytes or lower volume_size to {ceiling}",
+                s3drive_core::MAX_PART_NUMBER,
+                s3drive_core::MAX_PART_NUMBER + 1,
+                minimum_part_size_bytes(volume),
+            ),
+        ))
     }
 
     /// `exclusive` is enforced by a conditional create of the namespace lock, so
@@ -636,6 +683,64 @@ mod tests {
         assert!(mount.validate("m").is_ok());
     }
 
+    /// Part size and volume size are one decision, not two: a provider rejects
+    /// part 10001, so `part_size * MAX_PART_NUMBER` is the largest object any
+    /// volume can ever commit. A document that advertises more than that is a
+    /// promise the engine cannot keep, and the failure it used to get was a
+    /// commit that uploaded 10000 parts and died on the next one.
+    #[test]
+    fn a_volume_bigger_than_the_part_count_covers_is_refused() {
+        let mut mount = valid_mount();
+        mount.volume_size = default_volume_size(); // 1 TiB
+        mount.multipart.part_size = ByteSize::from_bytes(32 * 1024 * 1024);
+        let error = mount.validate("m").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("volume_size"), "{text}");
+        assert!(text.contains("part_size"), "{text}");
+        assert!(text.contains("10000"), "{text}");
+        assert!(text.contains("multipart.part_size"), "{text}");
+
+        // the default cut covers the default volume
+        mount.multipart.part_size = ByteSize::from_bytes(128 * 1024 * 1024);
+        assert!(mount.validate("m").is_ok(), "128 MiB x 10000 fits 1 TiB");
+    }
+
+    /// The ceiling is the product, to the byte.
+    #[test]
+    fn the_volume_ceiling_is_the_part_size_times_the_part_count() {
+        let part = 8 * 1024 * 1024;
+        let ceiling = part * u64::from(s3drive_core::MAX_PART_NUMBER);
+        let mut mount = valid_mount();
+        mount.multipart.part_size = ByteSize::from_bytes(part);
+        mount.volume_size = ByteSize::from_bytes(ceiling);
+        assert!(mount.validate("m").is_ok(), "exactly the ceiling fits");
+        mount.volume_size = ByteSize::from_bytes(ceiling + 1);
+        assert!(mount.validate("m").is_err(), "one byte more does not");
+    }
+
+    /// Whatever the document leaves out has to pass its own validation.
+    #[test]
+    fn a_document_of_defaults_advertises_a_volume_it_can_fill() {
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert!(bare.validate("m").is_ok());
+        assert_eq!(bare.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
+        assert_eq!(bare.multipart.max_concurrency, 2);
+        assert!(
+            max_object_size_bytes(bare.multipart.part_size.as_bytes())
+                >= bare.volume_size.as_bytes(),
+            "the default part size covers the default volume"
+        );
+        // and the small-size path is unaffected: a 1 MiB volume needs no
+        // special cut
+        let small: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             volume_size = \"1MiB\"\n[multipart]\npart_size = \"5MiB\"\n",
+        )
+        .unwrap();
+        assert!(small.validate("m").is_ok());
+    }
+
     #[test]
     fn valid_mount_passes() {
         assert!(valid_mount().validate("production").is_ok());
@@ -721,8 +826,12 @@ mod tests {
     #[test]
     fn defaults_match_documented_policy() {
         let multipart = MultipartConfig::default();
-        assert_eq!(multipart.part_size.as_bytes(), 32 * 1024 * 1024);
-        assert_eq!(multipart.max_concurrency, 8);
+        // 128 MiB x 10000 parts = 1.22 TiB, which covers the 1 TiB the default
+        // document advertises; 32 MiB covered only 312.5 GiB
+        assert_eq!(multipart.part_size.as_bytes(), 128 * 1024 * 1024);
+        // and the RAM bill of a commit stays where it was: 2 * 128 MiB is the
+        // 256 MiB that 8 * 32 MiB used to be
+        assert_eq!(multipart.max_concurrency, 2);
         let retry = RetryConfig::default();
         assert_eq!(retry.max_attempts, 5);
         let policy = retry.to_policy();

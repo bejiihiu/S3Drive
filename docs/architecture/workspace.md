@@ -161,10 +161,13 @@ commit_ms = 300000
 
 [mounts.production.multipart]
 # Bytes per part and how many parts of one commit may be in flight
-# (1..=16, default 8). The second number is a memory bound: a commit
+# (1..=16, default 2). The second number is a memory bound: a commit
 # holds at most max_concurrency * part_size bytes of parts.
-part_size = "32MiB"
-max_concurrency = 8
+# The first one bounds the largest file: providers take 10000 parts and
+# no more, so part_size * 10000 is what a volume can commit at all
+# (128MiB -> 1.22TiB) and volume_size has to fit inside it.
+part_size = "128MiB"
+max_concurrency = 2
 
 [mounts.production.retry]
 max_attempts = 5

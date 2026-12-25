@@ -185,8 +185,8 @@ logon task, for a machine that wants both entries.
 | Cache folder | `%ProgramData%\S3Drive\cache` | must be a full path |
 | Cache size | `10GiB` | `10GB` (decimal) and `10GiB` (binary) both work |
 | Cache mode | `standard` | `minimal`, `standard`, `aggressive`, `offline` |
-| Part size | `32MiB` | 5 MiB to 5 GiB |
-| Uploads at once | `8` | 1 to 64 |
+| Part size | `128MiB` | 5 MiB to 5 GiB; must be able to fill the 1 TiB volume the wizard writes (`part_size × 10000`, so at least ~105 MiB) |
+| Uploads at once | `2` | 1 to 64 |
 | Retry attempts | `5` | 1 to 20, per logical operation |
 | Autostart | `logon-task` | `logon-task`, `service` or `none`; see [Autostart](#autostart-what-actually-mounts) |
 | Telemetry | `info` | `off`, `error`, `warn`, `info`, `debug` — the service log level |
@@ -194,9 +194,11 @@ logon task, for a machine that wants both entries.
 Answers are validated before the next question: an endpoint that is not a URL,
 a bucket with a slash, a drive letter that is not one letter, a cache folder
 that is not absolute — each of those re-asks the same question with the reason
-on screen. What setup cannot check without touching the machine (the drive
-letter being free, the endpoint answering) is left to `s3drive doctor` after
-install.
+on screen. A part size is checked against the volume the install writes: setup
+always writes a 1 TiB volume, providers take 10 000 parts per upload, so a cut
+below ~105 MiB cannot fill it and is re-asked with the size that would work.
+What setup cannot check without touching the machine (the drive letter being
+free, the endpoint answering) is left to `s3drive doctor` after install.
 
 ## Where the keys live
 
@@ -249,8 +251,8 @@ max_size = "100GiB"
 mode = "standard"
 
 [transfer]
-part_size = "32MiB"
-concurrency = 8
+part_size = "128MiB"
+concurrency = 2
 retry_attempts = 5
 
 [credentials]

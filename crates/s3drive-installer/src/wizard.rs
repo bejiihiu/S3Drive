@@ -947,8 +947,8 @@ mod tests {
         "C:\\cache", // cache folder -- overridden below for the temp root
         "10GiB",     // cache size
         "2",         // cache mode: standard
-        "32MiB",     // part size
-        "8",         // uploads at once
+        "128MiB",    // part size: the smallest cut that fills a 1 TiB volume
+        "2",         // uploads at once
         "5",         // retries
         "1",         // autostart: logon task, the default
         "4",         // telemetry: info

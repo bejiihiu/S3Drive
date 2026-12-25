@@ -294,6 +294,30 @@ async fn a_commit_that_needs_multipart_is_refused_when_the_provider_has_none() {
     );
 }
 
+/// The gate is about the part count, not about size: a file that fits the
+/// numbering still takes the ordinary multipart path.
+#[tokio::test]
+async fn a_file_that_fits_the_part_count_still_commits() {
+    let part = 5 << 20;
+    let h = Harness::tuned(|config| {
+        config
+            .with_part_size(part)
+            .with_part_concurrency(2)
+            .with_put_threshold(0)
+    })
+    .await;
+    let file = h.create_file("fits.bin").await;
+    let handle = h.engine.open("fits.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, &[0x42u8; 3]).await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(
+        h.object(&file).map(|bytes| bytes.len()),
+        Some(3),
+        "a small file is one part of a multipart upload"
+    );
+    assert_eq!(h.store.multipart_count(), 1);
+}
+
 /// The gate is about the multipart path, not about writing: the same endpoint
 /// still takes a file that fits one put.
 #[tokio::test]

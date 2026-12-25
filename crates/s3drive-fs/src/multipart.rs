@@ -40,8 +40,8 @@ use std::time::SystemTime;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use s3drive_core::{
-    Checksum, ChecksumAlgorithm, CompletedPart, Etag, ObjectKey, PartInfo, PartNumber,
-    Revision as StorageRevision, UploadId, WriteCondition,
+    Checksum, ChecksumAlgorithm, CompletedPart, Etag, MAX_PART_NUMBER, ObjectKey, PartInfo,
+    PartNumber, Revision as StorageRevision, UploadId, WriteCondition,
 };
 use s3drive_metadata::{MultipartProgress, PartRecord};
 use s3drive_namespace::EntryRecord;
@@ -79,6 +79,27 @@ pub(crate) fn part_count(size: u64, part_size: u64) -> u32 {
     u32::try_from(size.div_ceil(part_size)).unwrap_or(u32::MAX)
 }
 
+/// Refuse a cut that runs past the provider's last part number.
+///
+/// This is its own function because it is the one thing that has to happen
+/// *before* `create_multipart`. An upload that has started is 10 000 parts (the
+/// first 312.5 GiB of the file, at the cut this used to default to) away from
+/// learning the same thing; what it leaves behind is an upload the journal
+/// keeps for a resume, so every later attempt walks those parts again and fails
+/// on the same number. A file above `part_size * 10 000` cannot be committed by
+/// any provider we talk to, so it is refused while nothing has left the machine.
+pub(crate) fn too_many_parts(size: u64, part_size: u64) -> Option<FsError> {
+    if part_count(size, part_size) <= MAX_PART_NUMBER {
+        return None;
+    }
+    Some(FsError::TooManyParts {
+        size,
+        part_size,
+        max: MAX_PART_NUMBER,
+        needed: size.div_ceil(u64::from(MAX_PART_NUMBER)),
+    })
+}
+
 /// Two etags naming the same part: providers quote them inconsistently between
 /// `UploadPart` and `ListParts`, so the comparison is on the bare value.
 fn same_etag(left: &str, right: &str) -> bool {
@@ -98,6 +119,12 @@ impl Inner {
         progress: &MultipartProgress,
     ) -> Result<StorageRevision> {
         let size = staging.size;
+        // the provider numbers parts 1..=10000 and stops there: a cut that runs
+        // past that is refused while nothing has been created, not after 10 000
+        // parts have gone up and the next number is rejected
+        if let Some(refusal) = too_many_parts(size, self.config.part_size) {
+            return Err(refusal);
+        }
         let algorithm = self.multipart_checksum();
         let (upload_id, mut done) = match self.resume_upload(&key, size, progress).await? {
             Some((upload_id, done)) => (upload_id, done),
@@ -500,6 +527,60 @@ mod tests {
         assert_eq!(part_span(0, 5, 1), None);
         // part 0 does not exist
         assert_eq!(part_span(12, 5, 0), None);
+    }
+
+    /// The last part number is a wall: 10 000 parts fit, 10 001 do not, and the
+    /// refusal names the size, the cut, the limit and a cut that would fit. This
+    /// is the check that runs before `create_multipart`, so its boundary is the
+    /// one thing standing between a big file and 10 000 wasted parts.
+    #[test]
+    fn a_cut_past_the_last_part_number_is_refused() {
+        let part = 5 * 1024 * 1024;
+        let ceiling = u64::from(MAX_PART_NUMBER) * part;
+        assert!(
+            too_many_parts(ceiling, part).is_none(),
+            "10000 parts are exactly what a provider takes"
+        );
+        assert!(
+            too_many_parts(0, part).is_none(),
+            "an empty file has no parts"
+        );
+
+        let refusal = too_many_parts(ceiling + 1, part).expect("one byte more needs part 10001");
+        let text = refusal.to_string();
+        match refusal {
+            FsError::TooManyParts {
+                size,
+                part_size,
+                max,
+                needed,
+            } => {
+                assert_eq!(size, ceiling + 1);
+                assert_eq!(part_size, part);
+                assert_eq!(max, MAX_PART_NUMBER);
+                assert_eq!(needed, part + 1, "the smallest cut that would fit");
+            }
+            other => panic!("expected a typed part-count refusal, got {other:?}"),
+        }
+        assert!(text.contains("10000"), "{text}");
+        assert!(text.contains("multipart.part_size"), "{text}");
+        assert!(text.contains("nothing was uploaded"), "{text}");
+    }
+
+    /// The default document's two numbers: 1 TiB at the old 32 MiB cut needed
+    /// 32 768 parts, at the new 128 MiB cut it needs 8 192.
+    #[test]
+    fn the_documents_own_numbers_are_inside_the_limit() {
+        let tebibyte = 1024 * 1024 * 1024 * 1024;
+        assert!(
+            too_many_parts(tebibyte, 32 * 1024 * 1024).is_some(),
+            "32 MiB parts cover 312.5 GiB, not a terabyte"
+        );
+        assert!(
+            too_many_parts(tebibyte, 128 * 1024 * 1024).is_none(),
+            "that is what the 128 MiB default is for"
+        );
+        assert_eq!(part_count(tebibyte, 128 * 1024 * 1024), 8_192);
     }
 
     #[test]

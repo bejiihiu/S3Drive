@@ -38,8 +38,12 @@ use crate::staging::Staging;
 /// multipart upload.
 pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 
-/// Default part size: big enough to keep the part count sane on large files,
-/// small enough to keep memory bounded while streaming.
+/// Default part size for a bare [`EngineConfig`]: big enough to keep the part
+/// count sane on large files, small enough to keep memory bounded while
+/// streaming. The mount document's own default is larger (128 MiB, see
+/// `s3drive_config::mount`), because the volume it advertises is 1 TiB and a
+/// provider stops at 10 000 parts; this is the value a caller who wires the
+/// engine by hand gets.
 pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Largest commit that goes out as one conditional `PutObject` unless the
@@ -50,8 +54,9 @@ pub const DEFAULT_PUT_THRESHOLD: u64 = 8 * 1024 * 1024;
 
 /// Most parts of one commit that may be on the wire at once. A part is read
 /// into memory before it is sent, so this number times the part size is the
-/// commit's RAM bill: sixteen parts of the default 32 MiB is already more
-/// parallelism than any link needs and still a bounded half gigabyte.
+/// commit's RAM bill: sixteen parts of the document's 128 MiB default would be
+/// two gigabytes of buffers, which is why that document asks for two in flight
+/// and not sixteen.
 pub const MAX_PART_CONCURRENCY: usize = 16;
 
 /// How long one look at an object's metadata stands by default. Five seconds
