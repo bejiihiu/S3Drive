@@ -137,9 +137,10 @@ a conflict, with the local bytes kept. The knob exists for endpoints where a
 **Several clients at once.** Optimistic concurrency with a short blind window:
 each mount commits against the revision it last saw. Within the TTL two mounts
 may report different sizes for the same file; whoever writes first wins the
-base, and the second one gets `FsError::Conflict` and keeps its bytes in
-staging (`s3drive-consistency` copies them into the conflict area before any
-resolution is reported). Nothing is merged, retried with a fresh base, or
+base, and the second one gets `FsError::Conflict`. Its bytes stay in staging and
+are copied into the mount's conflict area before the decision is reported, so
+the second writer can be told exactly where its version went (see
+[Conflicts](#conflicts)). Nothing is merged, retried with a fresh base, or
 repaired behind the user's back.
 
 ## Exclusive mode: one writer, by a lock object
@@ -287,10 +288,11 @@ the same product at load. See
 [../providers.md](../providers.md#the-mounts-capability-profile) for the
 provider side.
 
-A conflict at step 2 stops the commit: staging keeps the user's bytes,
+A conflict at step 2 stops the upload: staging keeps the user's bytes,
 the journal keeps the operation open, and the caller gets a typed
-`FsError::Conflict`. Nothing is retried against a fresh base behind the
-user's back.
+`FsError::Conflict` that names the copy in the conflict area. What happens
+next is the mount's `on_conflict` policy — see [Conflicts](#conflicts).
+Nothing is retried against a fresh base behind the user's back.
 
 ### Multipart resume
 
@@ -486,26 +488,48 @@ half-settled one.
 
 ## Conflicts
 
-After the bucket rejects a conditional write with 412 or 409,
-`s3drive-consistency/src/conflict.rs` applies one rule: **the local
-revision is copied into the conflict area before any decision is
-reported.** The branch may then throw the local bytes away (remote
-wins) or park the file for a human, but by then a copy already exists
-on disk — no resolution is ever the moment an edit disappears.
+A conditional commit fails with 412 or 409 exactly when the object moved since
+the base revision was taken. What happens next is the mount's
+`[mounts.<name>] on_conflict`, and every branch starts the same way:
+**`s3drive-fs/src/conflict.rs` copies the local bytes into the mount's
+`conflicts` area before any decision is reported.** A branch may then drop the
+local edit (remote wins) or overwrite the object (local wins), but by then a
+copy already exists on disk — no resolution is ever the moment an edit
+disappears. `s3drive-consistency/src/conflict.rs` owns the copy and the record;
+the engine decides the branch.
 
-`ConflictPolicy` decides who wins:
-
-| Policy | Meaning |
+| `on_conflict` | What the commit does |
 | --- | --- |
-| `LocalWins` (default) | the caller retries the write with a forced (unconditional) put; bytes are preserved anyway as a backup |
-| `RemoteWins` | the caller takes the remote revision; the local bytes stay in the conflict area, because "dropped" and "unrecoverable" are not the same thing |
-| `Manual` | the record is parked and shows up in `open_conflicts` until a human picks a side |
+| `manual` (default) | copies the local bytes to `<id>.local`, writes `<id>.json`, keeps staging and the journal open, and returns `FsError::Conflict` with both paths. The file waits for `s3drive conflicts resolve`. |
+| `local` | copies the local bytes, downloads the bucket's version to `<id>.remote` (ranged reads, 8 MiB at a time), then overwrites the object under the revision it just read — a fresh `If-Match`, never an unconditional write. |
+| `remote` | copies the local bytes, adopts the bucket's revision and size in the index, closes the journal, and releases the staging copy. The bytes that lost are still in the area. |
 
-Records are one JSON file per conflict plus a sibling `.local` copy of
-the bytes; the copy lands before the JSON, so a crash between the two
-leaves an unreferenced `.local` file, never a record with a dangling
-path. The conflict itself reaches the adapter as `FsError::Conflict`
-and out to applications as `STATUS_FILE_LOCK_CONFLICT`.
+Two honesty rules sit on top of the table:
+
+- **when the bucket cannot say what it holds**, an automatic policy does not
+  guess. An unreachable endpoint, or an object that is gone, parks the record:
+  a `local` overwrite without knowing the other side is a blind write.
+- **a second writer between the look and the write** parks the file too. The
+  retry of a `local` commit is still conditional, so losing that condition means
+  both versions are already on disk and a person should choose; the record goes
+  back to parked and `status` says so.
+
+A record is one JSON file per conflict — `id`, `entry`, `object_key`, the local
+and remote revisions, `size`, the `preserved` path, `resolution`, and
+`created_ms` — plus the sibling `.local` copy and, for a `local` policy, the
+`.remote` copy. The copy lands before the JSON, so a crash between the two
+leaves an unreferenced `.local` file, never a record with a dangling path. A
+record written by an older build without `size` still parses: the field is
+`0`, "not recorded", never a claim of an empty file.
+
+The same path is taken by a put that recovery resumes after a crash
+(`FileEngine::recover`): if the bucket holds bytes that are not ours, the
+operation goes through the policy instead of failing blind. The conflict reaches
+the adapter as `FsError::Conflict` and out to applications as
+`STATUS_FILE_LOCK_CONFLICT`; `s3drive conflicts list` shows it, and
+`s3drive conflicts resolve` applies a decision through the same commit
+machinery a mount uses (see [../cli.md](../cli.md#resolving-conflicts)).
+
 
 ## Orphan sweeps
 
