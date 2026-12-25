@@ -192,6 +192,17 @@ impl Metrics {
         counter!(names::cache::WRITE_FAILURES).increment(1);
     }
 
+    /// One block an explicit prefetch pulled from the network, and its size.
+    pub fn cache_prefetch(&self, bytes: u64) {
+        counter!(names::cache::PREFETCH_FETCHES).increment(1);
+        counter!(names::cache::PREFETCH_BYTES).increment(bytes);
+    }
+
+    /// Disk bytes held by pinned blocks, as of this snapshot.
+    pub fn cache_pinned_bytes(&self, bytes: u64) {
+        gauge!(names::cache::PINNED_BYTES).set(bytes as f64);
+    }
+
     // -- fs ---------------------------------------------------------------
 
     /// A successful open.
