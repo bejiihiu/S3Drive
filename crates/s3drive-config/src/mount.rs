@@ -470,6 +470,25 @@ impl MountConfig {
         self.drive_letter.to_ascii_uppercase()
     }
 
+    /// The adapter-facing shape of this mount: what a volume over one bucket
+    /// needs, with the endpoint-specific parts (which a pool does not have) left
+    /// behind.
+    ///
+    /// The label is the mount name -- the `[mounts.<name>]` table key -- so it is
+    /// not part of the shape; the serial inputs are this mount's bucket and
+    /// prefix, so two mounts of different buckets never share a serial.
+    #[must_use]
+    pub fn shape(&self) -> crate::shape::VolumeShape {
+        crate::shape::VolumeShape {
+            volume_size: self.volume_size.as_bytes(),
+            read_only: matches!(self.consistency, ConsistencyMode::Readonly),
+            // a native namespace shows keys as paths and keeps them case-sensitive
+            case_sensitive: matches!(self.namespace, NamespaceMode::Native),
+            serial_scope: self.bucket.clone(),
+            serial_prefix: self.prefix.clone(),
+        }
+    }
+
     pub fn validate(&self, name: &str) -> Result<(), ConfigError> {
         let field = |suffix: &str| format!("mounts.{name}.{suffix}");
         if !(self.endpoint.starts_with("https://") || self.endpoint.starts_with("http://")) {
@@ -871,6 +890,26 @@ mod tests {
         mount.drive_letter = "s:".to_owned();
         assert_eq!(mount.normalized_drive_letter(), "S:");
         assert!(mount.validate("production").is_ok());
+    }
+
+    /// The adapter shape carries exactly the volume values, no endpoint: a pool
+    /// has to be able to build one without a single mount's bucket/prefix.
+    #[test]
+    fn the_shape_carries_the_volume_values_and_no_endpoint() {
+        let mount = valid_mount();
+        let shape = mount.shape();
+        assert_eq!(shape.volume_size, mount.volume_size.as_bytes());
+        assert!(!shape.read_only, "exclusive is a writer");
+        assert!(!shape.case_sensitive, "managed is case-insensitive");
+        assert_eq!(shape.serial_scope, "my-projects");
+        assert_eq!(shape.serial_prefix, "workspace");
+
+        let mut readonly_native = valid_mount();
+        readonly_native.consistency = ConsistencyMode::Readonly;
+        readonly_native.namespace = NamespaceMode::Native;
+        let shape = readonly_native.shape();
+        assert!(shape.read_only);
+        assert!(shape.case_sensitive);
     }
 
     #[test]
