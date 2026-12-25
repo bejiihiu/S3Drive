@@ -15,6 +15,9 @@ disk first.
 - A drive letter in Explorer backed by your bucket. Files you save land in
   cloud storage; files you open are read back on demand.
 - Several buckets at the same time, each as its own drive letter.
+- One drive over several buckets instead: a pool keeps its files across a
+  few S3-compatible buckets — with copies where its policy asks for them —
+  and mounts as a single letter, exactly like a one-bucket drive does.
 - The drive comes back by itself after you sign in.
 - Writing large files works, after one check: a fresh install saves files up
   to 8 MiB as they are, and `s3drive probe --mount <name> --write` measures
