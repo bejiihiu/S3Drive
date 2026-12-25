@@ -30,6 +30,9 @@ drive_letter = "S:"
 cache_mode = "aggressive"
 # tests sign with whatever the SDK chain finds: no key file is written here
 use_installer_credentials = false
+# small enough for the 16 MiB cut below: a provider takes 10000 parts, so the
+# two numbers have to agree (16 MiB x 10000 = 156 GiB)
+volume_size = "100GiB"
 
 [mounts.work.multipart]
 part_size = "16MiB"

@@ -92,8 +92,8 @@ Install  1/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -119,8 +119,8 @@ Install  1/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -147,8 +147,8 @@ Install  2/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -175,8 +175,8 @@ Install  3/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -202,8 +202,8 @@ Install  4/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -230,8 +230,8 @@ Install  5/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -258,8 +258,8 @@ Install  6/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -287,8 +287,8 @@ Install  7/14
   > Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -315,8 +315,8 @@ Install  8/14
     Cache folder     C:\ProgramData\S3Drive\cache
   > Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -343,8 +343,8 @@ Install  9/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
   > Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -374,13 +374,13 @@ Install  10/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-  > Part size        32 MiB
-    Uploads at once  8
+  > Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
   
-  Part size: 32 MiB
+  Part size: 128 MiB
 
   Part size: multipart part size, 5MiB to 5GiB
   Enter keeps the value shown, or q to go back
@@ -402,13 +402,13 @@ Install  11/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-  > Uploads at once  8
+    Part size        128 MiB
+  > Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info
   
-  Uploads at once: 8
+  Uploads at once: 2
 
   Uploads at once: parallel uploads; 8 is a good default
   Enter keeps the value shown, or q to go back
@@ -430,8 +430,8 @@ Install  12/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
   > Retry attempts   5
     Autostart        logon-task
     Telemetry        info
@@ -458,8 +458,8 @@ Install  13/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
   > Autostart        logon-task
     Telemetry        info
@@ -487,8 +487,8 @@ Install  14/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
   > Telemetry        info
@@ -549,7 +549,7 @@ Ready to go
   Mount name     default
   Namespace      managed
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
-  Uploads        32 MiB parts, 8 at a time
+  Uploads        128 MiB parts, 2 at a time
   Retries        5
   Autostart      logon-task
   Telemetry      info
@@ -577,7 +577,7 @@ Ready to go
   Mount name     default
   Namespace      managed
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
-  Uploads        32 MiB parts, 8 at a time
+  Uploads        128 MiB parts, 2 at a time
   Retries        5
   Autostart      logon-task
   Telemetry      info
@@ -615,7 +615,7 @@ Installed
   ok   config       C:\ProgramData\S3Drive\config.toml
   ok   credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   ok   manifest     C:\ProgramData\S3Drive\install-manifest.toml
-  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in: every enabled mount
+  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in
 
   press Enter to close
 ```
@@ -648,7 +648,7 @@ Repair
 1 | this is not a configuration
   |      ^
 key with no value, expected `=`
-; run `installer reconfigure` to write it again
+; run `s3drive setup reconfigure` to write it again
   ok   credentials  decrypt with this account
   fix  logon task   S3Drive-Mount was missing, created again
 
@@ -674,8 +674,8 @@ Change the configuration  1/14
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
-    Part size        32 MiB
-    Uploads at once  8
+    Part size        128 MiB
+    Uploads at once  2
     Retry attempts   5
     Autostart        logon-task
     Telemetry        info

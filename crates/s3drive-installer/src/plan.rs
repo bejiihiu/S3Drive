@@ -20,6 +20,17 @@ use crate::error::InstallerError;
 /// Name the wizard gives the single mount it creates.
 pub const DEFAULT_MOUNT_NAME: &str = "default";
 
+/// Part size the wizard offers. 128 MiB is what makes the volume the installer
+/// writes (1 TiB) actually fillable: providers take 10 000 parts, and
+/// `128 MiB * 10000` is 1.22 TiB. The 32 MiB this used to be covered 312.5 GiB,
+/// so a file bigger than that failed the upload after 10 000 parts.
+pub const DEFAULT_PART_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Parts a commit may have in flight at once. With 128 MiB parts this is the
+/// same 256 MiB of buffers that eight 32 MiB parts were, and a part is large
+/// enough that two in the pipe keep a fast link busy.
+pub const DEFAULT_PART_CONCURRENCY: u32 = 2;
+
 /// Who brings the mount back after a reboot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutostartMode {
@@ -134,8 +145,8 @@ impl InstallPlan {
             cache_dir,
             cache_size: ByteSize::from_bytes(10 * 1024 * 1024 * 1024),
             cache_mode: CacheMode::Standard,
-            part_size: ByteSize::from_bytes(32 * 1024 * 1024),
-            part_concurrency: 8,
+            part_size: ByteSize::from_bytes(DEFAULT_PART_SIZE_BYTES),
+            part_concurrency: DEFAULT_PART_CONCURRENCY,
             retry_attempts: 5,
             autostart,
             telemetry: TelemetryLevel::Info,
@@ -176,6 +187,25 @@ impl InstallPlan {
             return Err(InstallerError::invalid(
                 "concurrent uploads",
                 "must be at least 1",
+            ));
+        }
+        // the wizard always writes the default volume, so a part size that
+        // cannot fill it is a document the mount would refuse. these are the
+        // same two numbers the config layer compares, said in the wizard's
+        // words and with a size a person can type.
+        let volume = s3drive_config::mount::default_volume_size().as_bytes();
+        let needed = s3drive_config::mount::minimum_part_size_bytes(volume);
+        if part < needed {
+            return Err(InstallerError::invalid(
+                "part size",
+                format!(
+                    "{} parts top out at {} (10000 parts per upload), which cannot fill the {} \
+                     volume this install writes; use at least {}",
+                    format_bytes(part),
+                    format_bytes(s3drive_config::mount::max_object_size_bytes(part)),
+                    format_bytes(volume),
+                    format_bytes(needed),
+                ),
             ));
         }
         if self.retry_attempts == 0 {
@@ -552,8 +582,8 @@ mod tests {
             cache_dir: PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
             cache_size: ByteSize::from_bytes(100 * 1024 * 1024 * 1024),
             cache_mode: CacheMode::Standard,
-            part_size: ByteSize::from_bytes(32 * 1024 * 1024),
-            part_concurrency: 8,
+            part_size: ByteSize::from_bytes(DEFAULT_PART_SIZE_BYTES),
+            part_concurrency: DEFAULT_PART_CONCURRENCY,
             retry_attempts: 5,
             autostart: AutostartMode::Service,
             telemetry: TelemetryLevel::Info,
@@ -573,7 +603,7 @@ mod tests {
         assert_eq!(mount.endpoint, plan.endpoint);
         assert_eq!(mount.bucket, "my-bucket");
         assert_eq!(mount.drive_letter, "S:");
-        assert_eq!(mount.multipart.part_size.as_bytes(), 32 * 1024 * 1024);
+        assert_eq!(mount.multipart.part_size.as_bytes(), 128 * 1024 * 1024);
         assert_eq!(mount.retry.max_attempts, 5);
         assert_eq!(reparsed.cache.max_size.as_bytes(), 100 * 1024 * 1024 * 1024);
     }
@@ -594,6 +624,35 @@ mod tests {
             assert!(plan.validate().is_ok(), "{level}");
         }
         assert_eq!(TelemetryLevel::parse("loud"), None);
+    }
+
+    /// The wizard writes a 1 TiB volume, so the part size it offers has to be
+    /// able to fill it. A smaller one is refused while the user is still on the
+    /// question, with the size that would work -- not at the first big save
+    /// after install, as an upload that dies on part 10001.
+    #[test]
+    fn a_part_size_that_cannot_fill_the_volume_is_named() {
+        let mut plan = InstallPlan::blank(
+            PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            AutostartMode::Service,
+        );
+        plan.endpoint = "https://account.r2.cloudflarestorage.com".to_owned();
+        plan.bucket = "my-bucket".to_owned();
+        assert!(
+            plan.validate().is_ok(),
+            "the part size the wizard offers fills the volume it writes"
+        );
+
+        plan.part_size = ByteSize::from_bytes(32 * 1024 * 1024);
+        match plan.validate() {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "part size");
+                assert!(message.contains("10000"), "{message}");
+                assert!(message.contains("cannot fill"), "{message}");
+                assert!(message.contains("at least"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub mod range;
 pub use checksum::{Checksum, ChecksumAlgorithm};
 pub use conditional::{ReadCondition, WriteCondition};
 pub use error::CoreError;
-pub use ids::{Etag, FileId, PartNumber, Revision, UploadId};
+pub use ids::{Etag, FileId, MAX_PART_NUMBER, PartNumber, Revision, UploadId};
 pub use key::ObjectKey;
 pub use metadata::{CopyOutcome, ListPageOutcome, ObjectMetadata, PutOutcome};
 pub use multipart::{CompletedPart, PartInfo, validate_completed_parts};

@@ -50,11 +50,11 @@ fn default_cache_mode() -> String {
 }
 
 fn default_part_size() -> ByteSize {
-    ByteSize::from_bytes(32 * 1024 * 1024)
+    ByteSize::from_bytes(crate::plan::DEFAULT_PART_SIZE_BYTES)
 }
 
 fn default_concurrency() -> u32 {
-    8
+    crate::plan::DEFAULT_PART_CONCURRENCY
 }
 
 fn default_retry_attempts() -> u32 {
@@ -266,7 +266,7 @@ max_size = "100GiB"
 mode = "aggressive"
 
 [transfer]
-part_size = "16MiB"
+part_size = "128MiB"
 concurrency = 4
 retry_attempts = 3
 
@@ -294,7 +294,7 @@ secret_key = "shhh"
         assert_eq!(plan.telemetry, crate::plan::TelemetryLevel::Warn);
         assert_eq!(plan.cache_dir, PathBuf::from("D:\\s3drive\\cache"));
         assert_eq!(plan.cache_size.as_bytes(), 100 * 1024 * 1024 * 1024);
-        assert_eq!(plan.part_size.as_bytes(), 16 * 1024 * 1024);
+        assert_eq!(plan.part_size.as_bytes(), 128 * 1024 * 1024);
         assert_eq!(plan.part_concurrency, 4);
         assert_eq!(plan.retry_attempts, 3);
         assert_eq!(unattended.credentials.access_key(), "AKIAEXAMPLE");
@@ -319,6 +319,14 @@ secret_key = "s"
         assert_eq!(plan.cache_dir, default_cache());
         assert_eq!(plan.cache_mode, s3drive_config::CacheMode::Standard);
         assert_eq!(plan.autostart, AutostartMode::Service);
+        assert_eq!(
+            plan.part_size.as_bytes(),
+            crate::plan::DEFAULT_PART_SIZE_BYTES
+        );
+        assert_eq!(plan.part_concurrency, crate::plan::DEFAULT_PART_CONCURRENCY);
+        // and the defaults are not just parseable: they are a document the
+        // mount accepts
+        plan.validate().unwrap();
     }
 
     #[test]
