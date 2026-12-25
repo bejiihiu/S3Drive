@@ -276,6 +276,7 @@ impl FakeMember {
         }
         let live = self.live();
         let skew = read_skew(ticket, live);
+        let lie = read_size_lie(ticket, live);
         let mut state = self.state.lock().unwrap();
         if let Some(object) = state.objects.get(request.key.as_str()) {
             if let Some(if_match) = &request.condition.if_match
@@ -285,7 +286,7 @@ impl FakeMember {
             }
             return Ok(metadata_of(
                 &request.key,
-                object.data.len() as u64,
+                lie_size(object.data.len() as u64, lie),
                 &object.etag,
                 shift(object.modified_ms, skew),
             ));
@@ -457,6 +458,18 @@ fn read_skew(ticket: &Ticket, live: LiveFaults) -> i64 {
         Some(Fault::ClockSkew { millis }) => millis,
         _ => live.clock_skew_ms,
     }
+}
+
+/// How far the member's `head` claims the size is from the truth, on this answer.
+fn read_size_lie(ticket: &Ticket, live: LiveFaults) -> i64 {
+    match ticket.fault {
+        Some(Fault::LyingHead { delta }) => delta,
+        _ => live.head_size_delta,
+    }
+}
+
+fn lie_size(size: u64, delta: i64) -> u64 {
+    (size as i64 + delta).max(0) as u64
 }
 
 fn shift(millis: u64, skew: i64) -> u64 {

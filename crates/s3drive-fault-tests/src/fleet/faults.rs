@@ -69,6 +69,9 @@ pub enum Fault {
     /// it on the `head`/`list_page` call you want skewed; the standing knob is
     /// [`LiveFaults::clock_skew_ms`].
     ClockSkew { millis: i64 },
+    /// `head` answers a size the bytes do not have: `size + delta`. Schedule it
+    /// on one call, or set [`LiveFaults::head_size_delta`] to lie always.
+    LyingHead { delta: i64 },
 }
 
 impl Fault {
@@ -99,6 +102,7 @@ impl Fault {
             Self::RepeatListToken => "repeating list token",
             Self::StaleHeadAfterDelete { .. } => "stale head after delete",
             Self::ClockSkew { .. } => "clock skew",
+            Self::LyingHead { .. } => "lying head",
         }
     }
 }
@@ -125,6 +129,10 @@ pub struct LiveFaults {
     pub repeat_list_token: bool,
     /// Leave the object visible to this many `head`s after a delete.
     pub stale_head_after_delete: Option<u32>,
+    /// Report every object's size as `size + delta` on `head`. A provider that
+    /// answers a size its bytes do not have is the lie that makes a size check
+    /// useless, so a test can ask whether anything above this member trusted it.
+    pub head_size_delta: i64,
     /// Shift every metadata answer's `last_modified` by this many
     /// milliseconds; negative is "the member's clock is behind".
     pub clock_skew_ms: i64,
