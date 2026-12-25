@@ -788,11 +788,16 @@ What is different from a mount table:
   `exclusive` by default; `--readonly` asks for a read-only pool volume
   and is refused when the document says `exclusive` — set `consistency =
   "readonly"` under `[pool]` instead of overruling it on the command line;
+  `--sweep` is refused together with `--readonly` (removing leftovers is a
+  write), and so is `--rebuild-index` (a pool's object plane is its
+  catalog, not a key walk over one bucket);
 - a read-only pool mount is refused while the catalog holds unfinished
   journal operations, because settling them is a write and a read-only
   volume would show sizes no bytes back up;
-- the numbers Windows sees (total, free) come from the pool's ledger, not
-  from a `volume_size` key — a pool states none;
+- the numbers Windows sees come from the pool's capacity view — the total
+  is the claim the document's capacity mode states, free is the pool's
+  admission budget — not from a `volume_size` key, which a pool does not
+  have;
 - anything the pool refuses on the way up — an unreadable catalog, a
   member whose sealed keys will not decrypt, a capacity mode that cannot
   state a total — ends the mount with exit `4`, the same "ran and did not
