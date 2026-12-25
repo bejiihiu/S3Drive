@@ -31,7 +31,11 @@ mod capacity;
 mod catalog;
 mod command;
 mod document;
+#[cfg(test)]
+mod edit_tests;
 mod error;
+#[cfg(test)]
+mod fixtures;
 mod member;
 mod members;
 mod snapshot;
