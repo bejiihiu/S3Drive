@@ -9,9 +9,10 @@
 //!
 //! `dst_physical` is required at intent time for `place`, `move` and `replicate`:
 //! recovery must never recompute a physical key from an object key that may have
-//! been overwritten since. A `move` writes the destination checksum into `detail`
-//! as it computes it, and a resume that finds a partial `detail` discards the
-//! destination rather than adopting bytes it cannot vouch for.
+//! been overwritten since. A streamed `move` fills `detail` *after* the intent is
+//! written — its multipart upload id only exists once the destination answered —
+//! so a rollback can abort the parts a crash left behind and a resume adopts that
+//! upload instead of starting a second one ([`set_intent_detail`]).
 //!
 //! ## The states, and the only moves between them
 //!
@@ -555,8 +556,46 @@ pub fn finish_intent(
     Ok(())
 }
 
-/// Count one recovery attempt against an intent, for the scan's own bookkeeping.
+/// Rewrite one open row's `detail`.
 ///
+/// `detail` is where a streamed operation records what it learned *after* the
+/// intent was written: a `move` creates its multipart upload first (the member's
+/// id only exists once the member answered) and puts the id here, so a rollback
+/// can abort the parts a crash left behind and a resume knows which upload to
+/// adopt or abort instead of starting a second one. The rest of the detail is the
+/// caller's to merge: this replaces the column, it does not append to it.
+///
+/// Only an open row takes detail. A terminal row's story is already told, and a
+/// `detail` written behind a `committed` row would be a claim nobody can act on.
+///
+/// The write also touches the row: whoever is setting detail is alive and working
+/// on this operation, so a recovery scan must not treat the row as stale.
+///
+/// # Errors
+///
+/// [`JournalError::Settled`] for a terminal row, [`JournalError::UnknownIntent`]
+/// for a seq that is not there, [`JournalError::Json`] if the detail cannot be
+/// encoded, and sqlite failures.
+pub fn set_intent_detail(
+    tx: &Transaction<'_>,
+    seq: u64,
+    detail: &IntentDetail,
+    now_ms: u64,
+) -> Result<()> {
+    let row_seq = fits_i64("seq", seq)?;
+    let now = fits_i64("touched_at_ms", now_ms)?;
+    let state = read_state(tx, seq)?.ok_or(JournalError::UnknownIntent { seq })?;
+    if state.is_terminal() {
+        return Err(JournalError::Settled { seq, state });
+    }
+    tx.execute(
+        "UPDATE journal SET detail = ?2, touched_at_ms = ?3 WHERE seq = ?1",
+        params![row_seq, detail.to_json()?, now],
+    )?;
+    Ok(())
+}
+
+/// Count one recovery attempt against an intent, for the scan's own bookkeeping.///
 /// `attempts` is the only signal of "recovery looked at this and it is still
 /// open", so a row a pass keeps finding shows up as a row somebody should look at
 /// rather than as an endless quiet retry. Bumping a terminal row is refused: it is
