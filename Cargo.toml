@@ -24,6 +24,7 @@ members = [
     "crates/s3drive-bench",
     "crates/s3drive-pool",
     "crates/s3drive-capacity",
+    "crates/s3drive-replication",
 ]
 
 [workspace.package]
