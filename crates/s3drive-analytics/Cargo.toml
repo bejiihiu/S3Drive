@@ -1,0 +1,24 @@
+[package]
+name = "s3drive-analytics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Usage history and modelled cost for a storage pool: daily rollups over what the pool catalog already recorded"
+
+[lints]
+workspace = true
+
+[dependencies]
+# the pool catalog is one sqlite file and this crate reads it; a read-only report
+# must not be the reason another db abstraction appears
+rusqlite = { workspace = true }
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-pool = { path = "../s3drive-pool" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# the report types carry what a `--json` surface prints; the test pins the shape
+serde_json = { workspace = true }
