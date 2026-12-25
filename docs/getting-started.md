@@ -18,8 +18,10 @@ where the remaining pieces stand).
   see the [provider notes](faq.md#which-s3-providers-are-supported) and
   the [provider research](research/s3-provider.md) for what is confirmed
   versus still unprobed.
-- Credentials for that bucket, kept in the OS credential store — never
-  in the configuration file.
+- Credentials for that bucket: an access key pair. `s3drive setup` seals
+  them into a DPAPI-encrypted file (`credentials.dpapi`); they never sit
+  in the configuration file, and no OS credential store is used — see the
+  [installer page](installer.md) for the details.
 
 ## First run
 

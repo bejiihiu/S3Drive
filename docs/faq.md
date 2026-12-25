@@ -115,9 +115,15 @@ metadata store) is what makes staged writes recoverable after a crash.
 
 ## Where do credentials live?
 
-Never in the configuration file. Session processes read them from the
-OS credential store; the service account uses DPAPI-sealed blobs. The
-configuration file carries endpoints, buckets, cache and retry
+Never in the configuration file — and not in the OS credential store:
+there is no Credential Manager entry anywhere in the code. The keys sit
+in one DPAPI-encrypted file, `%ProgramData%\S3Drive\credentials.dpapi`
+by default, sealed to the machine for a service install and to the
+user's profile for a logon-task install (useless on another machine
+either way). A mount reads that file and signs with those keys; only
+`use_installer_credentials = false` switches it to the SDK's own chain
+(environment variables, shared config/SSO, web identity, ECS, IMDS).
+The configuration file carries endpoints, buckets, cache and retry
 settings only.
 
 ## How can a filesystem sit on a flat key store?
