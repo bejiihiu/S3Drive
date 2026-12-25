@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use s3drive_fs::{Access, FsError};
@@ -78,6 +78,35 @@ async fn the_ttl_suppresses_a_repeated_head() {
             .unwrap();
         assert_eq!(h.store.head_count(), expected, "three looks, ttl {ttl:?}");
     }
+}
+
+/// A change somebody else made carries *their* time, not the moment this mount
+/// noticed it: the bucket's `LastModified` is what the file reports as written.
+#[tokio::test]
+async fn an_external_change_adopts_the_buckets_time() {
+    let h = Harness::tuned(|config| config.with_revalidate_ttl(Duration::ZERO)).await;
+    let file = h.create_file("theirs.txt").await;
+    {
+        let writer = h
+            .engine
+            .open("theirs.txt", Access::ReadWrite)
+            .await
+            .unwrap();
+        writer.write_at(0, b"ours").await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    // a time no clock on this machine would produce for "just now"
+    let theirs = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    h.store
+        .external_put_at(&file.object_key, b"theirs, and longer", theirs);
+
+    let attr = h.engine.getattr("theirs.txt").await.unwrap();
+    assert_eq!(attr.size, 18, "the new size was adopted");
+    assert_eq!(
+        attr.modified_at, theirs,
+        "the index took the bucket's time, not the moment we looked"
+    );
 }
 
 /// An object that is gone from the bucket is not an empty file: the open
