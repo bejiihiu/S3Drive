@@ -269,6 +269,7 @@ fn a_metrics_endpoint_names_one_volume_under_all() {
         None,
         true,
         Recovery::default(),
+        false,
         Some(listen),
         RunMode::Interactive,
     )
@@ -297,6 +298,7 @@ fn a_metrics_endpoint_is_refused_under_all_with_one_mount_too() {
         None,
         true,
         Recovery::default(),
+        false,
         Some(listen),
         RunMode::Interactive,
     )
