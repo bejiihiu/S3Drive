@@ -17,6 +17,7 @@
 //! it *is* a metadata name or a metadata address. The federation layer's own
 //! redirect and egress rules have to carry the rest.
 
+pub mod cost;
 pub mod endpoint;
 pub mod failure_domain;
 pub mod health;
@@ -28,6 +29,7 @@ pub mod path;
 pub mod provider;
 pub mod runtime;
 
+pub use cost::{Cost, Currency};
 pub use endpoint::{Endpoint, EndpointError, HostPolicy};
 pub use failure_domain::{DomainError, DomainScope, FailureDomain};
 pub use health::{
@@ -36,8 +38,8 @@ pub use health::{
 pub use ids::{IdError, MAX_MEMBER_ID_LEN, MAX_POOL_ID_LEN, MemberId, PoolId};
 pub use lifecycle::{LifecycleError, MemberLifecycle};
 pub use member::{
-    BucketError, ConditionalWriteSupport, Cost, Currency, HostFingerprint, MemberError, MemberMode,
-    MemberSpec, PROVIDER_MAX_PARTS, validate_bucket,
+    BucketError, ConditionalWriteSupport, HostFingerprint, MemberError, MemberMode, MemberSpec,
+    PROVIDER_MAX_PARTS, validate_bucket,
 };
 pub use member_set::{MemberSet, MemberSetError};
 pub use path::{

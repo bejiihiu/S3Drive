@@ -12,6 +12,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::cost::Cost;
 use crate::endpoint::{Endpoint, EndpointError, HostPolicy};
 use crate::failure_domain::FailureDomain;
 use crate::ids::{IdError, MemberId};
@@ -85,81 +86,6 @@ impl ConditionalWriteSupport {
             ConditionalWriteSupport::Unavailable => "unavailable",
             ConditionalWriteSupport::Unknown => "unknown",
         }
-    }
-}
-
-/// A currency label: three ASCII letters, upper-cased on the way in.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Currency(String);
-
-impl Currency {
-    /// Validate a currency label such as `USD`.
-    pub fn new(raw: impl Into<String>) -> Result<Self, MemberError> {
-        let raw = raw.into().trim().to_ascii_uppercase();
-        let ok = raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_uppercase());
-        if !ok {
-            return Err(MemberError::Currency { raw });
-        }
-        Ok(Self(raw))
-    }
-
-    /// The label.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for Currency {
-    fn default() -> Self {
-        Self("USD".to_owned())
-    }
-}
-
-impl fmt::Display for Currency {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Serialize for Currency {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for Currency {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::new(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// What the operator says this member costs, in integer micro-units of
-/// [`Currency`] (a millionth of one currency unit).
-///
-/// It is a model, not a bill: nothing here scrapes a price page.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cost {
-    /// storage per GiB-month.
-    pub storage_per_gib_month_micros: u64,
-    /// each thousand class-A (write) requests.
-    pub class_a_per_1k_micros: u64,
-    /// each thousand class-B (read) requests.
-    pub class_b_per_1k_micros: u64,
-    /// egress per GiB. Zero is a real answer for R2 and B2.
-    pub egress_per_gib_micros: u64,
-    /// what the numbers above are denominated in.
-    pub currency: Currency,
-}
-
-impl Cost {
-    /// Whether the operator stated any figure at all. A cost-aware placement
-    /// refuses to guess for a member that did not.
-    pub fn has_figures(&self) -> bool {
-        self.storage_per_gib_month_micros > 0
-            || self.class_a_per_1k_micros > 0
-            || self.class_b_per_1k_micros > 0
-            || self.egress_per_gib_micros > 0
     }
 }
 
@@ -712,10 +638,6 @@ mod tests {
         assert!(!spec.cost.has_figures());
         spec.cost.storage_per_gib_month_micros = 23_000;
         assert!(spec.cost.has_figures());
-        assert_eq!(Currency::new("usd").unwrap().as_str(), "USD");
-        assert!(Currency::new("US").is_err());
-        assert!(Currency::new("US1").is_err());
-        assert_eq!(Currency::default().to_string(), "USD");
     }
 
     #[test]
