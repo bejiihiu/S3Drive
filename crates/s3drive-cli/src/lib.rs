@@ -83,6 +83,8 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Mount {
             name,
             all,
+            readonly,
+            cache,
             no_recover,
             sweep,
             rebuild_index,
@@ -90,7 +92,11 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
             allow_remote,
         } => run_mount(
             name.as_deref(),
-            all,
+            mount::Options {
+                all,
+                readonly,
+                cache: cache.as_deref(),
+            },
             Recovery::from_flags(no_recover, sweep),
             rebuild_index,
             metrics_listen.map(|addr| crate::metrics::ListenOptions { addr, allow_remote }),
@@ -384,7 +390,7 @@ fn run_service(command: ServiceCommand) -> Result<Outcome, CliError> {
 
 fn run_mount(
     name: Option<&str>,
-    all: bool,
+    options: mount::Options<'_>,
     recovery: Recovery,
     rebuild_index: bool,
     listen: Option<crate::metrics::ListenOptions>,
@@ -395,7 +401,7 @@ fn run_mount(
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    let report = mount::mount(config_path, name, all, recovery, rebuild_index, listen)?;
+    let report = mount::mount(config_path, name, options, recovery, rebuild_index, listen)?;
     print!("{}", report.text);
     Ok(report.outcome)
 }

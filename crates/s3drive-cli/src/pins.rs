@@ -348,7 +348,7 @@ pub async fn prefetch(
 
     let index = shared_index(index);
     let store = engine::open_store(name, mount, config)?;
-    let cache = engine::open_cache(name, config, mount, index, store).await?;
+    let cache = engine::open_cache(name, config, mount.cache_mode, index, store).await?;
 
     let mut out = String::new();
     let mut complete = true;

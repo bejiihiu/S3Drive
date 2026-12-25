@@ -65,7 +65,7 @@ impl Semantics {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
-        if matches!(self.state.config().namespace, NamespaceMode::Native) {
+        if matches!(self.state.namespace(), NamespaceMode::Native) {
             // keys are path-shaped there: a move is a multi-object copy this
             // wave does not do, and half-doing it is worse than refusing
             tracing::debug!("rename refused: native mount");

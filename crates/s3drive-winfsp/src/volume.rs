@@ -119,6 +119,62 @@ impl VolumeCapacity for FixedCapacity {
     }
 }
 
+/// Where a volume's total and free numbers come from, as the mount layer hands
+/// them over.
+///
+/// The adapter needs nothing else from the document a volume was configured in:
+/// the shape carries what it has to advertise, and this says whether Windows may
+/// ask again. A single mount is [`VolumeNumbers::Fixed`] and behaves exactly as
+/// it always has; a pool is [`VolumeNumbers::Live`] because its numbers are the
+/// ledger's, and a frozen free figure on a pool would be a lie Explorer keeps
+/// telling.
+#[derive(Clone)]
+pub enum VolumeNumbers {
+    /// The document's claim: total equals free equals the configured size, and
+    /// neither moves for the life of the mount.
+    Fixed(VolumeShape),
+    /// A live source: the numbers are asked on every query, so a pool reports
+    /// what its ledger holds now instead of what it held at mount time.
+    Live(VolumeShape, Arc<dyn VolumeCapacity>),
+}
+
+impl VolumeNumbers {
+    /// The adapter-facing values either way.
+    #[must_use]
+    pub fn shape(&self) -> &VolumeShape {
+        match self {
+            Self::Fixed(shape) | Self::Live(shape, _) => shape,
+        }
+    }
+
+    /// The settings this volume reports under `label`.
+    #[must_use]
+    pub fn settings(&self, label: &str, root_created: SystemTime) -> VolumeSettings {
+        match self {
+            Self::Fixed(shape) => VolumeSettings::from_parts(
+                shape,
+                Arc::new(FixedCapacity::new(shape.volume_size)),
+                label,
+                root_created,
+            ),
+            Self::Live(shape, capacity) => {
+                VolumeSettings::from_parts(shape, Arc::clone(capacity), label, root_created)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for VolumeNumbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // a live source is a trait object with no Debug bound; the shape is the
+        // part a bug report needs
+        match self {
+            Self::Fixed(shape) => f.debug_tuple("Fixed").field(shape).finish(),
+            Self::Live(shape, _) => f.debug_tuple("Live").field(shape).finish(),
+        }
+    }
+}
+
 /// The handful of values the adapter derives from a volume shape and then reads
 /// back -- except the capacity, which it asks the source for every time so a
 /// pool can report a live number.
@@ -156,9 +212,7 @@ impl VolumeSettings {
     /// capacity source existed. The signature and the values are unchanged.
     #[must_use]
     pub fn from_mount(config: &MountConfig, mount_name: &str, root_created: SystemTime) -> Self {
-        let shape = config.shape();
-        let capacity = Arc::new(FixedCapacity::new(shape.volume_size));
-        Self::from_parts(&shape, capacity, mount_name, root_created)
+        VolumeNumbers::Fixed(config.shape()).settings(mount_name, root_created)
     }
 
     /// Build from a volume shape and a live capacity source.
@@ -499,6 +553,30 @@ mod tests {
         );
         assert_eq!(live.volume_info_timeout(), POOL_VOLUME_INFO_TIMEOUT_MS);
         assert_eq!(POOL_VOLUME_INFO_TIMEOUT_MS, 2_000);
+    }
+
+    /// The handover the adapter takes instead of a `MountConfig`: the shape and
+    /// the source decide everything, so a volume with no `[mounts.<name>]` table
+    /// (a pool) can be mounted without inventing an endpoint for it.
+    #[test]
+    fn the_numbers_say_where_total_and_free_come_from() {
+        let shape = pool_shape(64, "pool");
+        let fixed = VolumeNumbers::Fixed(shape.clone());
+        assert_eq!(fixed.shape().volume_size, 64);
+        let settings = fixed.settings("work", UNIX_EPOCH);
+        assert_eq!(settings.total_size(), 64);
+        assert_eq!(settings.free_size(), 64, "fixed: total == free");
+        assert_eq!(settings.volume_info_timeout(), STATIC_TIMEOUT_MS);
+        assert_eq!(settings.serial_number(), volume_serial("pool", ""));
+
+        let live = VolumeNumbers::Live(shape, DrainingCapacity::new(64));
+        let settings = live.settings("pool", UNIX_EPOCH);
+        assert_eq!(settings.total_size(), 64);
+        assert_eq!(settings.free_size(), 64, "the source is asked");
+        assert_eq!(settings.free_size(), 63, "and asked again");
+        assert_eq!(settings.volume_info_timeout(), POOL_VOLUME_INFO_TIMEOUT_MS);
+        // the label is still the volume's name, not the shape's scope
+        assert_eq!(settings.label(), "pool");
     }
 
     /// The shape is a carrier that refuses nothing (a zero-byte volume with

@@ -24,13 +24,14 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use s3drive_config::MountConfig;
+use s3drive_config::{MountConfig, NamespaceMode};
 use s3drive_fs::FileEngine;
 use tokio_util::sync::CancellationToken;
 use winfsp::host::{DebugMode, FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
 
 use crate::context::{AdapterContext, MountState};
 use crate::state::{AdapterLimits, AdapterState};
+use crate::volume::VolumeNumbers;
 
 /// Ceiling on how long unmount waits for the store before reporting a volume
 /// that would not go quiet. a legitimate multipart commit on a slow link is
@@ -107,11 +108,19 @@ fn runtime_unavailable(source: winfsp::FspError) -> MountError {
 }
 
 /// Everything one mount needs, in one value.
+///
+/// the request carries what the adapter advertises rather than the document it
+/// came from: a pool has no `[mounts.<name>]` table, and inventing an endpoint
+/// and a bucket for it would put a fiction into logs and support bundles.
 pub struct MountRequest {
-    /// `[mounts.<name>]`, as the configuration calls it.
+    /// `[mounts.<name>]`, or the pool name, as the volume is called.
     pub mount_name: String,
-    /// The validated mount configuration.
-    pub config: MountConfig,
+    /// The drive letter this volume takes, normalized (`s:` -> `S:`).
+    pub letter: String,
+    /// Managed or native: the only namespace fact a callback reads.
+    pub namespace: NamespaceMode,
+    /// Where total and free come from: the document, or a pool's ledger.
+    pub numbers: VolumeNumbers,
     /// The engine this volume drives.
     pub engine: Arc<FileEngine>,
     /// Concurrency, thread count and per-class deadlines.
@@ -137,8 +146,10 @@ impl MountRequest {
     ) -> Self {
         let limits = AdapterLimits::defaults_for(&config);
         Self {
+            letter: config.normalized_drive_letter(),
+            namespace: config.namespace,
+            numbers: VolumeNumbers::Fixed(config.shape()),
             mount_name: mount_name.into(),
-            config,
             engine,
             limits,
             root_created: SystemTime::now(),
@@ -149,8 +160,8 @@ impl MountRequest {
 
     /// The drive letter this mount will take, normalized (`s:` -> `S:`).
     #[must_use]
-    pub fn drive_letter(&self) -> String {
-        self.config.normalized_drive_letter()
+    pub fn drive_letter(&self) -> &str {
+        &self.letter
     }
 }
 
@@ -192,11 +203,12 @@ impl MountedVolume {
     pub fn mount(request: MountRequest) -> Result<Self, MountError> {
         let init = winfsp::winfsp_init().map_err(runtime_unavailable)?;
 
-        let letter = request.drive_letter();
+        let letter = request.drive_letter().to_owned();
         let threads = request.limits.dispatcher_threads().max(1);
         let drain_budget = request.drain_budget;
-        let state = Arc::new(AdapterState::with_limits(
-            request.config,
+        let state = Arc::new(AdapterState::with_numbers(
+            request.namespace,
+            request.numbers,
             request.mount_name,
             request.engine,
             request.root_created,
