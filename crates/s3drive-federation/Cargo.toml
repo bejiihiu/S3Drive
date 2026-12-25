@@ -35,3 +35,5 @@ tracing = { workspace = true }
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# a part's payload is a Bytes, the same type the seam's request carries
+bytes = { workspace = true }
