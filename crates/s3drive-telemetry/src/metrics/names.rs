@@ -55,6 +55,25 @@ pub mod fs {
     pub const RECOVERY: &str = "s3drive_fs_recovery_outcomes_total";
     /// Wall time one commit took, failed ones included.
     pub const COMMIT_SECONDS: &str = "s3drive_fs_commit_seconds";
+    /// Bytes handed back by content reads.
+    pub const BYTES_READ: &str = "s3drive_fs_bytes_read_total";
+    /// Bytes taken in by content writes.
+    pub const BYTES_WRITTEN: &str = "s3drive_fs_bytes_written_total";
+    /// Content reads that came back.
+    pub const READ_OPS: &str = "s3drive_fs_read_ops_total";
+    /// Content writes that came back.
+    pub const WRITE_OPS: &str = "s3drive_fs_write_ops_total";
+    /// Wall time of one content read or write, failed ones included.
+    pub const IO_SECONDS: &str = "s3drive_fs_io_seconds";
+    /// Wall time of one metadata lookup against the index.
+    pub const METADATA_SECONDS: &str = "s3drive_fs_metadata_seconds";
+    /// Commits inside the engine that have not finished uploading. This is
+    /// the depth of the upload queue as the engine sees it: a commit is
+    /// queued from the moment it has staged work until the bytes are gone
+    /// from staging.
+    pub const UPLOAD_QUEUE_DEPTH: &str = "s3drive_fs_upload_queue_depth";
+    /// Multipart parts on the wire right now.
+    pub const UPLOADS_ACTIVE: &str = "s3drive_fs_uploads_active";
 }
 
 /// Counters for crash recovery and orphan sweeps.
@@ -118,6 +137,14 @@ mod tests {
             fs::ERRORS,
             fs::RECOVERY,
             fs::COMMIT_SECONDS,
+            fs::BYTES_READ,
+            fs::BYTES_WRITTEN,
+            fs::READ_OPS,
+            fs::WRITE_OPS,
+            fs::IO_SECONDS,
+            fs::METADATA_SECONDS,
+            fs::UPLOAD_QUEUE_DEPTH,
+            fs::UPLOADS_ACTIVE,
             consistency::RECOVERY,
             consistency::ORPHANS_REMOVED,
             updater::CHECKS,
@@ -137,11 +164,28 @@ mod tests {
         }
     }
 
+    /// The names that are not counters, by identity: a gauge reads a level and
+    /// a histogram reads a distribution, so neither takes a `_total` suffix.
+    /// Listed one by one rather than guessed from a suffix -- `*_bytes` is a
+    /// counter (`BYTES_READ`) as often as it is a gauge (`PINNED_BYTES`), and a
+    /// suffix rule would wave a misnamed counter through.
+    fn not_counters() -> Vec<&'static str> {
+        vec![
+            cache::PINNED_BYTES,
+            fs::IN_FLIGHT,
+            fs::COMMIT_SECONDS,
+            fs::IO_SECONDS,
+            fs::METADATA_SECONDS,
+            fs::UPLOAD_QUEUE_DEPTH,
+            fs::UPLOADS_ACTIVE,
+        ]
+    }
+
     #[test]
     fn counters_end_in_total() {
+        let not_counters = not_counters();
         for name in all_names() {
-            // gauges and a histogram: a unit suffix is their naming, not a counter
-            if name.ends_with("_ops") || name.ends_with("_seconds") || name.ends_with("_bytes") {
+            if not_counters.contains(&name) {
                 continue;
             }
             assert!(

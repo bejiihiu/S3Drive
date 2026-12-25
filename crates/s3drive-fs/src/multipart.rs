@@ -332,6 +332,7 @@ impl Inner {
                 let part_upload = upload.upload_id.clone();
                 let record_checksum = checksum.as_ref().map(|c| c.value().to_owned());
                 uploading.push(async move {
+                    let _active = crate::observe::upload_active();
                     let mut request =
                         UploadPartRequest::new(part_key, part_upload, part_number, data);
                     request.checksum = checksum;

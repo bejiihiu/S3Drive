@@ -1,5 +1,5 @@
-//! The metric surface of the process: named counters, two gauges and one
-//! histogram, recorded through the [`metrics`] facade.
+//! The metric surface of the process: named counters, gauges and histograms,
+//! recorded through the [`metrics`] facade.
 //!
 //! ## one library owns the names
 //!
@@ -31,7 +31,7 @@ pub mod names;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 
-pub use facade::{ConsistencyOutcome, ErrorClass, InFlightGuard, Metrics, RecoveryOutcome};
+pub use facade::{ConsistencyOutcome, ErrorClass, GaugeGuard, Metrics, RecoveryOutcome};
 
 #[cfg(feature = "prometheus")]
 pub use prometheus::{Prometheus, PrometheusError};

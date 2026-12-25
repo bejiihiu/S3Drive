@@ -107,4 +107,43 @@ fn an_open_a_commit_and_the_in_flight_gauge_are_reported() {
         0,
         "every operation is done, so nothing is in flight: {collected:?}"
     );
+    assert_eq!(
+        total(&collected, "s3drive_fs_write_ops_total"),
+        2,
+        "the writer staged five bytes, the dropped one eleven more: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_bytes_written_total"),
+        16,
+        "write bytes are what the callers handed to the engine: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_read_ops_total"),
+        1,
+        "one read went through a handle: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_bytes_read_total"),
+        5,
+        "the read served the committed five bytes, not the unconfirmed staging: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_io_seconds"),
+        3,
+        "two writes and one read, one latency sample each: {collected:?}"
+    );
+    assert!(
+        total(&collected, "s3drive_fs_metadata_seconds") > 0,
+        "every entry lookup is a metadata sample: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_upload_queue_depth"),
+        0,
+        "the commit is over, the upload queue is empty: {collected:?}"
+    );
+    assert_eq!(
+        total(&collected, "s3drive_fs_uploads_active"),
+        0,
+        "no part is on the wire after the commit: {collected:?}"
+    );
 }

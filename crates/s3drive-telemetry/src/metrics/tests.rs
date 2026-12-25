@@ -315,6 +315,48 @@ fn the_in_flight_gauge_returns_to_zero() {
 }
 
 #[test]
+fn content_io_counts_ops_bytes_and_latency() {
+    let got = record(|| {
+        let metrics = Metrics::new();
+        metrics.fs_read_finished(Some(4096), Duration::from_millis(2));
+        metrics.fs_read_finished(Some(0), Duration::from_millis(1));
+        // a failed read is a latency sample and nothing else: no op, no bytes
+        metrics.fs_read_finished(None, Duration::from_millis(7));
+        metrics.fs_write_finished(Some(1024), Duration::from_millis(3));
+        metrics.fs_write_finished(None, Duration::from_millis(9));
+        metrics.fs_metadata_finished(Duration::from_micros(300));
+    });
+
+    assert_eq!(got.counter(names::fs::READ_OPS), 2);
+    assert_eq!(got.counter(names::fs::WRITE_OPS), 1);
+    assert_eq!(got.counter(names::fs::BYTES_READ), 4096);
+    assert_eq!(got.counter(names::fs::BYTES_WRITTEN), 1024);
+    let mut io = got.histogram(names::fs::IO_SECONDS);
+    io.sort_by(f64::total_cmp);
+    assert_eq!(io.len(), 5, "every attempt gets a latency sample: {io:?}");
+    assert!((io[0] - 0.001).abs() < 1e-9);
+    assert_eq!(got.histogram(names::fs::METADATA_SECONDS).len(), 1);
+}
+
+#[test]
+fn the_upload_gauges_return_to_zero() {
+    let (recorder, got) = TestRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        let metrics = Metrics::new();
+        let queued = metrics.fs_upload_queued();
+        let active = metrics.fs_upload_active();
+        let also_active = metrics.fs_upload_active();
+        assert_eq!(got.gauge(names::fs::UPLOAD_QUEUE_DEPTH), 1.0);
+        assert_eq!(got.gauge(names::fs::UPLOADS_ACTIVE), 2.0);
+        drop(also_active);
+        drop(active);
+        drop(queued);
+        assert_eq!(got.gauge(names::fs::UPLOAD_QUEUE_DEPTH), 0.0);
+        assert_eq!(got.gauge(names::fs::UPLOADS_ACTIVE), 0.0);
+    });
+}
+
+#[test]
 fn the_updater_counters_are_independent() {
     let got = record(|| {
         let metrics = Metrics::new();
@@ -363,7 +405,7 @@ mod prometheus_export {
     #[test]
     fn renders_the_facade_samples_as_text() {
         let recorder = PrometheusBuilder::new()
-            .set_buckets(prometheus::COMMIT_SECONDS_BUCKETS)
+            .set_buckets(prometheus::SECONDS_BUCKETS)
             .expect("the bucket list is never empty")
             .build_recorder();
         let handle = recorder.handle();

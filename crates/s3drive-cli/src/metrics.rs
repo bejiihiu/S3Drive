@@ -13,6 +13,8 @@
 //! the feature the verb still parses -- the help screen should not change shape
 //! between builds -- and says that this build cannot help.
 
+use std::net::SocketAddr;
+
 use crate::cli::MetricsArgs;
 use crate::error::{CliError, Outcome};
 
@@ -20,10 +22,28 @@ use crate::error::{CliError, Outcome};
 pub const NOT_ENABLED: &str = "metrics are not enabled in this build; rebuild with \
      `cargo build -p s3drive-cli --features metrics`";
 
+/// An address an operator asked a long-running command to serve `/metrics` on.
+///
+/// It is a plain value with no dependency on the metrics feature, so the command
+/// line can name the request in every build and the mount can refuse it in a
+/// build that cannot honour it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenOptions {
+    /// Where to bind.
+    pub addr: SocketAddr,
+    /// Whether a non-loopback address was allowed explicitly.
+    pub allow_remote: bool,
+}
+
 #[cfg(feature = "metrics")]
 mod enabled;
 #[cfg(feature = "metrics")]
+mod endpoint;
+#[cfg(feature = "metrics")]
 mod serve;
+
+#[cfg(feature = "metrics")]
+pub use endpoint::{Endpoint, serve_in_background};
 
 /// Print the scrape payload, or serve it.
 pub fn run(args: &MetricsArgs) -> Result<Outcome, CliError> {

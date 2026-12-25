@@ -17,33 +17,36 @@
 //! mount holds stop the mount.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use s3drive_service::{RunMode, require_interactive};
 
 use crate::config;
-use crate::doctor;
 use crate::error::{CliError, Outcome};
+use crate::metrics::ListenOptions;
 use crate::recovery::Recovery;
-use crate::stop;
 use crate::supervise;
+#[cfg(feature = "winfsp-host")]
+use crate::{doctor, stop};
 
-/// How long unmount waits for the mounting process to release the letter.
-pub const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
+mod unmount;
 
-/// How often it looks. A drive that is coming down either goes within a second
-/// or is stuck behind an operation; the interval only decides how quickly the
-/// command notices.
-const UNMOUNT_POLL: Duration = Duration::from_millis(100);
+#[cfg(test)]
+pub(crate) use unmount::unmount_in;
+pub use unmount::{UNMOUNT_WAIT, UnmountReport, unmount};
+pub(crate) use unmount::{resolve_name, resolve_targets};
 
 /// Mount one configured mount.
+///
+/// `listen` asks for a `/metrics` endpoint inside this process; it is a build
+/// with the `metrics` feature that can honour it.
 pub fn mount(
     config_path: &Path,
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    listen: Option<ListenOptions>,
 ) -> Result<MountReport, CliError> {
-    mount_in(config_path, name, all, recovery, RunMode::detect())
+    mount_in(config_path, name, all, recovery, listen, RunMode::detect())
 }
 
 /// What `s3drive mount` did: the text to print and the exit code.
@@ -59,55 +62,30 @@ pub struct MountReport {
     pub outcome: Outcome,
 }
 
-/// Unmount one configured mount, or every one of them with `--all`.
-pub fn unmount(
-    config_path: &Path,
-    name: Option<&str>,
-    all: bool,
-) -> Result<UnmountReport, CliError> {
-    unmount_in(config_path, name, all, RunMode::detect())
-}
-
-/// What an unmount did, one line per mount.
-///
-/// `idle` is a mount nobody was listening on: nothing to take down, and not a
-/// failure — the run asked and the answer was "not mounted". `failed` is a
-/// mount that was asked and did not let go of its letter, which is what makes
-/// the whole run incomplete.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UnmountReport {
-    /// Ready to print.
-    pub text: String,
-    /// Mounts that were up and came down.
-    pub unmounted: usize,
-    /// Mounts that had no listener in this session.
-    pub idle: usize,
-    /// Mounts that were asked and did not release the letter.
-    pub failed: usize,
-}
-
-impl UnmountReport {
-    /// True when at least one mount that was up refused to come down.
-    #[must_use]
-    pub fn incomplete(&self) -> bool {
-        self.failed > 0
-    }
-}
-
 fn mount_in(
     config_path: &Path,
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
+    listen: Option<ListenOptions>,
     mode: RunMode,
 ) -> Result<MountReport, CliError> {
     let config = config::load(config_path)?;
     require_interactive(mode)?;
+    // a build without the feature cannot honour the request, and mounting
+    // without the endpoint it asked for would be a quiet lie
+    #[cfg(not(feature = "metrics"))]
+    if listen.is_some() {
+        return Err(CliError::message(format!(
+            "--metrics-listen: {}",
+            crate::metrics::NOT_ENABLED
+        )));
+    }
     if all {
-        return mount_all(&config, config_path, recovery);
+        return mount_all(&config, config_path, recovery, listen);
     }
     let name = resolve_name(&config, config_path, name)?;
-    let text = live::mount(&config, &name, recovery)?;
+    let text = live::mount(&config, &name, recovery, listen)?;
     Ok(MountReport {
         text,
         outcome: Outcome::DONE,
@@ -121,14 +99,21 @@ fn mount_all(
     config: &s3drive_config::Config,
     config_path: &Path,
     recovery: Recovery,
+    listen: Option<ListenOptions>,
 ) -> Result<MountReport, CliError> {
     let targets = supervisor_targets(config, config_path)?;
     if targets.len() == 1 {
-        let text = live::mount(config, &targets[0].name, recovery)?;
+        let text = live::mount(config, &targets[0].name, recovery, listen)?;
         return Ok(MountReport {
             text,
             outcome: Outcome::DONE,
         });
+    }
+    if listen.is_some() {
+        return Err(CliError::message(
+            "--metrics-listen names one volume's endpoint, and every volume under --all is a \
+             process of its own; mount a volume by name with its own address instead",
+        ));
     }
     let spawner = supervise::SystemSpawner::new(config_path, recovery)?;
     let probe = supervise::EventProbe;
@@ -167,139 +152,6 @@ fn supervisor_targets(
     Ok(targets)
 }
 
-fn unmount_in(
-    config_path: &Path,
-    name: Option<&str>,
-    all: bool,
-    mode: RunMode,
-) -> Result<UnmountReport, CliError> {
-    let config = config::load(config_path)?;
-    let targets = resolve_targets(&config, config_path, name, all)?;
-    require_interactive(mode)?;
-
-    let mut report = UnmountReport::default();
-    for target in &targets {
-        let letter = config.mounts[target].normalized_drive_letter();
-        if !stop::trip(target)? {
-            report
-                .text
-                .push_str(&format!("{target}: nothing is mounted in this session\n"));
-            report.idle += 1;
-            continue;
-        }
-        // one trip and one wait per mount, in order: a fan-out that waited on
-        // all of them at once would report a single number for N drives and
-        // leave the user guessing which one is stuck
-        match wait_until_released(target, &letter) {
-            Ok(()) => {
-                report
-                    .text
-                    .push_str(&format!("unmounted {target} ({letter})\n"));
-                report.unmounted += 1;
-            }
-            Err(error) => {
-                report.text.push_str(&format!("{target}: {error}\n"));
-                report.failed += 1;
-            }
-        }
-    }
-
-    if report.unmounted == 0 && report.failed == 0 {
-        return Err(nothing_mounted(
-            &targets,
-            all,
-            targets.first().map(String::as_str),
-        ));
-    }
-    Ok(report)
-}
-
-/// The sentence for "the run had nothing to take down".
-fn nothing_mounted(targets: &[String], all: bool, first: Option<&str>) -> CliError {
-    if all {
-        return CliError::message(format!(
-            "nothing is mounted in this session; a volume is mounted by a running \
-             `s3drive mount` process or by the logon task, and neither is here ({})",
-            targets.join(", ")
-        ));
-    }
-    let name = first.unwrap_or_default();
-    CliError::message(format!(
-        "nothing is mounted as {name:?} in this session; a volume is mounted by a running \
-         `s3drive mount {name}` process or by the logon task, and neither is here"
-    ))
-}
-
-/// Wait for the mounting process to give the letter back.
-fn wait_until_released(name: &str, letter: &str) -> Result<(), CliError> {
-    let deadline = Instant::now() + UNMOUNT_WAIT;
-    while Instant::now() < deadline {
-        if !doctor::drive_letter_in_use(letter) {
-            return Ok(());
-        }
-        std::thread::sleep(UNMOUNT_POLL);
-    }
-    Err(CliError::message(format!(
-        "asked {name:?} to unmount, but {letter} is still in use after {}s; an operation may \
-         still be finishing. Run `s3drive unmount {name}` again, or stop the process that holds it",
-        UNMOUNT_WAIT.as_secs()
-    )))
-}
-
-/// Which mounts the command is about: the named one, or every configured one
-/// with `--all`.
-fn resolve_targets(
-    config: &s3drive_config::Config,
-    config_path: &Path,
-    name: Option<&str>,
-    all: bool,
-) -> Result<Vec<String>, CliError> {
-    if !all {
-        return Ok(vec![resolve_name(config, config_path, name)?]);
-    }
-    if config.mounts.is_empty() {
-        return Err(CliError::message(format!(
-            "{} has no mounts configured",
-            config_path.display()
-        )));
-    }
-    Ok(config.mounts.keys().cloned().collect())
-}
-
-/// Which mount a single-mount command is about: the named one, or the only one
-/// there is.
-fn resolve_name(
-    config: &s3drive_config::Config,
-    config_path: &Path,
-    name: Option<&str>,
-) -> Result<String, CliError> {
-    if let Some(name) = name {
-        if !config.mounts.contains_key(name) {
-            return Err(CliError::message(format!(
-                "no mount named {name:?} in {}; configured: {}",
-                config_path.display(),
-                names(config)
-            )));
-        }
-        return Ok(name.to_owned());
-    }
-    match config.mounts.len() {
-        0 => Err(CliError::message(format!(
-            "{} has no mounts configured",
-            config_path.display()
-        ))),
-        1 => Ok(config.mounts.keys().next().cloned().unwrap_or_default()),
-        _ => Err(CliError::message(format!(
-            "several mounts are configured ({}); name one or pass --all",
-            names(config)
-        ))),
-    }
-}
-
-fn names(config: &s3drive_config::Config) -> String {
-    config.mounts.keys().cloned().collect::<Vec<_>>().join(", ")
-}
-
 /// Why the foreground mount came to an end.
 #[cfg(feature = "winfsp-host")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,13 +182,18 @@ mod live {
     use s3drive_winfsp::mount::{MountRequest, MountedVolume};
     use s3drive_winfsp::state::AdapterLimits;
 
-    use super::{StopReason, doctor, print_line, stop, wait_for_stop};
+    use super::{ListenOptions, StopReason, doctor, print_line, stop, wait_for_stop};
     use crate::engine::{self, Layout};
     use crate::error::CliError;
     use crate::recovery::Recovery;
 
     /// Build, settle, mount, wait, unmount.
-    pub fn mount(config: &Config, name: &str, recovery: Recovery) -> Result<String, CliError> {
+    pub fn mount(
+        config: &Config,
+        name: &str,
+        recovery: Recovery,
+        listen: Option<ListenOptions>,
+    ) -> Result<String, CliError> {
         let mount = &config.mounts[name];
         let letter = mount.normalized_drive_letter();
 
@@ -349,6 +206,15 @@ mod live {
                  in [mounts.{name}]"
             )));
         }
+
+        // before the engine, before the letter: a port somebody else holds or
+        // an address that would put this machine's counters on the network is
+        // refused while nothing is mounted yet
+        let endpoint = start_endpoint(listen)?;
+        // a build without the feature has nothing here, and `mount_in` has
+        // already refused the flag: the placeholder is only to keep one shape
+        #[cfg(not(feature = "metrics"))]
+        let _ = endpoint;
 
         let signal = stop::StopSignal::create(name)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -415,6 +281,8 @@ mod live {
         let letter = volume.letter().to_owned();
         let outcome = volume.unmount();
         let note = release_lock(&runtime, lock);
+        #[cfg(feature = "metrics")]
+        stop_endpoint(endpoint);
         let mut text = format!(
             "unmounted {name} ({letter}) after {}{note}",
             reason.describe()
@@ -459,6 +327,45 @@ mod live {
         std::time::Duration::from_millis(mount.deadlines.commit_ms)
             + std::time::Duration::from_secs(60)
     }
+
+    /// The endpoint a `metrics` build was asked for, printing where it landed.
+    /// A build without the feature never gets here: `mount_in` refuses the
+    /// flag, because mounting without the endpoint it asked for is a quiet
+    /// lie.
+    #[cfg(feature = "metrics")]
+    fn start_endpoint(
+        listen: Option<ListenOptions>,
+    ) -> Result<Option<crate::metrics::Endpoint>, CliError> {
+        let Some(listen) = listen else {
+            return Ok(None);
+        };
+        let endpoint = crate::metrics::serve_in_background(listen.addr, listen.allow_remote)?;
+        print_line(&format!(
+            "serving metrics on http://{}/metrics\n",
+            endpoint.local_addr()
+        ));
+        Ok(Some(endpoint))
+    }
+
+    #[cfg(not(feature = "metrics"))]
+    fn start_endpoint(_listen: Option<ListenOptions>) -> Result<Option<()>, CliError> {
+        Ok(None)
+    }
+
+    /// Take the endpoint down with the volume. A join that goes wrong is a
+    /// warning, not a failed unmount: the letter is already released and the
+    /// thread is what it is.
+    #[cfg(feature = "metrics")]
+    fn stop_endpoint(endpoint: Option<crate::metrics::Endpoint>) {
+        let Some(endpoint) = endpoint else { return };
+        let addr = endpoint.local_addr();
+        match endpoint.shutdown() {
+            Ok(()) => print_line(&format!("stopped serving metrics on {addr}\n")),
+            Err(error) => print_line(&format!(
+                "warning: the metrics endpoint on {addr} did not stop cleanly: {error}\n"
+            )),
+        }
+    }
 }
 
 #[cfg(not(feature = "winfsp-host"))]
@@ -466,10 +373,16 @@ mod live {
     use s3drive_config::Config;
 
     use crate::error::CliError;
+    use crate::metrics::ListenOptions;
     use crate::recovery::Recovery;
 
     /// This build has no host linked in, so there is nothing to mount with.
-    pub fn mount(config: &Config, name: &str, _recovery: Recovery) -> Result<String, CliError> {
+    pub fn mount(
+        config: &Config,
+        name: &str,
+        _recovery: Recovery,
+        _listen: Option<ListenOptions>,
+    ) -> Result<String, CliError> {
         let letter = config.mounts[name].normalized_drive_letter();
         Err(CliError::EngineNotLinked {
             mount: format!("{name} ({letter})"),

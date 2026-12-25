@@ -88,6 +88,9 @@ impl Inner {
         if !has_work {
             return Ok(entry.clone());
         }
+        // the entry is now queued for upload: the gauge stays up until the
+        // bytes are gone from staging, or the commit gives up and keeps them
+        let _queued = crate::observe::upload_queued();
         let started = std::time::Instant::now();
         let result = self.commit_staged(entry, state).await;
         crate::observe::commit(started, result)

@@ -36,12 +36,7 @@ pub fn run(
     allow_remote: bool,
     recorder: Prometheus,
 ) -> Result<Outcome, CliError> {
-    if !addr.ip().is_loopback() && !allow_remote {
-        return Err(CliError::message(format!(
-            "refusing to serve metrics on {addr}: that address is reachable from other \
-             machines; use 127.0.0.1:<port>, or pass --allow-remote if that is what you mean"
-        )));
-    }
+    ensure_allowed(addr, allow_remote)?;
     let listener = bind(addr)?;
     let local = listener.local_addr().map_err(|error| {
         CliError::message(format!("the metrics endpoint has no address: {error}"))
@@ -52,6 +47,18 @@ pub fn run(
     serve_until(listener, move || scrape(&recorder), std::future::pending())?;
     say("stopped serving metrics\n");
     Ok(Outcome::DONE)
+}
+
+/// The address rule, shared by every endpoint this binary can open: loopback
+/// unless the operator said otherwise, and a sentence that says why.
+pub fn ensure_allowed(addr: SocketAddr, allow_remote: bool) -> Result<(), CliError> {
+    if !addr.ip().is_loopback() && !allow_remote {
+        return Err(CliError::message(format!(
+            "refusing to serve metrics on {addr}: that address is reachable from other \
+             machines; use 127.0.0.1:<port>, or pass --allow-remote if that is what you mean"
+        )));
+    }
+    Ok(())
 }
 
 /// Bind on the calling thread, so the address is known -- and a taken port is
