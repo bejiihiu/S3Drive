@@ -104,3 +104,9 @@ user-facing guides.
 
 - [Core audit](reviews/2026-12-21-core-audit.md) — findings,
   confirmations and decisions from the audit of the core waves.
+- [Mount and updater audit](reviews/2026-12-22-mount-updater-audit.md) —
+  the audit of the mount lifecycle and the auto-update path.
+- [Security review](reviews/2026-12-22-security.md) — the security
+  review of the codebase and what came out of it.
+- [Pre-release audit](reviews/2026-12-24-pre-release-audit.md) — the
+  findings from the audit ahead of the first release.

@@ -16,9 +16,11 @@ disk first.
   cloud storage; files you open are read back on demand.
 - Several buckets at the same time, each as its own drive letter.
 - The drive comes back by itself after you sign in.
-- Writing large files works — they go up in the background in pieces, and an
-  interrupted upload is finished or discarded on the next start, never left
-  half-written.
+- Writing large files works, after one check: a fresh install saves files up
+  to 8 MiB as they are, and `s3drive probe --mount <name> --write` measures
+  once that your provider accepts multipart uploads — after that, large files
+  go up in the background in pieces, and an interrupted upload is finished or
+  discarded on the next start, never left half-written.
 - Reads by ranges: a large video opens and starts playing without being
   downloaded whole first.
 - A local cache with a size limit you set. What you recently read or written
@@ -47,9 +49,10 @@ disk first.
   bucket itself, so a drive can be restored instead of rebuilt by hand.
 - Automatic updates from GitHub Releases.
 - Metrics on demand, if you want to see what the drive is doing.
-- Works with AWS S3, Cloudflare R2, Backblaze B2, MinIO and Wasabi — and with
-  any endpoint that speaks S3, checked by a built-in probe rather than taken
-  on trust.
+- Speaks S3: verified end-to-end against SeaweedFS in CI, and the built-in
+  probe measures each of your endpoints before install — AWS S3, Cloudflare
+  R2, Backblaze B2, MinIO and Wasabi are described in the
+  [provider notes](docs/providers.md).
 
 ## What it is for
 
