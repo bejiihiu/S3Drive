@@ -43,6 +43,7 @@ mod imp {
             | FsError::WriteOverflow { .. } => ErrorClass::Request,
             FsError::ConditionalWritesUnavailable { .. }
             | FsError::MultipartUnavailable { .. }
+            | FsError::TooManyParts { .. }
             | FsError::Unsupported(_) => ErrorClass::Unsupported,
             FsError::Cancelled => ErrorClass::Cancelled,
             FsError::Timeout { .. } => ErrorClass::Timeout,

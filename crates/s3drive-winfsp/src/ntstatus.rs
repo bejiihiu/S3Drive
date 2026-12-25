@@ -90,6 +90,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         // the endpoint has nowhere to put an object this size: windows has a
         // status for exactly that, and an app can act on it (split, or skip)
         FsError::MultipartUnavailable { .. } => STATUS_FILE_TOO_LARGE,
+        // the file is bigger than the part numbering can carry: same answer,
+        // same reason to an application (the volume has a size limit it named)
+        FsError::TooManyParts { .. } => STATUS_FILE_TOO_LARGE,
         FsError::Cancelled => STATUS_CANCELLED,
         // the engine's own store deadline expired; the adapter's backstop uses
         // the same status, so it does not matter which layer gave up
