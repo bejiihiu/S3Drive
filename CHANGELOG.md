@@ -39,6 +39,18 @@ version bump and the tag ship together — see
   `conditional_complete` gates the multipart complete separately from
   the put, and `unconditional_commits` is the documented escape hatch.
   A mount whose document states no profile says so before serving.
+- Exclusive mounts (`s3drive-cli`): `consistency = "exclusive"` is enforced
+  instead of only parsed. A mount writes
+  `<prefix>/.s3drive/locks/exclusive.json` with a conditional create before
+  it settles anything, so a second exclusive mount on the same prefix is
+  turned away and told which machine holds it; a clean unmount removes the
+  lock (conditionally, so a lock that changed hands stays), a mount that
+  fails gives it back, and a lock a killed mount left behind stops blocking
+  once it is past its 24-hour TTL — with a warning naming the previous
+  holder. The document is refused at load when `exclusive` is asked for on
+  an endpoint without `conditional_writes = "confirmed"`, because the lock
+  is a conditional create. See
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object).
 - Telemetry (`s3drive-telemetry`): one-shot `tracing` initialization
   with `EnvFilter` and optional JSON output.
 - Namespace core (`s3drive-namespace`): Windows-safe path validation
@@ -200,6 +212,17 @@ version bump and the tag ship together — see
   larger commit now upload in parallel under `multipart.max_concurrency`
   (capped at 16, memory bounded by concurrency × part size); a part failure
   still aborts the upload.
+
+### Removed
+
+- Configuration (`s3drive-config`): `[cache].metadata_cache_ttl_secs`, and the
+  `S3DRIVE_METADATA_CACHE_TTL_SECS` override that patched it. Nothing read the
+  value — there is no metadata or listing cache with a TTL in this version — so
+  it parsed, validated and changed nothing. A document that still sets it is
+  refused at load with the key named: `[cache]` now rejects unknown keys,
+  because a hand-written document that carries a setting this build does not
+  read is either a typo or a leftover, and pretending to honour one is the
+  silent lie this project does not ship.
 
 ### Fixed
 

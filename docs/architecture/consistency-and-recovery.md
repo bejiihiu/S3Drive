@@ -66,6 +66,61 @@ them, and publishes them on its close, and
 `FileEngine::flush_entry` does the same on request. Nothing a reader does
 short of writing can turn them into a revision.
 
+## Exclusive mode: one writer, by a lock object
+
+`consistency = "exclusive"` means one writer at a time on one namespace. The
+promise is worth nothing unless the second mount can find out that the first
+one is there, so a mount takes a lock:
+
+- the object is `<prefix>/.s3drive/locks/exclusive.json` — one per prefix,
+  because a namespace is a bucket plus a prefix, not a mount table name. Two
+  machines configured against the same prefix collide even when their
+  `[mounts.<name>]` tables are named differently;
+- it is written with a conditional create (`If-None-Match: *`), so exactly one
+  of two mounts starting at the same moment wins. The loser is told who holds
+  it and refuses to mount — before it settles a journal that is not its own,
+  and before a drive letter exists;
+- it records `mount`, `host`, `pid`, `taken_at` and the TTL the taker applied.
+  A person staring at the bucket reads that, and so does the next mount.
+
+There is no heartbeat, on purpose: the resource budget does not spend a timer
+on a lock. `taken_at` is therefore the only evidence a lock carries, and two
+rules follow from it:
+
+- a record older than `LOCK_TTL` (24 hours, the same "nobody touched this in a
+  day" grace the recovery pass uses) is treated as a mount that died. The
+  newcomer takes it over **conditionally** — two mounts arriving at one dead
+  lock still produce one winner — and prints a warning naming the previous
+  holder, because two exclusive writers on one namespace is news;
+- a record stamped in the future counts as abandoned too. It cannot be a live
+  mount's recent touch, and honouring it would keep the namespace locked until
+  wall-clock caught up (the same call the journal makes about a future-stamped
+  operation).
+
+A clean unmount removes the lock, and only its own: the delete carries the
+revision this mount wrote, so a lock that changed hands stays where it is. A
+mount that fails after taking the lock gives it back on the way out. What
+survives is a killed process — its lock stands until the TTL runs out, and the
+refusal names the object so an operator who knows that machine is gone can
+delete it.
+
+Two limits are documented rather than papered over:
+
+- **The guarantee binds the mounts that ask for it.** An `optimistic` or
+  `readonly` mount never looks for the lock, so mixing modes on one namespace
+  defeats the point: the durable setup is the same document on every machine
+  that mounts the prefix.
+- **`exclusive` needs an endpoint that confirmed conditional writes.**
+  `[mounts.<name>.capabilities].conditional_writes = "confirmed"` is a
+  validation requirement, not a hint: the lock *is* a conditional create, and
+  a provider that ignores the condition would hand one namespace to two
+  machines at once. An unconfirmed document is refused at load, with the field
+  named.
+
+The lock also means an exclusive mount needs the bucket to answer at start:
+recovery tolerates a dead endpoint, the lock does not, because a lock nobody
+checked is exactly the silent lie the mode used to be.
+
 ## The journal
 
 Every file write gets a journal row *before any bytes move*,
