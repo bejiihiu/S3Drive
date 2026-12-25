@@ -24,6 +24,65 @@ use crate::secret;
 /// recognises the same two words and enters the dispatcher.
 pub const SERVICE_ARGS: &str = "service run";
 
+/// What a probe is asked about. It carries the keys, so the `Debug` impl is
+/// redacted on purpose: nothing here may reach a log line.
+pub struct ProbeQuestion<'a> {
+    pub endpoint: &'a str,
+    pub region: &'a str,
+    pub bucket: &'a str,
+    pub prefix: &'a str,
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+}
+
+impl std::fmt::Debug for ProbeQuestion<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeQuestion")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a probe answered: the profile to write, and the lines to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeAnswer {
+    pub capabilities: s3drive_config::CapabilitiesConfig,
+    pub summary: Vec<String>,
+}
+
+impl ProbeAnswer {
+    /// The one answer an install needs: can this volume save at all?
+    pub fn confirms_writes(&self) -> bool {
+        !self.capabilities.is_unproven()
+    }
+}
+
+/// The one thing setup needs that it cannot do itself: talk to the endpoint.
+///
+/// Injected on purpose. This crate carries no S3 client, no async runtime and no
+/// TLS stack -- the program that embeds the wizard hands in the real probe, and
+/// a test hands in an answer.
+pub trait Prober: Send + Sync {
+    fn probe(&self, question: &ProbeQuestion<'_>) -> Result<ProbeAnswer, String>;
+}
+
+/// The honest default for a build that has no probe to hand: say so, and name
+/// the command that does the measurement instead of pretending it happened.
+#[derive(Debug, Default)]
+pub struct Unavailable;
+
+impl Prober for Unavailable {
+    fn probe(&self, _question: &ProbeQuestion<'_>) -> Result<ProbeAnswer, String> {
+        Err(
+            "this program carries no endpoint probe; run `s3drive probe --mount <name> --write` \
+             afterwards to record what the bucket supports"
+                .to_owned(),
+        )
+    }
+}
+
 /// What a scenario needs from the machine. Injected on purpose: tests drive the
 /// real file system (in a temp folder) but never `sc.exe`, `schtasks.exe` or
 /// the real ProgramData.
@@ -32,11 +91,16 @@ pub struct Context {
     pub runner: Arc<dyn CommandRunner>,
     pub is_admin: bool,
     pub source_binary: PathBuf,
+    /// How the wizard measures the endpoint before it writes the document.
+    pub probe: Arc<dyn Prober>,
 }
 
 impl Context {
     /// The real thing: the SCM/scheduler as the process runner, the elevation
     /// this process actually has, and `source_binary` for the binary to install.
+    ///
+    /// The probe starts as [`Unavailable`]: whoever knows how to reach an S3
+    /// endpoint (the `s3drive` binary) replaces it.
     #[cfg(windows)]
     pub fn system(layout: Layout, source_binary: PathBuf) -> Self {
         Self {
@@ -44,6 +108,7 @@ impl Context {
             runner: Arc::new(s3drive_service::SystemRunner),
             is_admin: crate::privilege::is_admin(),
             source_binary,
+            probe: Arc::new(Unavailable),
         }
     }
 
@@ -400,6 +465,7 @@ mod tests {
             runner: Arc::clone(&host) as Arc<dyn CommandRunner>,
             is_admin: false,
             source_binary: Path::new("C:/nope/s3drive.exe").to_path_buf(),
+            probe: Arc::new(crate::install::Unavailable),
         };
         let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
         assert!(error.to_string().contains("nope"), "{error}");

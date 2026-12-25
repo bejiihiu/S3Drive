@@ -97,11 +97,24 @@ pub struct InstallerCli {
 /// own exit code (`s3drive` answers `4`), which is why this returns the count
 /// instead of a code.
 pub fn run(args: &SetupArgs) -> Result<usize, InstallerError> {
+    run_with_prober(args, std::sync::Arc::new(crate::install::Unavailable))
+}
+
+/// The same run with the endpoint probe the caller supplies.
+///
+/// This crate carries no S3 client and no runtime: the program that embeds the
+/// wizard (the `s3drive` binary) hands in the real probe. A stand-alone build
+/// gets [`crate::install::Unavailable`], which says so out loud and names
+/// `s3drive probe` instead of pretending it checked the bucket.
+pub fn run_with_prober(
+    args: &SetupArgs,
+    prober: std::sync::Arc<dyn crate::install::Prober>,
+) -> Result<usize, InstallerError> {
     let layout = args.layout();
     if args.dry_run {
         return dry_run(&layout, args);
     }
-    run_scenarios(&layout, args)
+    run_scenarios(&layout, args, prober)
 }
 
 /// `--dry-run` needs a file: a dry run has nobody to answer the questions.
@@ -133,9 +146,14 @@ fn preview(layout: &Layout, parsed: &Unattended) -> String {
 }
 
 #[cfg(windows)]
-fn run_scenarios(layout: &Layout, args: &SetupArgs) -> Result<usize, InstallerError> {
+fn run_scenarios(
+    layout: &Layout,
+    args: &SetupArgs,
+    prober: std::sync::Arc<dyn crate::install::Prober>,
+) -> Result<usize, InstallerError> {
     let source = resolve_source(args.exe.clone())?;
-    let ctx = crate::install::Context::system(layout.clone(), source);
+    let mut ctx = crate::install::Context::system(layout.clone(), source);
+    ctx.probe = prober;
     let mut terminal = crate::console::CmdTerminal::new();
     let mut wizard = crate::wizard::Wizard::new(&mut terminal, &ctx, args.yes);
     let report = match (&args.unattended, args.scenario) {
@@ -154,7 +172,11 @@ fn run_scenarios(layout: &Layout, args: &SetupArgs) -> Result<usize, InstallerEr
 }
 
 #[cfg(not(windows))]
-fn run_scenarios(_layout: &Layout, _args: &SetupArgs) -> Result<usize, InstallerError> {
+fn run_scenarios(
+    _layout: &Layout,
+    _args: &SetupArgs,
+    _prober: std::sync::Arc<dyn crate::install::Prober>,
+) -> Result<usize, InstallerError> {
     Err(InstallerError::invalid(
         "platform",
         "S3Drive setup runs on Windows only",

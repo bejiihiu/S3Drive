@@ -95,7 +95,10 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
 /// failed steps.
 #[cfg(feature = "setup")]
 fn run_setup(args: &s3drive_installer::cli::SetupArgs) -> Result<Outcome, CliError> {
-    let failed = s3drive_installer::cli::run(args)?;
+    // the wizard carries no S3 client; this binary does, so the endpoint check
+    // the install depends on is handed in rather than compiled in twice
+    let failed =
+        s3drive_installer::cli::run_with_prober(args, std::sync::Arc::new(probe::EndpointProber))?;
     Ok(if failed == 0 {
         Outcome::DONE
     } else {

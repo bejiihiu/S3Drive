@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use s3drive_config::ByteSize;
 use s3drive_service::{CommandOutput, CommandRunner, ServiceError};
 
-use crate::install::Context;
+use crate::install::{Context, ProbeAnswer};
 use crate::layout::Layout;
 use crate::plan::{AutostartMode, InstallPlan};
 
@@ -208,6 +208,54 @@ pub fn credentials() -> crate::plan::Credentials {
     crate::plan::Credentials::new("AKIAEXAMPLE", "secret-value")
 }
 
+/// A probe that answers from the test instead of the network.
+///
+/// `answer` is `Ok(profile)` or `Err(reason)`, and `asked` remembers how often
+/// the wizard reached for it -- an install that never asks is the bug this
+/// whole injection exists to catch.
+pub struct FakeProber {
+    answer: Mutex<Result<ProbeAnswer, String>>,
+    pub asked: Mutex<usize>,
+}
+
+impl FakeProber {
+    /// A probe that measures a provider with confirmed conditional writes.
+    pub fn confirming() -> Self {
+        Self::answering(Ok(ProbeAnswer {
+            capabilities: s3drive_config::CapabilitiesConfig {
+                conditional_writes: s3drive_config::CapabilityState::Confirmed,
+                conditional_complete: s3drive_config::CapabilityState::Confirmed,
+                multipart: s3drive_config::CapabilityState::Confirmed,
+                ..s3drive_config::CapabilitiesConfig::default()
+            },
+            summary: vec!["conditional create: 412 PreconditionFailed".to_owned()],
+        }))
+    }
+
+    /// A probe that got nothing usable out of the endpoint.
+    pub fn failing(reason: &str) -> Self {
+        Self::answering(Err(reason.to_owned()))
+    }
+
+    pub fn answering(answer: Result<ProbeAnswer, String>) -> Self {
+        Self {
+            answer: Mutex::new(answer),
+            asked: Mutex::new(0),
+        }
+    }
+
+    pub fn asked(&self) -> usize {
+        *self.asked.lock().expect("lock")
+    }
+}
+
+impl crate::install::Prober for FakeProber {
+    fn probe(&self, _question: &crate::install::ProbeQuestion<'_>) -> Result<ProbeAnswer, String> {
+        *self.asked.lock().expect("lock") += 1;
+        self.answer.lock().expect("lock").clone()
+    }
+}
+
 pub fn context(
     layout: &Layout,
     source: &std::path::Path,
@@ -219,7 +267,23 @@ pub fn context(
         runner: Arc::clone(host) as Arc<dyn CommandRunner>,
         is_admin,
         source_binary: source.to_path_buf(),
+        // the default for a test: a program that cannot reach an endpoint, so a
+        // scenario that does not care about the probe sees the honest message
+        probe: Arc::new(crate::install::Unavailable),
     }
+}
+
+/// The same context, with a probe the test controls.
+pub fn context_with_probe(
+    layout: &Layout,
+    source: &std::path::Path,
+    host: &Arc<FakeHost>,
+    is_admin: bool,
+    probe: Arc<FakeProber>,
+) -> Context {
+    let mut ctx = context(layout, source, host, is_admin);
+    ctx.probe = probe;
+    ctx
 }
 
 /// A terminal that plays back a script instead of asking a person. Every screen

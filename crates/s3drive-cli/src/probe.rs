@@ -108,6 +108,72 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
         .map_err(|error| CliError::message(format!("the local runtime could not start: {error}")))
 }
 
+/// The probe the setup wizard asks for.
+///
+/// The wizard is synchronous and carries no S3 client, so the endpoint work
+/// lives here and the wizard gets an answer: the profile to write and the lines
+/// to show. This is the only place in the installer path that reaches the
+/// network, which is why it is an injection and not a dependency.
+#[cfg(feature = "setup")]
+pub struct EndpointProber;
+
+#[cfg(feature = "setup")]
+impl s3drive_installer::Prober for EndpointProber {
+    fn probe(
+        &self,
+        question: &s3drive_installer::ProbeQuestion<'_>,
+    ) -> Result<s3drive_installer::ProbeAnswer, String> {
+        let request = ProbeRequest {
+            endpoint: question.endpoint.to_owned(),
+            region: question.region.to_owned(),
+            bucket: question.bucket.to_owned(),
+            prefix: question.prefix.to_owned(),
+            credentials: Some(ProbeCredentials {
+                access_key: question.access_key.to_owned(),
+                secret_key: question.secret_key.to_owned(),
+            }),
+            // setup measures the read side, which is where the one answer a
+            // commit needs lives; a two-part upload during an install would
+            // spend 10 MiB of somebody's bucket without being asked
+            write: false,
+        };
+        let runtime = runtime().map_err(|error| error.to_string())?;
+        let report = runtime
+            .block_on(provider_probe::run(
+                &request,
+                &tokio_util::sync::CancellationToken::new(),
+            ))
+            .map_err(|error| error.to_string())?;
+        Ok(s3drive_installer::ProbeAnswer {
+            capabilities: profile(&report),
+            summary: screens(&report),
+        })
+    }
+}
+
+/// The probe's lines without the report furniture: what the wizard's screen has
+/// room for.
+pub fn screens(report: &ProbeReport) -> Vec<String> {
+    let mut lines: Vec<String> = report.checks.iter().map(line).collect();
+    for line in &mut lines {
+        line.truncate(line.trim_end().len());
+    }
+    lines.push(format!(
+        "checksums: {}",
+        if report.checksums.is_empty() {
+            "not claimed".to_owned()
+        } else {
+            report
+                .checksums
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
+    lines
+}
+
 /// What a person reads: one line per check, the measured profile, and the one
 /// sentence that says what it means for this volume.
 pub fn render(name: &str, report: &ProbeReport, profile: &CapabilitiesConfig) -> String {

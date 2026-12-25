@@ -153,8 +153,10 @@ fn install_screens() -> Vec<Screen> {
         "AKIAEXAMPLE",
         "secret-value",
     ];
-    // one Enter for each of the four pick-one fields, then down+Enter to confirm
+    // one Enter for each of the four pick-one fields, one for the endpoint
+    // check (the default is "continue"), then down+Enter to confirm
     let keys = [
+        Key::Enter,
         Key::Enter,
         Key::Enter,
         Key::Enter,
@@ -168,7 +170,7 @@ fn install_screens() -> Vec<Screen> {
     );
     assert_eq!(
         frames.len(),
-        21,
+        23,
         "the install flow draws a different number of frames:\n{}",
         outline(&frames)
     );
@@ -195,15 +197,24 @@ fn install_screens() -> Vec<Screen> {
         ("Credentials — the access key", 15),
         ("Credentials — the secret, typed with echo off", 16),
         (
-            "Ready to go — the summary, and the one question before the machine is touched",
+            "Checking the endpoint — the probe runs before the document is written",
             17,
         ),
         (
-            "Ready to go — the bar moved to \u{201c}Yes, do it\u{201d}",
+            "The endpoint was not checked — this build carries no probe, so the choice is a \
+             read-only volume or a stop",
             18,
         ),
-        ("Installing — the work itself", 19),
-        ("Installed — the report, one line per step", 20),
+        (
+            "Ready to go — the summary, and the one question before the machine is touched",
+            19,
+        ),
+        (
+            "Ready to go — the bar moved to \u{201c}Yes, do it\u{201d}",
+            20,
+        ),
+        ("Installing — the work itself", 21),
+        ("Installed — the report, one line per step", 22),
     ];
     captions
         .iter()
@@ -497,7 +508,7 @@ mod tests {
     #[test]
     fn the_preview_is_built_from_the_real_screens() {
         let screens = capture();
-        assert_eq!(screens.len(), 35, "a screen was added or removed");
+        assert_eq!(screens.len(), 37, "a screen was added or removed");
         let all: String = screens.iter().map(|screen| plain(&screen.frame)).collect();
         assert!(all.contains("What should setup do?"), "{all}");
         assert!(all.contains("14/14"), "{all}");

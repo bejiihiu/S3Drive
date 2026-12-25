@@ -42,7 +42,7 @@ mod testkit;
 
 pub use console::{CmdTerminal, Terminal, Theme};
 pub use error::InstallerError;
-pub use install::{Context, SERVICE_ARGS};
+pub use install::{Context, ProbeAnswer, ProbeQuestion, Prober, SERVICE_ARGS, Unavailable};
 pub use layout::Layout;
 pub use manifest::Manifest;
 pub use plan::{AutostartMode, Credentials, InstallPlan, TelemetryLevel};
