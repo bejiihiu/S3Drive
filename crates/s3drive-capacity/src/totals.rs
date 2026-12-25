@@ -22,6 +22,7 @@ use crate::arithmetic::{free_of, member_total};
 use crate::error::{CapacityError, MemberList};
 use crate::info::{Confidence, MemberCapacity, capacity_info};
 use crate::limits::PoolLimits;
+use s3drive_pool::CapacityError as PolicyError;
 
 /// One member as the capacity layer sees it: the numbers, plus the two axes that
 /// decide whether anybody may write there and whether anybody may read.
@@ -103,6 +104,7 @@ pub fn pool_totals(
     now_ms: u64,
 ) -> Result<PoolTotals, CapacityError> {
     limits.validate()?;
+    check_virtual_claim(limits, members)?;
 
     if limits.mode() == CapacityMode::Provider {
         let missing: Vec<MemberId> = members
@@ -184,6 +186,39 @@ pub fn pool_totals(
         members_without_limit,
         confidence,
     })
+}
+
+/// A virtual claim above what the members declare is an overcommit, and an
+/// overcommit has to be said out loud.
+///
+/// This is the same rule as `CapacityPolicy::validate(&MemberSet)` in the pool
+/// crate, applied to the numbers this crate has: the caller may be holding
+/// capacities loaded from the ledger rather than member specs, and the answer
+/// must not depend on which of the two it happens to have. It is not duplicated
+/// arithmetic — it is the one check that needs the sum of declared limits, which
+/// only exists here.
+fn check_virtual_claim(limits: &PoolLimits, members: &[PoolMember]) -> Result<(), CapacityError> {
+    if limits.mode() != CapacityMode::Virtual {
+        return Ok(());
+    }
+    let Some(claim) = limits.virtual_limit() else {
+        return Ok(());
+    };
+    if limits.policy.allow_overcommit {
+        return Ok(());
+    }
+    let configured = members
+        .iter()
+        .filter_map(|member| member.capacity.limit)
+        .fold(0u64, u64::saturating_add);
+    if claim > configured {
+        return Err(PolicyError::LimitAboveConfigured {
+            limit: claim,
+            configured,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn pool_total(limits: &PoolLimits, members: &[PoolMember]) -> Option<u64> {
