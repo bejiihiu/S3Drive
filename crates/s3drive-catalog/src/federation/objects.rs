@@ -266,6 +266,9 @@ pub struct DeleteOutcome {
     pub tombstoned: bool,
     /// How many copies the delete dropped.
     pub locations_removed: usize,
+    /// How many copies the caller asked to keep, and that therefore still name bytes on
+    /// a member (see [`commit_delete_keeping`]).
+    pub locations_kept: usize,
 }
 
 /// A move commit: one copy of an object leaves one member and arrives on another.
@@ -556,6 +559,9 @@ pub fn commit_put(
 /// already a tombstone is a no-op — it never comes back because somebody deleted
 /// it twice.
 ///
+/// This is [`commit_delete_keeping`] with nothing kept: every copy row goes and the
+/// ledger gives its bytes back.
+///
 /// # Errors
 ///
 /// [`ObjectError::ConditionNotMet`] / [`ObjectError::VersionConflict`] before any
@@ -567,6 +573,36 @@ pub fn commit_delete(
     expectation: &WriteCondition,
     now_ms: u64,
 ) -> Result<DeleteOutcome, ObjectError> {
+    commit_delete_keeping(tx, key, expectation, &[], now_ms)
+}
+
+/// Tombstone an object, dropping the copies the caller can account for and keeping the
+/// rest as `unverified`.
+///
+/// The case this exists for: a delete reaches every member but one, and that member is
+/// offline — so its bytes are still there and nobody can say otherwise. Dropping its
+/// location row would take those bytes out of the ledger and leave them as orphans no
+/// catalog row can ever point at again. Keeping the row says exactly what is true: the
+/// object is gone from the namespace, and one copy of it still occupies a bucket until
+/// somebody deletes it there. The keep decision is the caller's, because only the caller
+/// knows which members it could reach.
+///
+/// A kept row is stamped [`LocationState::Unverified`] — nobody has looked at those bytes
+/// since the delete — and its bytes stay in `capacity.indexed_used` (see
+/// [`super::ledger`]): a bucket holding an orphan is a bucket with less room. An id in
+/// `keep` that holds no copy of this key is ignored, and a key that is already a tombstone
+/// is a no-op whatever `keep` says.
+///
+/// # Errors
+///
+/// as [`commit_delete`].
+pub fn commit_delete_keeping(
+    tx: &mut Transaction<'_>,
+    key: &str,
+    expectation: &WriteCondition,
+    keep: &[&str],
+    now_ms: u64,
+) -> Result<DeleteOutcome, ObjectError> {
     validate_key("object key", key)?;
     let existing = object_get(tx, key)?;
     check_condition(key, existing.as_ref(), expectation)?;
@@ -574,6 +610,7 @@ pub fn commit_delete(
         key: key.to_owned(),
         tombstoned: false,
         locations_removed: 0,
+        locations_kept: 0,
     };
     let Some(row) = existing else {
         // nothing was ever there: an unconditional delete of a missing key is
@@ -586,9 +623,29 @@ pub fn commit_delete(
 
     let previous = locations_of(tx, key)?;
     let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
+    let mut removed = 0_usize;
+    let mut kept = 0_usize;
     for location in &previous {
+        if keep.contains(&location.member_id.as_str()) {
+            // the bytes may still be on that member, so the row stays and the ledger keeps
+            // counting them: what a delete could not confirm must not look like free space
+            mark_location(
+                tx,
+                key,
+                &location.member_id,
+                LocationState::Unverified,
+                now_ms,
+            )?;
+            kept += 1;
+            continue;
+        }
         let size = accounted(location.accounted_size(row.size), key)?;
         add_delta(&mut deltas, &location.member_id, -size, key)?;
+        tx.execute(
+            "DELETE FROM locations WHERE object_key = ?1 AND member_id = ?2",
+            params![key, location.member_id],
+        )?;
+        removed += 1;
     }
 
     let now = ms_to_i64(now_ms)?;
@@ -596,7 +653,6 @@ pub fn commit_delete(
         "UPDATE objects SET state = 'deleted', deleted_at_ms = ?2 WHERE key = ?1",
         params![key, now],
     )?;
-    tx.execute("DELETE FROM locations WHERE object_key = ?1", params![key])?;
     for (member, delta) in &deltas {
         adjust_indexed_in(tx, member, *delta)?;
     }
@@ -604,7 +660,8 @@ pub fn commit_delete(
     Ok(DeleteOutcome {
         key: key.to_owned(),
         tombstoned: true,
-        locations_removed: previous.len(),
+        locations_removed: removed,
+        locations_kept: kept,
     })
 }
 

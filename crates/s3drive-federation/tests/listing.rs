@@ -764,16 +764,18 @@ async fn a_cursor_inside_a_group_does_not_repeat_its_prefix() {
     );
 }
 
-/// A copy whose destination lands on the member that already holds the source uses the
-/// bucket's own copy: one call, no bytes through this process.
+/// A copy inside one member's bucket still travels through this process: the store never asks
+/// a member to copy server-side (`CopyObject` is a fact about one bucket, and a pool has
+/// several), so one read of the source and one write of the destination is the whole story —
+/// and the write is the same `write::put` any other put takes.
 #[tokio::test]
-async fn a_copy_inside_one_bucket_is_server_side() {
-    let harness = Harness::new(11, CONTROL).await;
+async fn a_copy_inside_one_member_reads_and_writes() {
+    let harness = Harness::new(11, "b2").await;
     harness
         .seed(
             "photos/a.jpg",
             b"real bytes",
-            &[("aws", LocationRole::Primary)],
+            &[("b2", LocationRole::Primary)],
         )
         .await;
 
@@ -795,19 +797,28 @@ async fn a_copy_inside_one_bucket_is_server_side() {
     );
 
     assert_eq!(
-        harness.member("aws").object("photos/b.jpg").as_deref(),
+        harness.member("b2").object("photos/b.jpg").as_deref(),
         Some(&b"real bytes"[..]),
-        "the bytes are on the same member the source was"
+        "the bytes are on the member the write chose"
     );
-    let copies = harness
-        .member("aws")
-        .calls()
+    let calls = harness.member("b2").calls();
+    let reads = calls
         .iter()
-        .filter(|call| call.method == Method::Copy)
+        .filter(|call| call.method == Method::GetRange)
         .count();
-    assert_eq!(
-        copies, 1,
-        "one server-side copy, no read and no second writer"
+    let writes = calls
+        .iter()
+        .filter(|call| call.method == Method::Put)
+        .count();
+    assert_eq!(reads, 1, "the source was read exactly once");
+    assert_eq!(writes, 1, "the destination was written exactly once");
+    assert!(
+        calls.iter().all(|call| call.method != Method::Copy),
+        "no member is asked to copy: there is no single bucket for this store"
+    );
+    assert!(
+        harness.member("aws").calls().is_empty(),
+        "nothing that holds no copy of the source is touched"
     );
 
     let (row, locations) = catalog_rows(&harness, "photos/b.jpg").await;
@@ -816,7 +827,7 @@ async fn a_copy_inside_one_bucket_is_server_side() {
     assert_eq!(row.size, 10);
     assert_eq!(row.copies_expected, 1);
     assert_eq!(locations.len(), 1);
-    assert_eq!(locations[0].member_id, "aws");
+    assert_eq!(locations[0].member_id, "b2");
     assert_eq!(locations[0].physical_key, "photos/b.jpg");
     assert_eq!(locations[0].role, LocationRole::Primary);
     assert_eq!(locations[0].state, LocationState::Unverified);

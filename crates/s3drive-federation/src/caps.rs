@@ -28,7 +28,7 @@
 //! | `conditional_complete` | the same rule over `CompleteMultipartUpload`'s own answer, which an endpoint may give differently from its puts |
 //! | `multipart` | true iff at least one write-eligible member supports it: a large commit is placed, so one member that can take the upload is enough |
 //! | `checksums` | the **intersection** over the members that can serve reads — a read verifies where the bytes are, and only the algorithms every readable member can check are worth promising |
-//! | `copy` | true only when every readable member can copy server-side; the store's `copy` still works otherwise, by moving bytes, which is a different price rather than a different result |
+//! | `copy` | always false: the store's own `copy` is a read of the source and a write of the destination ([`crate::listing::copy`]), so it never asks a member to copy server-side, and claiming the members can would promise a mechanism the pool does not use |
 //! | `range_reads` | the intersection over readable members: a ranged read is answered by the member holding the copy, so a member that cannot range takes its copies out of ranged reads |
 //! | `versioning` | always false: the pool owns the revision, and a member's version id is never surfaced (`"p<version>"` is the only revision the layer above sees) |
 //! | `path_style` | always false, and meaningless at this level: addressing is a fact about *one* endpoint, decided per member by its own adapter from the document |
@@ -120,7 +120,6 @@ pub fn synthesise(facts: &[MemberFacts<'_>]) -> Capabilities {
     );
 
     let multipart = eligible.iter().any(|facts| facts.capabilities.multipart);
-    let copy = all_readable(&readable, |capabilities| capabilities.copy);
     let range_reads = all_readable(&readable, |capabilities| capabilities.range_reads);
     let checksums = common_checksums(&readable);
 
@@ -133,7 +132,9 @@ pub fn synthesise(facts: &[MemberFacts<'_>]) -> Capabilities {
         versioning: false,
         // addressing is a fact about one endpoint, and there is more than one here
         path_style: false,
-        copy,
+        // the store's copy is a read and a write: no member is ever asked to copy
+        // server-side, so no member's ability to is promised upward
+        copy: false,
         range_reads,
     }
 }
@@ -270,7 +271,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -284,7 +285,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -297,7 +298,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -310,7 +311,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Unknown,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -323,7 +324,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Unavailable,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -334,7 +335,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Unknown,
                 multipart: false,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -366,7 +367,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -384,7 +385,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: false,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -413,7 +414,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Crc32c],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -434,7 +435,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -456,11 +457,12 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
-                what: "server-side copy is only claimed when every readable member has it",
+                what: "a pool of copy-capable members still claims no server-side copy: the \
+                       store's own copy is a read and a write",
                 members: vec![
                     ("aws", true, true, confirmed()),
                     (
@@ -495,7 +497,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: false,
             },
             Case {
@@ -515,7 +517,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Unavailable,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -534,7 +536,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
             Case {
@@ -554,7 +556,7 @@ mod tests {
                 complete: ConditionalWriteSupport::Confirmed,
                 multipart: true,
                 checksums: vec![ChecksumAlgorithm::Sha256],
-                copy: true,
+                copy: false,
                 range_reads: true,
             },
         ];

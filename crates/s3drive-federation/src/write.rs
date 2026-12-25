@@ -71,21 +71,26 @@
 //!
 //! ## Delete
 //!
-//! The tombstone is written first ([`objects::commit_delete`], checked against the pool
-//! condition), so the key stops reading as a file immediately; then every copy is
+//! The tombstone is written first ([`objects::commit_delete_keeping`], checked against the
+//! pool condition), so the key stops reading as a file immediately; then every copy is
 //! deleted at its own member with the etag the catalog recorded for it, with one
 //! journal row per member (`op = delete`), so a crash mid-way leaves a record per
-//! member instead of a surprising half-deleted object. A member that cannot be reached
-//! keeps its journal row **open** (`failed`, which is not terminal): the bytes may
-//! still be there, and saying otherwise is the lie this subsystem is built to avoid.
-//! `commit_delete` drops every location row of the object, so `unverified` has nowhere
-//! to live on a tombstone — the open intent is the honest record instead.
+//! member instead of a surprising half-deleted object.
+//!
+//! The tombstone keeps the rows of the copies this delete will not even ask about: a member
+//! the pool has no adapter for, or one that is not provably reachable (offline, detached).
+//! Those bytes are still in that bucket, so dropping the row would take them out of the
+//! ledger and leave them as orphans no row can name again. The kept row stays
+//! `unverified` and stays in `capacity.indexed_used`; its journal row stays **open**
+//! (`failed`, which is not terminal) for the sweep that will one day reach that member. A
+//! member that *is* reached and fails anyway keeps only the open intent: the row is already
+//! gone with the tombstone, and recovery is what finds those bytes.
 //!
 //! ## The clock
 //!
 //! The seam's request carries no time and the store holds no clock (`lib.rs` says so),
-//! so [`now_ms`] is the one place this crate asks the host what time it is. Every value
-//! it produces is a timestamp on a catalog row.
+//! so the module's `now_ms` is the one place this file asks the host what time it is, once
+//! per call. Every value it produces is a timestamp on a catalog row.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -792,14 +797,12 @@ fn sql_int(value: u64, field: &str) -> Result<i64, StoreError> {
 /// Give the claim back. Idempotent by the ledger's own contract, so a double release is a
 /// no-op rather than an error.
 async fn release(store: &FederatedStore, reservation: &ReservationId) {
-    let inner = Arc::clone(&store.catalog().inner);
     let id = reservation.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let catalog = crate::lock(&inner);
-        catalog.release(&id)
-    })
-    .await;
-    match joined {
+    let answer = store
+        .catalog()
+        .with_pool(move |catalog| catalog.release(&id))
+        .await;
+    match answer {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => tracing::warn!(%error, "the ledger refused to give a claim back"),
         Err(error) => tracing::warn!(%error, "the claim's release task died"),
@@ -902,12 +905,29 @@ async fn object_delete(
         }
     }
 
+    // the copies this delete will not touch: a member nobody can prove is reachable keeps
+    // its row (unverified) and its bytes in the ledger, because the bytes are still there
+    // and a dropped row would turn them into orphans no row names again
+    let untouched: Vec<String> = object
+        .copies
+        .iter()
+        .filter(|copy| !reachable(store, copy))
+        .map(|copy| copy.member_id.clone())
+        .collect();
+
     // the tombstone: the key stops reading as a file here, whatever the members say
     let tombstone = expectation;
     let name = key.clone();
+    // the closure must own its strings: it runs on the blocking pool
+    let kept = untouched.clone();
     let outcome = store
         .catalog()
-        .write(move |tx| Ok(objects::commit_delete(tx, &name, &tombstone, now)?))
+        .write(move |tx| {
+            let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+            Ok(objects::commit_delete_keeping(
+                tx, &name, &tombstone, &kept, now,
+            )?)
+        })
         .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -927,6 +947,19 @@ async fn object_delete(
 
     let mut highest_committed = 0_u64;
     for (copy, seq) in &intents {
+        if untouched.contains(&copy.member_id) {
+            // the row was kept, so there is nothing to delete there and nothing to settle:
+            // the intent stays open for the sweep that will one day reach that member
+            tracing::warn!(
+                key = %key,
+                member = %copy.member_id,
+                "a copy this delete could not ask about (no store for the member, or a \
+                 member that is not provably reachable) was kept; its bytes stay where they \
+                 are and its intent stays open"
+            );
+            finish_best_effort(store, *seq, IntentOutcome::Failed, now).await;
+            continue;
+        }
         let member = MemberId::new(copy.member_id.clone())
             .ok()
             .and_then(|member| store.member(&member));
@@ -974,6 +1007,20 @@ async fn abandon_intents(store: &FederatedStore, intents: &[(LocationRow, u64)],
     for (_, seq) in intents {
         finish_best_effort(store, *seq, IntentOutcome::Abandoned, now).await;
     }
+}
+
+/// May this delete ask the copy's member anything at all?
+///
+/// Two answers are no, and neither is a member failure: the pool has no adapter for that
+/// member (a stale row), or the member is not provably reachable — offline or detached, the
+/// same predicate the read path and the recovery pass use before believing a member. Asking
+/// a member that cannot answer costs the caller the request's latency and buys a `404` or a
+/// timeout that means nothing.
+fn reachable(store: &FederatedStore, copy: &LocationRow) -> bool {
+    MemberId::new(copy.member_id.clone())
+        .ok()
+        .and_then(|member| store.member(&member))
+        .is_some_and(|member| member.serves_reads())
 }
 
 /// A committed change the catalog refused: a condition is the caller's answer, anything
@@ -1196,27 +1243,24 @@ async fn reserve(
     limit: MemberLimit,
     now: u64,
 ) -> Result<ReservationId, StorageError> {
-    let inner = Arc::clone(&store.catalog().inner);
     let object_key = key.as_str().to_owned();
     let member_id = target.member.as_str().to_owned();
     let log_key = object_key.clone();
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut catalog = crate::lock(&inner);
-        let claim = NewReservation {
-            member_id: &member_id,
-            object_key: &object_key,
-            bytes: size,
-            owner: Some(intent),
-        };
-        catalog
-            .reserve(claim, limit, now)
-            .map_err(|error| reserve_refused(&log_key, error))
-    })
-    .await;
-    match joined {
-        Ok(answer) => answer,
-        Err(error) => Err(catalog_task(error.to_string())),
-    }
+    store
+        .catalog()
+        .with_pool(move |catalog| {
+            let claim = NewReservation {
+                member_id: &member_id,
+                object_key: &object_key,
+                bytes: size,
+                owner: Some(intent),
+            };
+            catalog
+                .reserve(claim, limit, now)
+                .map_err(|error| reserve_refused(&log_key, error))
+        })
+        .await
+        .map_err(catalog_failed)?
 }
 
 /// A member's store, or the honest refusal.
@@ -1289,10 +1333,6 @@ fn catalog_failed(error: StoreError) -> StorageError {
         code: Some("catalog".to_owned()),
         message: error.to_string(),
     }
-}
-
-fn catalog_task(reason: String) -> StorageError {
-    catalog_failed(StoreError::CatalogTask(reason))
 }
 
 /// A journal refusal inside our own commit is an invariant we broke, not a runtime

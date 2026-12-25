@@ -151,7 +151,7 @@ pub async fn create_multipart(
         )));
     }
 
-    let target = place(store, &key).await?;
+    let target = place(store, &key, now).await?;
     let member = store
         .member(&target.member)
         .ok_or_else(|| unavailable(&target.member, "the pool has no store for it"))?;
@@ -270,7 +270,7 @@ pub async fn upload_part(
         )));
     }
     let bytes = request.data.len() as u64;
-    ensure_room(store, &member_id, bytes).await?;
+    ensure_room(store, &member_id, bytes, now).await?;
     let part_number = request.part_number;
 
     let outcome = member
@@ -310,10 +310,14 @@ fn ceiling_of(row: &MultipartRow, member: &MemberStore) -> u32 {
 /// The number is `free_of`, the same arithmetic the ledger and `pool status` use. A source
 /// that does not describe the member is a wiring bug and is named: guessing room is how a
 /// pool overfills a bucket.
+///
+/// `now` is the instant the calling operation read once; a second opinion about the time
+/// inside one call is how two rows of one upload end up stamped apart.
 async fn ensure_room(
     store: &FederatedStore,
     member: &MemberId,
     bytes: u64,
+    now: u64,
 ) -> Result<(), StorageError> {
     if bytes == 0 {
         return Ok(());
@@ -321,7 +325,7 @@ async fn ensure_room(
     let limits = store.capacity().limits();
     let view = store
         .capacity()
-        .view(now_ms())
+        .view(now)
         .map_err(|error| capacity_error(&error))?;
     let Some(row) = view.member(member) else {
         return Err(StorageError::Provider {
