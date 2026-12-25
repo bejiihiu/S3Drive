@@ -227,9 +227,60 @@ impl Metrics {
 
     /// Mark one engine call as in flight until the guard drops.
     #[must_use = "the gauge is decremented when the guard drops"]
-    pub fn fs_op_started(&self) -> InFlightGuard {
+    pub fn fs_op_started(&self) -> GaugeGuard {
         gauge!(names::fs::IN_FLIGHT).increment(1.0);
-        InFlightGuard
+        GaugeGuard {
+            name: names::fs::IN_FLIGHT,
+        }
+    }
+
+    /// One content read, as the adapter asked for it: the latency sample is
+    /// always taken (`None` for a read that failed), the operation and its
+    /// bytes only when it came back.
+    pub fn fs_read_finished(&self, bytes: Option<u64>, elapsed: Duration) {
+        histogram!(names::fs::IO_SECONDS).record(elapsed.as_secs_f64());
+        if let Some(bytes) = bytes {
+            counter!(names::fs::READ_OPS).increment(1);
+            if bytes > 0 {
+                counter!(names::fs::BYTES_READ).increment(bytes);
+            }
+        }
+    }
+
+    /// One content write, same shape as [`Metrics::fs_read_finished`].
+    pub fn fs_write_finished(&self, bytes: Option<u64>, elapsed: Duration) {
+        histogram!(names::fs::IO_SECONDS).record(elapsed.as_secs_f64());
+        if let Some(bytes) = bytes {
+            counter!(names::fs::WRITE_OPS).increment(1);
+            if bytes > 0 {
+                counter!(names::fs::BYTES_WRITTEN).increment(bytes);
+            }
+        }
+    }
+
+    /// One metadata lookup: latency only. What failed there is already in
+    /// `fs_errors_total`, so a second counter here would count the same event
+    /// twice.
+    pub fn fs_metadata_finished(&self, elapsed: Duration) {
+        histogram!(names::fs::METADATA_SECONDS).record(elapsed.as_secs_f64());
+    }
+
+    /// Mark one commit as queued for upload until the guard drops.
+    #[must_use = "the gauge is decremented when the guard drops"]
+    pub fn fs_upload_queued(&self) -> GaugeGuard {
+        gauge!(names::fs::UPLOAD_QUEUE_DEPTH).increment(1.0);
+        GaugeGuard {
+            name: names::fs::UPLOAD_QUEUE_DEPTH,
+        }
+    }
+
+    /// Mark one multipart part as being on the wire until the guard drops.
+    #[must_use = "the gauge is decremented when the guard drops"]
+    pub fn fs_upload_active(&self) -> GaugeGuard {
+        gauge!(names::fs::UPLOADS_ACTIVE).increment(1.0);
+        GaugeGuard {
+            name: names::fs::UPLOADS_ACTIVE,
+        }
     }
 
     // -- consistency ------------------------------------------------------
@@ -279,15 +330,17 @@ impl Metrics {
     }
 }
 
-/// Keeps the in-flight gauge honest across early returns, `?` and cancels:
-/// the counter goes up in [`Metrics::fs_op_started`] and comes down exactly
-/// once, when the operation's future is done with it.
+/// Keeps a gauge honest across early returns, `?` and cancels: the gauge goes
+/// up when one of the `Metrics::fs_*_started`-style methods hands this out and
+/// comes down exactly once, when the operation's future is done with it.
 #[derive(Debug)]
 #[must_use = "dropping the guard immediately records nothing useful"]
-pub struct InFlightGuard;
+pub struct GaugeGuard {
+    name: &'static str,
+}
 
-impl Drop for InFlightGuard {
+impl Drop for GaugeGuard {
     fn drop(&mut self) {
-        gauge!(names::fs::IN_FLIGHT).decrement(1.0);
+        gauge!(self.name).decrement(1.0);
     }
 }
