@@ -398,7 +398,14 @@ async fn a_committed_put_only_needs_its_local_half_finished() {
         describe(&report)
     );
     assert!(!crash.staging_path(entry.id).exists());
-    let after = recovered.engine.getattr_by_id(entry.id).await.unwrap();
+    // the stored entry, not a `getattr`: a getattr asks the bucket and would
+    // adopt the etag this fixture wrote there -- the claim is about what
+    // recovery left in the index
+    let after = {
+        let index = recovered.index();
+        let index = index.lock().await;
+        index.get(entry.id).unwrap()
+    };
     assert_eq!(after.size, data.len() as u64);
     assert_eq!(
         after.revision, committed,

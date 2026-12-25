@@ -37,6 +37,7 @@ mod imp {
             | FsError::NotADirectory { .. }
             | FsError::InvalidConfig(_)
             | FsError::DeletePending { .. }
+            | FsError::NotFound { .. }
             | FsError::HandleClosed
             | FsError::NotWritable { .. }
             | FsError::WriteOverflow { .. } => ErrorClass::Request,

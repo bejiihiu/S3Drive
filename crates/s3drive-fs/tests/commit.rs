@@ -85,8 +85,12 @@ async fn a_single_put_still_refuses_a_moved_object() {
     first.write_at(0, b"ours").await.unwrap();
     first.close().await.unwrap();
 
-    h.store.external_put(&file.object_key, b"theirs");
+    // the writer opens on the revision we just committed, and the object
+    // moves *while it holds the file*: an open never adopts a revision under a
+    // write that is already in progress, so the base is stale by commit time
+    // and the condition is what catches it
     let writer = h.engine.open("moved.txt", Access::ReadWrite).await.unwrap();
+    h.store.external_put(&file.object_key, b"theirs");
     writer.write_at(0, b"local").await.unwrap();
     let error = writer.flush().await.unwrap_err();
 

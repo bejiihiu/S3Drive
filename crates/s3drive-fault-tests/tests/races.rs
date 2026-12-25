@@ -108,10 +108,26 @@ async fn a_reader_during_a_commit_gets_the_old_version_or_an_error_never_a_mix()
     gate.wait_until_reached().await;
     assert!(gate.reached());
 
-    // the bucket has the new bytes and a new etag; the index still says the
-    // old revision, so this read is a mismatch, not content
+    // the bucket has the new bytes and a new etag. a reader whose last look is
+    // still inside the ttl does not ask again: it keeps the revision the index
+    // knows, and the blocks cached under it are the old version, whole.
+    assert_eq!(
+        before.read_all("doc.txt").await,
+        old,
+        "a reader inside the ttl serves the version it knew"
+    );
+
+    // this one has cached nothing and its look is due, so the open asks the
+    // bucket and adopts the new revision -- it gets the whole new file. a
+    // reader that does not ask (the check off, or the ttl covering it) gets a
+    // typed mismatch from the fetcher. either answer, never a mix.
     let raced = during.try_read_all("doc.txt").await;
     match &raced {
+        Ok(bytes) => assert_eq!(
+            bytes.as_ref(),
+            &staged[..],
+            "a revalidated reader gets the whole new version"
+        ),
         Err(FsError::Cache(CacheError::Fetch(BlockFetchError::Permanent(reason)))) => {
             assert!(
                 reason.contains("moved"),
@@ -119,7 +135,7 @@ async fn a_reader_during_a_commit_gets_the_old_version_or_an_error_never_a_mix()
             );
         }
         other => panic!(
-            "a reader in the commit window must get a typed refusal, got {:?}",
+            "a reader in the commit window must get one whole version, got {:?}",
             other.as_ref().map(Bytes::len)
         ),
     }
