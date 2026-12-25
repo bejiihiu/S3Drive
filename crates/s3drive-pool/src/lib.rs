@@ -1,0 +1,29 @@
+//! What a storage pool is, as data.
+//!
+//! A pool is a set of S3-compatible members described once and then spoken
+//! about by every federation crate: which members exist, what each one can
+//! honestly do, where a new object may go, how many copies a path keeps and
+//! which member holds the control objects. This crate owns that vocabulary and
+//! every rule that decides whether a description is honest.
+//!
+//! It does no I/O: no database, no network, no clock. Anything that needs to
+//! know the time takes an `Instant` argument, and anything that needs to know
+//! what is on a member takes it as an argument too. That is what makes the
+//! rules here testable without a bucket.
+//!
+//! The one thing this crate cannot judge is what a hostname resolves to. The
+//! endpoint policy reads the URL text — scheme, authority, literals — and never
+//! asks DNS, so a name that resolves to a metadata service is only caught when
+//! it *is* a metadata name or a metadata address. The federation layer's own
+//! redirect and egress rules have to carry the rest.
+
+pub mod ids;
+pub mod path;
+pub mod provider;
+
+pub use ids::{IdError, MAX_MEMBER_ID_LEN, MAX_POOL_ID_LEN, MemberId, PoolId};
+pub use path::{
+    DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
+    normalize_prefix, path_is_under, validate_rule_paths,
+};
+pub use provider::ProviderKind;

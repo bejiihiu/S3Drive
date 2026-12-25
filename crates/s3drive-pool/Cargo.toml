@@ -1,0 +1,17 @@
+[package]
+name = "s3drive-pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What a storage pool is: member identity, health, lifecycle, failure domains, placement and replication policy"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
