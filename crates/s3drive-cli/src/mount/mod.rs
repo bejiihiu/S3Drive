@@ -329,7 +329,7 @@ mod live {
     use s3drive_winfsp::mount::{MountRequest, MountedVolume};
     use s3drive_winfsp::state::AdapterLimits;
 
-    use super::{doctor, print_line, stop, wait_for_stop};
+    use super::{StopReason, doctor, print_line, stop, wait_for_stop};
     use crate::engine::{self, Layout};
     use crate::error::CliError;
     use crate::recovery::Recovery;
