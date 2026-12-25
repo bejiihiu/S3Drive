@@ -85,6 +85,15 @@ pub enum PoolCommand {
     /// members both hold. The member's mode in the document changes to `import`;
     /// the document is only written with `--write-config`.
     Import(ImportArgs),
+    /// Adopt what the pool catalog holds into the volume's index.
+    ///
+    /// A pool mount lists its own index, and an object the catalog knows by a
+    /// member key (imported, attached, restored, written from another host)
+    /// has no entry there. This pass walks the catalog and binds every key to
+    /// an entry at its logical path, without moving a byte. Idempotent, bounded
+    /// and local: a second run adopts nothing, and a path the index already
+    /// holds for a different key is reported, never overwritten.
+    RebuildIndex(RebuildIndexArgs),
 }
 
 /// `s3drive pool rebalance <name>`.
@@ -184,6 +193,13 @@ pub struct ImportArgs {
     /// printed and nothing is edited.
     #[arg(long)]
     pub write_config: bool,
+}
+
+/// `s3drive pool rebuild-index <pool>`.
+#[derive(Debug, Args)]
+pub struct RebuildIndexArgs {
+    /// Pool whose namespace index is rebuilt; a document holds one.
+    pub pool: String,
 }
 
 /// A byte figure on the command line (`8MiB`, `50GiB`, `1048576`).
@@ -647,6 +663,16 @@ mod tests {
                 ..
             }))
         ));
+        match pool(&["rebuild-index", "prod"]) {
+            PoolCommand::RebuildIndex(args) => assert_eq!(args.pool, "prod"),
+            other => panic!("expected rebuild-index, got {other:?}"),
+        }
+        assert_eq!(
+            Cli::try_parse_from(["s3drive", "pool", "rebuild-index"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MissingRequiredArgument
+        );
         match pool(&["member", "detach", "prod", "aws"]) {
             PoolCommand::Member(MemberCommand::Detach(args)) => {
                 assert_eq!(args.pool, "prod");
