@@ -48,8 +48,11 @@ overrides apply on top of the document, never instead of it).
 | --- | --- | --- |
 | `s3drive config validate` | Check the configuration document and print a summary | reports what is wrong and where |
 | `s3drive config show` | Print the effective configuration, with `S3DRIVE_*` overrides applied | the document as the service would see it |
-| `s3drive cache inspect` | Report what the on-disk block cache holds: entries, total bytes | read-only |
+| `s3drive cache inspect` | Report what the on-disk block cache holds: entries, total bytes, how much of it is dirty or pinned | read-only |
 | `s3drive cache clear [--dir PATH]` | Remove clean cache blocks | requires explicit `--yes`; dirty and pinned data is never touched |
+| `s3drive cache pin <path> [--mount NAME]` | Keep a path's cached blocks: eviction stops at them | works on the block directory, so the volume does not have to be mounted; see [Pinning and prefetching](#pinning-and-prefetching) |
+| `s3drive cache unpin <path> [--mount NAME]` | Hand a path's pinned blocks back to eviction | the bytes become reclaimable in the same call |
+| `s3drive cache prefetch <path> [--mount NAME]` | Fetch a path's blocks into the cache before something reads them | needs the bucket and an unmounted volume; Ctrl+C stops it and keeps what was fetched |
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
 | `s3drive doctor` | Pre-flight: version, config, free drive letters, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
@@ -236,6 +239,72 @@ Exit codes: `0` when nothing failed — a WARN is a machine working correctly
 with something worth knowing — and `1` when at least one check failed, with the
 same findings already printed. The summary line counts both:
 `9 checks, 1 failed, 0 warnings`.
+
+## Pinning and prefetching
+
+Two cache features are about a *file*, not about a block: keeping it and
+fetching it. Both work from a logical path inside a mount, and both resolve
+that path through the mount's own index — a path the index has never seen
+answers "not in this mount's index yet" instead of doing nothing quietly. Mount
+a volume once (or list the directory) so the path is known.
+
+```console
+s3drive cache pin photos/2024
+s3drive cache pin docs/report.pdf --mount work
+s3drive cache unpin photos/2024
+s3drive cache prefetch photos/2024
+```
+
+A path may name a file or a directory; a directory means every file under it.
+Pinning marks the blocks the cache *already holds* for those files, so eviction
+never takes them (dirty blocks are left alone — staged bytes are protected by
+their own flag). It does not download anything: pair it with `prefetch` when
+the bytes are not cached yet.
+
+Prefetch is the downloading half. It opens the same store, block size and
+budgets a mount would use and fetches the blocks the cache is missing, under the
+cache's own prefetch semaphore (4 in flight by default). Already-cached blocks
+are counted, not refetched. Ctrl+C stops the run and keeps whatever was fetched.
+Run it while the volume is **not** mounted: it opens the cache directory the
+same way a mount does.
+
+Neither verb needs a mounted volume, and neither is required for correctness —
+the cache is an optimisation and every block on disk is re-downloadable.
+
+| Outcome | Exit code |
+| --- | --- |
+| the command ran and did what was asked | `0` |
+| `pin` matched no cached block (nothing is kept, so the goal was not reached), or `prefetch` had blocks fail or was cancelled | `4` |
+| the mount name, the path or the index is wrong; the cache directory refuses the write | `1` |
+
+Unpinning something that was not pinned is a success: there is nothing to undo.
+That is why only `pin` treats "matched nothing" as unfinished.
+
+### `pins` in the document
+
+A path that should *always* be local goes in the configuration, and the mount
+applies it on the way up:
+
+```toml
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "my-projects"
+pins = ["photos/2024", "docs/report.pdf"]
+```
+
+Paths are relative to the mount root and use `/`. At mount, each pinned file is
+warmed (missing blocks fetched) and then pinned, before the volume letter
+exists, so the first read is a local one. The mount prints what it kept:
+
+```text
+pins: 1 file in production, 6 blocks (1.5 MiB) kept in the cache
+```
+
+Warming is bounded by `cache.max_size`: a pinned file that would push pinned
+data past that budget is skipped with a line naming it and the budget, rather
+than leaving the cache permanently over its limit. `s3drive status` shows the
+result — `2 pinned (4.0 KiB)` in the mount's cache line — so the cost is
+visible without opening an engine.
 
 ## Mounting a drive
 

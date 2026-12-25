@@ -297,8 +297,58 @@ and bounded, at the price of latency on that one read. Fire-and-forget
 warming belongs to the explicit `CacheEngine::prefetch` API: bounded by
 a semaphore (`prefetch_concurrency`, default 4), driven by the caller,
 cancellable, and reporting a `PrefetchReport` (requested / fetched /
-already cached / failed / cancelled) instead of failing on
-cancellation.
+already cached / failed / cancelled / the bytes the fetched blocks
+carried) instead of failing on cancellation. `s3drive cache prefetch`
+is that API with a command line in front of it.
+
+### Pinning and warming
+
+The `pinned` flag already existed as the second half of the eviction
+policy; what made it a feature is that a file, not a block, is what a
+person decides to keep. Three pieces, one flag:
+
+- **the pin** — `pins = ["photos/2024", "docs/report.pdf"]` in a mount
+  table, and `s3drive cache pin <path>` for the one-off. A path resolves
+  through the mount's index to a file id (and, for warming, the revision
+  the blocks are minted for); a directory means every file under it.
+  Pinning flips the flag on the blocks the disk layer already holds, for
+  every revision of that file — pinning is about "this file on my disk",
+  and a block cached under an older revision is still on the disk.
+- **the warm** — `CacheEngine::prefetch`, or a mount doing it on the way
+  up for its `pins` list. Prefetching is not implied by pinning: "keep
+  what I read" and "go get this" cost different things, and a mount that
+  silently downloaded every pinned path would be a surprise measured in
+  gigabytes. `CacheEngine::pin_blocks_of` therefore never fetches;
+  `CacheEngine::prefetch` never pins.
+- **the report** — `PinReport` (blocks found, changed, already in state,
+  dirty blocks skipped, bytes) and `PrefetchReport` (including
+  `fetched_bytes`). The CLI prints them; `status` prints the pinned byte
+  total of the mount's shard, read from the sidecars without an engine.
+
+`s3drive cache pin` and `unpin` deliberately run on the directory with no
+engine open: the sidecars are the source of truth for the flags, a pin needs
+no fetcher, and the moment a person has time for housekeeping is usually not
+the moment a volume is mounted. A pin made while a volume *is* mounted is
+picked up at the next mount — the running engine keeps its own copy of the
+flags in memory — and a block the engine later rewrites keeps the flag it
+saw, so the two can disagree about *when* they noticed, never about bytes.
+
+Two consequences worth stating plainly, because they are the risks of the
+feature and not accidents:
+
+- **pinned bytes are not reclaimable.** Eviction stops at them, so a cache
+  whose pinned blocks alone exceed `cache.max_size` stays over budget —
+  the existing `a_cache_of_only_protected_blocks_stays_over_budget` test
+  pins that behaviour. The mount-side pins apply this as a guard: a file
+  that would push pinned data past the budget is skipped and reported
+  instead of applied. `unpin` evicts once in the same call, so handing
+  blocks back actually frees the disk.
+- **a pin outlives the reason for it.** Nothing expires a pin: a pinned
+  file nobody reads stays on disk until `s3drive cache unpin` (or the
+  document changes and the volume is remounted). That is the whole
+  point, and it is also the way a cache fills up with data a person
+  forgot about; `status` and `cache inspect` report the total so it is at
+  least visible.
 
 ## Why SQLite holds no file bytes
 
