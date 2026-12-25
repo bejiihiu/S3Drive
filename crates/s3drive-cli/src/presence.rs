@@ -56,7 +56,11 @@ impl Presence {
     }
 }
 
-/// The `s3drive mounts` screen: one line per configured mount.
+/// The `s3drive mounts` screen: one line per configured volume.
+///
+/// A pool is a volume like any other here: the same letter probe, the same three
+/// words. What the screen deliberately does not say is what the numbers on the
+/// drive are -- `status` and `pool status` are for that.
 ///
 /// # Errors
 ///
@@ -70,20 +74,24 @@ pub fn mounts_report(config_path: &Path) -> Result<String, CliError> {
 }
 
 fn render(config_path: &Path, config: &s3drive_config::Config) -> String {
-    if config.mounts.is_empty() {
+    let volumes = crate::mount::volumes(config);
+    if volumes.is_empty() {
         return format!("no mounts configured in {}\n", config_path.display());
     }
-    let width = config
-        .mounts
-        .keys()
-        .map(String::len)
+    let width = volumes
+        .iter()
+        .map(|volume| volume.name.len())
         .max()
         .unwrap_or_default();
     let mut out = String::new();
-    for (name, mount) in &config.mounts {
-        let letter = mount.normalized_drive_letter();
-        let presence = Presence::of(name, &letter);
-        out.push_str(&format!("{name:width$}  {letter}  {}\n", presence.as_str()));
+    for volume in &volumes {
+        let presence = Presence::of(&volume.name, &volume.letter);
+        out.push_str(&format!(
+            "{:width$}  {}  {}\n",
+            volume.name,
+            volume.letter,
+            presence.as_str()
+        ));
     }
     out
 }
@@ -131,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_lists_every_mount_once() {
+    fn a_document_lists_every_volume_once() {
         let config = s3drive_config::Config::from_toml_str(
             "[mounts.beta]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
              drive_letter = \"T:\"\nnamespace = \"native\"\n\
@@ -147,5 +155,26 @@ mod tests {
         let empty = s3drive_config::Config::default();
         let text = render(Path::new("C:/config.toml"), &empty);
         assert!(text.contains("no mounts configured"), "{text}");
+    }
+
+    /// The pool is one more volume on this screen: the same word, the letter
+    /// `[pool]` names.
+    #[test]
+    fn the_pool_is_listed_beside_the_mounts() {
+        let config = s3drive_config::Config::from_toml_str(
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"a\"\n\
+             namespace = \"native\"\n\n\
+             [pool]\nname = \"bulk\"\ndrive_letter = \"U:\"\n\
+             [pool.metadata]\nmember = \"aws\"\n\n\
+             [[pool.members]]\nid = \"aws\"\nprovider = \"s3\"\n\
+             endpoint = \"https://s3.example.com\"\nbucket = \"pool-aws\"\n\
+             [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n",
+        )
+        .unwrap();
+        let text = render(Path::new("C:/config.toml"), &config);
+        assert_eq!(
+            text, "work  S:  not mounted\nbulk  U:  not mounted\n",
+            "{text}"
+        );
     }
 }
