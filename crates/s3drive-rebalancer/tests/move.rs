@@ -1729,3 +1729,61 @@ async fn a_writer_that_moves_the_revision_mid_copy_ends_the_move() {
     assert_eq!(session.journal(BIG), vec!["abandoned".to_owned()]);
     assert!(session.is_reconciled());
 }
+
+// ---------------------------------------------------------------------------
+// what the recovery pass does with the upload a crash left
+// ---------------------------------------------------------------------------
+
+/// §3.5's mid-write row: a crash with parts at the destination and no object. The
+/// pass asks the member, finds nothing completed, and ends the upload before it lets
+/// the intent go — the parts are ours and nothing will ever complete them.
+#[tokio::test]
+async fn the_recovery_pass_ends_the_upload_a_crashed_move_left() {
+    let world = World::new();
+    let payload = big_object();
+    let cancel = CancellationToken::new();
+    let mine = cancel.clone();
+    let first = world.session_with(streaming(), move |id, store| {
+        if id == R2 {
+            Arc::new(Stopper::new(store, Stop::AfterPart(2), mine.clone()))
+        } else {
+            store
+        }
+    });
+    let etag = first.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+    execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        first.member(R2).upload_count(),
+        1,
+        "the crash left an upload with two parts"
+    );
+    drop(first);
+
+    let second = world.session_with(streaming(), plain);
+    let report = second.recover().await;
+
+    assert_eq!(
+        report.abandoned, 1,
+        "nothing landed, so the intent goes back"
+    );
+    assert_eq!(
+        second.member(R2).upload_count(),
+        0,
+        "the upload the intent named is ended, not left for a lifecycle rule"
+    );
+    assert_eq!(
+        report.uploads_reported, 0,
+        "an upload the pass ends is not also reported as one nobody knows"
+    );
+    assert_eq!(second.journal(BIG), vec!["abandoned".to_owned()]);
+    assert_eq!(
+        second.member(AWS).object(BIG).as_deref(),
+        Some(&payload[..]),
+        "the source was never touched"
+    );
+    assert_eq!(second.locations(BIG)[0].0, AWS);
+    assert!(second.is_reconciled());
+}
