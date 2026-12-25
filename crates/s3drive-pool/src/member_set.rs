@@ -180,6 +180,19 @@ impl<'a> IntoIterator for &'a MemberSet {
     }
 }
 
+impl serde::Serialize for MemberSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.members.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MemberSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let members = Vec::<MemberSpec>::deserialize(deserializer)?;
+        Self::new(members).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

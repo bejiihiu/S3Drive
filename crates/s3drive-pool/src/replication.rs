@@ -200,7 +200,11 @@ impl ReplicationPolicy {
         })?;
 
         let available = members.domain_count(self.failure_domain);
-        if u32::from(self.default_copies) > available {
+        // One copy is satisfied by any single member, so a pool that can take no
+        // new objects at all (every member attach-only) still loads: it refuses
+        // at the write, which is where the truth is. Two copies are different —
+        // a mirror that cannot be mirrored must not load at all.
+        if self.default_copies > 1 && u32::from(self.default_copies) > available {
             return Err(ReplicationError::DefaultCopiesExceedDomains {
                 copies: self.default_copies,
                 domain: self.failure_domain,
@@ -220,7 +224,7 @@ impl ReplicationPolicy {
                 });
             }
             let available = members.domain_count(domain);
-            if u32::from(rule.copies) > available {
+            if rule.copies > 1 && u32::from(rule.copies) > available {
                 return Err(ReplicationError::RuleCopiesExceedDomains {
                     path: rule.path.clone(),
                     copies: rule.copies,
@@ -346,6 +350,25 @@ mod tests {
         );
         policy.default_copies = 2;
         assert!(policy.validate(&members).is_ok());
+
+        // a pool with nothing writable still loads a single-copy policy: it
+        // refuses at the write, not at load.
+        let mut attach_only = member(
+            "attach",
+            ProviderKind::B2,
+            "https://b2.example.com",
+            "three",
+        );
+        attach_only.conditional_writes = ConditionalWriteSupport::Unavailable;
+        let read_only_pool = MemberSet::new([attach_only]).unwrap();
+        let single = ReplicationPolicy::single_copy();
+        assert_eq!(read_only_pool.domain_count(DomainScope::Provider), 0);
+        assert!(single.validate(&read_only_pool).is_ok());
+        let mirror = ReplicationPolicy {
+            default_copies: 2,
+            ..ReplicationPolicy::single_copy()
+        };
+        assert!(mirror.validate(&read_only_pool).is_err());
 
         let mut policy = ReplicationPolicy::single_copy();
         policy.rules = vec![ReplicationRule {

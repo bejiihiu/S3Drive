@@ -20,14 +20,17 @@
 pub mod capacity;
 pub mod cost;
 pub mod endpoint;
+pub mod error;
 pub mod failure_domain;
 pub mod health;
 pub mod ids;
 pub mod lifecycle;
 pub mod member;
 pub mod member_set;
+pub mod metadata;
 pub mod path;
 pub mod placement;
+pub mod pool;
 pub mod provider;
 pub mod replication;
 pub mod runtime;
@@ -38,6 +41,7 @@ pub use capacity::{
 };
 pub use cost::{Cost, Currency};
 pub use endpoint::{Endpoint, EndpointError, HostPolicy};
+pub use error::{EpochError, PoolError};
 pub use failure_domain::{DomainError, DomainScope, FailureDomain};
 pub use health::{
     ErrorKind, HealthConfig, HealthConfigError, HealthOutcome, HealthTracker, MemberHealth,
@@ -49,6 +53,7 @@ pub use member::{
     PROVIDER_MAX_PARTS, validate_bucket,
 };
 pub use member_set::{MemberSet, MemberSetError};
+pub use metadata::{DEFAULT_SNAPSHOT_EVERY_OPS, MetadataError, MetadataPolicy};
 pub use path::{
     DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
     normalize_prefix, path_is_under, validate_rule_paths,
@@ -57,6 +62,7 @@ pub use placement::{
     Filter, FilterMask, PathRule, Placement, PlacementCandidate, PlacementDecision, PlacementError,
     PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis, Strategy,
 };
+pub use pool::{Pool, default_reserved_prefix};
 pub use provider::ProviderKind;
 pub use replication::{
     OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,
