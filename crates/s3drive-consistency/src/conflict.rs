@@ -236,7 +236,7 @@ impl ConflictResolver {
             resolution,
             created_ms: millis(now),
         };
-        let record_path = self.area.join(format!("{id}.json"));
+        let record_path = self.record_path(id);
         write_record(&record_path, &record).await?;
 
         Ok(ConflictOutcome {
@@ -312,6 +312,14 @@ impl ConflictResolver {
         let mut records = self.records().await?;
         records.retain(ConflictRecord::is_open);
         Ok(records)
+    }
+
+    /// Where the JSON record for `id` lives. Also names the file the record
+    /// was written to, so a caller can hand it to
+    /// [`ConflictResolver::mark_decided`].
+    #[must_use]
+    pub fn record_path(&self, id: Uuid) -> PathBuf {
+        self.area.join(format!("{id}.json"))
     }
 
     /// Where the copy of the bucket's version of conflict `id` belongs, for a

@@ -258,9 +258,17 @@ impl Inner {
                 self.cleanup_local(entry.id).await;
                 return Ok(Recovered::Resumed);
             }
-            return Err(FsError::Conflict {
-                entry: entry.id,
-                base: operation.base_revision.clone(),
+            // the object holds bytes that are not ours, so the operation's
+            // base revision is superseded. the same policy the commit path
+            // uses applies here: preserve first, then decide or park
+            let settled = self
+                .settle_commit_conflict(&entry, &mut staging, &operation.base_revision)
+                .await?;
+            drop(staging);
+            self.cleanup_local(entry.id).await;
+            return Ok(match settled {
+                crate::conflict::Settled::Committed(_) => Recovered::Resumed,
+                crate::conflict::Settled::Adopted(_) => Recovered::Cleaned,
             });
         }
 

@@ -90,6 +90,7 @@
 #![warn(missing_docs)]
 
 mod commit;
+mod conflict;
 mod delete;
 pub mod engine;
 pub mod error;
@@ -105,12 +106,13 @@ mod revalidate;
 mod single;
 mod staging;
 
+pub use conflict::ConflictSide;
 pub use delete::DeleteOutcome;
 pub use engine::{
     DEFAULT_PART_SIZE, DEFAULT_PUT_THRESHOLD, DEFAULT_REVALIDATE_TTL, EngineConfig, FileEngine,
     MIN_PART_SIZE, SetTimes,
 };
-pub use error::{FsError, Result};
+pub use error::{ConflictCopies, FsError, Result};
 pub use fetcher::{StoreBlockFetcher, block_fetcher};
 pub use handle::{Access, FileHandle};
 pub use metadata::{MetadataStore, SharedIndex, shared_index};
