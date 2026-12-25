@@ -211,6 +211,13 @@ impl Inner {
                 .await;
         }
 
+        // past the threshold only the multipart lifecycle can carry the bytes,
+        // so an endpoint that never confirmed one is refused here -- before it
+        // is asked to start an upload it cannot finish. sending the whole file
+        // first and translating the provider's refusal afterwards is the same
+        // answer, charged to the operator.
+        self.require_multipart(size)?;
+
         // refuse before a single part is uploaded: a complete that would drop
         // the condition makes the whole transfer a last-writer-wins overwrite,
         // and finding that out after the bytes went up costs the operator a
@@ -340,6 +347,19 @@ impl Inner {
         {
             tracing::warn!(error = %abort, "aborting a multipart upload failed");
         }
+    }
+
+    /// Whether the endpoint may be asked for a multipart upload at all. A
+    /// provider that never confirmed one gets no upload: the bytes stay in
+    /// staging and the operator is told which limit this volume really has.
+    fn require_multipart(&self, size: u64) -> Result<()> {
+        if self.store.capabilities().multipart {
+            return Ok(());
+        }
+        Err(FsError::MultipartUnavailable {
+            size,
+            threshold: self.config.put_threshold,
+        })
     }
 
     /// The write condition a commit will use, after resolving whether the

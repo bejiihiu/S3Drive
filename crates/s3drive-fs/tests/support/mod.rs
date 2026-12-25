@@ -171,6 +171,14 @@ impl FakeStore {
         store
     }
 
+    /// A provider that enforces conditions but has no multipart lifecycle at
+    /// all: whatever the threshold, a commit past it has nowhere to go.
+    pub fn without_multipart() -> Self {
+        let mut store = Self::new();
+        store.caps.multipart = false;
+        store
+    }
+
     /// Confirms the condition on a plain put and drops it on a multipart
     /// complete: the combination that would make a big upload look guarded
     /// while overwriting whatever is there.

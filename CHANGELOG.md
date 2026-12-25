@@ -102,10 +102,15 @@ version bump and the tag ship together — see
   `status`, `doctor`, the full `service` surface, and `mount`/`unmount`
   that in a `winfsp-host` build run a real volume (see below) and in a
   plain build report the distinct "engine not linked" exit code.
-- WinFsp adapter (`s3drive-winfsp`): the crate skeleton — the
-  exhaustive NTSTATUS mapping, volume parameters derived from
-  configuration, the callback-forwarding context and the bridge shape;
-  callback semantics are being filled in.
+- WinFsp adapter (`s3drive-winfsp`): the full callback surface over the
+  file engine — the exhaustive NTSTATUS mapping, volume parameters derived
+  from configuration, names, file info, open/create/overwrite, listings,
+  security descriptors, delete-pending, sizes and timestamps, rename, and
+  the dispatcher-to-Tokio bridge with per-class deadlines and a clean
+  shutdown. A live compatibility harness (below) exercises it against a
+  real WinFsp volume; what the adapter refuses, and what the live matrix
+  still does not cover, is stated in
+  [docs/architecture/winfsp-adapter.md](docs/architecture/winfsp-adapter.md).
 - Mount lifecycle (`s3drive-winfsp`, `s3drive-cli`): a configured
   bucket mounts as a drive letter in a foreground `s3drive mount`
   process when the CLI is built with the `winfsp-host` feature;
@@ -246,6 +251,21 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- Mount capabilities (`s3drive-config`, `s3drive-cli`): the write notice is
+  owed by the one answer a commit depends on. `CapabilitiesConfig::is_unproven`
+  no longer means "all three capabilities unknown" — a document that stated
+  only `multipart` or `conditional_complete` silenced the "the volume will
+  mount and refuse to write" note while `conditional_writes` was still
+  `unknown`, and the first save failed without a word. Now only an unanswered
+  `conditional_writes` prints the note.
+- File engine (`s3drive-fs`): a commit that needs a multipart upload is
+  refused when the provider never confirmed multipart, instead of staging the
+  whole file and translating the endpoint's refusal afterwards. The refusal is
+  `FsError::MultipartUnavailable` (`STATUS_FILE_TOO_LARGE` on the volume),
+  raised before `create_multipart`, and it names the largest commit this
+  profile can take. Commits at or below the single-put threshold still land;
+  `capabilities.multipart` was documented as a gate and read by nothing until
+  now.
 - File engine (`s3drive-fs`): a read is no longer a write. Opening a file
   read-only no longer adopts the staging file a crashed writer left behind,
   no longer reads those unconfirmed bytes, and no longer publishes them on

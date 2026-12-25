@@ -30,6 +30,16 @@ overwrite each other. See
 [architecture/consistency-and-recovery.md](architecture/consistency-and-recovery.md)
 for what that guarantee protects.
 
+The same rule covers the upload shape. A commit that does not fit one put
+goes through the multipart lifecycle, so an endpoint whose `multipart` was
+never confirmed gets no upload: the commit is refused with
+`FsError::MultipartUnavailable` (`STATUS_FILE_TOO_LARGE` on the volume)
+before a single byte leaves the machine, and the message names the size
+limit this profile really has. Commits at or below the single-put threshold
+(8 MiB by default, and every empty file) still land as one conditional put,
+so a provider without multipart is usable for small files and honest about
+the rest.
+
 ## The mount's capability profile
 
 The engine's defaults describe an endpoint nobody checked. Saying what the
@@ -50,16 +60,18 @@ addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style
 | --- | --- | --- |
 | `conditional_writes` | `confirmed` / `unavailable` / `unknown` | probed and honoured / probed and ignored / not probed (the default) |
 | `conditional_complete` | the same three | a multipart complete may answer differently from a put; `unknown` follows `conditional_writes` |
-| `multipart` | the same three | without it a non-empty file cannot commit at all |
+| `multipart` | the same three | a commit above the single-put threshold (8 MiB by default) takes the multipart lifecycle; without it such a commit is refused before an upload starts |
 | `checksums` | list of algorithm names | what `put` / `upload-part` / `complete` may carry; an empty list claims nothing |
 | `addressing` | `auto` / `path` | not a probe result: `path` forces `endpoint/bucket/key`, which MinIO and most S3 clones need |
 
 `confirmed` is a claim, not a wish: fill it in from the §10 probe run
 against this exact endpoint (see the matrix and
-[testing-providers.md](testing-providers.md)). A mount that states nothing
-about the three write capabilities prints a note when it starts and refuses
-every commit; `s3drive config validate` accepts such a document, because a
-mount that can only read is a legitimate shape.
+[testing-providers.md](testing-providers.md)). A mount whose document never
+answers `conditional_writes` prints a note when it starts and refuses every
+commit; `s3drive config validate` accepts such a document, because a mount
+that can only read is a legitimate shape. Stating `multipart` or
+`conditional_complete` alone is not that answer — neither of them lets a
+plain put carry a condition.
 
 ### When to use `unconditional_commits`
 

@@ -8,6 +8,8 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use s3drive_core::ChecksumAlgorithm;
 use s3drive_fs::{Access, FsError};
@@ -213,4 +215,58 @@ async fn the_put_revision_lands_on_the_entry() {
         "the put's etag is the entry's revision"
     );
     assert_eq!(committed.size, 5);
+}
+
+/// A provider with no multipart lifecycle cannot be asked to take a file that
+/// only a multipart upload can carry. The refusal is typed and it comes before
+/// `create_multipart`, so the operator is not charged for the whole transfer
+/// before learning the endpoint cannot finish it.
+#[tokio::test]
+async fn a_commit_that_needs_multipart_is_refused_when_the_provider_has_none() {
+    let limit = 4 * BLOCK;
+    let h = Harness::with_store_tuned(Arc::new(FakeStore::without_multipart()), |config| {
+        config.with_put_threshold(limit)
+    })
+    .await;
+    let file = h.create_file("large.bin").await;
+    let payload = vec![0x5au8; (limit * 2) as usize];
+    let writer = h.engine.open("large.bin", Access::ReadWrite).await.unwrap();
+    writer.write_at(0, &payload).await.unwrap();
+    let error = writer.flush().await.unwrap_err();
+
+    match error {
+        FsError::MultipartUnavailable {
+            size,
+            threshold: said,
+        } => {
+            assert_eq!(size, limit * 2);
+            assert_eq!(said, limit, "the message names the limit it hit");
+        }
+        other => panic!("expected a typed multipart refusal, got {other:?}"),
+    }
+    // nothing went on the wire: no upload, no part, no put pretending to be one
+    assert_eq!(h.store.multipart_count(), 0, "no upload was started");
+    assert_eq!(h.store.part_count(), 0, "no part was sent");
+    assert_eq!(h.store.put_count(), 0, "the file was not forced into a put");
+    assert!(h.object(&file).is_none(), "nothing landed");
+    // and the local bytes are still with the handle that holds them
+    assert_eq!(
+        writer.read_at(0, payload.len()).await.unwrap(),
+        Bytes::from(payload)
+    );
+}
+
+/// The gate is about the multipart path, not about writing: the same endpoint
+/// still takes a file that fits one put.
+#[tokio::test]
+async fn a_small_file_still_commits_when_the_provider_has_no_multipart() {
+    let h = Harness::with_store(Arc::new(FakeStore::without_multipart())).await;
+    let file = h.create_file("small.bin").await;
+    let handle = h.engine.open("small.bin", Access::ReadWrite).await.unwrap();
+    handle.write_at(0, b"small").await.unwrap();
+    handle.close().await.unwrap();
+
+    assert_eq!(h.object(&file).as_deref(), Some(&b"small"[..]));
+    assert_eq!(h.store.put_count(), 1, "one put carried it");
+    assert_eq!(h.store.multipart_count(), 0, "and no upload was needed");
 }

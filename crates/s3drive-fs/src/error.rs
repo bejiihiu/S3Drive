@@ -124,6 +124,21 @@ pub enum FsError {
         /// What was being attempted (`commit`, `delete`).
         operation: &'static str,
     },
+    /// The commit does not fit one put and the provider never confirmed a
+    /// multipart upload. Sending it anyway means the whole file goes out
+    /// before the endpoint refuses it, so the shape is refused while nothing
+    /// has left the machine.
+    #[error(
+        "a {size}-byte commit needs a multipart upload, but the provider never confirmed multipart \
+         (capabilities.multipart is not Confirmed); without one only commits up to {threshold} bytes \
+         can land -- state multipart = \"confirmed\" for an endpoint that has it"
+    )]
+    MultipartUnavailable {
+        /// Size of the commit that was refused.
+        size: u64,
+        /// Largest commit the engine sends as a single put.
+        threshold: u64,
+    },
     /// The operation was cancelled through the engine's token.
     #[error("operation cancelled")]
     Cancelled,

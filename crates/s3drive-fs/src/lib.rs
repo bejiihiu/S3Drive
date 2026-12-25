@@ -68,6 +68,11 @@
 //! conditional writes or the caller explicitly opted into unconditional
 //! commits in [`EngineConfig`].
 //!
+//! the shape of the upload is a capability too. a commit that does not fit
+//! one put needs the multipart lifecycle, so an endpoint that never confirmed
+//! one is refused with [`FsError::MultipartUnavailable`] before an upload is
+//! started -- not after the whole file went out.
+//!
 //! ## lock ordering
 //!
 //! `entries` -> `OpenEntry::state` -> `index`, never the other way around.

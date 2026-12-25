@@ -40,9 +40,9 @@ mod imp {
             | FsError::HandleClosed
             | FsError::NotWritable { .. }
             | FsError::WriteOverflow { .. } => ErrorClass::Request,
-            FsError::ConditionalWritesUnavailable { .. } | FsError::Unsupported(_) => {
-                ErrorClass::Unsupported
-            }
+            FsError::ConditionalWritesUnavailable { .. }
+            | FsError::MultipartUnavailable { .. }
+            | FsError::Unsupported(_) => ErrorClass::Unsupported,
             FsError::Cancelled => ErrorClass::Cancelled,
             FsError::Timeout { .. } => ErrorClass::Timeout,
         }

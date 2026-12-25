@@ -94,7 +94,9 @@ pub struct CapabilitiesConfig {
     /// answer differently from a put.
     #[serde(default)]
     pub conditional_complete: CapabilityState,
-    /// Multipart upload at all. Without it a file of any size cannot commit.
+    /// Multipart upload at all. Without it a commit larger than the
+    /// single-put threshold cannot land: the engine refuses the shape before
+    /// it asks the endpoint for an upload.
     #[serde(default)]
     pub multipart: CapabilityState,
     /// Checksums the endpoint accepts on put / part / complete, by name.
@@ -105,13 +107,18 @@ pub struct CapabilitiesConfig {
 }
 
 impl CapabilitiesConfig {
-    /// Did the document say nothing about the three capabilities a commit
-    /// needs? Then a mount says so out loud instead of letting the user find
+    /// Did the document leave the one answer a commit actually depends on
+    /// open? Then a mount says so out loud instead of letting the user find
     /// out at the first save.
+    ///
+    /// Only `conditional_writes` decides this. It is the answer
+    /// `resolve_condition` reads before every commit, and it is what makes a
+    /// volume read-only in practice. A stated `multipart` or
+    /// `conditional_complete` is a different promise: neither of them lets a
+    /// plain put carry a condition, so neither of them makes this document
+    /// safe to write with.
     pub fn is_unproven(&self) -> bool {
         self.conditional_writes == CapabilityState::Unknown
-            && self.conditional_complete == CapabilityState::Unknown
-            && self.multipart == CapabilityState::Unknown
     }
 
     pub fn validate(&self, field_prefix: &str) -> Result<(), ConfigError> {
@@ -235,18 +242,53 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_profile_is_unproven_and_a_stated_one_is_not() {
+    fn an_empty_profile_is_unproven_and_an_answered_put_is_not() {
         assert!(CapabilitiesConfig::default().is_unproven());
-        // one answered capability is enough: the document said something
-        let partial = CapabilitiesConfig {
-            multipart: CapabilityState::Confirmed,
-            ..CapabilitiesConfig::default()
-        };
-        assert!(!partial.is_unproven());
         let declared_absent = CapabilitiesConfig {
             conditional_writes: CapabilityState::Unavailable,
             ..CapabilitiesConfig::default()
         };
         assert!(!declared_absent.is_unproven());
+        let declared_present = CapabilitiesConfig {
+            conditional_writes: CapabilityState::Confirmed,
+            ..CapabilitiesConfig::default()
+        };
+        assert!(!declared_present.is_unproven());
+    }
+
+    #[test]
+    fn only_the_put_answer_decides_whether_a_profile_is_unproven() {
+        // `unproven` guards the sentence "the volume will mount and refuse to
+        // write", and what refuses a write is conditional_writes alone. every
+        // other answer leaves that sentence true, so it must leave the flag on
+        // -- stating multipart or a complete is not a promise about a put.
+        for writes in CapabilityState::ALL {
+            for complete in CapabilityState::ALL {
+                for multipart in CapabilityState::ALL {
+                    let profile = CapabilitiesConfig {
+                        conditional_writes: writes,
+                        conditional_complete: complete,
+                        multipart,
+                        ..CapabilitiesConfig::default()
+                    };
+                    assert_eq!(
+                        profile.is_unproven(),
+                        writes == CapabilityState::Unknown,
+                        "writes={writes:?} complete={complete:?} multipart={multipart:?}"
+                    );
+                }
+            }
+        }
+        // the combination the gap report names: everything but the put answered
+        let everything_else = CapabilitiesConfig {
+            conditional_complete: CapabilityState::Confirmed,
+            multipart: CapabilityState::Confirmed,
+            checksums: vec![ChecksumAlgorithm::Sha256],
+            ..CapabilitiesConfig::default()
+        };
+        assert!(
+            everything_else.is_unproven(),
+            "a volume whose puts are unconfirmed still cannot write"
+        );
     }
 }

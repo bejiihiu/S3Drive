@@ -38,7 +38,9 @@ pub struct Capabilities {
     /// profile that only states conditional writes keeps working. Only an
     /// explicit `Unavailable` takes the condition away from multipart.
     pub conditional_complete: ConditionalWriteSupport,
-    /// Multipart upload lifecycle is supported at all.
+    /// Multipart upload lifecycle is supported at all. A commit larger than
+    /// the engine's single-put threshold cannot land without it, and the
+    /// engine refuses that commit before it asks for an upload.
     pub multipart: bool,
     /// Checksum algorithms the provider accepts on put/upload-part/complete.
     pub checksums: Vec<ChecksumAlgorithm>,
