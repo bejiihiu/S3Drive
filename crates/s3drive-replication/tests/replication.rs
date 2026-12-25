@@ -10,7 +10,7 @@ use s3drive_catalog::federation::{
     LocationRole, LocationRow, LocationState, ObjectOrigin, ObjectRow, ObjectState,
 };
 use s3drive_pool::{MemberHealth, MemberId};
-use s3drive_replication::{MemberHealthMap, ReplicationError, status_of};
+use s3drive_replication::{MemberHealthMap, ReplicationError, read_order, status_of};
 
 const KIB: u64 = 1024;
 
@@ -214,5 +214,192 @@ fn a_member_id_the_pool_cannot_read_is_refused_not_counted() {
     assert!(
         matches!(refused, Err(ReplicationError::UnreadableMember { ref value, .. }) if value == "R2 bucket"),
         "{refused:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// read order: which copy to try first
+// ---------------------------------------------------------------------------
+
+fn latency(pairs: &[(&str, u32)]) -> std::collections::BTreeMap<String, u32> {
+    pairs
+        .iter()
+        .map(|(member, micros)| ((*member).to_owned(), *micros))
+        .collect()
+}
+
+fn order(
+    locs: &[LocationRow],
+    health: &MemberHealthMap,
+    latencies: &std::collections::BTreeMap<String, u32>,
+) -> Vec<(String, LocationRole)> {
+    read_order(locs, health, &|member: &MemberId| {
+        latencies.get(member.as_str()).copied()
+    })
+    .unwrap()
+    .into_iter()
+    .map(|(member, role)| (member.as_str().to_owned(), role))
+    .collect()
+}
+
+#[test]
+fn the_verified_primary_comes_first_then_the_fastest_verified_replica() {
+    let locs = [
+        primary("objects/i", "aws-a"),
+        present("objects/i", "r2"),
+        present("objects/i", "minio"),
+    ];
+    let latencies = latency(&[("aws-a", 900), ("r2", 300), ("minio", 50)]);
+
+    let order = order(&locs, &healthy(&["aws-a", "r2", "minio"]), &latencies);
+
+    assert_eq!(
+        order,
+        [
+            ("aws-a".to_owned(), LocationRole::Primary),
+            ("minio".to_owned(), LocationRole::Replica),
+            ("r2".to_owned(), LocationRole::Replica),
+        ],
+        "the primary first, then the replicas by latency — not by how fast the primary is"
+    );
+}
+
+#[test]
+fn an_unverified_copy_is_a_fallback_the_caller_can_see() {
+    let locs = [
+        primary("objects/j", "aws-a"),
+        location(
+            "objects/j",
+            "r2",
+            LocationRole::Replica,
+            LocationState::Unverified,
+        ),
+        location(
+            "objects/j",
+            "b2",
+            LocationRole::Replica,
+            LocationState::Stale,
+        ),
+    ];
+    let latencies = latency(&[("aws-a", 400), ("r2", 10), ("b2", 20)]);
+
+    let order = order(&locs, &healthy(&["aws-a", "r2", "b2"]), &latencies);
+
+    assert_eq!(
+        order
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        ["aws-a", "r2", "b2"],
+        "an unverified copy never goes in front of a verified one, however fast it measures"
+    );
+}
+
+#[test]
+fn an_unreachable_member_is_tried_last_never_first() {
+    let locs = [
+        primary("objects/k", "aws-a"),
+        present("objects/k", "r2"),
+        present("objects/k", "aws-b"),
+    ];
+    let latencies = latency(&[("aws-a", 500), ("r2", 500), ("aws-b", 5)]);
+    let health = health(&[
+        ("aws-a", MemberHealth::Healthy),
+        ("r2", MemberHealth::Healthy),
+        ("aws-b", MemberHealth::Offline),
+    ]);
+
+    let order = order(&locs, &health, &latencies);
+
+    assert_eq!(
+        order.last().map(|(member, _)| member.as_str()),
+        Some("aws-b"),
+        "the offline member is last even though it holds the primary-class copy"
+    );
+    assert_eq!(
+        order
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        ["aws-a", "r2", "aws-b"]
+    );
+}
+
+#[test]
+fn an_offline_primary_still_loses_to_a_healthier_replica() {
+    let locs = [primary("objects/l", "aws-a"), present("objects/l", "r2")];
+    let health = health(&[
+        ("aws-a", MemberHealth::Offline),
+        ("r2", MemberHealth::Healthy),
+    ]);
+
+    let order = order(&locs, &health, &latency(&[]));
+
+    assert_eq!(
+        order
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        ["r2", "aws-a"]
+    );
+}
+
+#[test]
+fn a_missing_row_is_not_worth_a_round_trip() {
+    let locs = [
+        primary("objects/m", "aws-a"),
+        location(
+            "objects/m",
+            "r2",
+            LocationRole::Replica,
+            LocationState::Missing,
+        ),
+    ];
+
+    let order = order(&locs, &healthy(&["aws-a", "r2"]), &latency(&[]));
+
+    assert_eq!(
+        order
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        ["aws-a"],
+        "the catalog already answered 'gone' for r2"
+    );
+}
+
+#[test]
+fn an_unmeasured_member_is_tried_after_a_measured_one() {
+    let locs = [present("objects/n", "aws-a"), present("objects/n", "r2")];
+    let latencies = latency(&[("aws-a", 4_000_000)]);
+
+    let order = order(&locs, &healthy(&["aws-a", "r2"]), &latencies);
+
+    assert_eq!(
+        order
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        ["aws-a", "r2"],
+        "no sample is not evidence of speed"
+    );
+}
+
+#[test]
+fn the_same_rows_in_another_order_give_the_same_order() {
+    let locs = [
+        primary("objects/o", "aws-a"),
+        present("objects/o", "r2"),
+        present("objects/o", "aws-b"),
+    ];
+    let mut reversed = locs.clone();
+    reversed.reverse();
+    let latencies = latency(&[("aws-a", 100), ("r2", 200), ("aws-b", 300)]);
+    let health = healthy(&["aws-a", "r2", "aws-b"]);
+
+    assert_eq!(
+        order(&locs, &health, &latencies),
+        order(&reversed, &health, &latencies),
+        "the tie-break is total, so the input order cannot leak into the read path"
     );
 }
