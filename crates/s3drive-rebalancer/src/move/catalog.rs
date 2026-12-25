@@ -131,9 +131,8 @@ pub(super) async fn open_intent(
     let key = request.key.clone();
     let rows = ctx
         .catalog_call(move |catalog| {
-            catalog.read(|conn| {
-                journal::open_intents_for_key(conn, &key).map_err(journal_to_catalog)
-            })
+            catalog
+                .read(|conn| journal::open_intents_for_key(conn, &key).map_err(journal_to_catalog))
         })
         .await?;
     let wanted = kind.journal_op();
@@ -470,8 +469,7 @@ pub(super) async fn complete_outcome(
                         request.from, found.size, request.src_physical
                     ));
                 } else {
-                    let (removed, why) =
-                        super::bytes::drop_source(ends, request, cancel).await;
+                    let (removed, why) = super::bytes::drop_source(ends, request, cancel).await;
                     costs.requests += 1;
                     source_removed = removed;
                     leftover = why;
@@ -507,4 +505,3 @@ pub(super) async fn complete_outcome(
         resumed: true,
     }
 }
-

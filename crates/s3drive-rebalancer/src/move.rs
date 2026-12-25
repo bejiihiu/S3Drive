@@ -74,8 +74,10 @@ use std::sync::Arc;
 
 use super::plan::MoveRequest;
 use super::throttle::Throttle;
-use catalog::{abandon_intent, begin_intent, close_intent, commit, complete_outcome,
-    finish_after_commit, load_snapshot, open_intent, plan_next, Next};
+use catalog::{
+    Next, abandon_intent, begin_intent, close_intent, commit, complete_outcome,
+    finish_after_commit, load_snapshot, open_intent, plan_next,
+};
 
 /// The two ends of one move, resolved before any I/O: a request this build cannot
 /// honour costs nothing.
@@ -141,7 +143,9 @@ pub async fn execute_move(
 
     let mut costs = Costs::default();
     match plan_next(request, kind, &snapshot, open)? {
-        Next::Complete => Ok(complete_outcome(request, kind, &snapshot, &ends, &mut costs, cancel).await),
+        Next::Complete => {
+            Ok(complete_outcome(request, kind, &snapshot, &ends, &mut costs, cancel).await)
+        }
         Next::Settle { seq } => {
             close_intent(ctx, seq).await?;
             Ok(complete_outcome(request, kind, &snapshot, &ends, &mut costs, cancel).await)
@@ -165,8 +169,7 @@ pub async fn execute_move(
 
             // the copy, then the proof, then one transaction, then the source delete
             let landed =
-                match bytes::land(ctx, request, &ends, throttle, resumed, &mut costs, cancel)
-                    .await
+                match bytes::land(ctx, request, &ends, throttle, resumed, &mut costs, cancel).await
                 {
                     Ok(landed) => landed,
                     // the destination refused the create, so nothing of ours is there:
@@ -185,13 +188,16 @@ pub async fn execute_move(
                     bytes: request.bytes,
                 }
             } else {
-                match bytes::verify(ctx, request, &ends, throttle, &landed, &mut costs, cancel).await
+                match bytes::verify(ctx, request, &ends, throttle, &landed, &mut costs, cancel)
+                    .await
                 {
                     Ok(verified) => verified,
                     // an unverified or differing copy is taken back before the error
                     // travels: the source is still the only copy anybody can trust
-                    Err(error @ (MoveError::DestinationDiffers { .. }
-                    | MoveError::VerifyUnavailable { .. })) => {
+                    Err(
+                        error @ (MoveError::DestinationDiffers { .. }
+                        | MoveError::VerifyUnavailable { .. }),
+                    ) => {
                         catalog::discard(ctx, request, &ends, &landed, seq).await;
                         return Err(error);
                     }
@@ -237,9 +243,11 @@ pub async fn execute_move(
 fn resolve(request: &MoveRequest, ctx: &MoveCtx) -> Result<Ends, MoveError> {
     let source_condition = match request.src_etag.as_deref() {
         Some(raw) => ReadCondition::new(
-            Some(Etag::new(raw.to_owned()).map_err(|error| MoveError::InvalidKey {
-                reason: format!("the source member's etag {raw:?} is not usable: {error}"),
-            })?),
+            Some(
+                Etag::new(raw.to_owned()).map_err(|error| MoveError::InvalidKey {
+                    reason: format!("the source member's etag {raw:?} is not usable: {error}"),
+                })?,
+            ),
             None,
         ),
         None => ReadCondition::unconditional(),
@@ -280,8 +288,8 @@ fn preflight(
             ceiling: options.single_put_max,
         });
     }
-    if options.read_buffer > 0 && options.read_buffer > throttle.burst_bytes() {
-        return Err(MoveError::BufferExceedsBurst {
+    if options.read_buffer == 0 || options.read_buffer > throttle.burst_bytes() {
+        return Err(MoveError::BufferNotAdmissible {
             buffer: options.read_buffer,
             burst: throttle.burst_bytes(),
         });

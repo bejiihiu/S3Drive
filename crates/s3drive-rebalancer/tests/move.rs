@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 
 use s3drive_capacity::{CapacityError, CapacityPolicy, MemberCapacity, PoolLimits, PoolMember};
 use s3drive_catalog::federation::objects::{self, CommittedLocation, CommittedPut};
-use s3drive_catalog::federation::{LocationRole, LocationState, ObjectOrigin, PoolCatalog, PoolMeta};
+use s3drive_catalog::federation::{
+    LocationRole, LocationState, ObjectOrigin, PoolCatalog, PoolMeta,
+};
 use s3drive_core::ChecksumAlgorithm;
 use s3drive_fault_tests::fleet::{Fault, Fleet, MemberProfile};
 use s3drive_federation::{
@@ -102,7 +104,8 @@ impl World {
                 .unwrap()
                 .with_control_member(MemberId::new(AWS).unwrap()),
         );
-        let mut builder = FederatedStoreBuilder::new(self.pool.clone(), handle, capacity, placement);
+        let mut builder =
+            FederatedStoreBuilder::new(self.pool.clone(), handle, capacity, placement);
         let mut ctx = MoveCtx::new(Arc::clone(&shared), options);
         for (id, store) in self.fleet.stores() {
             let store = wrap(&id, store);
@@ -233,8 +236,12 @@ impl Session {
     }
 
     /// Settle the journal the way the product does before a mount gets a letter.
+    ///
+    /// The intent was written a moment ago, and recovery only touches rows that are
+    /// past the freshness window (a live writer's row is not stale) — so the clock is
+    /// moved past it, exactly like a restart an hour later.
     async fn recover(&self) -> recovery::RecoveryReport {
-        let now = now_ms() + 1_000;
+        let now = now_ms() + 120_000;
         recovery::recover(&self.store, now - 60_000, now, CancellationToken::new())
             .await
             .unwrap()
@@ -583,9 +590,19 @@ async fn a_move_takes_the_bytes_and_leaves_one_location() {
     .unwrap();
 
     // where the bytes are is where the catalog now points, and only there
-    assert_eq!(session.locations(KEY), vec![(R2.to_owned(), "present".to_owned(), KEY.to_owned())]);
-    assert_eq!(session.version(KEY), 1, "a move does not touch the revision");
-    assert!(session.member(AWS).object(KEY).is_none(), "the source copy is gone");
+    assert_eq!(
+        session.locations(KEY),
+        vec![(R2.to_owned(), "present".to_owned(), KEY.to_owned())]
+    );
+    assert_eq!(
+        session.version(KEY),
+        1,
+        "a move does not touch the revision"
+    );
+    assert!(
+        session.member(AWS).object(KEY).is_none(),
+        "the source copy is gone"
+    );
     assert_eq!(
         session.member(R2).object(KEY).as_deref(),
         Some(PAYLOAD),
@@ -594,13 +611,19 @@ async fn a_move_takes_the_bytes_and_leaves_one_location() {
     // the ledger followed the copy, and nothing drifted
     assert_eq!(session.ledger(AWS), 0);
     assert_eq!(session.ledger(R2), PAYLOAD.len() as i64);
-    assert!(session.is_reconciled(), "the ledger must still agree with the locations");
+    assert!(
+        session.is_reconciled(),
+        "the ledger must still agree with the locations"
+    );
     // the journal says the move finished
     assert_eq!(session.journal(KEY), vec!["committed".to_owned()]);
 
     // cost: one read, one write, one read-back, one delete
     assert_eq!(outcome.bytes, 16);
-    assert_eq!(outcome.bytes_read, 32, "16 read off the source + 16 read back");
+    assert_eq!(
+        outcome.bytes_read, 32,
+        "16 read off the source + 16 read back"
+    );
     assert_eq!(outcome.bytes_written, 16);
     assert_eq!(outcome.requests, 4, "read, write, read-back, delete");
     assert_eq!(outcome.verified, Verification::Reread { bytes: 16 });
@@ -671,7 +694,11 @@ async fn a_destination_that_already_holds_the_key_is_refused() {
         Some(&b"not ours, not ours"[..]),
         "the stranger's bytes are untouched"
     );
-    assert_eq!(session.locations(KEY)[0].0, AWS, "the catalog still points at the source");
+    assert_eq!(
+        session.locations(KEY)[0].0,
+        AWS,
+        "the catalog still points at the source"
+    );
     assert_eq!(session.journal(KEY), vec!["abandoned".to_owned()]);
     assert!(session.is_reconciled());
 }
@@ -698,12 +725,19 @@ async fn a_target_that_cannot_report_a_checksum_refuses_to_start() {
     match error {
         MoveError::VerifyUnavailable { mode, reason } => {
             assert_eq!(mode, VerifyMode::ProviderChecksum);
-            assert!(reason.contains(R2), "the refusal names the member: {reason}");
+            assert!(
+                reason.contains(R2),
+                "the refusal names the member: {reason}"
+            );
             assert!(reason.contains("reread"), "and says what to do: {reason}");
         }
         other => panic!("expected a verification refusal, got {other:?}"),
     }
-    assert_eq!(session.writes(), writes, "an unverifiable move writes nothing");
+    assert_eq!(
+        session.writes(),
+        writes,
+        "an unverifiable move writes nothing"
+    );
     assert!(session.journal(KEY).is_empty(), "and records no intent");
 }
 
@@ -741,7 +775,10 @@ async fn a_corrupt_destination_copy_is_caught_and_the_source_survives() {
     );
     assert_eq!(session.locations(KEY)[0].0, AWS);
     assert_eq!(session.journal(KEY), vec!["abandoned".to_owned()]);
-    assert!(session.is_reconciled(), "a copy that never landed costs the ledger nothing");
+    assert!(
+        session.is_reconciled(),
+        "a copy that never landed costs the ledger nothing"
+    );
 }
 
 #[tokio::test]
@@ -761,8 +798,16 @@ async fn a_replica_move_lands_a_second_copy_and_keeps_the_source() {
     .await
     .unwrap();
 
-    let members: Vec<String> = session.locations(KEY).into_iter().map(|row| row.0).collect();
-    assert_eq!(members, vec![AWS.to_owned(), R2.to_owned()], "both copies, one row each");
+    let members: Vec<String> = session
+        .locations(KEY)
+        .into_iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(
+        members,
+        vec![AWS.to_owned(), R2.to_owned()],
+        "both copies, one row each"
+    );
     assert_eq!(session.version(KEY), 1, "a replica is not a new revision");
     assert!(outcome.source_removed, "a replica never deletes its source");
     assert_eq!(session.ledger(AWS), 16);
@@ -799,7 +844,11 @@ async fn a_repeated_request_for_a_finished_move_writes_nothing() {
     .await
     .unwrap();
 
-    assert_eq!(session.writes(), writes, "a second run must not write a byte");
+    assert_eq!(
+        session.writes(),
+        writes,
+        "a second run must not write a byte"
+    );
     assert_eq!(session.journal(KEY), journal, "nor open a second intent");
     assert_eq!(again.bytes_written, 0);
     assert_eq!(again.bytes_read, 0);
@@ -914,7 +963,10 @@ async fn a_source_delete_that_fails_is_reported_and_never_counted_as_done() {
 
     assert!(!outcome.source_removed, "the copy is still there");
     assert!(
-        outcome.leftover.as_deref().is_some_and(|why| why.contains("refused")),
+        outcome
+            .leftover
+            .as_deref()
+            .is_some_and(|why| why.contains("refused")),
         "the reason travels with the outcome: {:?}",
         outcome.leftover
     );
@@ -923,7 +975,11 @@ async fn a_source_delete_that_fails_is_reported_and_never_counted_as_done() {
         vec!["applied".to_owned()],
         "the row stays open for the next pass instead of pretending it finished"
     );
-    assert_eq!(session.locations(KEY)[0].0, R2, "the catalog points at the new copy");
+    assert_eq!(
+        session.locations(KEY)[0].0,
+        R2,
+        "the catalog points at the new copy"
+    );
     assert!(
         session.member(AWS).object(KEY).is_some(),
         "the old copy is left alone, not retried in a loop"
@@ -931,3 +987,256 @@ async fn a_source_delete_that_fails_is_reported_and_never_counted_as_done() {
     assert!(session.is_reconciled());
 }
 
+// ---------------------------------------------------------------------------
+// a crash at each of the five points, settled by the product's own recovery pass
+// ---------------------------------------------------------------------------
+
+/// The end state a move that finished leaves: one copy, on the destination, at the
+/// revision the plan saw.
+fn assert_moved(session: &Session) {
+    assert_eq!(
+        session.locations(KEY),
+        vec![(R2.to_owned(), "present".to_owned(), KEY.to_owned())],
+        "exactly one copy, on the destination"
+    );
+    assert_eq!(session.version(KEY), 1, "a move never bumps the revision");
+    assert_eq!(session.ledger(AWS), 0);
+    assert_eq!(session.ledger(R2), 16);
+    assert!(
+        session.is_reconciled(),
+        "the ledger agrees with the locations"
+    );
+    assert_eq!(session.journal(KEY), vec!["committed".to_owned()]);
+    assert_eq!(session.member(R2).object(KEY).as_deref(), Some(PAYLOAD));
+}
+
+/// The end state a move that did not happen leaves: nothing moved, one closed intent.
+fn assert_not_moved(session: &Session) {
+    assert_eq!(
+        session.locations(KEY),
+        vec![(AWS.to_owned(), "present".to_owned(), KEY.to_owned())],
+        "the source copy is the only one the catalog names"
+    );
+    assert_eq!(session.version(KEY), 1);
+    assert_eq!(session.ledger(AWS), 16);
+    assert_eq!(session.ledger(R2), 0);
+    assert!(session.is_reconciled());
+    assert_eq!(session.member(AWS).object(KEY).as_deref(), Some(PAYLOAD));
+    assert!(session.member(R2).object(KEY).is_none());
+    let journal = session.journal(KEY);
+    assert_eq!(journal.len(), 1, "one intent, not two");
+    assert_eq!(journal[0], "abandoned");
+}
+
+/// A session with one member wrapped, and the token its wrapper fires.
+fn stopped(world: &World, id: &str, stop: Stop) -> (Session, CancellationToken) {
+    let cancel = CancellationToken::new();
+    let mine = cancel.clone();
+    let session = world.session_with(reread(), move |member, store| {
+        if member == id {
+            Arc::new(Stopper::new(store, stop, mine.clone()))
+        } else {
+            store
+        }
+    });
+    (session, cancel)
+}
+
+#[tokio::test]
+async fn a_crash_after_the_intent_rolls_back_and_leaves_the_source_alone() {
+    let world = World::new();
+    let (first, cancel) = stopped(&world, AWS, Stop::BeforeRead);
+    let etag = first.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+    let error = execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MoveError::Cancelled), "got {error:?}");
+    assert_eq!(
+        first.journal(KEY),
+        vec!["pending".to_owned()],
+        "the intent is on disk"
+    );
+    drop(first);
+
+    let second = world.session_with(reread(), plain);
+    let report = second.recover().await;
+
+    assert_eq!(
+        report.abandoned, 1,
+        "nothing landed, so the intent goes back"
+    );
+    assert_not_moved(&second);
+}
+
+#[tokio::test]
+async fn a_lost_destination_response_is_rolled_forward_by_asking_the_member() {
+    let world = World::new();
+    let first = world.session_with(reread(), plain);
+    let etag = first.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+    // the bytes land and the answer never comes back: the run cannot know
+    first
+        .member(R2)
+        .expect_at_call(1, Fault::PutLandsThenLosesResponse);
+
+    let error = execute_move(
+        &first.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MoveError::Storage(_)), "got {error:?}");
+    assert_eq!(
+        first.journal(KEY),
+        vec!["pending".to_owned()],
+        "a write nobody saw the answer to leaves the intent open, never 'failed'"
+    );
+    drop(first);
+
+    let second = world.session_with(reread(), plain);
+    let report = second.recover().await;
+
+    assert_eq!(
+        report.committed, 1,
+        "the member has our bytes, so the move goes on"
+    );
+    assert_moved(&second);
+    assert!(
+        report.orphans >= 1,
+        "the source copy recovery did not delete is reported, not silently counted as done"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_between_the_write_and_the_commit_is_rolled_forward() {
+    let world = World::new();
+    let (first, cancel) = stopped(&world, R2, Stop::AfterWrite);
+    let etag = first.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+    let error = execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MoveError::Cancelled), "got {error:?}");
+    // the bytes are at the destination, the catalog has not been told
+    assert!(first.member(R2).object(KEY).is_some());
+    assert_eq!(first.locations(KEY)[0].0, AWS);
+    assert_eq!(first.journal(KEY), vec!["pending".to_owned()]);
+    drop(first);
+
+    let second = world.session_with(reread(), plain);
+    let report = second.recover().await;
+
+    assert_eq!(report.committed, 1);
+    assert_moved(&second);
+
+    // and a run of the same request after that settles the leftover source copy,
+    // guarded by the etag the plan recorded
+    let again = execute_move(
+        &second.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(again.resumed);
+    assert_eq!(
+        again.bytes_written, 0,
+        "the destination already held the bytes"
+    );
+    assert!(again.source_removed, "the outstanding delete is finished");
+    assert!(second.member(AWS).object(KEY).is_none());
+    assert_moved(&second);
+}
+
+#[tokio::test]
+async fn a_crash_before_the_source_delete_is_finished_by_the_next_run() {
+    let world = World::new();
+    let (first, cancel) = stopped(&world, AWS, Stop::BeforeSourceDelete);
+    let etag = first.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+    let outcome = execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap();
+    assert!(!outcome.source_removed, "the delete never happened");
+    assert_eq!(
+        first.journal(KEY),
+        vec!["applied".to_owned()],
+        "the swap is recorded and the move is not finished"
+    );
+    drop(first);
+
+    let second = world.session_with(reread(), plain);
+    let report = second.recover().await;
+    assert_eq!(
+        report.committed, 1,
+        "the swap is in the catalog; the record catches up"
+    );
+    assert_moved(&second);
+    assert!(
+        second.member(AWS).object(KEY).is_some(),
+        "the bytes wait for a run to finish them"
+    );
+
+    let again = execute_move(
+        &second.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(again.source_removed);
+    assert_eq!(again.bytes_read, 0);
+    assert!(second.member(AWS).object(KEY).is_none());
+    assert_moved(&second);
+    assert!(second.is_reconciled());
+}
+
+#[tokio::test]
+async fn a_crash_after_the_source_delete_still_ends_moved() {
+    let world = World::new();
+    let (first, cancel) = stopped(&world, AWS, Stop::AfterSourceDelete);
+    let etag = first.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+    let outcome = execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap();
+    assert!(outcome.source_removed);
+    assert!(
+        first.member(AWS).object(KEY).is_none(),
+        "the bytes are gone"
+    );
+    assert_eq!(
+        first.journal(KEY),
+        vec!["applied".to_owned()],
+        "the delete is durable, the record is not"
+    );
+    drop(first);
+
+    let second = world.session_with(reread(), plain);
+    let report = second.recover().await;
+    assert_eq!(report.committed, 1);
+    assert_moved(&second);
+
+    // nothing is left to do, and the run does not write to find that out
+    let writes = second.writes();
+    let again = execute_move(
+        &second.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(again.source_removed);
+    assert_eq!(second.writes(), writes);
+    assert_moved(&second);
+}

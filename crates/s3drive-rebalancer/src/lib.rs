@@ -37,13 +37,13 @@ mod view;
 
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
-pub use plan::{
-    BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,
-    MoveRequest, RunLimit, SkipReason, plan_balance,
-};
 pub use r#move::{
     DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions, MoveOutcome,
     Verification, VerifyMode, execute_move,
+};
+pub use plan::{
+    BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,
+    MoveRequest, RunLimit, SkipReason, plan_balance,
 };
 pub use throttle::{
     DEFAULT_BYTES_PER_SECOND, DEFAULT_MAX_CONCURRENT, Permit, Throttle, ThrottleConfig,

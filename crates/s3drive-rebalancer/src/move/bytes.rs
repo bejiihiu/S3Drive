@@ -8,12 +8,8 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use s3drive_catalog::federation::Checksum as StoredChecksum;
-use s3drive_core::{
-    ByteRange, Checksum, ChecksumAlgorithm, Etag, ReadCondition, WriteCondition,
-};
-use s3drive_storage::{
-    DeleteRequest, GetRangeRequest, HeadRequest, PutRequest, StorageError,
-};
+use s3drive_core::{ByteRange, Checksum, ChecksumAlgorithm, Etag, ReadCondition, WriteCondition};
+use s3drive_storage::{DeleteRequest, GetRangeRequest, HeadRequest, PutRequest, StorageError};
 
 use super::super::plan::MoveRequest;
 use super::super::throttle::{Permit, Throttle};
@@ -99,6 +95,7 @@ pub(super) async fn land(
                 member: request.to.as_str().to_owned(),
             })
         }
+        Err(StorageError::Cancelled) => Err(MoveError::Cancelled),
         Err(error) => Err(MoveError::Storage(error)),
     }
 }
@@ -141,6 +138,7 @@ async fn copy_source(
         drop(permit);
         let read = match read {
             Ok(read) => read,
+            Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
             Err(StorageError::PreconditionFailed) => {
                 return Err(MoveError::SourceChanged {
                     key: request.key.clone(),
@@ -301,6 +299,7 @@ async fn read_back(
         drop(permit);
         let read = match read {
             Ok(read) => read,
+            Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
             Err(error) => return Err(MoveError::Storage(error)),
         };
         costs.requests += 1;
@@ -385,10 +384,11 @@ fn known_sha256(checksum: &Option<StoredChecksum>) -> Option<&str> {
 }
 
 fn core_checksum(digest: &str) -> Result<Checksum, MoveError> {
-    Checksum::new(ChecksumAlgorithm::Sha256, digest.to_owned())
-        .map_err(|error| MoveError::InvalidKey {
+    Checksum::new(ChecksumAlgorithm::Sha256, digest.to_owned()).map_err(|error| {
+        MoveError::InvalidKey {
             reason: error.to_string(),
-        })
+        }
+    })
 }
 
 /// A checksum as the catalog stores it: the tag travels with the value.

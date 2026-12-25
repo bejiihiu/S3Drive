@@ -201,9 +201,12 @@ pub enum MoveError {
         /// the ceiling this build moves through one put.
         ceiling: u64,
     },
-    /// The configured read window is larger than the throttle can admit.
-    #[error("the read buffer of {buffer} bytes exceeds the throttle's burst of {burst} bytes")]
-    BufferExceedsBurst {
+    /// The configured read window is not something the throttle can admit.
+    #[error(
+        "a read buffer of {buffer} bytes is not admissible: it must be between 1 and the \
+         throttle's burst of {burst} bytes"
+    )]
+    BufferNotAdmissible {
         /// the configured window.
         buffer: u64,
         /// the throttle's burst.
@@ -384,7 +387,7 @@ impl MoveCtx {
 
     /// The size of one read window: never more than what is left.
     pub(super) fn window(&self, remaining: u64) -> u64 {
-        remaining.min(self.options.read_buffer.max(1))
+        remaining.min(self.options.read_buffer)
     }
 }
 
