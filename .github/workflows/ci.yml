@@ -339,6 +339,14 @@ jobs:
       # --test-threads=1: a drive letter is a process-global resource, and two
       # mounts fighting over one letter would fail for a reason that is not the
       # adapter's.
+      #
+      # one target, the whole matrix: `live` (mount, content, listings),
+      # `live_meta` (share modes, timestamps, attributes, the DACL,
+      # memory mapping) and `live_lifecycle` (a killed mount, an unmount with a
+      # read in flight) are modules of the same binary, so this line is all of
+      # them. a new module has to be declared in tests/compatibility/main.rs and
+      # then it is here automatically; a new *file* next to it is not a test
+      # target and would never run.
       - name: Live mount tests
         env:
           S3DRIVE_LIVE_MOUNT: "1"
