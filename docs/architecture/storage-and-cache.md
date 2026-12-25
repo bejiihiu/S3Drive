@@ -102,8 +102,10 @@ known provider scores is in [../providers.md](../providers.md).
 filesystem layer needs, not the way a provider spells things:
 `Cancelled`, `NotFound { key }`, `PreconditionFailed`,
 `ConditionalConflict`, `ChecksumMismatch`, `InvalidRequest`,
-`NoSuchUpload`, and a catch-all `Provider { code, message }` that keeps
-the provider code verbatim.
+`NoSuchUpload`, the two pool failures -- `InsufficientCapacity` with
+`member`/`needed`/`free`, and `Unavailable` with `member`/`reason` -- and
+a catch-all `Provider { code, message }` that keeps the provider code
+verbatim.
 
 `is_retryable` is the retry gate: precondition failures, not-found,
 checksum and invalid-request errors are permanent; `ConditionalConflict`
@@ -112,7 +114,10 @@ but not across a multipart complete; a `Provider` error is retryable
 only when its code is a throttling/transient spelling (`SlowDown`,
 `RequestTimeout`, `Throttling*`, `ServiceUnavailable`, `InternalError`,
 bare `500`/`503`/`429`). An unclassified or codeless error is never
-retryable.
+retryable. A full member (`InsufficientCapacity`) and an unreachable one
+(`Unavailable`) are permanent for the call that met them: the first needs
+the bytes placed elsewhere or split, the second needs another member or
+another copy, so the retry policy must not loop on either.
 
 The S3 adapter classifies by **code**, not by typed enum variant
 (`s3drive-provider-s3/src/error.rs`). The ugly fact the module exists

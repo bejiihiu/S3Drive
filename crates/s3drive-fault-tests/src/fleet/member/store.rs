@@ -239,6 +239,7 @@ impl FakeMember {
         {
             return Err(StorageError::PreconditionFailed);
         }
+        self.check_capacity(&request.key, size, &state)?;
         let etag = state.next_etag(self.id());
         let modified_ms = self.clock.now_ms();
         state.objects.insert(
@@ -432,6 +433,7 @@ impl FakeMember {
         {
             return Err(StorageError::PreconditionFailed);
         }
+        self.check_capacity(&request.destination, source.data.len() as u64, &state)?;
         let etag = state.next_etag(self.id());
         let modified_ms = self.clock.now_ms();
         state.objects.insert(

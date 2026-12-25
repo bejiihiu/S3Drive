@@ -11,8 +11,8 @@
 use bytes::Bytes;
 use s3drive_core::{ByteRange, ObjectKey};
 use s3drive_fault_tests::fleet::{
-    CODE_RATE_LIMITED, CODE_TIMEOUT, CODE_TOO_LARGE, CODE_TOO_MANY_PARTS, CODE_UNAVAILABLE,
-    FakeMember, Fault, Limits, MemberProfile,
+    CODE_RATE_LIMITED, CODE_TIMEOUT, CODE_TOO_LARGE, CODE_TOO_MANY_PARTS, FakeMember, Fault,
+    Limits, MemberProfile,
 };
 use s3drive_storage::{
     DeleteRequest, GetRangeRequest, HeadRequest, ListRequest, ObjectStore, PutRequest, StorageError,
@@ -58,6 +58,31 @@ fn provider_code(error: &StorageError) -> Option<&str> {
     }
 }
 
+/// An outage is one thing and only one thing: the member could not be reached.
+/// It must never read as "the file is gone", and it must not promise that
+/// repeating the call is the fix -- the caller retries another member or
+/// another copy, which is what the storage contract says `Unavailable` means.
+fn assert_unavailable(error: &StorageError, member_id: &str) {
+    match error {
+        StorageError::Unavailable { member, reason } => {
+            assert_eq!(
+                member, member_id,
+                "the failure has to name the member to skip: {error}"
+            );
+            assert!(!reason.is_empty(), "and say why it was unreachable");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert!(
+        !matches!(error, StorageError::NotFound { .. }),
+        "an offline member must not claim the file is gone"
+    );
+    assert!(
+        !error.is_retryable(),
+        "a dead endpoint is not fixed by repeating the call: the retry goes to another member"
+    );
+}
+
 /// An offline member answers "unavailable", never "not found": the difference
 /// between a network outage and a deleted file is the whole redteam objection.
 #[tokio::test]
@@ -67,28 +92,26 @@ async fn an_offline_member_is_unavailable_and_never_not_found() {
     member.set_offline(true);
 
     let read = get(&member, "present").await.unwrap_err();
-    assert_eq!(provider_code(&read), Some(CODE_UNAVAILABLE));
-    assert!(
-        !matches!(read, StorageError::NotFound { .. }),
-        "an offline member must not claim the file is gone"
-    );
-    assert!(read.is_retryable(), "an outage is worth retrying");
+    assert_unavailable(&read, "down");
 
     let head = member
         .head(HeadRequest::new(key("present")), token())
         .await
         .unwrap_err();
-    assert_eq!(provider_code(&head), Some(CODE_UNAVAILABLE));
+    assert_unavailable(&head, "down");
 
     let write = put(&member, "fresh", b"bytes").await.unwrap_err();
-    assert_eq!(provider_code(&write), Some(CODE_UNAVAILABLE));
+    assert_unavailable(&write, "down");
 
     let list = member
         .list_page(ListRequest::new(""), token())
         .await
         .unwrap_err();
-    assert_eq!(provider_code(&list), Some(CODE_UNAVAILABLE));
-    assert!(!matches!(list, StorageError::NotFound { .. }));
+    assert_unavailable(&list, "down");
+
+    // and the bytes that were there are untouched by the outage
+    member.set_offline(false);
+    assert_eq!(get(&member, "present").await.unwrap().as_ref(), b"bytes");
 }
 
 /// A throttled endpoint tells you when to come back; the fake keeps that
@@ -355,6 +378,51 @@ async fn an_object_over_the_member_ceiling_is_refused_and_not_stored() {
 
     put(&member, "obj", &[0_u8; 10]).await.unwrap();
     assert_eq!(member.object("obj").unwrap().len(), 10);
+}
+
+/// A member with a configured capacity refuses the write that does not fit and
+/// stores nothing: the bytes have to go elsewhere, not halfway here. A full
+/// member is not transient, so the refusal must not ask to be retried in place.
+#[tokio::test]
+async fn a_write_past_the_member_capacity_reports_the_room_it_had() {
+    let member = one(MemberProfile::new("cramped").capacity_bytes(10));
+    put(&member, "first", b"123456").await.unwrap();
+
+    let error = put(&member, "second", b"12345").await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StorageError::InsufficientCapacity {
+                member: named,
+                needed: 5,
+                free: 4,
+            } if named == "cramped"
+        ),
+        "five bytes offered, four free out of ten: {error:?}"
+    );
+    assert!(
+        !error.is_retryable(),
+        "a full member cannot be fixed by repeating the write"
+    );
+    assert_eq!(member.object("second"), None, "nothing was stored");
+    assert_eq!(
+        member.object("first").as_deref(),
+        Some(b"123456".as_slice()),
+        "and what was already there is untouched"
+    );
+
+    // an overwrite hands its own key's bytes back before the new size is
+    // measured, so a same-size replacement is not a false full disk
+    put(&member, "first", b"abcdef").await.unwrap();
+    assert_eq!(member.object("first").unwrap().len(), 6);
+
+    // freeing the key frees the room again
+    member
+        .delete(DeleteRequest::new(key("first")), token())
+        .await
+        .unwrap();
+    put(&member, "third", b"1234567890").await.unwrap();
+    assert_eq!(member.object("third").unwrap().len(), 10);
 }
 
 /// A part number past the member's limit is refused before it is stored.

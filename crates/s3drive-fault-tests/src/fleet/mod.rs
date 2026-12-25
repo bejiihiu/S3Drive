@@ -39,7 +39,7 @@
 //! ```
 //!
 //! The snippet is illustrative; the real proof -- with assertions on the exact
-//! error class each fault produces -- lives in `tests/fleet_harness.rs`.
+//! error class each fault produces -- lives in `tests/fleet_faults.rs`.
 
 pub mod clock;
 pub mod faults;
@@ -50,7 +50,7 @@ pub mod timeline;
 pub use clock::{EPOCH_MS, LogicalClock};
 pub use faults::{
     CODE_NOT_IMPLEMENTED, CODE_RATE_LIMITED, CODE_TIMEOUT, CODE_TOO_LARGE, CODE_TOO_MANY_PARTS,
-    CODE_UNAVAILABLE, Fault, LiveFaults,
+    Fault, LiveFaults,
 };
 pub use group::{Fleet, FleetBuilder, GIB, TIB, example_members, gib, tib};
 pub use member::{FakeMember, Limits, MemberProfile};

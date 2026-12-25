@@ -81,9 +81,14 @@ impl MemberProfile {
         self
     }
 
-    /// The member's configured capacity, for placement fixtures. The fake does
-    /// not enforce it -- capacity is the pool's admission budget, not a fact
-    /// the provider ever reports.
+    /// The member's configured capacity, in bytes. `0` means "no capacity
+    /// configured".
+    ///
+    /// A non-zero capacity is the member's own ledger: a write that would push
+    /// what it holds past it is refused with `StorageError::InsufficientCapacity`
+    /// before anything is stored, and the `free` it reports is capacity minus
+    /// what it already holds (an overwrite gives its key's bytes back first).
+    /// A placement test reads the same number through `configured_capacity()`.
     #[must_use]
     pub fn capacity_bytes(mut self, bytes: u64) -> Self {
         self.capacity_bytes = bytes;

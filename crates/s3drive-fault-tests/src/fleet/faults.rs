@@ -17,13 +17,6 @@
 
 use s3drive_storage::StorageError;
 
-/// Provider code for "the member did not answer". Retryable, and never
-/// confused with `NotFound`: an offline member must not tell the filesystem
-/// that a file is gone. When `StorageError::MemberUnavailable` lands in
-/// `s3drive-storage` this code is what it replaces; until then this is the
-/// honest spelling on the current enum.
-pub const CODE_UNAVAILABLE: &str = "ServiceUnavailable";
-
 /// Provider code a throttled endpoint answers with.
 pub const CODE_RATE_LIMITED: &str = "429";
 
@@ -43,7 +36,7 @@ pub const CODE_TOO_MANY_PARTS: &str = "TooManyParts";
 /// entry can hold it and a test can compare against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// Every call fails [`CODE_UNAVAILABLE`], retryable, never `NotFound`.
+    /// Every call fails `StorageError::Unavailable`, never `NotFound`.
     Offline,
     /// A `429`-shaped refusal that names the retry-after the provider asked
     /// for, so a caller that honours it can be observed doing so.
@@ -137,12 +130,15 @@ pub struct LiveFaults {
     pub clock_skew_ms: i64,
 }
 
-/// The member did not answer. Retryable, and deliberately not `NotFound`.
+/// The member did not answer. Deliberately not `NotFound`: an outage must never
+/// tell the filesystem that a file is gone. Also not retryable in place, which
+/// is the storage contract for an unreachable member -- the caller takes the
+/// work to another member or another copy instead of repeating the call.
 #[must_use]
 pub fn unavailable(member_id: &str, what: &str) -> StorageError {
-    StorageError::Provider {
-        code: Some(CODE_UNAVAILABLE.to_owned()),
-        message: format!("member {member_id} is offline: {what} did not answer"),
+    StorageError::Unavailable {
+        member: member_id.to_owned(),
+        reason: format!("{what} did not answer"),
     }
 }
 
@@ -184,6 +180,18 @@ pub fn too_large(member_id: &str, limit: u64, got: u64) -> StorageError {
     }
 }
 
+/// The write does not fit the member's configured capacity: `needed` bytes asked
+/// for, `free` bytes of room left in its ledger. Nothing was written, and this
+/// is not transient -- the bytes have to go elsewhere or be split.
+#[must_use]
+pub fn insufficient_capacity(member_id: &str, needed: u64, free: u64) -> StorageError {
+    StorageError::InsufficientCapacity {
+        member: member_id.to_owned(),
+        needed,
+        free,
+    }
+}
+
 /// The member does not implement the operation at all.
 #[must_use]
 pub fn not_implemented(member_id: &str, what: &str) -> StorageError {
@@ -214,6 +222,8 @@ pub fn error_code(error: &StorageError) -> String {
         StorageError::ChecksumMismatch { .. } => "ChecksumMismatch".to_owned(),
         StorageError::InvalidRequest(_) => "InvalidRequest".to_owned(),
         StorageError::NoSuchUpload(_) => "NoSuchUpload".to_owned(),
+        StorageError::InsufficientCapacity { .. } => "InsufficientCapacity".to_owned(),
+        StorageError::Unavailable { .. } => "Unavailable".to_owned(),
         StorageError::Provider { code, .. } => {
             code.clone().unwrap_or_else(|| "Provider".to_owned())
         }

@@ -69,6 +69,23 @@ impl State {
         format!("\"{}-e{n}\"", sanitize(member_id))
     }
 
+    /// Every byte the member holds across objects: the ledger its configured
+    /// capacity is measured against. Counted on demand, which is why a member
+    /// with no capacity configured never pays for it.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.objects
+            .values()
+            .map(|object| object.data.len() as u64)
+            .sum()
+    }
+
+    /// Bytes the member holds under one key, `0` when it holds nothing there.
+    pub(crate) fn held_at(&self, key: &str) -> u64 {
+        self.objects
+            .get(key)
+            .map_or(0, |object| object.data.len() as u64)
+    }
+
     pub(crate) fn condition_ok(&self, key: &str, condition: &WriteCondition) -> bool {
         let existing = self.objects.get(key);
         match condition {
