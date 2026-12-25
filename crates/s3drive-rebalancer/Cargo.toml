@@ -1,0 +1,23 @@
+[package]
+name = "s3drive-rebalancer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The balance plan, the byte throttle and the drain step for a storage pool"
+
+[lints]
+workspace = true
+
+[dependencies]
+s3drive-pool = { path = "../s3drive-pool" }
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+governor = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# the byte-budget test drives governor off tokio's paused clock
+tokio = { workspace = true, features = ["test-util"] }
