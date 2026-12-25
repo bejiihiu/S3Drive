@@ -2561,6 +2561,7 @@ dependencies = [
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-storage",
+ "s3drive-testkit",
  "s3drive-utils",
  "sha2",
  "tokio",

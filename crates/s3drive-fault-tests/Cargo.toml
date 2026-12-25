@@ -19,6 +19,8 @@ s3drive-fs = { path = "../s3drive-fs" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
+# the world's own tree: a unique name, removed on the last drop
+s3drive-testkit = { path = "../s3drive-testkit" }
 s3drive-utils = { path = "../s3drive-utils" }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }

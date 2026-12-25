@@ -32,6 +32,7 @@ use s3drive_fault_tests::support::{
     MountFailure, TINY_BLOCK, World, cache_files, managed_mode, payload_of,
 };
 use s3drive_fs::{Access, FsError};
+use s3drive_testkit::TestDir;
 
 /// Small enough to span several blocks, big enough to be unmistakable.
 const DATA: usize = 200;
@@ -455,17 +456,8 @@ async fn long_unicode_and_rtl_names_roundtrip_and_stay_off_the_filesystem() {
 /// folder.
 #[tokio::test]
 async fn a_volume_root_past_max_path_still_roundtrips() {
-    let top = std::env::temp_dir().join(format!(
-        "s3drive-res-long-root-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    // the guard removes the whole tree even if an assertion below fails
-    let _tree = RemoveOnDrop(top.clone());
-    let mut root = top.clone();
+    let tree = TestDir::new("res-long-root");
+    let mut root = tree.path().to_path_buf();
     for _ in 0..6 {
         root = root.join("l".repeat(120));
     }
@@ -481,16 +473,6 @@ async fn a_volume_root_past_max_path_still_roundtrips() {
     let data = payload_of(110, DATA as u64);
     session.commit_write("a.bin", &data).await;
     assert_eq!(session.read_all("a.bin").await.as_ref(), &data[..]);
-}
-
-/// Deletes a tree when it goes out of scope, so a failing test does not leave
-/// a 700-character path behind in the temp directory.
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -47,6 +47,7 @@ use s3drive_storage::{
     ListUploadsOutcome, ListUploadsRequest, ListedUpload, ObjectStore, PutOutcome, PutRequest,
     StorageError, UploadPartOutcome, UploadPartRequest,
 };
+use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
 /// Block size the small tests cache in: a handful of bytes spans blocks.
@@ -826,6 +827,11 @@ pub fn native_mode() -> NamespaceMode {
 
 /// A volume's local state on disk. cheap to clone; the `Arc` inside `store`
 /// is shared, everything else is a path.
+///
+/// The tree belongs to the last clone: `guard` removes it (database, its WAL,
+/// staging, cache) when the last world or session over it is gone. A `World`
+/// built from a path someone else made (`World::at`) carries no guard, because
+/// that someone else owns the removal.
 #[derive(Clone)]
 pub struct World {
     pub root: PathBuf,
@@ -852,25 +858,41 @@ pub struct World {
     pub synchronous: s3drive_metadata::Synchronous,
     /// Where the sqlite file lives. siblings share it; a copy has its own.
     pub db_path: PathBuf,
+    /// Removes the tree on the last drop. last field: everything a world opens
+    /// lives under the tree, so nothing may still hold a file when it goes.
+    guard: Option<TestDir>,
 }
 
 impl World {
     /// A fresh managed-mode world under the system temp directory.
     pub fn new(tag: &str) -> Self {
-        let root = unique_root(tag);
-        Self::at(root.join("meta.db"), root, managed_mode())
+        Self::owned("fault", tag, managed_mode())
     }
 
     /// A fresh native-mode world: object keys are paths, so two worlds
     /// writing `a.txt` talk about the same bucket object.
     pub fn native(tag: &str) -> Self {
-        let root = unique_root(tag);
-        Self::at(root.join("meta.db"), root, native_mode())
+        Self::owned("fault", tag, native_mode())
+    }
+
+    fn owned(prefix: &str, tag: &str, mode: NamespaceMode) -> Self {
+        let guard = TestDir::new(&format!("{prefix}-{tag}"));
+        let root = guard.path().to_path_buf();
+        Self::over(root.join("meta.db"), root, mode, Some(guard))
     }
 
     /// A world over an existing directory (the child process of the
     /// kill test rebuilds itself from a path).
     pub fn at(db_path: impl Into<PathBuf>, root: impl Into<PathBuf>, mode: NamespaceMode) -> Self {
+        Self::over(db_path, root, mode, None)
+    }
+
+    fn over(
+        db_path: impl Into<PathBuf>,
+        root: impl Into<PathBuf>,
+        mode: NamespaceMode,
+        guard: Option<TestDir>,
+    ) -> Self {
         Self {
             root: root.into(),
             store: FaultStore::arc(),
@@ -884,6 +906,7 @@ impl World {
             busy_timeout: std::time::Duration::from_secs(5),
             synchronous: s3drive_metadata::Synchronous::Full,
             db_path: db_path.into(),
+            guard,
         }
     }
 
@@ -1167,22 +1190,6 @@ impl Session {
         drop(self.engine);
         self.world
     }
-}
-
-fn unique_root(tag: &str) -> PathBuf {
-    use std::sync::atomic::AtomicU64;
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let root = std::env::temp_dir().join(format!(
-        "s3drive-fault-{tag}-{}-{nanos}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
 }
 
 fn copy_if_exists(from: &Path, to: &Path) {
