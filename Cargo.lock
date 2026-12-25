@@ -2796,6 +2796,7 @@ dependencies = [
  "s3drive-winfsp",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-util",

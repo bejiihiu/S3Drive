@@ -4,14 +4,14 @@
 //! two planners read the pool, the capacity view and the routing table and hand back a
 //! [`Plan`] the landing half executes.
 
-use s3drive_capacity::{AdmissionRequest, PoolLimits, admit, free_of, member_total};
+use s3drive_capacity::{AdmissionRequest, PoolLimits, admit, member_total};
 use s3drive_catalog::federation::journal::IntentDetail;
 use s3drive_catalog::federation::ledger::MemberLimit;
 use s3drive_catalog::federation::{LocationRole, ObjectOrigin};
 use s3drive_core::ObjectKey;
 use s3drive_pool::{
     Filter, MemberId, PlacementCandidate, PlacementDecision, PlacementError, PlacementReason,
-    PlacementRequest, ResolvedReplication, WriteShape, member_max_object_bytes,
+    PlacementRequest, ResolvedReplication,
 };
 use s3drive_storage::StorageError;
 
@@ -76,7 +76,7 @@ pub(super) fn create_plan(
     // step 3: placement, once per copy, excluding the members already taken so two
     // copies cannot land on one member — the table would collapse them into one row and
     // the copy promise would be a lie
-    let candidates = candidates(store, view, limits);
+    let candidates = crate::candidates::of(store, view, limits);
     let mut targets = Vec::with_capacity(usize::from(copies.copies.max(1)));
     let mut taken: Vec<MemberId> = Vec::new();
     let mut detail = IntentDetail {
@@ -249,43 +249,6 @@ fn choose(
         .placement()
         .choose(&request, candidates)
         .map_err(|error| placement_refused(key, size, error, view.totals.free))
-}
-
-/// The members as the chooser sees them: facts, with the ledger's free number.
-///
-/// The mount's write shape is not a pool fact and the seam carries no such argument, so
-/// the documented default (128 MiB parts, 8 MiB single-put) is what a member's ceiling is
-/// folded with until the composition root can hand one in.
-///
-/// `current_copies` is zero because this path only ever asks for a **new** key or an extra
-/// copy: an overwrite is not a placement decision (§5.6), so the chooser never needs to
-/// know who already holds the object.
-fn candidates(
-    store: &FederatedStore,
-    view: &CapacityView,
-    limits: &PoolLimits,
-) -> Vec<PlacementCandidate> {
-    store
-        .members()
-        .filter_map(|member| {
-            let row = view.member(member.id())?;
-            let spec = member.spec();
-            Some(PlacementCandidate {
-                id: member.id().clone(),
-                health: row.health,
-                lifecycle: row.lifecycle,
-                free: free_of(&row.capacity, limits),
-                total: member_total(&row.capacity, limits),
-                weight: spec.weight,
-                latency_ema_micros: None,
-                cost_micros_per_gib_month: None,
-                max_object_bytes: member_max_object_bytes(spec, WriteShape::default()),
-                multipart: spec.supports_multipart,
-                conditional_writes: spec.conditional_writes,
-                current_copies: 0,
-            })
-        })
-        .collect()
 }
 
 /// The ledger's ceiling and floor for one member.

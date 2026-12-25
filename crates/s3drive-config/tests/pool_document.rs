@@ -565,7 +565,9 @@ namespace = "native"
 /// An unknown key anywhere inside `[pool]`. Every one of these is a setting this
 /// build does not read: a volume's cache mode, deadlines, retry, multipart and
 /// the rebalancer knobs live where the volume is configured, and a pool's
-/// document does not have that table yet.
+/// document does not have that table yet. The rebalancer's budget is a flag on
+/// `pool rebalance`/`pool member drain` by design, so a `[pool.rebalancer]`
+/// section stays a refused key rather than a table that parses and does nothing.
 #[test]
 fn refused_unknown_key_anywhere() {
     let pool_keys: [(&str, &str); 8] = [
@@ -584,14 +586,29 @@ fn refused_unknown_key_anywhere() {
 
     // a knob inside a section that does not have it
     assert_names(
-        &refusal(&with_section("[pool.capacity]\nreserve = \"20GiB\"")),
-        "reserve",
+        &refusal(&with_section("[pool.capacity]\nrefresh = 5")),
+        "refresh",
     );
 
     // a secret on a member: the document holds a path, never a key
     assert_names(
         &refusal(&with_member_key("secret_key = \"AKIA\"")),
         "secret_key",
+    );
+}
+
+/// The pool-wide reserve is a real key: it is read by the arithmetic, so the
+/// document accepts it and reports it in bytes.
+#[test]
+fn the_capacity_reserve_reaches_the_section() {
+    let text = with_section("[pool.capacity]\nreserve = \"1GiB\"");
+    let config = Config::from_toml_str(&text).unwrap();
+    let pool = config.pool.unwrap();
+    assert_eq!(pool.capacity.reserve_bytes(), 1 << 30);
+    assert_eq!(
+        pool.capacity.mode,
+        PoolCapacityMode::Quota,
+        "a reserve does not change which mode states the total"
     );
 }
 

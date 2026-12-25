@@ -99,10 +99,13 @@ pub struct RebalanceArgs {
     /// planning from the catalog.
     #[arg(long)]
     pub resume: bool,
-    /// Byte budget for this run; the design's default is 50 GiB of egress.
+    /// Byte budget for this run; the design's default is 50 GiB of egress. There is no
+    /// `[pool.rebalancer]` section in the document: these two flags are the only home
+    /// for the budget, and one run's numbers never describe another's.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
-    /// Operation budget for this run (moves plus drops); the default is 1000.
+    /// Operation budget for this run (moves plus drops); the default is 1000. A flag
+    /// rather than a document key for the same reason as `--max-bytes`.
     #[arg(long, value_name = "N")]
     pub max_moves: Option<usize>,
 }
@@ -141,6 +144,11 @@ pub struct VerifyArgs {
     /// may rest on. The default.
     #[arg(long)]
     pub full: bool,
+    /// Read every copy whole and compare the digest the catalog recorded. Off by
+    /// default because a full pass then reads every object; only this depth can
+    /// back a detach, since size and etag are not the bytes.
+    #[arg(long)]
+    pub deep: bool,
     /// Print the report as JSON on one stable schema.
     #[arg(long)]
     pub json: bool,
@@ -217,10 +225,11 @@ pub struct DrainArgs {
     /// Member to empty.
     pub id: String,
     /// Byte budget for this run; the member stops draining when it is spent and
-    /// the next run continues.
+    /// the next run continues. A flag, not a document key: like `pool rebalance`,
+    /// the drain budget is this run's, and the document has no `[pool.rebalancer]`.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
-    /// Operation budget for this run.
+    /// Operation budget for this run; the default is 1000. A flag for the same reason.
     #[arg(long, value_name = "N")]
     pub max_moves: Option<usize>,
     /// Print the plan and what would move, and change nothing.

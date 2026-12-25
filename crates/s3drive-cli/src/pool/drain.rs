@@ -7,7 +7,7 @@
 //! ```text
 //! attached  -> draining   new objects stop landing here; reads are unaffected
 //! draining  -> migrating  a move plan exists and runs object by object
-//! migrating -> verifying  no location row is left on it (a full verify came back clean)
+//! migrating -> verifying  no location row is left on it (a full verify that read the content came back clean)
 //! verifying -> detached   the report is clean and nothing lives here any more
 //! ```
 //!
@@ -504,13 +504,16 @@ struct Verified {
 }
 
 async fn verify(store: &Store, member: &str) -> Result<Verified, CliError> {
-    use s3drive_federation::import::{VerifyScope, verify_member};
+    use s3drive_federation::import::{VerifyDepth, VerifyScope, verify_member};
 
     let id = super::rebalance::member_id(member)?;
     let report = verify_member(
         store.federation(),
         &id,
         VerifyScope::Full,
+        // the member is empty by the time this runs, so reading its bytes costs
+        // nothing — and a metadata-only pass cannot back a detach
+        VerifyDepth::Bytes,
         tokio_util::sync::CancellationToken::new(),
     )
     .await
@@ -531,17 +534,26 @@ async fn verify(store: &Store, member: &str) -> Result<Verified, CliError> {
             CliError::message(error.to_string())
         }
     })?;
+    let mut text = format!(
+        "verify:   full pass with content: {} copy(ies) checked, ok {}, compared {}, missing \
+         {}, differs {}, unreachable {}, foreign {}\n",
+        report.checked,
+        report.ok,
+        report.compared,
+        report.missing,
+        report.differs,
+        report.unreachable,
+        report.foreign
+    );
+    if report.unverifiable > 0 {
+        text.push_str(&format!(
+            "verify:   {} copy(ies) have no recorded digest (a multipart object or an import); \
+             their bytes were not compared\n",
+            report.unverifiable
+        ));
+    }
     Ok(Verified {
-        text: format!(
-            "verify:   full pass: {} copy(ies) checked, ok {}, missing {}, differs {}, unreachable \
-             {}, foreign {}\n",
-            report.checked,
-            report.ok,
-            report.missing,
-            report.differs,
-            report.unreachable,
-            report.foreign
-        ),
+        text,
         clean: report.detach_ready(),
     })
 }

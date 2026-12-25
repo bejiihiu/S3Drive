@@ -10,9 +10,17 @@
 //! | finding | what the member said |
 //! |---|---|
 //! | `missing` | `404`: the copy the catalog points at is not there |
-//! | `differs` | the object is there but its size or its etag is not the one the catalog recorded |
+//! | `differs` | the object is there but its size or its etag is not the one the catalog recorded — and, on a [`VerifyDepth::Bytes`] pass, when the bytes are not the recorded digest either |
 //! | `unreachable` | the call was not an answer at all — a timeout, a broken endpoint, a 5xx |
 //! | `foreign` | the member holds a key the catalog does not know (a full pass only) |
+//!
+//! A [`VerifyDepth::Metadata`] pass compares the catalog's numbers with the member's:
+//! the size and the etag. A [`VerifyDepth::Bytes`] pass reads each copy whole and
+//! compares the digest `objects.checksum` recorded, which is the only check that says
+//! the content is the same — and costs one full read per copy, so it is opt-in. A copy
+//! the catalog has no digest for (a multipart object, an imported key, an algorithm this
+//! build cannot hash) is counted in [`VerifyReport::unverifiable`] at either depth: the
+//! report never claims to have compared bytes it did not read.
 //!
 //! The pass **writes nothing**: not a location state, not a timestamp. A read must not
 //! turn into a write, and "this copy is missing" is a decision for a repair pass, not a
@@ -30,17 +38,19 @@
 //! keys: "the member holds keys the catalog does not know" is a statement about the whole
 //! bucket, not about a sample of the catalog. So:
 //!
-//! **Only a full pass can back a detach.** [`VerifyReport::detach_ready`] says so in
-//! code: a sampled pass never answers `true`, however clean it was, and a full pass
-//! answers `true` only when nothing was missing, nothing differed, nothing was foreign,
-//! the member never stopped answering and the listing was not cut short.
+//! **Only a full, content pass can back a detach.** [`VerifyReport::detach_ready`] says
+//! so in code: a sampled or metadata-only pass never answers `true`, however clean it
+//! was, and a full [`VerifyDepth::Bytes`] pass answers `true` only when nothing was
+//! missing, nothing differed, nothing was foreign, the member never stopped answering
+//! and the listing was not cut short.
 
 use std::collections::BTreeSet;
 
 use rusqlite::Connection;
+use s3drive_catalog::federation::Checksum as StoredChecksum;
 use s3drive_core::ObjectKey;
 use s3drive_pool::MemberId;
-use s3drive_storage::{HeadRequest, StorageError, ensure_not_cancelled};
+use s3drive_storage::{GetRangeRequest, HeadRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
 use crate::import::scan::{MAX_PAGES_IN_FLIGHT, Walk};
@@ -119,6 +129,13 @@ pub struct VerifyReport {
     pub checked: u64,
     /// Copies the member confirmed at the catalog's size and etag.
     pub ok: u64,
+    /// Copies whose whole bytes were read back and matched the catalog's digest. Zero
+    /// on a metadata-only pass, and zero on a deep pass over copies the catalog has no
+    /// digest for.
+    pub compared: u64,
+    /// Copies the catalog records no digest for (a multipart object, an import, an
+    /// algorithm this build cannot hash), so their bytes could not be compared.
+    pub unverifiable: u64,
     /// Copies the member said were gone.
     pub missing: u64,
     /// Copies that are there and not the recorded ones.
@@ -129,6 +146,9 @@ pub struct VerifyReport {
     pub foreign: u64,
     /// The first [`REPORTED_EXAMPLES`] findings of each kind.
     pub findings: Vec<VerifyFinding>,
+    /// Did this pass compare the copies' bytes? A metadata-only pass compares size
+    /// and etag, which is not content, and it says so here.
+    pub content: bool,
     /// Was the member's bucket walked for unknown keys? A sampled pass never walks it,
     /// and a pass that stopped early walked only part of it.
     pub foreign_scanned: bool,
@@ -139,18 +159,21 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
-    fn new(member: MemberId, scope: VerifyScope) -> Self {
+    fn new(member: MemberId, scope: VerifyScope, content: bool) -> Self {
         Self {
             member,
             scope,
             copies: 0,
             checked: 0,
             ok: 0,
+            compared: 0,
+            unverifiable: 0,
             missing: 0,
             differs: 0,
             unreachable: 0,
             foreign: 0,
             findings: Vec::new(),
+            content,
             foreign_scanned: false,
             pages: 0,
             stopped: None,
@@ -160,10 +183,16 @@ impl VerifyReport {
     /// May this member be detached on this evidence?
     ///
     /// `false` for a sampled pass, always — a sample is not a statement about the whole
-    /// bucket. `true` for a full pass that found nothing and finished its walk.
+    /// bucket. `false` for a metadata-only pass, whatever it found: size and etag are the
+    /// catalog's guess about the bytes, not the bytes. `true` for a full pass that read
+    /// the content where the catalog holds a digest, found nothing and finished its walk.
+    /// Copies the catalog holds no digest for are counted in
+    /// [`VerifyReport::unverifiable`] and are the one thing this answer cannot promise —
+    /// they are printed, not hidden.
     #[must_use]
     pub fn detach_ready(&self) -> bool {
         matches!(self.scope, VerifyScope::Full)
+            && self.content
             && self.foreign_scanned
             && self.stopped.is_none()
             && self.missing == 0
@@ -201,10 +230,38 @@ struct CopyRow {
     physical: String,
     etag: Option<String>,
     size: u64,
+    /// the whole-object digest the catalog recorded, when it holds one
+    checksum: Option<StoredChecksum>,
+}
+
+/// How much of a copy a pass compares.
+///
+/// `Metadata` asks the member for size and etag — the catalog's own numbers. `Bytes`
+/// reads the whole object back and compares the digest the catalog recorded, which is
+/// the only way to know the copy is the same *content*; it costs one full read per copy
+/// and is therefore opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyDepth {
+    /// size and etag only.
+    Metadata,
+    /// the whole object, hashed, against the catalog's digest.
+    Bytes,
+}
+
+impl VerifyDepth {
+    /// Whether this depth reads the copies' bytes.
+    #[must_use]
+    pub const fn reads_bytes(self) -> bool {
+        matches!(self, Self::Bytes)
+    }
 }
 
 /// Ask `member` about every copy the catalog holds there (or a sample of them), and —
 /// on a full pass — about the keys the catalog does not know.
+///
+/// `depth` decides whether the bytes are read back: `Metadata` is size and etag,
+/// `Bytes` reads each copy whole and compares the catalog's digest. Copies the catalog
+/// holds no digest for are counted as `unverifiable` at either depth.
 ///
 /// # Errors
 ///
@@ -215,6 +272,7 @@ pub async fn verify_member(
     store: &FederatedStore,
     member: &MemberId,
     scope: VerifyScope,
+    depth: VerifyDepth,
     cancel: CancellationToken,
 ) -> Result<VerifyReport, ImportError> {
     ensure_not_cancelled(&cancel)?;
@@ -235,7 +293,7 @@ pub async fn verify_member(
         }
     };
 
-    let mut report = VerifyReport::new(member.clone(), scope);
+    let mut report = VerifyReport::new(member.clone(), scope, depth.reads_bytes());
     let mut copies = read_copies(store, member).await?;
     report.copies = copies.len() as u64;
 
@@ -265,7 +323,7 @@ pub async fn verify_member(
         report.checked += 1;
         match peer
             .object_store()
-            .head(HeadRequest::new(key), cancel.clone())
+            .head(HeadRequest::new(key.clone()), cancel.clone())
             .await
         {
             Ok(metadata) => {
@@ -291,8 +349,69 @@ pub async fn verify_member(
                                 .map_or("-", s3drive_core::Etag::as_str),
                         ),
                     );
-                } else {
+                    continue;
+                }
+                if !report.content {
                     report.ok += 1;
+                    continue;
+                }
+                // the size and the etag agree; read the copy whole and compare the
+                // digest, because agreement between two metadata answers is not the
+                // same statement as "these are the bytes the catalog recorded"
+                let Some(expected) = crate::read::comparable_checksum(copy.checksum.as_ref())
+                else {
+                    // no digest this build can compare: a multipart object, an
+                    // imported key, or an algorithm we cannot hash. Counted, not
+                    // hidden — the caller decides what a pass without content is worth
+                    report.unverifiable += 1;
+                    report.ok += 1;
+                    continue;
+                };
+                let whole = GetRangeRequest {
+                    key: key.clone(),
+                    range: s3drive_core::ByteRange::open_ended(0),
+                    condition: s3drive_core::ReadCondition::unconditional(),
+                    // we hash here, not in the adapter: a member that ignores the
+                    // header must not be the last word on its own content
+                    expected_checksum: None,
+                };
+                match peer.object_store().get_range(whole, cancel.clone()).await {
+                    Ok(outcome) => {
+                        if let Some(actual) = crate::read::mismatch(&expected, &outcome.data) {
+                            report.differs += 1;
+                            report.push(
+                                VerifyKind::Differs,
+                                &copy.key,
+                                format!(
+                                    "the bytes are not the catalog's {}: the member served {actual}",
+                                    expected.algorithm()
+                                ),
+                            );
+                        } else {
+                            report.compared += 1;
+                            report.ok += 1;
+                        }
+                    }
+                    Err(StorageError::NotFound { .. }) => {
+                        report.missing += 1;
+                        report.push(
+                            VerifyKind::Missing,
+                            &copy.key,
+                            "the member does not hold this copy any more",
+                        );
+                    }
+                    Err(StorageError::Cancelled) => {
+                        return Err(ImportError::Storage(StorageError::Cancelled));
+                    }
+                    Err(error) => {
+                        report.unreachable += 1;
+                        report.push(VerifyKind::Unreachable, &copy.key, error.to_string());
+                        report.stopped = Some(format!(
+                            "the member stopped answering at {}: {error}",
+                            reportable(&copy.key)
+                        ));
+                        return Ok(report);
+                    }
                 }
             }
             Err(StorageError::NotFound { .. }) => {
@@ -339,7 +458,7 @@ async fn read_copies(
         .read(move |catalog| {
             catalog.read(|conn| {
                 let mut statement = conn.prepare(
-                    "SELECT l.object_key, l.physical_key, l.member_etag, o.size
+                    "SELECT l.object_key, l.physical_key, l.member_etag, o.size, o.checksum
                        FROM locations l
                        JOIN objects o ON o.key = l.object_key
                       WHERE l.member_id = ?1 AND o.state = 'live'
@@ -347,16 +466,29 @@ async fn read_copies(
                 )?;
                 let mapped = statement.query_map([id], |row| {
                     let size: i64 = row.get(3)?;
-                    Ok(CopyRow {
-                        key: row.get(0)?,
-                        physical: row.get(1)?,
-                        etag: row.get(2)?,
-                        size: u64::try_from(size).unwrap_or(0),
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        u64::try_from(size).unwrap_or(0),
+                        row.get::<_, Option<String>>(4)?,
+                    ))
                 })?;
                 let mut out = Vec::new();
                 for row in mapped {
-                    out.push(row?);
+                    let (key, physical, etag, size, checksum) = row?;
+                    out.push(CopyRow {
+                        key,
+                        physical,
+                        etag,
+                        size,
+                        // a digest the catalog cannot even spell is not one this
+                        // pass can compare: it counts as "no digest", which the
+                        // report calls unverifiable rather than a finding
+                        checksum: StoredChecksum::parse_optional(checksum.as_deref())
+                            .ok()
+                            .flatten(),
+                    });
                 }
                 Ok(out)
             })
@@ -494,15 +626,34 @@ mod tests {
 
     #[test]
     fn a_sampled_pass_never_backs_a_detach() {
-        let mut report = VerifyReport::new(MemberId::new("aws").unwrap(), VerifyScope::Sample(5));
+        let mut report =
+            VerifyReport::new(MemberId::new("aws").unwrap(), VerifyScope::Sample(5), true);
         report.foreign_scanned = true;
         assert!(!report.detach_ready(), "a sample is not the whole bucket");
         assert!(report.is_clean(), "and it did find nothing");
     }
 
     #[test]
+    fn a_metadata_only_pass_never_backs_a_detach() {
+        let mut report = VerifyReport::new(
+            MemberId::new("aws").unwrap(),
+            VerifyScope::Full,
+            VerifyDepth::Metadata.reads_bytes(),
+        );
+        report.foreign_scanned = true;
+        assert!(
+            !report.detach_ready(),
+            "size and etag are not the bytes: only a content pass can back a detach"
+        );
+    }
+
+    #[test]
     fn a_full_clean_pass_backs_a_detach() {
-        let mut report = VerifyReport::new(MemberId::new("aws").unwrap(), VerifyScope::Full);
+        let mut report = VerifyReport::new(
+            MemberId::new("aws").unwrap(),
+            VerifyScope::Full,
+            VerifyDepth::Bytes.reads_bytes(),
+        );
         assert!(!report.detach_ready(), "nothing was walked yet");
         report.foreign_scanned = true;
         assert!(report.detach_ready());
@@ -512,7 +663,11 @@ mod tests {
 
     #[test]
     fn findings_are_capped_per_kind() {
-        let mut report = VerifyReport::new(MemberId::new("aws").unwrap(), VerifyScope::Full);
+        let mut report = VerifyReport::new(
+            MemberId::new("aws").unwrap(),
+            VerifyScope::Full,
+            VerifyDepth::Bytes.reads_bytes(),
+        );
         for index in 0..25 {
             report.missing += 1;
             report.push(VerifyKind::Missing, &format!("k{index}"), "gone");

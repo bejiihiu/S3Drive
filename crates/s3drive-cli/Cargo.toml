@@ -100,3 +100,6 @@ metrics = [
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# a pool verify test plants the digest a write would have recorded, so it has to
+# produce the same sha256 the write path does
+sha2 = { workspace = true }

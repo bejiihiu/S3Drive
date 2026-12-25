@@ -740,10 +740,10 @@ fn build(
 /// The limits a pool document states, in the shape the arithmetic takes.
 ///
 /// One conversion for everybody who has the document in hand: the report verbs,
-/// the mount's assembly and (through [`Capacity`]) the store's admission budget.
-/// The pool-wide reserve stays 0 because the document refuses that key today (a
-/// knob nothing reads is refused rather than honoured), so nothing here invents
-/// one; a member's own `reserve_floor` still applies through the catalog.
+/// the mount's assembly and (through [`Capacity`]) the store's admission budget. The
+/// pool-wide reserve is the document's `[pool.capacity] reserve`; a member's own
+/// `reserve_floor` still applies on top through the catalog, and the arithmetic takes
+/// the larger of the two.
 pub(crate) fn limits_of(document: &PoolConfig) -> PoolLimits {
     PoolLimits::new(CapacityPolicy {
         mode: document.capacity.mode,
@@ -753,6 +753,7 @@ pub(crate) fn limits_of(document: &PoolConfig) -> PoolLimits {
             .map(s3drive_config::ByteSize::as_bytes),
         allow_overcommit: document.capacity.allow_overcommit,
     })
+    .with_reserve(document.capacity.reserve_bytes())
 }
 
 #[cfg(test)]

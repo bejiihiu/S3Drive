@@ -56,8 +56,9 @@
 //! [`verify`] asks each member about the copies the catalog holds there, and reports
 //! `missing`, `differs`, `unreachable` and (on a full pass) `foreign` — keys the member
 //! holds that the catalog does not know. It writes nothing. A sample is drawn by one
-//! stated rule with a fixed seed, and **a detach decision requires the full pass**:
-//! [`VerifyReport::detach_ready`] is `false` for a sampled pass however clean it was.
+//! stated rule with a fixed seed, and **a detach decision requires the full pass, and a
+//! content pass**: [`VerifyReport::detach_ready`] is `false` for a sampled or
+//! metadata-only pass however clean it was, because size and etag are not the bytes.
 //!
 //! ## Standing on the composition root
 //!
@@ -85,6 +86,6 @@ pub use types::{
     ImportReport, ImportSink, ImportVia, ImportedEntry, REPORTED_EXAMPLES, RefusedKey,
 };
 pub use verify::{
-    SAMPLE_SEED, VERIFY_MAX_PAGES, VerifyFinding, VerifyKind, VerifyReport, VerifyScope,
-    verify_member,
+    SAMPLE_SEED, VERIFY_MAX_PAGES, VerifyDepth, VerifyFinding, VerifyKind, VerifyReport,
+    VerifyScope, verify_member,
 };

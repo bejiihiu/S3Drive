@@ -30,7 +30,7 @@ pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
 
-use s3drive_capacity::{CapacityPolicy, Confidence, PoolLimits};
+use s3drive_capacity::{Confidence, PoolLimits};
 use s3drive_config::PoolConfig;
 use s3drive_pool::CapacityMode;
 use s3drive_replication::UnderReplicationReport;
@@ -388,11 +388,9 @@ fn static_claim(pool: &PoolConfig) -> Option<u64> {
 }
 
 pub(super) fn limits(pool: &PoolConfig) -> PoolLimits {
-    PoolLimits::new(CapacityPolicy {
-        mode: pool.capacity.mode,
-        limit: pool.capacity.limit.map(s3drive_config::ByteSize::as_bytes),
-        allow_overcommit: pool.capacity.allow_overcommit,
-    })
+    // one conversion, not a second arithmetic: the status block and the capacity
+    // report must agree with the store's admission budget, reserve included
+    crate::engine::pool::limits_of(pool)
 }
 
 fn journal_line(facts: &Facts, now_ms: u64) -> JournalLine {

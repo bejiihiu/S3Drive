@@ -72,6 +72,17 @@ conditional_writes = "confirmed"
     document
 }
 
+/// The pool-wide reserve the document states is a floor on every member's free
+/// figure, so it has to reach the limits the arithmetic takes — not sit in the
+/// document as a knob nothing reads.
+#[test]
+fn the_pool_reserve_reaches_the_limits() {
+    let mut document = document(Some(1 << 20));
+    assert_eq!(super::limits_of(&document).reserve, 0, "no key, no floor");
+    document.capacity.reserve = Some(ByteSize::from_bytes(4096));
+    assert_eq!(super::limits_of(&document).reserve, 4096);
+}
+
 struct Fixture {
     catalog_path: std::path::PathBuf,
     catalog: Arc<Mutex<PoolCatalog>>,

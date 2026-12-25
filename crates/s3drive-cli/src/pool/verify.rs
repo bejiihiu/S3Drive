@@ -10,17 +10,22 @@
 //! | verdict | what the member said |
 //! |---|---|
 //! | `missing` | 404: the copy the catalog points at is not there |
-//! | `differs` | the object is there, at another size or another etag |
+//! | `differs` | the object is there, at another size or another etag — and with `--deep`, at other bytes than the recorded digest |
 //! | `unreachable` | the call was not an answer: a timeout, a broken endpoint, a 5xx |
 //! | `foreign` | the member holds a key the catalog does not know (a full pass only) |
 //!
 //! The default scope is the full pass, because it is the only one that answers
-//! "does this member still hold what the catalog thinks" — and the only scope a
-//! detach may rest on. `--sample N` is cheaper and says so; its sample is drawn by
-//! one stated rule with a fixed seed, so an unchanged catalog always yields the same
-//! objects.
+//! "does this member still hold what the catalog thinks". `--sample N` is cheaper and
+//! says so; its sample is drawn by one stated rule with a fixed seed, so an unchanged
+//! catalog always yields the same objects.
+//!
+//! The default depth is metadata: size and etag. `--deep` reads every copy whole and
+//! compares the digest the catalog recorded — the only check that speaks about content,
+//! and the only depth a detach may rest on. It costs one full read per copy, so it is
+//! opt-in, and a copy the catalog has no digest for is printed as such rather than
+//! counted as verified.
 
-use s3drive_federation::import::{VerifyReport, VerifyScope, verify_member};
+use s3drive_federation::import::{VerifyDepth, VerifyReport, VerifyScope, verify_member};
 use s3drive_pool::MemberLifecycle;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +57,11 @@ pub(crate) fn run(
         // state what it means instead of relying on that
         None => VerifyScope::Full,
     };
+    let depth = if args.deep {
+        VerifyDepth::Bytes
+    } else {
+        VerifyDepth::Metadata
+    };
 
     let mut text = format!(
         "pool:     {} ({} member(s) to check)\ncatalog:  {}\n",
@@ -78,6 +88,7 @@ pub(crate) fn run(
             store.federation(),
             &member,
             scope,
+            depth,
             CancellationToken::new(),
         )) {
             Ok(report) => report,
@@ -158,15 +169,14 @@ fn unreachable(member: &str, error: s3drive_federation::import::ImportError) -> 
 /// One member's verdicts, as a person reads them.
 fn section(report: &VerifyReport) -> String {
     let scope = match report.scope {
-        VerifyScope::Full => {
-            "full (every copy and the member's own bucket; the only scope a detach may rest on)"
-        }
-        VerifyScope::Sample(_) => "a sample: it cannot back a detach, whatever it finds",
+        VerifyScope::Full => "full (every copy and the member's own bucket)".to_owned(),
+        VerifyScope::Sample(_) => "a sample: it cannot back a detach, whatever it finds".to_owned(),
     };
     let mut out = format!(
         "member:   {}\n  scope:  {scope}\n  copies: {} held by the catalog, {} checked\n",
         report.member, report.copies, report.checked
     );
+    out.push_str(&format!("  content: {}\n", content_line(report)));
     out.push_str(&format!(
         "  verdicts: ok {}, missing {}, differs {}, unreachable {}, foreign {}\n",
         report.ok, report.missing, report.differs, report.unreachable, report.foreign
@@ -184,13 +194,35 @@ fn section(report: &VerifyReport) -> String {
     }
     if report.detach_ready() {
         out.push_str(
-            "  detach: a full pass found nothing and walked the whole bucket, so this member may \
-             be detached\n",
+            "  detach: a full pass found nothing, compared every copy the catalog records a digest \
+             for and walked the whole bucket, so this member may be detached\n",
         );
     } else if report.is_clean() {
-        out.push_str("  detach: nothing was found, but this pass cannot back a detach\n");
+        out.push_str(
+            "  detach: nothing was found, but this pass cannot back a detach: it was a sample or it \
+             did not read the content (`--deep`)\n",
+        );
     }
     out
+}
+
+/// What the pass compared, in one line: bytes where it could, and what it could not.
+fn content_line(report: &VerifyReport) -> String {
+    if !report.content {
+        return "not read (size and etag only, which is not content; `--deep` reads it)".to_owned();
+    }
+    let mut line = format!(
+        "{} copy(ies) read whole and matched the catalog's digest",
+        report.compared
+    );
+    if report.unverifiable > 0 {
+        line.push_str(&format!(
+            "; {} have no recorded digest (a multipart object or an import), so only their size \
+             and etag were compared",
+            report.unverifiable
+        ));
+    }
+    line
 }
 
 /// One member's report, in the JSON document.
@@ -206,8 +238,14 @@ struct Reported {
     copies: u64,
     /// copies actually asked about.
     checked: u64,
-    /// copies the member confirmed.
+    /// copies the member confirmed at the catalog's size and etag.
     ok: u64,
+    /// copies read whole whose bytes matched the catalog's digest.
+    compared: u64,
+    /// copies the catalog has no digest for, so only size and etag were compared.
+    unverifiable: u64,
+    /// did the pass read the copies' bytes?
+    content: bool,
     /// copies the member said were gone.
     missing: u64,
     /// copies that are not the recorded ones.
@@ -256,6 +294,9 @@ impl Reported {
             copies: report.copies,
             checked: report.checked,
             ok: report.ok,
+            compared: report.compared,
+            unverifiable: report.unverifiable,
+            content: report.content,
             missing: report.missing,
             differs: report.differs,
             unreachable: report.unreachable,
@@ -307,6 +348,9 @@ mod tests {
             copies: 10,
             checked: 5,
             ok: 4,
+            compared: 0,
+            unverifiable: 0,
+            content: false,
             missing: 1,
             differs: 0,
             unreachable: 0,
