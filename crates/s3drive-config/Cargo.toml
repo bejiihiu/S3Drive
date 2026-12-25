@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 s3drive-core = { path = "../s3drive-core" }
+s3drive-pool = { path = "../s3drive-pool" }
 s3drive-utils = { path = "../s3drive-utils" }
 serde = { workspace = true }
 thiserror = { workspace = true }
