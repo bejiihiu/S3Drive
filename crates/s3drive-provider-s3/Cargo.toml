@@ -32,3 +32,12 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+# the live federation matrix: the pool this adapter is one member of. Test-only and
+# one-way -- nothing in the adapter's own build knows about the layer above it.
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-federation = { path = "../s3drive-federation" }
+s3drive-placement = { path = "../s3drive-placement" }
+s3drive-pool = { path = "../s3drive-pool" }
+s3drive-rebalancer = { path = "../s3drive-rebalancer" }
+s3drive-testkit = { path = "../s3drive-testkit" }

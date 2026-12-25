@@ -30,6 +30,8 @@
 // one binary needs, so a scenario file can start with `use support::*;`.
 #![allow(dead_code, unused_imports)]
 
+pub mod federation;
+
 use std::sync::LazyLock;
 use std::sync::{Condvar, Mutex};
 
