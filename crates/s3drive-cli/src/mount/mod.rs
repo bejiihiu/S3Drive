@@ -101,6 +101,16 @@ fn mount_all(
     recovery: Recovery,
     listen: Option<ListenOptions>,
 ) -> Result<MountReport, CliError> {
+    // one endpoint belongs to one volume, and `--all` is a statement about the
+    // whole document: refused before anything is started, even when exactly one
+    // volume is enabled -- a flag whose meaning depends on how many tables the
+    // document happens to have is a flag nobody can predict
+    if listen.is_some() {
+        return Err(CliError::message(
+            "--metrics-listen names one volume's endpoint, and --all means every enabled volume; \
+             mount a volume by name with its own address instead",
+        ));
+    }
     let targets = supervisor_targets(config, config_path)?;
     if targets.len() == 1 {
         let text = live::mount(config, &targets[0].name, recovery, listen)?;
@@ -108,12 +118,6 @@ fn mount_all(
             text,
             outcome: Outcome::DONE,
         });
-    }
-    if listen.is_some() {
-        return Err(CliError::message(
-            "--metrics-listen names one volume's endpoint, and every volume under --all is a \
-             process of its own; mount a volume by name with its own address instead",
-        ));
     }
     let spawner = supervise::SystemSpawner::new(config_path, recovery)?;
     let probe = supervise::EventProbe;
