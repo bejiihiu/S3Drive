@@ -827,12 +827,18 @@ fn stored_indexed(conn: &Connection) -> LedgerResult<BTreeMap<String, u64>> {
 /// locations do not count: a delete that left them behind but moved the number
 /// back is correct, and one that left them behind *and* kept the bytes shows up
 /// as drift instead of hiding behind a filter.
+///
+/// The one exception is a copy a delete was told to *keep*
+/// ([`super::objects::commit_delete_keeping`]): those rows stay under the tombstone
+/// and their bytes stay in `indexed_used`, because the member still holds them. Counting
+/// every row of every live-or-kept copy is what keeps this number honest in both
+/// directions — the bucket with an orphan on it really does have less room — and it is
+/// why the filter here is on the row existing, not on the object being live.
 fn derived_indexed(conn: &Connection) -> LedgerResult<BTreeMap<String, u64>> {
     let mut statement = conn.prepare(
         "SELECT l.member_id, SUM(COALESCE(l.member_size, o.size)) AS derived
          FROM locations l
          JOIN objects o ON o.key = l.object_key
-         WHERE o.state = 'live'
          GROUP BY l.member_id",
     )?;
     let rows = statement.query_map([], |row| {
