@@ -2863,11 +2863,13 @@ dependencies = [
 name = "s3drive-federation"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "rusqlite",
  "s3drive-capacity",
  "s3drive-catalog",
  "s3drive-core",
  "s3drive-fault-tests",
+ "s3drive-placement",
  "s3drive-pool",
  "s3drive-replication",
  "s3drive-storage",
