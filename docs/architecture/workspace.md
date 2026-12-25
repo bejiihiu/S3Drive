@@ -142,10 +142,11 @@ drive_letter = "S:"
 enabled = true
 volume_size = "1TiB"
 namespace = "managed"
-# optimistic (default), exclusive or readonly. `exclusive` takes a lock
-# object on the namespace at mount and refuses to share it -- see
-# consistency-and-recovery.md#exclusive-mode.
-consistency = "optimistic"
+# exclusive (one writer, held by a lock object), readonly, or optimistic.
+# `optimistic` belongs to namespace = "native": managed keys are entry ids
+# from this mount's own index, so two writers would map one path to two keys
+# and never see a conflict -- the pair is refused at load.
+consistency = "exclusive"
 cache_mode = "standard"
 # WinFsp dispatcher threads for this volume: each synchronous callback
 # parks its thread for the length of a store call, so this is the
@@ -177,10 +178,13 @@ max_backoff_ms = 30000
 
 # What the endpoint was confirmed to honour. An empty table (the default)
 # means "nobody checked": the volume mounts, warns, and refuses writes
-# that need a condition. See docs/providers.md for the meaning of each
-# value and when unconditional_commits is the right trade.
+# that need a condition. `consistency = "exclusive"` above is itself a
+# conditional create, so it needs `conditional_writes = "confirmed"` --
+# measured by `s3drive probe --mount production --write`, or stated here.
+# See docs/providers.md for the meaning of each value and when
+# unconditional_commits is the right trade.
 [mounts.production.capabilities]
-conditional_writes = "unknown"      # confirmed / unavailable / unknown
+conditional_writes = "confirmed"    # confirmed / unavailable / unknown
 conditional_complete = "unknown"    # unknown follows conditional_writes
 multipart = "unknown"
 checksums = []

@@ -285,8 +285,12 @@ mod tests {
     use s3drive_namespace::{EntryId, Revision};
 
     fn mount() -> MountConfig {
+        // native: a conflict record is a fact about a shared key, and the
+        // listing half of `conflicts` reads the area without an engine, so the
+        // mode only has to be one whose document loads
         Config::from_toml_str(
-            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             namespace = \"native\"\n",
         )
         .unwrap()
         .mounts
@@ -380,7 +384,8 @@ mod tests {
         let config_path = root.join("config.toml");
         std::fs::write(
             &config_path,
-            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             namespace = \"native\"\n",
         )
         .unwrap();
         let error = resolve(

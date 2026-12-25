@@ -17,10 +17,10 @@ use crate::error::InstallerError;
 use crate::install::{Context, InstallRequest, ProbeQuestion, install};
 use crate::manifest::Manifest;
 use crate::plan::{
-    AutostartMode, Credentials, InstallPlan, TelemetryLevel, cache_mode_name, format_bytes,
-    namespace_name, parse_autostart, parse_bucket, parse_cache_dir, parse_cache_mode, parse_count,
-    parse_drive_letter, parse_endpoint, parse_namespace, parse_prefix, parse_region, parse_size,
-    parse_telemetry,
+    AutostartMode, Credentials, InstallPlan, TelemetryLevel, cache_mode_name, consistency_for,
+    consistency_name, format_bytes, namespace_name, parse_autostart, parse_bucket, parse_cache_dir,
+    parse_cache_mode, parse_count, parse_drive_letter, parse_endpoint, parse_namespace,
+    parse_prefix, parse_region, parse_size, parse_telemetry,
 };
 use crate::reconfigure::reconfigure;
 use crate::repair::repair;
@@ -141,7 +141,8 @@ impl Field {
             Self::Prefix => "key prefix inside the bucket; empty means the bucket root",
             Self::DriveLetter => "one letter; setup checks it is free before installing",
             Self::Namespace => {
-                "managed keeps S3Drive metadata in the bucket, native shows keys as they are"
+                "managed keeps S3Drive metadata in the bucket (one writer per bucket), native \
+                 shows keys as they are (several writers allowed)"
             }
             Self::CacheDir => "a full path on a local disk with room for the cache",
             Self::CacheSize => "for example 10GiB or 50GB",
@@ -167,7 +168,11 @@ impl Field {
                 }
             }
             Self::DriveLetter => plan.drive_letter.clone(),
-            Self::Namespace => namespace_name(plan.namespace).to_owned(),
+            Self::Namespace => format!(
+                "{} ({})",
+                namespace_name(plan.namespace),
+                consistency_name(plan.consistency)
+            ),
             Self::CacheDir => plan.cache_dir.display().to_string(),
             Self::CacheSize => format_bytes(plan.cache_size.as_bytes()),
             Self::CacheMode => cache_mode_name(plan.cache_mode).to_owned(),
@@ -231,6 +236,9 @@ impl Field {
                 } else {
                     s3drive_config::NamespaceMode::Managed
                 };
+                // the writers follow the namespace; anything else is the pair
+                // that diverges silently (see `InstallPlan::validate_writers`)
+                plan.consistency = consistency_for(plan.namespace);
             }
             Self::CacheMode => {
                 plan.cache_mode = [
@@ -263,7 +271,10 @@ impl Field {
             Self::Bucket => plan.bucket = parse_bucket(input)?,
             Self::Prefix => plan.prefix = parse_prefix(input)?,
             Self::DriveLetter => plan.drive_letter = parse_drive_letter(input)?,
-            Self::Namespace => plan.namespace = parse_namespace(input)?,
+            Self::Namespace => {
+                plan.namespace = parse_namespace(input)?;
+                plan.consistency = consistency_for(plan.namespace);
+            }
             Self::CacheDir => plan.cache_dir = parse_cache_dir(input)?,
             Self::CacheSize => plan.cache_size = parse_size(input)?,
             Self::CacheMode => plan.cache_mode = parse_cache_mode(input)?,
@@ -563,6 +574,9 @@ impl<'a> Wizard<'a> {
             Ok(answer) => {
                 plan.capabilities = answer.capabilities.clone();
                 let confirms = answer.confirms_writes();
+                if !confirms {
+                    plan.without_writer_lock();
+                }
                 let mut body = answer.summary;
                 body.push(String::new());
                 body.push(plan.provider_summary());
@@ -572,6 +586,13 @@ impl<'a> Wizard<'a> {
                          save, and `s3drive probe --write` records that as a deliberate answer."
                             .to_owned(),
                     );
+                    if plan.namespace == s3drive_config::NamespaceMode::Managed {
+                        body.push(
+                            "A managed namespace needs one writer, and one writer needs the lock \
+                             this endpoint cannot take: the mount is written as readonly."
+                                .to_owned(),
+                        );
+                    }
                 }
                 self.terminal
                     .draw(&frame(&self.theme, "Endpoint check", &body, &[]))?;
@@ -579,8 +600,11 @@ impl<'a> Wizard<'a> {
             }
             Err(reason) => {
                 // nothing is claimed: an empty profile is what the document
-                // gets, and the mount says so at start-up
+                // gets, and the mount says so at start-up. A managed namespace
+                // still needs one writer or none, and the lock needs the
+                // profile: no writer, then.
                 plan.capabilities = s3drive_config::CapabilitiesConfig::default();
+                plan.without_writer_lock();
                 let body = vec![
                     format!("The endpoint was not checked: {reason}"),
                     String::new(),
@@ -1318,7 +1342,8 @@ mod tests {
         std::fs::write(
             &file,
             format!(
-                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"logon-task\"\n\n\
+                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"logon-task\"\n\
+                 consistency = \"readonly\"\n\n\
                  [cache]\ndirectory = '{}'\n\n[credentials]\nfile = \"keys.toml\"\n",
                 layout.default_cache_dir().display()
             ),

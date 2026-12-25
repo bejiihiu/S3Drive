@@ -12,6 +12,7 @@ const ONE_MOUNT: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b"
 drive_letter = "S:"
+namespace = "native"
 
 [mounts.production.capabilities]
 conditional_writes = "confirmed"
@@ -23,6 +24,7 @@ const UNPROVEN_MOUNT: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b"
 drive_letter = "S:"
+namespace = "native"
 "#;
 
 fn temp_config(name: &str, text: &str) -> PathBuf {
@@ -141,7 +143,7 @@ fn a_read_only_mount_or_an_accepted_trade_is_not_a_warning() {
     let readonly = temp_config(
         "readonly",
         "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-         drive_letter = \"S:\"\nconsistency = \"readonly\"\n",
+         drive_letter = \"S:\"\nnamespace = \"native\"\nconsistency = \"readonly\"\n",
     );
     let report = run(&readonly, &probes(&free_letters, &reachable, &untouched));
     assert_eq!(report.warnings(), 0, "{}", report.render());
@@ -150,7 +152,7 @@ fn a_read_only_mount_or_an_accepted_trade_is_not_a_warning() {
     let unguarded = temp_config(
         "unconditional",
         "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-         drive_letter = \"S:\"\nunconditional_commits = true\n",
+         drive_letter = \"S:\"\nnamespace = \"native\"\nunconditional_commits = true\n",
     );
     let report = run(&unguarded, &probes(&free_letters, &reachable, &untouched));
     assert_eq!(report.warnings(), 0, "{}", report.render());
@@ -385,7 +387,8 @@ fn the_state_probe_gets_the_mount_and_the_cache_directory() {
     let path = temp_config(
         "probe",
         "[cache]\ndirectory = \"D:/cache\"\n\
-         [mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+         [mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         namespace = \"native\"\n",
     );
     let report = run(&path, &probes(&free_letters, &reachable, &probe));
     assert!(report.all_ok(), "{}", report.render());

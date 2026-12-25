@@ -57,6 +57,20 @@ version bump and the tag ship together — see
   [docs/architecture/namespace.md](docs/architecture/namespace.md#discovery-a-bucket-that-existed-before-the-volume)
   and
   [docs/cli.md](docs/cli.md#indexing-a-bucket-that-already-has-files).
+- `s3drive doctor --bundle <dir>` (`s3drive-cli`): the pre-flight check now
+  writes the folder a support ticket needs — build and features, the
+  configuration as this build reads it (re-printed through the parser, and
+  anything that came from a hand-edited file passed through a line filter that
+  drops every line naming a key), `status --json`, the doctor report, the mount
+  list with presence, the log note (this build writes to the Windows event log,
+  not to a file), the metric surface, the install manifest, and `bundle.json`
+  listing what went in. A directory rather than an archive on purpose: Windows
+  has no `tar`, and a zip writer would be a dependency for a feature that exists
+  to work when nothing else does. It needs no bucket, no mounted volume and no
+  working document — a document that does not parse becomes `config.error.txt`
+  — and it never carries a key or the DPAPI blob. The exit code stays the
+  report's (0 clean, 1 with a failed check), and the folder is written either
+  way. See [docs/cli.md](docs/cli.md#the-support-bundle).
 
 - `s3drive probe` (`s3drive-cli`, `s3drive-provider-s3`): a live capability
   measurement for one mount's endpoint. `HeadBucket` in both addressing styles,
@@ -369,6 +383,23 @@ version bump and the tag ship together — see
 
 ### Changed
 
+- Managed mounts are single-writer (`s3drive-config`, `s3drive-installer`):
+  `namespace = "managed"` now accepts only `consistency = "exclusive"` or
+  `"readonly"`, and `managed` + `optimistic` is a load error that names the
+  field and the way out. The keys under a managed namespace are entry ids from
+  the mount's own index, so two mounts of one bucket wrote the same path to two
+  different keys: nothing collided, nothing returned 412, and the volumes drifted
+  apart with no conflict to report — the opposite of what `optimistic` promised
+  and of what the architecture page described. The installer writes the valid
+  pair (`managed` + `exclusive`, whose lock needs a confirmed profile, so the
+  endpoint check is now what makes a managed install writable); a check that does
+  not confirm writes leaves the mount `readonly` instead of handing the namespace
+  to a lock the provider would ignore; the unattended file gained an optional
+  `consistency` line that defaults to the namespace's mode. **A machine installed
+  by an earlier build carries `managed` + `optimistic` and will not load until
+  the document names `consistency = "exclusive"` (with a confirmed profile) or
+  `"readonly"`**; see
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#managed-namespaces-are-single-writer-and-the-config-says-so).
 - Default autostart (`s3drive-installer`): an install now registers the logon
   task, elevated or not. It is the only mode that puts a drive letter back —
   the service runs in session 0, where no letter exists, and its body does not

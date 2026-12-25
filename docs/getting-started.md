@@ -119,6 +119,15 @@ holds (an object another client overwrote is noticed at the next open, not by a
 rebuild), and it does not run while the volume is mounted — two processes
 writing one index is what `consistency = "exclusive"` exists to prevent.
 
+## When something goes wrong
+
+`s3drive doctor` reports what it can see: the document, the drive letters, the
+provider profile, whether the endpoint answers, and what each mount left on disk
+after a crash. `s3drive doctor --bundle <dir>` writes the same findings into a
+folder you can attach to a report — it works on a machine whose volume will not
+mount and never contains a key. The recipe is in the
+[FAQ](faq.md#how-do-i-send-a-report).
+
 ## Building from source
 
 ```
@@ -137,5 +146,5 @@ recipe that has been proven to build the bridge is in the
 ## Where to go next
 
 - [CLI reference](cli.md) — every command, its flags and exit codes.
-- [FAQ](faq.md) — namespace modes, caching, consistency.
+- [FAQ](faq.md) — namespace modes, caching, consistency, sending a report.
 - [CONTRIBUTING](../CONTRIBUTING.md) — development workflow.

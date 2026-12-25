@@ -212,7 +212,7 @@ logon task, for a machine that wants both entries.
 | Bucket | — | a plain bucket name, no slashes |
 | Prefix | bucket root | key prefix inside the bucket; leading `/` is dropped, `..` is refused |
 | Drive letter | `S:` | one letter, upper-cased |
-| Namespace | `managed` | `managed` keeps S3Drive metadata in the bucket, `native` shows keys as they are |
+| Namespace | `managed` | `managed` keeps S3Drive metadata in the bucket and makes the bucket dedicated to this mount (one writer), `native` shows keys as they are and allows several writers |
 | Cache folder | `%ProgramData%\S3Drive\cache` | must be a full path |
 | Cache size | `10GiB` | `10GB` (decimal) and `10GiB` (binary) both work |
 | Cache mode | `standard` | `minimal`, `standard`, `aggressive`, `offline` |
@@ -272,15 +272,21 @@ region = "auto"
 bucket = "my-bucket"
 prefix = "workspace"
 drive_letter = "S:"
-namespace = "managed"
+namespace = "managed"          # or "native"
+# who may write this bucket. Absent means "whatever the namespace implies":
+# managed -> exclusive (one writer, held by a lock), native -> optimistic.
+# managed + optimistic is refused: the managed keys are entry ids from this
+# mount's index, so two writers would not collide, they would drift apart.
+# consistency = "exclusive"
 autostart = "logon-task"        # or "service", "none"
 telemetry = "info"
 
-# measure the endpoint during the install and record what it answers.
-# off by default: an imaging job that reaches the network on its own is a
-# surprise. A failing check is a failed step in the report (exit 4) and the
+# measure the endpoint during the install and record what it answers. Off by
+# default: an imaging job that reaches the network on its own is a surprise.
+# With `namespace = "managed"` this is how the install gets the lock the one
+# writer needs; a failing check is a failed step in the report (exit 4) and the
 # install still stands, read-only.
-probe = false
+probe = true
 
 # ...or state the profile instead (never both): the same table the document
 # carries, so a fleet that already knows can hand it over.
@@ -308,10 +314,24 @@ file = "keys.toml"             # relative to this file
 fills the table, and a file that says both would have its stated answer
 overwritten by whatever the endpoint replied.
 
-Without either, the install writes an empty `[capabilities]` table — the volume
-mounts and refuses every save until `s3drive probe --mount <name> --write` runs.
-That is a deliberate shape (a read-only archive, a bucket somebody only reads),
-which is why it is a warning from `s3drive doctor` rather than an error here.
+The writers mode and the profile are one decision. A managed mount is addressed
+by entry ids from its own index, so it takes one writer and that writer takes a
+lock, and the lock is a conditional create: `namespace = "managed"` with
+`consistency = "exclusive"` (the default for managed) needs
+`conditional_writes = "confirmed"` — from `probe = true`, or from the table
+above. A file that asks for managed, states no profile and does not measure one
+is refused, naming the field, because the only document it could write is one
+the mount would reject. When the check runs and does not confirm writes, setup
+writes the mount **read-only** instead: the volume mounts, keeps its layout and
+refuses every save until `s3drive probe --mount <name> --write` records a
+profile. That is a deliberate shape (a read-only archive, a bucket somebody only
+reads) — a document-level choice, so `consistency = "readonly"` says it out
+loud when that is the intent.
+
+`namespace = "native"` has no such trade: its keys are the paths, so it keeps
+`consistency = "optimistic"` and several machines may write, each commit guarded
+by its write condition. The valid combinations are in
+[consistency and recovery](architecture/consistency-and-recovery.md#managed-namespaces-are-single-writer-and-the-config-says-so).
 
 Unknown keys are refused: `endpiont = …` is an error, not a silently ignored
 line, because the file is usually written once and shipped.

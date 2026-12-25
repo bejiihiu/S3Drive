@@ -9,11 +9,13 @@ const TWO_MOUNTS: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b1"
 drive_letter = "S:"
+namespace = "native"
 
 [mounts.archive]
 endpoint = "https://s3.example.com"
 bucket = "b2"
 drive_letter = "T:"
+namespace = "native"
 "#;
 
 const ONE_MOUNT: &str = r#"
@@ -21,6 +23,7 @@ const ONE_MOUNT: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b1"
 drive_letter = "S:"
+namespace = "native"
 "#;
 
 const TWO_MOUNTS_WITH_ONE_DISABLED: &str = r#"
@@ -28,12 +31,14 @@ const TWO_MOUNTS_WITH_ONE_DISABLED: &str = r#"
 endpoint = "https://s3.example.com"
 bucket = "b1"
 drive_letter = "S:"
+namespace = "native"
 
 [mounts.archive]
 endpoint = "https://s3.example.com"
 bucket = "b2"
 drive_letter = "T:"
 enabled = false
+namespace = "native"
 "#;
 
 fn temp_config(name: &str, text: &str) -> PathBuf {
@@ -120,12 +125,14 @@ fn a_document_where_every_mount_is_disabled_starts_nothing_and_says_why() {
 endpoint = "https://s3.example.com"
 bucket = "b1"
 enabled = false
+namespace = "native"
 
 [mounts.two]
 endpoint = "https://s3.example.com"
 bucket = "b2"
 drive_letter = "T:"
 enabled = false
+namespace = "native"
 "#,
     );
     let config_off = config::load(&all_off).unwrap();
@@ -176,9 +183,9 @@ fn unmounting_everything_takes_down_what_is_up() {
         "unmount-all-live",
         &format!(
             "[mounts.{live}]\nendpoint = \"https://s3.example.com\"\nbucket = \"b1\"\n\
-                 drive_letter = \"{live_letter}\"\n\n\
+                 drive_letter = \"{live_letter}\"\nnamespace = \"native\"\n\n\
                  [mounts.{idle}]\nendpoint = \"https://s3.example.com\"\nbucket = \"b2\"\n\
-                 drive_letter = \"{idle_letter}\"\n"
+                 drive_letter = \"{idle_letter}\"\nnamespace = \"native\"\n"
         ),
     );
     // the listening end of one mount, as a running `s3drive mount` holds it

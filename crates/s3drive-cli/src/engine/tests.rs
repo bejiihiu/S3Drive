@@ -27,6 +27,7 @@ region = "auto"
 bucket = "my-projects"
 prefix = "workspace"
 drive_letter = "S:"
+namespace = "native"
 cache_mode = "aggressive"
 # tests sign with whatever the SDK chain finds: no key file is written here
 use_installer_credentials = false
@@ -274,7 +275,7 @@ fn the_cache_budgets_and_modes_come_from_the_document() {
     let config = Config::from_toml_str(
         "[cache]\nmax_size = \"2GiB\"\n\
              [mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-             cache_mode = \"aggressive\"\n",
+             namespace = \"native\"\ncache_mode = \"aggressive\"\n",
     )
     .unwrap();
     let mount = &config.mounts["work"];
@@ -296,7 +297,8 @@ fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
     // prefix; a doubled separator is fine for the file and not a native
     // prefix either
     let mut mount = Config::from_toml_str(
-        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"\"\n",
+        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"\"\n\
+         namespace = \"native\"\n",
     )
     .unwrap()
     .mounts
@@ -307,7 +309,8 @@ fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
     assert!(error.to_string().contains("mounts.work"), "{error}");
 
     let mut native = Config::from_toml_str(
-        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"a//b\"\n",
+        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"a//b\"\n\
+         namespace = \"native\"\n",
     )
     .unwrap()
     .mounts

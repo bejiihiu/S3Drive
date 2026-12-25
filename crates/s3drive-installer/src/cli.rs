@@ -317,7 +317,8 @@ mod tests {
         let file = root.join("unattended.toml");
         std::fs::write(
             &file,
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"logon-task\"\n\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"logon-task\"\n\
+             consistency = \"readonly\"\n\n\
              [credentials]\nfile = \"keys.toml\"\n",
         )
         .unwrap();
@@ -341,7 +342,8 @@ mod tests {
         let file = root.join("unattended.toml");
         std::fs::write(
             &file,
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"service\"\n\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"service\"\n\
+             consistency = \"readonly\"\n\n\
              [credentials]\naccess_key = \"k\"\nsecret_key = \"shhh\"\n",
         )
         .unwrap();
@@ -354,7 +356,8 @@ mod tests {
         let default_file = root.join("default.toml");
         std::fs::write(
             &default_file,
-            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\n\
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             consistency = \"readonly\"\n\n\
              [credentials]\naccess_key = \"k\"\nsecret_key = \"shhh\"\n",
         )
         .unwrap();

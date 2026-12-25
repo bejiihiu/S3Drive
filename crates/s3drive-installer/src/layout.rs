@@ -23,7 +23,9 @@ pub const LEGACY_BINARY_NAMES: [&str; 2] = ["installer.exe", "updater.exe"];
 /// DPAPI-protected credentials, next to the config but never inside it.
 pub const CREDENTIALS_FILE_NAME: &str = "credentials.dpapi";
 /// Record of what the installer put on the machine, used by repair/uninstall.
-pub const MANIFEST_FILE_NAME: &str = "install-manifest.toml";
+/// The name has one home ([`s3drive_service::INSTALL_MANIFEST_FILE_NAME`])
+/// because the support bundle looks for the same file from another crate.
+pub const MANIFEST_FILE_NAME: &str = s3drive_service::INSTALL_MANIFEST_FILE_NAME;
 /// Default cache folder, used when the plan does not name one.
 pub const CACHE_DIR_NAME: &str = "cache";
 

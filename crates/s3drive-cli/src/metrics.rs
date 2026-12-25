@@ -66,6 +66,21 @@ pub fn start_best_effort() {
     enabled::start_best_effort();
 }
 
+/// The scrape payload of this process, for a support bundle. Nothing is served
+/// and nothing is left running: the recorder is installed (or reused) and read
+/// once, so a bundle carries the same counters `s3drive metrics` would print.
+pub fn snapshot() -> Result<String, CliError> {
+    #[cfg(feature = "metrics")]
+    {
+        let recorder = enabled::recorder()?;
+        Ok(enabled::scrape(&recorder))
+    }
+    #[cfg(not(feature = "metrics"))]
+    {
+        Ok(format!("{NOT_ENABLED}\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

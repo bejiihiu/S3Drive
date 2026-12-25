@@ -418,7 +418,7 @@ mod tests {
         std::fs::write(
             &path,
             "# my own notes\n[global]\nlog_level = \"info\"\n\n[mounts.work]\n\
-             endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n",
+             endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n",
         )
         .unwrap();
 

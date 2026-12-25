@@ -31,7 +31,9 @@ disk first.
   once, your changes are kept and shown for resolution instead of being
   thrown away.
 - A command-line tool for status and diagnostics: what is mounted, what the
-  cache holds, and what is wrong when something is.
+  cache holds, and what is wrong when something is. When something needs a
+  second pair of eyes, one command writes the findings into a folder you can
+  send.
 - A setup wizard that asks for the bucket, the access keys, the drive letter,
   the cache size and autostart — and checks what your provider actually
   supports before it installs anything.

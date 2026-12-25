@@ -134,8 +134,9 @@ mod tests {
     fn a_document_lists_every_mount_once() {
         let config = s3drive_config::Config::from_toml_str(
             "[mounts.beta]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-             drive_letter = \"T:\"\n\
-             [mounts.alpha]\nendpoint = \"https://s3.example.com\"\nbucket = \"a\"\n",
+             drive_letter = \"T:\"\nnamespace = \"native\"\n\
+             [mounts.alpha]\nendpoint = \"https://s3.example.com\"\nbucket = \"a\"\n\
+             namespace = \"native\"\n",
         )
         .unwrap();
         let text = render(Path::new("C:/config.toml"), &config);
