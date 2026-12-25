@@ -10,6 +10,7 @@ description = "S3 keys on disk as one DPAPI-encrypted file, shared by setup and 
 workspace = true
 
 [dependencies]
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
