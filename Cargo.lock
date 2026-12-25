@@ -2612,6 +2612,7 @@ dependencies = [
  "rusqlite",
  "s3drive-core",
  "s3drive-namespace",
+ "s3drive-testkit",
  "serde",
  "serde_json",
  "thiserror",

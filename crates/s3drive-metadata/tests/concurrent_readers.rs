@@ -9,25 +9,18 @@ use std::time::SystemTime;
 
 use s3drive_metadata::{MetadataDb, NamespaceStore, OpenOptions, Synchronous};
 use s3drive_namespace::{NamespaceMode, Revision};
+use s3drive_testkit::TestDir;
 
 fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000)
 }
 
-fn writer_db(_tag: &str) -> (MetadataDb, std::path::PathBuf) {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-wal-{}-{}-{}.db",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        nanos
-    ));
+/// A writer database in a tree of its own. The tuple order is the drop order:
+/// the connection closes before the directory is removed.
+fn writer_db(tag: &str) -> (MetadataDb, TestDir) {
+    let dir = TestDir::new(&format!("metadata-wal-{tag}"));
     let db = MetadataDb::open_with_options(
-        &path,
+        &dir.join("meta.db"),
         NamespaceMode::Managed(Default::default()),
         now(),
         OpenOptions {
@@ -36,18 +29,12 @@ fn writer_db(_tag: &str) -> (MetadataDb, std::path::PathBuf) {
         },
     )
     .unwrap();
-    (db, path)
-}
-
-fn cleanup(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    (db, dir)
 }
 
 #[test]
 fn concurrent_readers_never_see_busy() {
-    let (mut db, path) = writer_db("readers");
+    let (mut db, dir) = writer_db("readers");
     let barrier = std::sync::Arc::new(Barrier::new(3));
 
     // seed some entries first
@@ -68,7 +55,7 @@ fn concurrent_readers_never_see_busy() {
     let b1 = barrier.clone();
     let b2 = barrier.clone();
 
-    let path_clone1 = path.clone();
+    let path_clone1 = dir.join("meta.db");
     let reader1 = std::thread::spawn(move || {
         let _ = b1.wait();
         let conn =
@@ -82,7 +69,7 @@ fn concurrent_readers_never_see_busy() {
         }
     });
 
-    let path_clone2 = path.clone();
+    let path_clone2 = dir.join("meta.db");
     let reader2 = std::thread::spawn(move || {
         let _ = b2.wait();
         let conn =
@@ -116,20 +103,17 @@ fn concurrent_readers_never_see_busy() {
     // the writer's batch, never a partial mid-commit view)
     let after_count = db.entry_count().unwrap();
     assert_eq!(after_count, before_count + 10);
-    cleanup(&path);
 }
 
 #[test]
 fn journal_mode_is_wal() {
-    let (db, path) = writer_db("mode");
+    let (db, _dir) = writer_db("mode");
     let mode = db.journal_mode().unwrap();
     assert_eq!(mode, "wal", "journal mode must be WAL");
-    cleanup(&path);
 }
 
 #[test]
 fn foreign_keys_are_on() {
-    let (db, path) = writer_db("fk");
+    let (db, _dir) = writer_db("fk");
     assert_eq!(db.foreign_keys_enabled().unwrap(), 1);
-    cleanup(&path);
 }

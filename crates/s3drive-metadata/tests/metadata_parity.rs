@@ -57,26 +57,11 @@ fn child_shapes_idx(idx: &InMemoryIndex, parent: EntryId) -> Vec<Shape> {
     out
 }
 
-fn open_both(mode: NamespaceMode) -> (MetadataDb, InMemoryIndex, std::path::PathBuf) {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-parity-{}-{}-{}.db",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let db = MetadataDb::open(&path, mode.clone(), now()).unwrap();
+fn open_both(mode: NamespaceMode) -> (MetadataDb, InMemoryIndex, s3drive_testkit::TestDir) {
+    let dir = s3drive_testkit::TestDir::new("metadata-parity");
+    let db = MetadataDb::open(&dir.join("meta.db"), mode.clone(), now()).unwrap();
     let idx = InMemoryIndex::new(mode, now()).unwrap();
-    (db, idx, path)
-}
-
-fn cleanup(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    (db, idx, dir)
 }
 
 /// Unwrap the inner [`IndexError`] from a [`MetadataError`] so it can be
@@ -105,7 +90,7 @@ fn collision_shape(err: &s3drive_namespace::IndexError) -> String {
 }
 
 fn run_sequence(mode: NamespaceMode) {
-    let (mut db, mut idx, path) = open_both(mode);
+    let (mut db, mut idx, _dir) = open_both(mode);
     let n = now();
 
     // root shape matches
@@ -228,8 +213,6 @@ fn run_sequence(mode: NamespaceMode) {
         db.path_of(db_b.id).unwrap().to_posix(),
         idx.path_of(idx_b.id).unwrap().to_posix()
     );
-
-    cleanup(&path);
 }
 
 #[test]
@@ -250,7 +233,7 @@ fn parity_native_mode() {
 
 fn collision_parity(mode: NamespaceMode) {
     let case_policy = mode.case_policy();
-    let (mut db, mut idx, path) = open_both(mode);
+    let (mut db, mut idx, _dir) = open_both(mode);
     let n = now();
 
     // first creation succeeds
@@ -300,8 +283,6 @@ fn collision_parity(mode: NamespaceMode) {
             assert_eq!(shape_of(&db_rec), shape_of(&idx_rec));
         }
     }
-
-    cleanup(&path);
 }
 
 #[test]
@@ -322,12 +303,11 @@ fn collision_parity_sensitive() {
 
 #[test]
 fn entry_id_semantics_match() {
-    let (db, idx, path) = open_both(NamespaceMode::Managed(Default::default()));
+    let (db, idx, _dir) = open_both(NamespaceMode::Managed(Default::default()));
     assert!(db.root_id().is_root());
     assert!(idx.root_id().is_root());
     assert_eq!(db.root_id(), EntryId::root());
     assert_eq!(idx.root_id(), EntryId::root());
-    cleanup(&path);
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +344,7 @@ fn keys_at(db: &MetadataDb, idx: &InMemoryIndex) -> Vec<(String, String)> {
 /// both indexes must agree on *shape*, and the sqlite store must not be
 /// leaving descendants behind under the old path name.
 fn object_key_parity(mode: NamespaceMode) {
-    let (mut db, mut idx, path) = open_both(mode.clone());
+    let (mut db, mut idx, _dir) = open_both(mode.clone());
     let mapper = s3drive_namespace::NamespaceMapper::from_mode(&mode);
     let n = now();
 
@@ -430,8 +410,6 @@ fn object_key_parity(mode: NamespaceMode) {
             assert!(db_key.starts_with("ws/renamed"), "{db_key}");
         }
     }
-
-    cleanup(&path);
 }
 
 #[test]
