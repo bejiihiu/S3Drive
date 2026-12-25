@@ -15,6 +15,8 @@ use crate::placement::PlacementError;
 use crate::replication::ReplicationError;
 
 /// Why a pool description was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PoolError {
     /// the member list is wrong: duplicate, malformed, or empty.

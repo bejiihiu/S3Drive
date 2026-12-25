@@ -23,6 +23,8 @@ use crate::member::MemberSpec;
 use crate::provider::ProviderKind;
 
 /// Why a failure domain label was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DomainError {
     #[error("failure domain is empty")]

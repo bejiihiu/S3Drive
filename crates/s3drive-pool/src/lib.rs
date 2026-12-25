@@ -17,6 +17,8 @@
 //! it *is* a metadata name or a metadata address. The federation layer's own
 //! redirect and egress rules have to carry the rest.
 
+#![warn(missing_docs)]
+
 pub mod capacity;
 pub mod cost;
 pub mod endpoint;

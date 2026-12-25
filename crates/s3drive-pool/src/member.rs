@@ -135,6 +135,8 @@ impl Serialize for HostFingerprint {
 }
 
 /// Why a member spec was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MemberError {
     #[error(transparent)]
@@ -162,6 +164,8 @@ pub enum MemberError {
 }
 
 /// Why a bucket name was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BucketError {
     #[error("bucket name is empty")]

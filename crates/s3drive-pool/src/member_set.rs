@@ -15,6 +15,8 @@ use crate::ids::MemberId;
 use crate::member::{MemberError, MemberSpec};
 
 /// Why a member list was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MemberSetError {
     #[error("a pool needs at least one member")]

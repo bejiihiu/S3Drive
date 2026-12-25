@@ -20,6 +20,8 @@ pub const MAX_POOL_ID_LEN: usize = 64;
 pub const MAX_MEMBER_ID_LEN: usize = 32;
 
 /// Why a pool or member id was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IdError {
     #[error("identifier is empty")]

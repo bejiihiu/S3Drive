@@ -78,6 +78,8 @@ pub struct CapacityPolicy {
 }
 
 /// Why a capacity policy was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CapacityError {
     #[error("virtual capacity needs a limit; nothing else states one")]
@@ -230,6 +232,8 @@ impl Default for WriteShape {
 
 /// Why a member will not take an object. Every variant names the member and the
 /// number that decided it.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AdmissionRefusal {
     #[error(

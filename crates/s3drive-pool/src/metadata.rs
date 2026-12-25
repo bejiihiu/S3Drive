@@ -110,6 +110,8 @@ impl MetadataPolicy {
 }
 
 /// Why a metadata policy was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MetadataError {
     #[error("the control member {id} is not a member of this pool")]

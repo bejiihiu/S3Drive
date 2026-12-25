@@ -7,6 +7,8 @@ use crate::ids::MemberId;
 use crate::placement::FilterMask;
 
 /// A placement that cannot happen.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlacementError {
     /// No candidate survived the hard filters.

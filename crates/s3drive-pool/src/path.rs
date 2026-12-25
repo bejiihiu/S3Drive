@@ -18,6 +18,8 @@ pub const DEFAULT_RESERVED_PREFIX: &str = ".s3drive/";
 pub const MAX_PATH_LEN: usize = 1024;
 
 /// Why a path or prefix was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathError {
     #[error("path is {len} bytes, the limit is {max}")]
@@ -106,6 +108,8 @@ pub fn path_is_under(path: &str, prefix: &str) -> bool {
 
 /// Why a rule list was refused. Rule lists are judged as a whole because a
 /// duplicate path is ambiguous, not "last one wins".
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RuleListError {
     #[error(transparent)]

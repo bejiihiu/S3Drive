@@ -120,9 +120,17 @@ impl ErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthOutcome {
     /// A call succeeded and took this long.
-    Ok { latency: Duration },
+    Ok {
+        /// round-trip time of the call.
+        latency: Duration,
+    },
     /// A call failed; `at` is when.
-    Err { kind: ErrorKind, at: Instant },
+    Err {
+        /// what kind of failure it was.
+        kind: ErrorKind,
+        /// when it happened.
+        at: Instant,
+    },
 }
 
 /// The thresholds that turn an error rate into a state.
@@ -160,6 +168,8 @@ impl Default for HealthConfig {
 }
 
 /// Why a health configuration was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq)]
 pub enum HealthConfigError {
     #[error("half_life_samples is {value}, it must be a positive number of samples")]

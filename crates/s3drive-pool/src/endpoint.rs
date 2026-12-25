@@ -58,6 +58,8 @@ impl HostPolicy {
 
 /// Why a member endpoint was refused. Every variant names the cause; none of
 /// them is a catch-all.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EndpointError {
     #[error("endpoint is empty")]

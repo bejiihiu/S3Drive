@@ -99,6 +99,8 @@ pub struct ResolvedReplication {
 }
 
 /// Why a replication policy was refused.
+/// `#[error]` carries the message; the enum is exempt from per-variant docs.
+#[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ReplicationError {
     #[error("default_copies is 0; one copy is what \"no replication\" means")]
