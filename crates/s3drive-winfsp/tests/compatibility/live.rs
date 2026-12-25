@@ -5,123 +5,20 @@
 //! just wrote could agree with a broken adapter by construction. everything
 //! here looks like Explorer, a compiler or a game would.
 //!
-//! opt-in on purpose: a live mount needs the WinFsp runtime installed *and* a
-//! free drive letter, and a drive letter is a process-global resource, so CI runs
-//! these with `--test-threads=1`. without `S3DRIVE_LIVE_MOUNT=1` every test
-//! prints why it is skipping and passes -- the unit half of this crate still
-//! runs on a machine with no driver at all.
-//!
-//! one drive letter per test, picked from the free set at start, never a fixed
-//! `Z:`; one staging directory per test, so parallel runs cannot see each
-//! other's fixtures.
+//! the mount itself, the letters it takes and the fixture behind it live in
+//! [`crate::live_harness`], which the metadata and lifecycle halves share.
 
 #![allow(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use s3drive_config::{Config, MountConfig};
-use s3drive_namespace::EntryId;
 use s3drive_winfsp::mount::{MountRequest, MountedVolume};
-use s3drive_winfsp::state::AdapterLimits;
-use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 
+use crate::live_harness::{
+    LABEL, Live, VOLUME_SIZE, letter_in_use, mount_config, skip_without_live, wait_for,
+};
 use crate::support;
-
-/// The label the mount reports; the configuration calls the mount `live`.
-const LABEL: &str = "live";
-/// What the volume claims, from the configuration.
-const VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
-/// A wait for something that should happen in milliseconds, with a message that
-/// says what was expected when it does not.
-const WAIT: Duration = Duration::from_secs(20);
-
-/// The live tests are opt-in: say why and pass when they are not asked for.
-macro_rules! skip_without_live {
-    () => {
-        if std::env::var("S3DRIVE_LIVE_MOUNT").as_deref() != Ok("1") {
-            eprintln!(
-                "skipping: set S3DRIVE_LIVE_MOUNT=1 to mount a real volume \
-                 (needs WinFsp installed and a free drive letter)"
-            );
-            return;
-        }
-    };
-}
-
-/// One mounted volume over an in-memory bucket, and the letter it took.
-struct Live {
-    volume: Option<MountedVolume>,
-    letter: String,
-    root: PathBuf,
-    store: Arc<support::FakeStore>,
-    staging: PathBuf,
-    /// Kept alive for the length of the test: the fixture's futures were
-    /// spawned onto it.
-    _runtime: tokio::runtime::Runtime,
-}
-
-impl Live {
-    /// Mount a volume on a free letter. `None` means the machine has no free
-    /// letter, which is a skip rather than a failure.
-    fn mount() -> Option<Self> {
-        let letter = free_letter()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("the test runtime starts");
-        let fixture = runtime.block_on(support::Fixture::new());
-        let config = mount_config(&letter);
-        let request = MountRequest {
-            root_created: runtime
-                .block_on(fixture.engine.getattr_by_id(EntryId::root()))
-                .expect("the root entry exists")
-                .created_at,
-            cancel: fixture.cancel.clone(),
-            ..MountRequest::new(LABEL, config.clone(), fixture.engine.clone())
-        };
-        // the limits the mount layer would read from the document are the ones
-        // the defaults already mirror; assert that where it matters, here
-        assert_eq!(
-            request.limits,
-            AdapterLimits::defaults_for(&config),
-            "the request must carry the configured limits"
-        );
-        let volume = MountedVolume::mount(request).expect("the volume mounts");
-        Some(Self {
-            volume: Some(volume),
-            root: PathBuf::from(format!("{letter}\\")),
-            letter,
-            store: fixture.store,
-            staging: fixture.dir,
-            _runtime: runtime,
-        })
-    }
-
-    /// Take the volume down and check the letter really came back.
-    fn unmount(&mut self) {
-        let Some(mut volume) = self.volume.take() else {
-            return;
-        };
-        let outcome = volume.unmount();
-        assert!(outcome.drained, "unmount left work inside the store");
-        drop(volume);
-        wait_for("the drive letter to be released", || {
-            !letter_in_use(&self.letter)
-        });
-    }
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        self.unmount();
-        let _ = fs::remove_dir_all(&self.staging);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // the mount itself
@@ -146,12 +43,13 @@ fn a_volume_mounts_lists_an_empty_root_and_unmounts() {
 
     // the letter is the one the configuration asked for
     assert!(
-        letter_in_use(&live.letter),
+        letter_in_use(live.letter()),
         "{} is not mounted",
-        live.letter
+        live.letter()
     );
+    let letter = live.letter().to_owned();
     live.unmount();
-    assert!(!letter_in_use(&live.letter), "the letter survived unmount");
+    assert!(!letter_in_use(&letter), "the letter survived unmount");
 }
 
 #[test]
@@ -161,7 +59,7 @@ fn a_second_unmount_is_a_no_op() {
         eprintln!("skipping: no free drive letter on this machine");
         return;
     };
-    let Some(mut volume) = live.volume.take() else {
+    let Some(mut volume) = live.take() else {
         return;
     };
     let first = volume.unmount();
@@ -338,7 +236,7 @@ fn volume_info_reports_the_configured_size_and_label() {
         return;
     };
 
-    let (label, total) = volume_info(&live.letter);
+    let (label, total) = volume_info(live.letter());
     assert_eq!(
         label, LABEL,
         "the volume label comes from the configuration"
@@ -366,14 +264,14 @@ fn a_busy_letter_fails_with_a_message_that_names_it() {
         .build()
         .unwrap();
     let fixture = runtime.block_on(support::Fixture::new());
-    let config = mount_config(&live.letter);
+    let config = mount_config(live.letter());
     let request = MountRequest::new(LABEL, config, fixture.engine.clone());
     let error = match MountedVolume::mount(request) {
         Ok(_) => panic!("the letter is already taken, so this must fail"),
         Err(error) => error,
     };
     let text = error.to_string();
-    assert!(text.contains(&live.letter), "{text}");
+    assert!(text.contains(live.letter()), "{text}");
     assert!(text.contains("in use"), "{text}");
 
     // and the volume that holds the letter is untouched
@@ -384,43 +282,6 @@ fn a_busy_letter_fails_with_a_message_that_names_it() {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-/// The mount configuration the tests build: this letter, a claimed terabyte,
-/// managed names, default everything else.
-fn mount_config(letter: &str) -> MountConfig {
-    Config::from_toml_str(&format!(
-        "[mounts.{LABEL}]\n\
-         endpoint = \"https://s3.example.com\"\n\
-         bucket = \"live-test\"\n\
-         prefix = \"workspace\"\n\
-         drive_letter = \"{letter}\"\n\
-         volume_size = \"1TiB\"\n"
-    ))
-    .expect("the test configuration is valid")
-    .mounts
-    .remove(LABEL)
-    .expect("the mount is configured")
-}
-
-/// A drive letter nothing currently holds, from the bottom of the alphabet up.
-fn free_letter() -> Option<String> {
-    let used = unsafe { GetLogicalDrives() };
-    // C: is skipped: it is the machine's own disk on every runner
-    for letter in b'D'..=b'Z' {
-        let bit = 1u32 << u32::from(letter - b'A');
-        if used & bit == 0 {
-            return Some(format!("{}:", letter as char));
-        }
-    }
-    None
-}
-
-/// Whether the OS reports the letter as a mounted drive right now.
-fn letter_in_use(letter: &str) -> bool {
-    let byte = letter.as_bytes().first().copied().unwrap_or(b'?');
-    let bit = 1u32 << u32::from(byte.to_ascii_uppercase().saturating_sub(b'A'));
-    (unsafe { GetLogicalDrives() } & bit) != 0
-}
 
 /// Volume label and claimed total size, straight from the OS.
 fn volume_info(letter: &str) -> (String, u64) {
@@ -466,17 +327,4 @@ fn volume_info(letter: &str) -> (String, u64) {
         .expect("the volume answers for its size");
     }
     (label, total)
-}
-
-/// Bounded wait on an observable state. no `sleep`-then-assert: the predicate
-/// is checked until it holds or the deadline passes.
-fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        if ready() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("timed out waiting for {what}");
 }
