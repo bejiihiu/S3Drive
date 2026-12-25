@@ -35,6 +35,7 @@
 //! | `multipart` | the upload map and the `fed1:<member>:<raw>` codec |
 //! | `snapshot` | snapshot write and restore |
 //! | `control` | the control area over `Arc<dyn ObjectStore>`: records, snapshot lookup, compaction |
+//! | [`registry`] | the `members` table: `sync_members` from the pool document, `members`, `member` |
 //!
 //! Row structs are row *mappers* and nothing else: `from_row` takes a
 //! `&rusqlite::Row`, so the same mapping serves a statement on a `&Connection` and
@@ -66,9 +67,11 @@ pub mod ledger;
 pub mod model;
 pub mod multipart;
 pub mod objects;
+pub mod registry;
 pub mod schema;
 pub mod snapshot;
 
 pub use db::{PoolCatalog, PoolMeta};
 pub use error::{FederationError, Result};
 pub use model::*;
+pub use registry::SyncReport;

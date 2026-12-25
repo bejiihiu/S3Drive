@@ -126,6 +126,32 @@ pub enum FederationError {
         /// The offending timestamp.
         value: u64,
     },
+    /// The pool dropped a member that still holds copies, so it cannot be detached
+    /// yet: its `locations` rows point at it and the operator has to drain it first.
+    /// Nothing was written — the whole sync is refused, not half-applied.
+    #[error("member {member} still holds {locations} location(s): drain it before detaching")]
+    MemberStillHoldsData {
+        /// The member the pool no longer declares.
+        member: String,
+        /// How many `locations` rows still point at it.
+        locations: u64,
+    },
+    /// A member asks for a place another member already holds in the catalog: the
+    /// schema's `UNIQUE (endpoint, bucket, prefix)` one row up, refused by name before
+    /// sqlite has to.
+    ///
+    /// The place is one pre-spelled string rather than three fields: this error travels
+    /// inside [`super::objects::ObjectError`] and [`StoreError`](crate), and an `Err`
+    /// variant big enough to be boxed would be a tax on every call for a message.
+    #[error("member {member} cannot take place {place}, member {holder} already holds it")]
+    MemberLocationTaken {
+        /// The member the pool declares now.
+        member: String,
+        /// The member the catalog already has at that place.
+        holder: String,
+        /// The place, escaped: endpoint, bucket and prefix in one clause.
+        place: String,
+    },
 }
 
 impl FederationError {

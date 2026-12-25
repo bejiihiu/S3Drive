@@ -22,6 +22,9 @@ s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
+# the pool's own description of a member: the member table is written from it, so the
+# catalog reads the same type the document parses into instead of a second spelling
+s3drive-pool = { path = "../s3drive-pool" }
 s3drive-storage = { path = "../s3drive-storage" }
 serde = { workspace = true }
 serde_json = { workspace = true }
