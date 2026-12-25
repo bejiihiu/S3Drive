@@ -34,7 +34,9 @@ fn default_namespace() -> String {
 }
 
 fn default_autostart() -> String {
-    AutostartMode::Service.as_str().to_owned()
+    // the only mode that puts a drive letter back, so a file that says nothing
+    // gets a working machine
+    AutostartMode::default().as_str().to_owned()
 }
 
 fn default_telemetry() -> String {
@@ -318,7 +320,33 @@ secret_key = "s"
         assert_eq!(plan.drive_letter, "S:");
         assert_eq!(plan.cache_dir, default_cache());
         assert_eq!(plan.cache_mode, s3drive_config::CacheMode::Standard);
-        assert_eq!(plan.autostart, AutostartMode::Service);
+        assert_eq!(plan.autostart, AutostartMode::LogonTask);
+    }
+
+    #[test]
+    fn each_autostart_value_parses_and_a_typo_is_named() {
+        for (text, expected) in [
+            ("logon-task", AutostartMode::LogonTask),
+            ("service", AutostartMode::Service),
+            ("none", AutostartMode::None),
+        ] {
+            let file = format!(
+                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"{text}\"\n\n\
+                 [credentials]\naccess_key = \"k\"\nsecret_key = \"s\"\n"
+            );
+            let plan = parse(&file, Path::new("C:\\setup"), &default_cache())
+                .unwrap()
+                .plan;
+            assert_eq!(plan.autostart, expected, "{text}");
+        }
+
+        let bad = "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+                   autostart = \"sometimes\"\n\n\
+                   [credentials]\naccess_key = \"k\"\nsecret_key = \"s\"\n";
+        match parse(bad, Path::new("C:\\setup"), &default_cache()).unwrap_err() {
+            InstallerError::InvalidField { field, .. } => assert_eq!(field, "autostart"),
+            other => panic!("expected a field error, got {other}"),
+        }
     }
 
     #[test]

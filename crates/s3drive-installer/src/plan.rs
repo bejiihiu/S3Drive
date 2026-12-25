@@ -21,27 +21,49 @@ use crate::error::InstallerError;
 pub const DEFAULT_MOUNT_NAME: &str = "default";
 
 /// Who brings the mount back after a reboot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The logon task is the default because it is the only mode that puts a drive
+/// letter back: a drive belongs to a session, and the service runs in session 0,
+/// where no letter exists. The service stays for what it will grow into (mounts
+/// for every session); until then picking it is a deliberate "no drive at boot".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AutostartMode {
-    /// SCM service, system-wide, starts at boot; needs an elevated install.
-    Service,
     /// Task Scheduler entry with a logon trigger, per user, no elevation.
+    #[default]
     LogonTask,
+    /// SCM service, system-wide, starts at boot; needs an elevated install.
+    /// Registers and runs the service; it does not mount a drive yet.
+    Service,
+    /// Nothing is registered; the drive comes back when a person mounts it.
+    None,
 }
 
 impl AutostartMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Service => "service",
             Self::LogonTask => "logon-task",
+            Self::Service => "service",
+            Self::None => "none",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "service" => Some(Self::Service),
             "logon-task" | "logon" | "task" => Some(Self::LogonTask),
+            "service" => Some(Self::Service),
+            "none" => Some(Self::None),
             _ => None,
+        }
+    }
+
+    /// What this choice does to the drive, in the words the screens use. The
+    /// name of the mode means nothing to a person; this is the sentence that
+    /// answers "will my drive be there after a reboot".
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::LogonTask => "logon task: the drive mounts when you sign in",
+            Self::Service => "service: starts at boot, mounts no drive yet",
+            Self::None => "none: you start the mount yourself",
         }
     }
 }
@@ -268,8 +290,9 @@ impl InstallPlan {
             part_size: mount.multipart.part_size,
             part_concurrency: mount.multipart.max_concurrency,
             retry_attempts: mount.retry.max_attempts,
-            // the caller refines the autostart from the install manifest
-            autostart: AutostartMode::Service,
+            // the caller refines the autostart from the install manifest; until
+            // it does, the default is the mode that brings a drive back
+            autostart: AutostartMode::LogonTask,
             telemetry: TelemetryLevel::parse(&config.global.log_level)
                 .unwrap_or(TelemetryLevel::Info),
         })
@@ -314,10 +337,34 @@ impl InstallPlan {
                 ),
             ),
             ("Retries".to_owned(), self.retry_attempts.to_string()),
-            ("Autostart".to_owned(), self.autostart.to_string()),
+            (
+                "Autostart".to_owned(),
+                self.autostart.description().to_owned(),
+            ),
             ("Telemetry".to_owned(), self.telemetry.to_string()),
             ("Access key".to_owned(), credentials.masked_access_key()),
         ]
+    }
+
+    /// What the confirmation screen has to say beyond the summary: the catch in
+    /// the chosen autostart. Empty when the choice needs no warning, which is
+    /// the usual case now that the default mounts a drive.
+    pub fn warnings(&self) -> Vec<String> {
+        match self.autostart {
+            AutostartMode::LogonTask => Vec::new(),
+            AutostartMode::Service => vec![
+                "The service starts with Windows but mounts no drive: a service runs outside \
+                 your session, where a drive letter does not exist. The drive appears only \
+                 when you run `s3drive mount` yourself. Pick the logon task if you want it \
+                 back at sign-in."
+                    .to_owned(),
+            ],
+            AutostartMode::None => vec![
+                "Nothing starts the mount automatically: after a reboot run \
+                 `s3drive mount --all` yourself."
+                    .to_owned(),
+            ],
+        }
     }
 }
 
@@ -508,7 +555,7 @@ pub fn parse_cache_mode(value: &str) -> Result<CacheMode, InstallerError> {
 /// Who starts the mount after a reboot.
 pub fn parse_autostart(value: &str) -> Result<AutostartMode, InstallerError> {
     AutostartMode::parse(value)
-        .ok_or_else(|| InstallerError::invalid("autostart", "pick service or logon-task"))
+        .ok_or_else(|| InstallerError::invalid("autostart", "pick logon-task, service or none"))
 }
 
 pub fn parse_telemetry(value: &str) -> Result<TelemetryLevel, InstallerError> {
@@ -646,6 +693,62 @@ mod tests {
         assert_eq!(parse_count("8", "concurrent uploads", 64).unwrap(), 8);
         assert!(parse_count("0", "concurrent uploads", 64).is_err());
         assert!(parse_count("65", "concurrent uploads", 64).is_err());
+    }
+
+    #[test]
+    fn the_mode_that_mounts_a_drive_is_the_default() {
+        assert_eq!(AutostartMode::default(), AutostartMode::LogonTask);
+        let blank = InstallPlan::blank(
+            PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            AutostartMode::default(),
+        );
+        assert_eq!(blank.autostart, AutostartMode::LogonTask);
+        // a document read back from disk cannot name a mode it does not hold:
+        // the prefill must not fall back to the service
+        let config = plan().to_config().unwrap();
+        let prefilled = InstallPlan::from_config(&config, None).unwrap();
+        assert_eq!(prefilled.autostart, AutostartMode::LogonTask);
+    }
+
+    #[test]
+    fn each_mode_says_what_it_does_to_the_drive_and_only_two_warn() {
+        for (mode, text, warns) in [
+            (
+                AutostartMode::LogonTask,
+                "logon task: the drive mounts when you sign in",
+                false,
+            ),
+            (
+                AutostartMode::Service,
+                "service: starts at boot, mounts no drive yet",
+                true,
+            ),
+            (
+                AutostartMode::None,
+                "none: you start the mount yourself",
+                true,
+            ),
+        ] {
+            assert_eq!(mode.description(), text);
+            let mut plan = plan();
+            plan.autostart = mode;
+            assert!(plan.validate().is_ok(), "{mode}");
+            let warnings = plan.warnings();
+            assert_eq!(!warnings.is_empty(), warns, "{mode}");
+            for warning in &warnings {
+                assert!(warning.contains("drive"), "{warning}");
+            }
+            // the summary carries the same sentence, not the bare mode name
+            let summary = plan.summary(&Credentials::new("AKIAEXAMPLE", "shhh"));
+            let autostart = summary
+                .iter()
+                .find(|(name, _)| name == "Autostart")
+                .map(|(_, value)| value.clone())
+                .unwrap();
+            assert_eq!(autostart, text);
+        }
+        assert_eq!(parse_autostart("NONE").unwrap(), AutostartMode::None);
+        assert!(parse_autostart("sometimes").is_err());
     }
 
     #[test]

@@ -190,7 +190,7 @@ fn install_screens() -> Vec<Screen> {
         ("Install 10/14 — Part size", 10),
         ("Install 11/14 — Uploads at once", 11),
         ("Install 12/14 — Retry attempts", 12),
-        ("Install 13/14 — Autostart: service or logon task", 13),
+        ("Install 13/14 — Autostart: what brings the drive back", 13),
         ("Install 14/14 — Telemetry", 14),
         ("Credentials — the access key", 15),
         ("Credentials — the secret, typed with echo off", 16),

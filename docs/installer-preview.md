@@ -442,7 +442,7 @@ Install  12/14
   Enter keeps the value shown, or q to go back
 ```
 
-### Install 13/14 — Autostart: service or logon task
+### Install 13/14 — Autostart: what brings the drive back
 
 ```text
 S3Drive Setup 0.1.0
@@ -464,10 +464,11 @@ Install  13/14
   > Autostart        logon-task
     Telemetry        info
   
-    1. service (system-wide, needs an administrator)
-  > 2. logon task (per user, no elevation)
+  > 1. logon task (mounts the drive when you sign in)
+    2. service (starts at boot, needs an administrator; mounts no drive yet)
+    3. none (you start the mount yourself)
 
-  Autostart: who mounts the drive after a reboot
+  Autostart: only the logon task brings the drive back after a reboot
   up/down moves, Enter picks, q quits
 ```
 
@@ -551,7 +552,7 @@ Ready to go
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        32 MiB parts, 8 at a time
   Retries        5
-  Autostart      logon-task
+  Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
   Access key     AKIA…
   
@@ -579,7 +580,7 @@ Ready to go
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        32 MiB parts, 8 at a time
   Retries        5
-  Autostart      logon-task
+  Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
   Access key     AKIA…
   
@@ -615,7 +616,8 @@ Installed
   ok   config       C:\ProgramData\S3Drive\config.toml
   ok   credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   ok   manifest     C:\ProgramData\S3Drive\install-manifest.toml
-  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in: every enabled mount
+  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in
+  ok   mount        started through the logon task
 
   press Enter to close
 ```
@@ -648,7 +650,7 @@ Repair
 1 | this is not a configuration
   |      ^
 key with no value, expected `=`
-; run `installer reconfigure` to write it again
+; run `s3drive setup reconfigure` to write it again
   ok   credentials  decrypt with this account
   fix  logon task   S3Drive-Mount was missing, created again
 
@@ -746,7 +748,7 @@ Uninstall
 
   Configuration: kept
   Cache: kept
-  Service and logon task: removed
+  Service and logon task: removed if present
   Stored keys: removed
   
   > 1. No, go back
@@ -765,7 +767,7 @@ Uninstall
 
   Configuration: kept
   Cache: kept
-  Service and logon task: removed
+  Service and logon task: removed if present
   Stored keys: removed
   
     1. No, go back

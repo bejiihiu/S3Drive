@@ -56,7 +56,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
 | `s3drive doctor` | Pre-flight: version, config, free drive letters, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
-| `s3drive service install [--start auto\|demand] [--autostart]` | Register the Windows service with the SCM | `--autostart` also installs the logon task that mounts drives for interactive users |
+| `s3drive service install [--start auto\|demand] [--autostart]` | Register the Windows service with the SCM | `--autostart` also installs the logon task that mounts drives for interactive users; `s3drive setup` installs the logon task by default, because the service itself mounts nothing yet |
 | `s3drive service uninstall` | Remove the service registration | |
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |

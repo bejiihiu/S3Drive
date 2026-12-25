@@ -132,7 +132,10 @@ Distributed as a single executable from
 [GitHub Releases](https://github.com/bejiihiu/S3Drive/releases). The
 release ships one `s3drive.exe`; an interactive wizard handles
 installation, service registration and updates, and the binary
-self-updates from releases.
+self-updates from releases. Setup's default autostart is the logon task,
+which is what puts the drive back when you sign in; the service mode
+registers the SCM entry but mounts nothing yet, and the wizard says so
+when you pick it.
 
 No release has been published yet — this section describes the planned
 distribution. Until the first release, see [Contributing](CONTRIBUTING.md)
@@ -141,11 +144,13 @@ for building from source.
 ## Quick start
 
 ```
+s3drive setup             # install: bucket, drive letter and autostart
 s3drive config validate   # check the configuration document
 s3drive doctor            # pre-flight: config, drive letters, endpoints
 s3drive status            # config, service and cache on one screen
 s3drive cache inspect     # what the disk cache holds right now
 s3drive service install   # register the Windows service
+s3drive service autostart status   # is the logon task in the scheduler?
 ```
 
 These commands exist and are tested. The mount commands work too, in a
@@ -177,8 +182,10 @@ the configuration file format with an annotated example lives in
    with real credentials is the remaining gap.
 3. **Application layer** (mostly done): the CLI is real for config,
    cache, status, doctor, service and mount/unmount. The Windows
-   service installs, starts and stops through the SCM; the logon-task
-   autostart is installed by `service install --autostart`.
+   service installs, starts and stops through the SCM; the drive is
+   brought back at sign-in by the logon task, which is what `s3drive
+   setup` installs by default (`service install --autostart` adds it to a
+   service install). The service itself mounts nothing yet.
 4. **Installer and distribution**: the wizard, unattended install,
    repair, uninstall and the self-updater all run from the one shipped
    `s3drive.exe` (`s3drive setup`, `s3drive update`); what remains is

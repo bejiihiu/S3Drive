@@ -481,7 +481,7 @@ html { background: #0c0c0c; }
 </div>
 </figure>
 <figure>
-<h3>Install 13/14 — Autostart: service or logon task</h3>
+<h3>Install 13/14 — Autostart: what brings the drive back</h3>
 <div class="win">
 <div class="bar">Command Prompt - installer<span>S3Drive Setup</span></div>
 <pre><span class="t">S3Drive Setup 0.1.0</span>
@@ -503,10 +503,11 @@ html { background: #0c0c0c; }
   <span class="sel">&gt; Autostart        logon-task</span>
     Telemetry        info
   
-    1. service (system-wide, needs an administrator)
-  <span class="sel">&gt; 2. logon task (per user, no elevation)</span>
+  <span class="sel">&gt; 1. logon task (mounts the drive when you sign in)</span>
+    2. service (starts at boot, needs an administrator; mounts no drive yet)
+    3. none (you start the mount yourself)
 
-  <span class="d">Autostart: who mounts the drive after a reboot</span>
+  <span class="d">Autostart: only the logon task brings the drive back after a reboot</span>
   <span class="d">up/down moves, Enter picks, q quits</span></pre>
 </div>
 </figure>
@@ -594,7 +595,7 @@ html { background: #0c0c0c; }
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        32 MiB parts, 8 at a time
   Retries        5
-  Autostart      logon-task
+  Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
   Access key     AKIA…
   
@@ -623,7 +624,7 @@ html { background: #0c0c0c; }
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        32 MiB parts, 8 at a time
   Retries        5
-  Autostart      logon-task
+  Autostart      logon task: the drive mounts when you sign in
   Telemetry      info
   Access key     AKIA…
   
@@ -661,7 +662,8 @@ html { background: #0c0c0c; }
   <span class="ok">ok  </span> config       C:\ProgramData\S3Drive\config.toml
   <span class="ok">ok  </span> credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   <span class="ok">ok  </span> manifest     C:\ProgramData\S3Drive\install-manifest.toml
-  <span class="ok">ok  </span> logon task   S3Drive-Mount runs `mount --all` at sign-in: every enabled mount
+  <span class="ok">ok  </span> logon task   S3Drive-Mount runs `mount --all` at sign-in
+  <span class="ok">ok  </span> mount        started through the logon task
 
   <span class="d">press Enter to close</span></pre>
 </div>
@@ -695,7 +697,7 @@ html { background: #0c0c0c; }
 1 | this is not a configuration
   |      ^
 key with no value, expected `=`
-; run `installer reconfigure` to write it again
+; run `s3drive setup reconfigure` to write it again
   <span class="ok">ok  </span> credentials  decrypt with this account
   <span class="w">fix </span> logon task   S3Drive-Mount was missing, created again
 
@@ -797,7 +799,7 @@ key with no value, expected `=`
 
   Configuration: kept
   Cache: kept
-  Service and logon task: removed
+  Service and logon task: removed if present
   Stored keys: removed
   
   <span class="sel">&gt; 1. No, go back</span>
@@ -817,7 +819,7 @@ key with no value, expected `=`
 
   Configuration: kept
   Cache: kept
-  Service and logon task: removed
+  Service and logon task: removed if present
   Stored keys: removed
   
     1. No, go back

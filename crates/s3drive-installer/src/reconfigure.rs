@@ -3,8 +3,8 @@
 //! Same writes as install minus the binary copy (the installed binary is the
 //! thing we are running), plus what install never has to do: switch the
 //! autostart mode. Going service -> logon-task means the service registration
-//! has to go, and the other way round means the logon task has to go, or the
-//! machine ends up mounting the same bucket twice.
+//! has to go, the other way round means the logon task has to go, and going to
+//! `none` means both, or the machine ends up mounting the same bucket twice.
 
 use s3drive_service::ServiceStatus;
 
@@ -56,7 +56,7 @@ pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, In
                 report.push(
                     State::Done,
                     "logon task",
-                    "removed; the service takes over the mount",
+                    "removed; the service is the autostart now (it mounts no drive yet)",
                 );
             }
             start_service(ctx, &mut report)?;
@@ -65,6 +65,22 @@ pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, In
             remove_service_if_present(ctx, &mut report)?;
             start_logon_task(ctx, &mut report)?;
         }
+        AutostartMode::None => {
+            let removed = ctx.autostart().disable()?;
+            report.push(
+                if removed { State::Done } else { State::Skipped },
+                "logon task",
+                if removed {
+                    "removed; no autostart from now on"
+                } else {
+                    "was not in the scheduler"
+                },
+            );
+            remove_service_if_present(ctx, &mut report)?;
+        }
+    }
+    for warning in plan.warnings() {
+        report.push(State::Warn, "autostart", warning);
     }
     Manifest::for_plan(plan, &ctx.layout).save(&ctx.layout.manifest())?;
     report.push(
@@ -176,6 +192,27 @@ mod tests {
         assert!(report.all_ok(), "{}", report.render());
         assert!(!*host.task_present.lock().unwrap());
         assert!(*host.installed.lock().unwrap());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn switching_to_no_autostart_removes_the_service_and_the_task() {
+        let (layout, source) = temp_layout("reconfigure-to-none");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::Service)).unwrap();
+        assert!(*host.installed.lock().unwrap());
+
+        let report = reconfigure(&ctx, &request(AutostartMode::None)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!*host.installed.lock().unwrap());
+        assert!(!*host.running.lock().unwrap());
+        assert!(!*host.task_present.lock().unwrap());
+        assert_eq!(report.state_of("autostart"), Some(State::Warn));
+        assert_eq!(
+            Manifest::load(&layout.manifest()).unwrap().autostart_mode(),
+            AutostartMode::None
+        );
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

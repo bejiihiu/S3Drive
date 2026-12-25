@@ -280,9 +280,27 @@ version bump and the tag ship together — see
   digests of its parts), and every part carries its own digest, so a body that
   does not match fails at the endpoint. See
   [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#multipart-resume).
+- Autostart modes (`s3drive-installer`): `autostart = "none"` is a third
+  choice next to `logon-task` and `service` — nothing is registered and the
+  drive comes back when a person runs `s3drive mount --all`. The wizard offers
+  all three with a line each saying what happens to the drive after a reboot,
+  and the unattended file takes any of the three (missing means
+  `logon-task`; anything else is an error naming the field). After creating the
+  logon task, setup asks the scheduler to start it once, so the drive is there
+  without signing out; a machine that refuses shows that step as `skip` with
+  the reason. See
+  [docs/installer.md](docs/installer.md#autostart-what-actually-mounts).
 
 ### Changed
 
+- Default autostart (`s3drive-installer`): an install now registers the logon
+  task, elevated or not. It is the only mode that puts a drive letter back —
+  the service runs in session 0, where no letter exists, and its body does not
+  mount yet. Choosing `service` still registers and starts the SCM entry, but
+  the summary screen warns before the machine is touched and the report
+  repeats that no drive will appear; the installer docs claimed the service
+  "brings the mount back at boot", which was never true. `s3drive service
+  install` is unchanged and still works on its own.
 - Block cache (`s3drive-cache`): the block size is configuration, not a
   4 KiB constant. `cache.block_size` (64 KiB..=4 MiB, whole allocation
   units, 256 KiB by default) decides the unit of a fetch, an eviction and a

@@ -1,5 +1,23 @@
 # FAQ
 
+## Will the drive be there after a reboot?
+
+Only if the logon task is installed, which is what `s3drive setup` writes by
+default: a Task Scheduler entry (`S3Drive-Mount`) with an on-logon trigger runs
+`s3drive mount --all` in your session, so the letter appears when you sign in.
+
+The other two autostart modes exist and do not bring the drive back:
+
+- `service` registers the SCM entry `S3Drive` (`start= auto`) and keeps it
+  running, but a service has no session and a drive letter is a session object —
+  the volume does not appear until you run `s3drive mount` yourself. Setup warns
+  about this on the summary screen and again in its report when you pick it.
+- `none` registers nothing at all: mount by hand after a reboot.
+
+`s3drive service autostart status` tells you whether the task is in the
+scheduler; `s3drive setup reconfigure` switches modes and removes whatever the
+old one left.
+
 ## Does it work today?
 
 Yes, as a drive — in a build compiled with the `winfsp-host` feature.

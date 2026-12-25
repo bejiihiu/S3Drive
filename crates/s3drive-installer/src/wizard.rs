@@ -149,7 +149,7 @@ impl Field {
             Self::PartSize => "multipart part size, 5MiB to 5GiB",
             Self::Concurrency => "parallel uploads; 8 is a good default",
             Self::Retries => "tries per request before the operation fails",
-            Self::Autostart => "who mounts the drive after a reboot",
+            Self::Autostart => "only the logon task brings the drive back after a reboot",
             Self::Telemetry => "how much goes into the log",
         }
     }
@@ -185,8 +185,9 @@ impl Field {
             Self::Namespace => Some(&["native", "managed"]),
             Self::CacheMode => Some(&["minimal", "standard", "aggressive", "offline"]),
             Self::Autostart => Some(&[
-                "service (system-wide, needs an administrator)",
-                "logon task (per user, no elevation)",
+                "logon task (mounts the drive when you sign in)",
+                "service (starts at boot, needs an administrator; mounts no drive yet)",
+                "none (you start the mount yourself)",
             ]),
             Self::Telemetry => Some(&["off", "error", "warn", "info", "debug"]),
             _ => None,
@@ -207,8 +208,9 @@ impl Field {
                 s3drive_config::CacheMode::Offline => 3,
             },
             Self::Autostart => match plan.autostart {
-                AutostartMode::Service => 0,
-                AutostartMode::LogonTask => 1,
+                AutostartMode::LogonTask => 0,
+                AutostartMode::Service => 1,
+                AutostartMode::None => 2,
             },
             Self::Telemetry => match plan.telemetry {
                 TelemetryLevel::Off => 0,
@@ -239,10 +241,10 @@ impl Field {
                 ][index.min(3)];
             }
             Self::Autostart => {
-                plan.autostart = if index == 0 {
-                    AutostartMode::Service
-                } else {
-                    AutostartMode::LogonTask
+                plan.autostart = match index {
+                    0 => AutostartMode::LogonTask,
+                    1 => AutostartMode::Service,
+                    _ => AutostartMode::None,
                 };
             }
             Self::Telemetry => {
@@ -469,7 +471,7 @@ impl<'a> Wizard<'a> {
                 if keep_config { "kept" } else { "removed" }
             ),
             format!("Cache: {}", if keep_cache { "kept" } else { "removed" }),
-            "Service and logon task: removed".to_owned(),
+            "Service and logon task: removed if present".to_owned(),
             "Stored keys: removed".to_owned(),
         ];
         if !self.confirm_action("Uninstall", &body)? {
@@ -512,18 +514,17 @@ impl<'a> Wizard<'a> {
     // -- questions ---------------------------------------------------------
 
     fn starting_plan(&self) -> InstallPlan {
-        let autostart = if self.ctx.is_admin {
-            AutostartMode::Service
-        } else {
-            AutostartMode::LogonTask
-        };
-        let mut plan = InstallPlan::blank(self.ctx.layout.default_cache_dir(), autostart);
+        // the logon task whatever the elevation: it is the only autostart that
+        // puts a drive letter back, and the service mounts nothing yet
+        let mut plan = InstallPlan::blank(
+            self.ctx.layout.default_cache_dir(),
+            AutostartMode::LogonTask,
+        );
         if let Some(existing) = s3drive_config::Config::load(&self.ctx.layout.config())
             .ok()
             .and_then(|config| InstallPlan::from_config(&config, None))
         {
             plan = existing;
-            plan.autostart = autostart;
         }
         plan
     }
@@ -672,11 +673,17 @@ impl<'a> Wizard<'a> {
         plan: &InstallPlan,
         credentials: &Credentials,
     ) -> Result<bool, InstallerError> {
-        let body: Vec<String> = plan
+        let mut body: Vec<String> = plan
             .summary(credentials)
             .into_iter()
             .map(|(name, value)| format!("{name:<14} {value}"))
             .collect();
+        // the catch in the chosen autostart belongs next to the answers, not in
+        // a doc the person will not open
+        for warning in plan.warnings() {
+            body.push(String::new());
+            body.push(self.theme.warn(&format!("! {warning}")));
+        }
         self.confirm_action("Ready to go", &body)
     }
 
@@ -858,6 +865,7 @@ impl<'a> Wizard<'a> {
                 crate::State::Done => self.theme.ok("ok  "),
                 crate::State::Repaired => self.theme.warn("fix "),
                 crate::State::Skipped => self.theme.dim("skip"),
+                crate::State::Warn => self.theme.warn("warn"),
                 crate::State::Failed => self.theme.error("FAIL"),
             };
             lines.push(format!("{mark} {:<12} {}", line.name, line.detail));
@@ -942,7 +950,7 @@ mod tests {
         "32MiB",     // part size
         "8",         // uploads at once
         "5",         // retries
-        "2",         // autostart: logon task
+        "1",         // autostart: logon task, the default
         "4",         // telemetry: info
     ];
 
@@ -1118,9 +1126,10 @@ mod tests {
         let cache_text = layout.default_cache_dir().display().to_string();
         let mut answers: Vec<&str> = ANSWERS.to_vec();
         answers[6] = &cache_text;
-        // the autostart answer (#13) says service first, then logon task
-        answers[12] = "1";
-        answers.insert(13, "2");
+        // the autostart answer (#13) says logon task first, then service, then
+        // none; service is refused here because the console is not elevated
+        answers[12] = "2";
+        answers.insert(13, "1");
         answers.push("AKIAEXAMPLE");
         answers.push("secret-value");
         let mut terminal = write_lines(false, &answers);
@@ -1134,6 +1143,86 @@ mod tests {
         assert!(config.mounts.contains_key("default"));
         let manifest = Manifest::load(&layout.manifest()).unwrap();
         assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// On an elevated console the old default was the service, which mounts
+    /// nothing. Answering nothing to the autostart question now keeps the logon
+    /// task, whatever the elevation.
+    #[test]
+    fn the_default_autostart_is_the_logon_task_even_when_elevated() {
+        let (layout, source) = temp_layout("wizard-default-task");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers[12] = ""; // Enter: keep the default
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
+        assert!(*host.task_present.lock().unwrap());
+        assert_eq!(host.count("sc.exe", "create"), 0, "{:?}", host.verbs());
+        // the screen explains what each mode does to the drive
+        let text = terminal.drawn_text();
+        assert!(
+            text.contains("logon task (mounts the drive when you sign in)"),
+            "{text}"
+        );
+        assert!(text.contains("mounts no drive yet"), "{text}");
+        assert!(
+            text.contains("none (you start the mount yourself)"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn picking_the_service_warns_before_and_after_the_install() {
+        let (layout, source) = temp_layout("wizard-service-warn");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers[12] = "2"; // service
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let text = terminal.drawn_text();
+        assert!(text.contains("mounts no drive"), "{text}");
+        assert!(text.contains("The drive appears only"), "{text}");
+        assert!(text.contains("warn"), "{text}");
+        assert!(*host.installed.lock().unwrap());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn no_autostart_installs_the_files_and_says_the_drive_waits_for_a_manual_mount() {
+        let (layout, source) = temp_layout("wizard-no-autostart");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers[12] = "3"; // none
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!*host.task_present.lock().unwrap());
+        assert_eq!(report.state_of("autostart"), Some(crate::State::Skipped));
+        assert!(terminal.drawn_text().contains("s3drive mount --all"));
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
