@@ -13,9 +13,8 @@
 //! never turns "nobody said" into a number.
 
 use s3drive_capacity::{
-    CapacityInfo, CapacityPolicy, Confidence, MemberCapacity, PoolLimits,
-    PoolMember as CapacityMember, PoolTotals, ReportedUsage, UsageSource, capacity_info,
-    pool_totals,
+    CapacityInfo, Confidence, MemberCapacity, PoolLimits, PoolMember as CapacityMember, PoolTotals,
+    ReportedUsage, UsageSource, capacity_info, pool_totals,
 };
 use s3drive_config::PoolConfig;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
@@ -86,15 +85,11 @@ pub(crate) fn source_of(mode: s3drive_pool::CapacityMode) -> &'static str {
 
 /// The limits the document states, in the shape the arithmetic takes.
 ///
-/// The pool-wide reserve stays 0 because the document refuses that key today (a
-/// knob nothing reads is refused rather than honoured), so nothing here invents
-/// one; a member's own `reserve_floor` still applies through the catalog.
+/// The conversion lives in one place (`crate::engine::pool::limits_of`) because the
+/// store's admission budget comes from the same three keys: a report that computed
+/// its own would be a second arithmetic to keep in sync.
 pub(crate) fn limits(pool: &PoolConfig) -> PoolLimits {
-    PoolLimits::new(CapacityPolicy {
-        mode: pool.capacity.mode,
-        limit: pool.capacity.limit.map(s3drive_config::ByteSize::as_bytes),
-        allow_overcommit: pool.capacity.allow_overcommit,
-    })
+    crate::engine::pool::limits_of(pool)
 }
 
 /// One line per member: the document's members, then any the catalog still holds.

@@ -598,8 +598,8 @@ conditional_writes = \"confirmed\"
     assert!(
         report
             .text
-            .contains("the store for member \"aws\" could not be built"),
-        "{}",
+            .contains("pool member \"aws\" reads its keys from"),
+        "the refusal names the member and the file: {}",
         report.text
     );
     assert!(report.text.contains("nowhere"), "{}", report.text);

@@ -8,14 +8,23 @@
 //! same connection, so a move and a metadata write cannot disagree about what the
 //! pool holds.
 //!
+//! ## One assembly
+//!
+//! The assembly itself is `crate::engine::pool::open` -- the function a mount
+//! calls. This module only adds what the verbs need on top of it: a `MoveCtx` over
+//! the same catalog and the same member adapters, and the report reads. There is
+//! no store builder here, and no capacity source of its own: the federated store
+//! admits writes against the *live* ledger view a mount enforces, so a CLI that
+//! says "there is room" and a volume that refuses the write cannot disagree.
+//!
 //! ## The seam for tests
 //!
-//! A pool verb is handed its member adapters through [`Adapters`]. Production
-//! passes [`Providers`], which builds a `provider-s3` client from the member's
-//! document entry and its sealed keys. A test passes a fake fleet, which is the
-//! only way to exercise "this member lost a copy" or "that one refuses the third
-//! part" without a network. Nothing else in this module knows the difference: the
-//! verbs call `store.mover()` either way.
+//! A pool verb is handed its member adapters through
+//! [`crate::engine::pool::Adapters`], the same trait the mount's fleet is built
+//! through. Production passes [`crate::engine::pool::Providers`], which builds a
+//! `provider-s3` client from the member's document entry and its sealed keys. A
+//! test passes a fake fleet, which is the only way to exercise "this member lost a
+//! copy" or "that one refuses the third part" without a network.
 //!
 //! ## What is read from where
 //!
@@ -34,29 +43,26 @@
 //! means "the store would not open".
 
 mod adapters;
-mod ledger;
 
-pub(crate) use adapters::{Adapters, Providers, Unavailable};
+pub(crate) use crate::engine::pool::{Adapters, Providers};
+pub(crate) use adapters::Unavailable;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 
 use s3drive_capacity::{MemberCapacity, PoolLimits, free_of};
 use s3drive_catalog::federation::model::MemberRow;
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
 use s3drive_config::{Config, PoolConfig};
 use s3drive_core::ChecksumAlgorithm;
-use s3drive_federation::{CatalogHandle, FederatedStore, FederatedStoreBuilder};
-use s3drive_placement::PlacementEngine;
+use s3drive_federation::{CatalogHandle, FederatedStore};
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle, MemberSpec, PlacementCandidate, Pool};
 
 use super::catalog::{self, Facts};
 use super::error::PoolError;
 use super::{Context, Report, capacity, shown};
+use crate::engine::{Layout, pool as assembly};
 use crate::error::CliError;
-
-use self::ledger::ledgers;
 
 /// One member as the catalog records it right now, not as the document wishes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,22 +75,21 @@ pub(crate) struct MemberState {
     pub lifecycle: MemberLifecycle,
 }
 
-/// The assembled pool: members, catalog, federated store, mover context.
+/// The assembled pool, plus what a verb drives it with.
+///
+/// Everything the store *is* lives in [`assembly::Assembly`] -- the same value a
+/// mount puts a volume on. This type adds the two things only a `pool` command
+/// needs: the document table it reads weights and modes from, and the mover
+/// context that executes a move over the assembly's own catalog and adapters.
 pub(crate) struct Store {
-    /// the document's table, for weights, limits and the catalog path.
+    /// the document's table, for weights, modes and the member prefixes.
     config: PoolConfig,
-    /// the pool crate's validated model of the same table.
-    pool: Pool,
-    /// where the catalog file lives.
-    path: PathBuf,
+    /// the store itself: catalog, fleet, capacity view, federated store.
+    assembly: assembly::Assembly,
     /// the shared connection, for the lifecycle write.
     handle: CatalogHandle,
-    /// the federated store: import and verify run over it.
-    store: FederatedStore,
     /// one move's context: the members and the catalog the mover writes.
     ctx: s3drive_rebalancer::MoveCtx,
-    /// the capacity limits the document states.
-    limits: PoolLimits,
 }
 
 impl Store {
@@ -92,7 +97,9 @@ impl Store {
     ///
     /// The order is what makes it safe: the catalog is opened (and migrated)
     /// first, the members are registered through the federated store's own
-    /// `sync_members`, and only then does anything route a key.
+    /// `sync_members`, and only then does anything route a key. All of that is
+    /// [`crate::engine::pool::open`] -- the door a mount goes through -- and this
+    /// function adds only the mover context the verbs execute through.
     ///
     /// # Errors
     ///
@@ -110,104 +117,49 @@ impl Store {
                 context.config_path.display()
             ))));
         };
-        let pool = pool_config
-            .to_pool()
-            .map_err(|error| OpenError::Document(PoolError::Document(error.to_string())))?;
-
-        let path = context.catalog_path(&pool_config.name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                Unavailable::new(format!(
-                    "the pool store could not be opened: {} could not be created: {error}",
-                    parent.display()
-                ))
-            })?;
-        }
-        let catalog = PoolCatalog::open(
-            &path,
-            PoolMeta::new(pool_config.name.clone()),
+        let layout = Layout::under(context.data_dir.clone());
+        let assembly = assembly::open(
+            &pool_config.name,
+            &pool_config,
+            config,
+            &layout,
             context.now_ms,
+            adapters,
         )
-        .map_err(|error| {
-            Unavailable::new(format!(
-                "the pool catalog at {} could not be opened: {error}",
-                path.display()
-            ))
+        .map_err(|error| match error {
+            assembly::AssemblyError::Document(text) => {
+                OpenError::Document(PoolError::Document(text))
+            }
+            assembly::AssemblyError::Unavailable(text) => {
+                OpenError::Unavailable(Unavailable::new(text))
+            }
         })?;
-        let shared = Arc::new(Mutex::new(catalog));
-        let handle = CatalogHandle::from_shared(Arc::clone(&shared));
 
-        let limits = capacity::limits(&pool_config);
-        let ledger = {
-            let catalog = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledgers(&catalog, &limits)
-                .map_err(|error| OpenError::Unavailable(Unavailable::new(error)))?
-        };
-        let placement = PlacementEngine::new(pool.placement.clone())
-            .and_then(|engine| engine.with_reserved_prefix(&pool.reserved_prefix))
-            .map_err(|error| {
-                Unavailable::new(format!(
-                    "the pool's placement policy could not be built: {error}"
-                ))
-            })?
-            .with_control_member(pool.metadata.control_member.clone());
-
-        let mut builder = FederatedStoreBuilder::new(
-            pool.clone(),
-            CatalogHandle::from_shared(Arc::clone(&shared)),
-            ledger,
-            Arc::new(placement),
+        let handle = CatalogHandle::from_shared(Arc::clone(assembly.catalog()));
+        // the same member adapters the store routes through: a move and a write
+        // cannot disagree about which member a key lives on
+        let mut ctx = s3drive_rebalancer::MoveCtx::new(
+            Arc::clone(assembly.catalog()),
+            move_options(&pool_config),
         );
-        let mut ctx =
-            s3drive_rebalancer::MoveCtx::new(Arc::clone(&shared), move_options(&pool_config));
-        for member in &pool_config.members {
-            let id = MemberId::new(member.id.clone()).map_err(|error| {
-                OpenError::Document(PoolError::Document(format!(
-                    "pool.members.{}.id: {error}",
-                    member.id
-                )))
-            })?;
-            let spec = match pool.member(&id) {
-                Some(spec) => spec.clone(),
-                // `to_pool` already refused any member it would not describe
-                None => {
-                    return Err(OpenError::Unavailable(Unavailable::new(format!(
-                        "the pool model does not describe member {:?}",
-                        member.id
-                    ))));
-                }
-            };
-            let store = adapters
-                .store(member, config, &context.data_dir)
-                .map_err(|error| {
-                    Unavailable::new(format!(
-                        "the store for member {:?} could not be built: {error}",
-                        member.id
-                    ))
-                })?;
-            builder = builder.member(spec, Arc::clone(&store));
-            ctx = ctx.with_member(member.id.clone(), store);
+        for member in assembly.members() {
+            ctx = ctx.with_member(
+                member.spec.id.as_str().to_owned(),
+                Arc::clone(&member.store),
+            );
         }
-        let store = builder.build(context.now_ms).map_err(|error| {
-            Unavailable::new(format!("the federated store could not be opened: {error}"))
-        })?;
 
         Ok(Self {
             config: pool_config,
-            pool,
-            path,
+            assembly,
             handle,
-            store,
             ctx,
-            limits,
         })
     }
 
     /// The pool as the document describes it.
     pub(crate) fn pool(&self) -> &Pool {
-        &self.pool
+        self.assembly.pool()
     }
 
     /// The document table behind it (weights, limits, mode).
@@ -217,12 +169,12 @@ impl Store {
 
     /// The capacity limits the document states, in the arithmetic's shape.
     pub(crate) fn limits(&self) -> &PoolLimits {
-        &self.limits
+        self.assembly.limits()
     }
 
     /// The federated store `import` and `verify` run over.
     pub(crate) fn federation(&self) -> &FederatedStore {
-        &self.store
+        self.assembly.store().as_ref()
     }
 
     /// The mover context a rebalance, a repair or a drain executes through.
@@ -232,7 +184,7 @@ impl Store {
 
     /// Where the catalog file is.
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.assembly.catalog_path()
     }
 
     /// The catalog as a report needs it, read without creating anything.
@@ -241,7 +193,7 @@ impl Store {
     ///
     /// a catalog that exists and will not be read.
     pub(crate) fn facts(&self) -> Result<Facts, CliError> {
-        match catalog::Catalog::open(&self.path)? {
+        match catalog::Catalog::open(self.path())? {
             Some(catalog) => catalog.facts(),
             None => Ok(Facts::default()),
         }
@@ -276,7 +228,7 @@ impl Store {
             None => Err(CliError::message(format!(
                 "the pool catalog at {} does not know a member {id:?}; the document names it, so \
                  open the store once (`s3drive pool status`) to register it",
-                shown(&self.path)
+                shown(self.path())
             ))),
         }
     }
@@ -340,7 +292,7 @@ impl Store {
     ///
     /// a catalog that will not answer.
     pub(crate) fn open_intents(&self, member: &str) -> Result<u64, CliError> {
-        let Some(catalog) = catalog::Catalog::open(&self.path)? else {
+        let Some(catalog) = catalog::Catalog::open(self.path())? else {
             return Ok(0);
         };
         catalog.open_intents_for(member)
@@ -357,9 +309,9 @@ impl Store {
         facts: &Facts,
         states: &BTreeMap<String, MemberState>,
     ) -> Result<s3drive_rebalancer::CapacityView, CliError> {
-        let limits = capacity::limits(&self.config);
+        let limits = self.limits().clone();
         let mut members = Vec::new();
-        for spec in self.pool.members.iter() {
+        for spec in self.pool().members.iter() {
             let id = spec.id.as_str();
             let capacity = self.member_capacity(facts, spec)?;
             let state = states.get(id).cloned().unwrap_or(MemberState {
@@ -472,9 +424,9 @@ impl Store {
         facts: &Facts,
         states: &BTreeMap<String, MemberState>,
     ) -> Result<Vec<PlacementCandidate>, CliError> {
-        let limits = capacity::limits(&self.config);
+        let limits = self.limits().clone();
         let mut candidates = Vec::new();
-        for spec in self.pool.members.iter() {
+        for spec in self.pool().members.iter() {
             let capacity = self.member_capacity(facts, spec)?;
             let state = states.get(spec.id.as_str());
             candidates.push(PlacementCandidate {
@@ -501,7 +453,7 @@ impl Store {
     ///
     /// the document does not describe this member.
     pub(crate) fn spec(&self, id: &str) -> Result<&MemberSpec, CliError> {
-        self.pool
+        self.pool()
             .members
             .iter()
             .find(|spec| spec.id.as_str() == id)

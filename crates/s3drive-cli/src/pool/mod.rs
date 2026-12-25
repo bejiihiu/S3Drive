@@ -25,10 +25,11 @@
 //! every report is unit-testable against a fixture document and a fixture
 //! catalog.
 //!
-//! The verbs that need the store are assembled over a real one
-//! ([`store::Store`]): member adapters, the pool catalog and the federated store,
-//! the same way a mount assembles them, with one seam ([`store::Adapters`]) a test
-//! replaces with a fake fleet.
+//! The verbs that need the store are assembled over a real one (`store::Store`)
+//! through the same door a mount uses (`engine::pool::open`): the catalog, one
+//! adapter per member, the live capacity view and the federated store are built
+//! once, and the verb adds only its mover context. One seam (`store::Adapters`)
+//! lets a test replace the member adapters with a fake fleet.
 
 mod analytics;
 mod capacity;

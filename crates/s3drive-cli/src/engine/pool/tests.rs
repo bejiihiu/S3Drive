@@ -103,13 +103,17 @@ impl Fixture {
                 store: Arc::clone(&cold) as Arc<dyn ObjectStore>,
             },
         ];
-        let capacity = Arc::new(Capacity::new(Arc::clone(&catalog), &pool));
+        let capacity = Arc::new(Capacity::new(
+            Arc::clone(&catalog),
+            &pool,
+            super::limits_of(&document),
+        ));
         let paths = Arc::new(IndexPaths::new(&ManagedConfig::default()));
-        let store = super::store(
+        let store = super::build(
             pool,
             Arc::clone(&catalog),
             Arc::clone(&capacity),
-            fleet,
+            &fleet,
             paths,
             NOW,
         )
@@ -242,7 +246,7 @@ fn a_member_whose_sealed_keys_are_missing_is_refused_by_name() {
     document.members[0].credentials_file = Some(missing.clone());
     let pool = document.to_pool().unwrap();
 
-    let error = match super::members("bulk", &document, &pool, &config(), dir.path()) {
+    let error = match super::members(&document, &pool, &config(), dir.path(), &super::Providers) {
         Err(error) => error,
         Ok(_) => panic!("a member with no key file must be refused"),
     };
@@ -354,7 +358,7 @@ fn a_virtual_pool_claims_the_limit_the_operator_set() {
     let catalog = Arc::new(Mutex::new(
         PoolCatalog::open_in_memory(PoolMeta::new("bulk"), NOW).unwrap(),
     ));
-    let capacity = Capacity::new(Arc::clone(&catalog), &pool);
+    let capacity = Capacity::new(Arc::clone(&catalog), &pool, super::limits_of(&document));
     let view = capacity.view(NOW).unwrap();
     assert_eq!(view.totals.total, Some(700), "the claim is the total");
     assert_eq!(capacity.total(), 700);

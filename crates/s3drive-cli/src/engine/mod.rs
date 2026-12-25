@@ -328,22 +328,12 @@ impl Prepared {
         readonly: bool,
         now_ms: u64,
     ) -> Result<Self, CliError> {
-        // a pool is catalog-addressed, so its namespace is the managed one; the
-        // service prefix is the pool's own file tree, beside -- never inside --
-        // the `.s3drive/` the pool reserves for control objects
-        let managed = pool::pool_namespace()?;
-        let pool = document
-            .to_pool()
-            .map_err(|error| CliError::PoolMount(error.to_string()))?;
-
-        let catalog_path = layout.pool_catalog(name);
-        if let Some(parent) = catalog_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let catalog = pool::open_catalog(&catalog_path, name, now_ms)?;
         if readonly {
             // a read-only mount cannot settle anything, so an open journal row
-            // would be a volume showing sizes nobody can back up
+            // would be a volume showing sizes nobody can back up. The catalog is
+            // read here, before the shared assembly opens it, because this is a
+            // mount's question: a `pool` verb has no read-only mode to refuse.
+            let catalog_path = layout.pool_catalog(name);
             let open = pool::open_intents(&catalog_path)?;
             if open > 0 {
                 return Err(CliError::PoolMount(format!(
@@ -364,29 +354,23 @@ impl Prepared {
             }
         }
 
-        let fleet = pool::members(name, document, &pool, config, layout.root())?;
-        let capacity = Arc::new(pool::Capacity::new(Arc::clone(&catalog), &pool));
-        let paths = Arc::new(pool::IndexPaths::new(&managed));
-        let store = pool::store(
-            pool,
-            Arc::clone(&catalog),
-            Arc::clone(&capacity),
-            fleet,
-            Arc::clone(&paths),
-            now_ms,
-        )?;
+        // the same assembly a `pool` verb opens: catalog, members, capacity, index
+        // resolver and store, built by one function so a volume and a verb cannot
+        // end up with two ideas of what the pool is
+        let assembly = pool::open(name, document, config, layout, now_ms, &pool::Providers)
+            .map_err(|error| CliError::PoolMount(error.to_string()))?;
 
         let mut shape = document.shape();
         shape.read_only |= readonly;
         Ok(Self {
             volume: PoolVolume {
                 shape,
-                paths,
+                paths: Arc::clone(assembly.paths()),
                 readonly,
             },
             stores: Stores::Pool {
-                store: Arc::new(store),
-                capacity,
+                store: Arc::clone(assembly.store()),
+                capacity: Arc::clone(assembly.capacity()),
             },
         })
     }

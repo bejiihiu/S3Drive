@@ -18,13 +18,26 @@
 //!
 //! Nothing here reads a clock or starts a thread: `now_ms` is an argument and
 //! the ledger is read when somebody asks.
+//!
+//! ## One assembly, two callers
+//!
+//! A mount and a pool verb open the same store the same way: [`open`] builds the
+//! catalog, one adapter per member, the capacity view, the index resolver and the
+//! federated store over them, and hands back an [`Assembly`]. There is no second
+//! builder for the command line -- a verb that reported different free space than
+//! the mount enforces would be a lie with a good exit code.
+//!
+//! The one thing a caller may replace is where the member adapters come from
+//! ([`Adapters`]): production signs with each member's sealed keys, a test hands
+//! in a fake fleet. Nothing above that trait can tell the difference.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals};
+use s3drive_capacity::{CapacityError, CapacityPolicy, PoolLimits, PoolMember, PoolTotals};
 use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_config::pool::PoolMember as MemberEntry;
 use s3drive_config::{Config, PoolConfig, RetryConfig};
 use s3drive_core::ObjectKey;
 use s3drive_federation::{
@@ -91,9 +104,9 @@ pub(crate) fn open_catalog(
     let meta = PoolMeta::new(name);
     let catalog = PoolCatalog::open(path, meta, now_ms).map_err(|error| {
         CliError::PoolMount(format!(
-            "the pool catalog at {} could not be opened: {error}. Nothing was mounted; \
-             `s3drive pool status` reads the same file without a mount, and `s3drive pool catalog \
-             restore` is how a damaged one comes back from a snapshot",
+            "the pool catalog at {} could not be opened: {error}. `s3drive pool status` reads the \
+             same file without a mount, and `s3drive pool catalog restore` is how a damaged one \
+             comes back from a snapshot",
             path.display()
         ))
     })?;
@@ -162,23 +175,92 @@ fn member_key_file(
     })
 }
 
+/// Where a caller gets its member adapters.
+///
+/// Production is [`Providers`]: one bucket client per member, signed with the
+/// keys the installer sealed. A test hands in a fake fleet, because "this member
+/// lost a copy" has to be exercisable without a network. Everything above this
+/// trait -- the store, the capacity view, the verbs -- cannot tell which it got.
+pub(crate) trait Adapters: Send + Sync {
+    /// The store that talks to one member's bucket.
+    ///
+    /// # Errors
+    ///
+    /// whatever the adapter could not open: a key file that is missing or
+    /// belongs to another member, an endpoint the client refuses.
+    fn store(
+        &self,
+        entry: &MemberEntry,
+        config: &Config,
+        data_dir: &Path,
+    ) -> Result<Arc<dyn ObjectStore>, CliError>;
+}
+
+/// The real adapters: one bucket client per member, configured exactly the way a
+/// single mount configures its own (`super::bucket_client`).
+pub(crate) struct Providers;
+
+impl Adapters for Providers {
+    fn store(
+        &self,
+        entry: &MemberEntry,
+        config: &Config,
+        data_dir: &Path,
+    ) -> Result<Arc<dyn ObjectStore>, CliError> {
+        let retry = RetryConfig::default().to_policy();
+        // the same options a single mount gets, filled from the member's row
+        let mut builder = super::bucket_client(
+            config,
+            &entry.bucket,
+            &entry.region,
+            &entry.endpoint,
+            entry.addressing.is_path_style(),
+            provider::capabilities(&entry.capabilities),
+            retry,
+        );
+        if entry.use_installer_credentials {
+            // the keys this member was set up with; a missing file is an error
+            // and never a quiet fall back to whatever the SDK chain finds --
+            // signing as somebody else is a data-loss bug, not a convenience
+            let path = member_key_file(data_dir, &entry.id, entry.credentials_file.as_ref())?;
+            let keys = s3drive_credentials::read_member_file(&path, &entry.id, &entry.endpoint)
+                .map_err(|error| {
+                    CliError::PoolMount(format!(
+                        "pool member {:?} reads its keys from {}, and they could not be used: \
+                         {error}. Seal them again with `s3drive pool member add --write-config`, \
+                         or set `use_installer_credentials = false` to sign with the SDK's default \
+                         chain",
+                        entry.id,
+                        path.display()
+                    ))
+                })?;
+            builder = builder.with_static_credentials(keys.access_key(), keys.secret_key(), None);
+        }
+        let store = builder.build().map_err(|error| {
+            CliError::PoolMount(format!(
+                "pool member {:?} ({}) could not be configured: {error}",
+                entry.id, entry.endpoint
+            ))
+        })?;
+        Ok(Arc::new(store))
+    }
+}
+
 /// One adapter per `[[pool.members]]` table, in the order the document writes
 /// them.
 ///
 /// # Errors
 ///
 /// A member the pool crate would not have (it cannot happen for a document that
-/// loaded, and is an error rather than a skip), a sealed file that is missing or
-/// belongs to another member or endpoint, and a provider configuration the
-/// bucket client refuses.
+/// loaded, and is an error rather than a skip), and whatever the caller's
+/// [`Adapters`] refuses.
 pub(crate) fn members(
-    name: &str,
     document: &PoolConfig,
     pool: &Pool,
     config: &Config,
     data_dir: &Path,
+    adapters: &dyn Adapters,
 ) -> Result<Vec<Member>, CliError> {
-    let retry = RetryConfig::default().to_policy();
     let mut fleet = Vec::with_capacity(document.members.len());
     for entry in &document.members {
         let id = MemberId::new(&entry.id)
@@ -188,47 +270,13 @@ pub(crate) fn members(
             .ok_or_else(|| {
                 CliError::PoolMount(format!(
                     "the pool document and the pool model disagree: member {id} is in one and \
-                     not the other. Nothing was mounted"
+                     not the other"
                 ))
             })?
             .clone();
-
-        // the same options a single mount gets, filled from the member's row
-        let mut builder = super::bucket_client(
-            config,
-            &spec.bucket,
-            &spec.region,
-            spec.endpoint.as_str(),
-            entry.addressing.is_path_style(),
-            provider::capabilities(&entry.capabilities),
-            retry.clone(),
-        );
-        if entry.use_installer_credentials {
-            // the keys this member was set up with; a missing file is an error
-            // and never a quiet fall back to whatever the SDK chain finds
-            let path = member_key_file(data_dir, &entry.id, entry.credentials_file.as_ref())?;
-            let keys = s3drive_credentials::read_member_file(&path, &entry.id, &entry.endpoint)
-                .map_err(|error| {
-                    CliError::PoolMount(format!(
-                        "pool member {id} reads its keys from {}, and they could not be used: \
-                         {error}. Seal them again with `s3drive pool member add {name} {} ...`, or \
-                         set `use_installer_credentials = false` to sign with the SDK's default \
-                         chain",
-                        path.display(),
-                        entry.id
-                    ))
-                })?;
-            builder = builder.with_static_credentials(keys.access_key(), keys.secret_key(), None);
-        }
-        let store = builder.build().map_err(|error| {
-            CliError::PoolMount(format!(
-                "pool member {id} ({}) could not be configured: {error}",
-                spec.endpoint.as_str()
-            ))
-        })?;
         fleet.push(Member {
             spec,
-            store: Arc::new(store),
+            store: adapters.store(entry, config, data_dir)?,
         });
     }
     Ok(fleet)
@@ -266,7 +314,11 @@ pub(crate) struct Capacity {
 
 impl Capacity {
     /// The view for one pool, over an already-open catalog.
-    pub fn new(catalog: Arc<Mutex<PoolCatalog>>, pool: &Pool) -> Self {
+    ///
+    /// `limits` comes from [`limits_of`] -- the one conversion of the document's
+    /// `[pool.capacity]` keys into the arithmetic's shape -- so a report and the
+    /// store's admission budget read the same numbers.
+    pub fn new(catalog: Arc<Mutex<PoolCatalog>>, pool: &Pool, limits: PoolLimits) -> Self {
         let limits_by_member = pool
             .members
             .iter()
@@ -274,9 +326,7 @@ impl Capacity {
             .collect();
         Self {
             catalog,
-            // `[pool.capacity] reserve` is refused by the document today, so
-            // the floor stays 0 and only a member's own floor applies
-            limits: PoolLimits::new(pool.capacity.clone()),
+            limits,
             limits_by_member,
             total: AtomicU64::new(0),
             free: AtomicU64::new(0),
@@ -497,6 +547,154 @@ impl ObjectPathResolver for IndexPaths {
     }
 }
 
+/// Everything one pool store is made of.
+///
+/// Built once by [`open`], for a mount and for a verb alike. The pieces a mount
+/// puts a volume on ([`store`](Self::store), [`capacity`](Self::capacity),
+/// [`paths`](Self::paths)) and the pieces a verb drives the members with
+/// ([`catalog`](Self::catalog), [`members`](Self::members)) come out of the same
+/// assembly, so a CLI that moves bytes and a volume Explorer writes to cannot
+/// disagree about the catalog, the fleet or the numbers.
+pub(crate) struct Assembly {
+    catalog_path: PathBuf,
+    catalog: Arc<Mutex<PoolCatalog>>,
+    pool: Pool,
+    members: Vec<Member>,
+    capacity: Arc<Capacity>,
+    paths: Arc<IndexPaths>,
+    store: Arc<FederatedStore>,
+    limits: PoolLimits,
+}
+
+impl Assembly {
+    /// The pool's own model of the document.
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// The catalog file the store reads and writes.
+    pub(crate) fn catalog_path(&self) -> &Path {
+        &self.catalog_path
+    }
+
+    /// The one catalog connection this pool has while the caller is open.
+    pub(crate) fn catalog(&self) -> &Arc<Mutex<PoolCatalog>> {
+        &self.catalog
+    }
+
+    /// The adapters the store was built from, one per member.
+    pub(crate) fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// The live total/free view: the same numbers a mount shows Windows.
+    pub(crate) fn capacity(&self) -> &Arc<Capacity> {
+        &self.capacity
+    }
+
+    /// The capacity limits the document states, in the arithmetic's shape.
+    pub(crate) fn limits(&self) -> &PoolLimits {
+        &self.limits
+    }
+
+    /// The directory rules' source of truth: the mount's own index.
+    pub(crate) fn paths(&self) -> &Arc<IndexPaths> {
+        &self.paths
+    }
+
+    /// The federated store over the fleet.
+    pub(crate) fn store(&self) -> &Arc<FederatedStore> {
+        &self.store
+    }
+}
+
+/// Why a pool store could not be assembled.
+///
+/// Two kinds, because the two callers answer them with different exit codes: the
+/// document's fault is a `pool` verb's 20 and a mount's 4, while "it cannot be
+/// built on this machine" is a verb's 3. Both carry the sentence the operator
+/// reads, and neither invents one.
+#[derive(Debug)]
+pub(crate) enum AssemblyError {
+    /// `[pool]` does not resolve into a pool model; the text names the key.
+    Document(String),
+    /// The store cannot be opened here: catalog, keys, placement or builder.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for AssemblyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Document(text) | Self::Unavailable(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for AssemblyError {}
+
+/// Assemble a pool's store: the catalog, one adapter per member, the capacity
+/// view, the index resolver and the federated store over them.
+///
+/// This is the only door. A mount calls it and puts a volume on the result; a
+/// `pool` verb calls it and drives the members through the same store and the
+/// same catalog. Anything the two need differently (a read-only mount's refusal
+/// to settle, a verb's report connection) is decided by the caller, not by a
+/// second assembly.
+///
+/// # Errors
+///
+/// [`AssemblyError::Document`] when the document does not resolve into a pool,
+/// [`AssemblyError::Unavailable`] for everything the machine refuses: a catalog
+/// that will not open, a member whose keys will not decrypt, a placement policy
+/// the engine will not take, a store the builder refuses.
+pub(crate) fn open(
+    name: &str,
+    document: &PoolConfig,
+    config: &Config,
+    layout: &crate::engine::Layout,
+    now_ms: u64,
+    adapters: &dyn Adapters,
+) -> Result<Assembly, AssemblyError> {
+    let managed =
+        pool_namespace().map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    let pool = document
+        .to_pool()
+        .map_err(|error| AssemblyError::Document(error.to_string()))?;
+
+    let catalog_path = layout.pool_catalog(name);
+    let catalog = open_catalog(&catalog_path, name, now_ms)
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    let fleet = members(document, &pool, config, layout.root(), adapters)
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+
+    let capacity = Arc::new(Capacity::new(
+        Arc::clone(&catalog),
+        &pool,
+        limits_of(document),
+    ));
+    let paths = Arc::new(IndexPaths::new(&managed));
+    let store = build(
+        pool.clone(),
+        Arc::clone(&catalog),
+        Arc::clone(&capacity),
+        &fleet,
+        Arc::clone(&paths),
+        now_ms,
+    )
+    .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+
+    Ok(Assembly {
+        catalog_path,
+        catalog,
+        limits: CapacitySource::limits(capacity.as_ref()),
+        pool,
+        members: fleet,
+        capacity,
+        paths,
+        store: Arc::new(store),
+    })
+}
+
 /// Build the store: one `ObjectStore` over the fleet, with the pool's own
 /// capacity view and placement.
 ///
@@ -506,11 +704,11 @@ impl ObjectPathResolver for IndexPaths {
 /// sense), and the builder's own refusals: a member with no adapter, an adapter
 /// for a member the document dropped, or a catalog that will not take the member
 /// set.
-pub(crate) fn store(
+fn build(
     pool: Pool,
     catalog: Arc<Mutex<PoolCatalog>>,
     capacity: Arc<Capacity>,
-    fleet: Vec<Member>,
+    fleet: &[Member],
     paths: Arc<IndexPaths>,
     now_ms: u64,
 ) -> Result<FederatedStore, CliError> {
@@ -518,7 +716,7 @@ pub(crate) fn store(
         .and_then(|engine| engine.with_reserved_prefix(&pool.reserved_prefix))
         .map_err(|error: PlacementError| {
             CliError::PoolMount(format!(
-                "the pool's placement rules cannot be used: {error}. Nothing was mounted"
+                "the pool's placement rules cannot be used: {error}"
             ))
         })?
         .with_control_member(pool.metadata.control_member.clone())
@@ -532,12 +730,28 @@ pub(crate) fn store(
     )
     .paths(paths);
     for member in fleet {
-        builder = builder.member(member.spec, member.store);
+        builder = builder.member(member.spec.clone(), Arc::clone(&member.store));
     }
-    builder.build(now_ms).map_err(|error| {
-        CliError::PoolMount(format!(
-            "the pool store could not be built: {error}. Nothing was mounted"
-        ))
+    builder
+        .build(now_ms)
+        .map_err(|error| CliError::PoolMount(format!("the pool store could not be built: {error}")))
+}
+
+/// The limits a pool document states, in the shape the arithmetic takes.
+///
+/// One conversion for everybody who has the document in hand: the report verbs,
+/// the mount's assembly and (through [`Capacity`]) the store's admission budget.
+/// The pool-wide reserve stays 0 because the document refuses that key today (a
+/// knob nothing reads is refused rather than honoured), so nothing here invents
+/// one; a member's own `reserve_floor` still applies through the catalog.
+pub(crate) fn limits_of(document: &PoolConfig) -> PoolLimits {
+    PoolLimits::new(CapacityPolicy {
+        mode: document.capacity.mode,
+        limit: document
+            .capacity
+            .limit
+            .map(s3drive_config::ByteSize::as_bytes),
+        allow_overcommit: document.capacity.allow_overcommit,
     })
 }
 
