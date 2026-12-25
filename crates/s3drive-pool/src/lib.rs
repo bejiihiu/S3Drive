@@ -51,8 +51,8 @@ pub use health::{
 pub use ids::{IdError, MAX_MEMBER_ID_LEN, MAX_POOL_ID_LEN, MemberId, PoolId};
 pub use lifecycle::{LifecycleError, MemberLifecycle};
 pub use member::{
-    BucketError, ConditionalWriteSupport, HostFingerprint, MemberError, MemberMode, MemberSpec,
-    PROVIDER_MAX_PARTS, validate_bucket,
+    BucketError, ConditionalWriteSupport, HostFingerprint, MemberBuilder, MemberError, MemberMode,
+    MemberSpec, PROVIDER_MAX_PARTS, validate_bucket,
 };
 pub use member_set::{MemberSet, MemberSetError};
 pub use metadata::{DEFAULT_SNAPSHOT_EVERY_OPS, MetadataError, MetadataPolicy};

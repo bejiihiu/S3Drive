@@ -371,14 +371,11 @@ proptest! {
 }
 
 /// The policy's own error text promises that an endpoint host is "a valid host
-/// name or address". A bracketed literal is checked for which bytes it contains
-/// and not for whether it is an address, so a typo like `https://[:::]` loads and
-/// only fails at the first call. This is the moment the operator is looking, so
-/// the check belongs at load, next to the scheme and userinfo checks.
-///
-/// Red on purpose and left red: production code is not this branch's to change.
+/// name or address". A bracketed literal used to be checked for which bytes it
+/// contains and not for whether it is an address, so a typo like `https://[:::]`
+/// loaded and only failed at the first call. The check now parses the literal as
+/// an `Ipv6Addr` at load, next to the scheme and userinfo checks.
 #[test]
-#[ignore = "bug: a bracket host is validated by character set, not by address shape"]
 fn a_bracket_host_that_is_not_an_address_is_refused() {
     for raw in [
         "https://[:::]",

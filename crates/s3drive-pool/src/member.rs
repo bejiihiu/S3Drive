@@ -270,8 +270,9 @@ pub struct MemberSpec {
 }
 
 impl MemberSpec {
-    /// A member with the honest defaults: managed, weight 1, 10000 parts, no
-    /// declared limit, conditional writes unknown.
+    /// A member with the honest defaults under the strict endpoint policy:
+    /// managed, weight 1, 10000 parts, no declared limit, conditional writes
+    /// unknown.
     pub fn new(
         id: MemberId,
         provider: ProviderKind,
@@ -279,27 +280,47 @@ impl MemberSpec {
         region: impl Into<String>,
         bucket: impl Into<String>,
     ) -> Result<Self, MemberError> {
-        let spec = Self {
-            id,
-            provider,
-            endpoint,
-            allow_insecure: false,
-            allow_private_addresses: false,
-            region: region.into(),
-            bucket: bucket.into(),
-            prefix: String::new(),
-            mode: MemberMode::Managed,
-            weight: 1,
-            capacity_limit: None,
-            failure_domain: None,
-            conditional_writes: ConditionalWriteSupport::Unknown,
-            max_object_bytes: None,
-            max_parts: PROVIDER_MAX_PARTS,
-            supports_multipart: true,
-            cost: Cost::default(),
-        };
-        spec.validate()?;
-        Ok(spec)
+        Self::builder(id, provider, endpoint, HostPolicy::strict(), region, bucket).build()
+    }
+
+    /// Start a member under an explicit host policy.
+    ///
+    /// The two endpoint flags have to exist before the endpoint is judged, so
+    /// this takes the [`HostPolicy`] up front and the caller fills the rest of
+    /// the spec through [`MemberBuilder::spec_mut`], with one
+    /// [`validate`](Self::validate) at [`MemberBuilder::build`]. `new` is this
+    /// with the strict policy; building fields first and validating later would
+    /// judge a private member under the strict default and refuse a LAN member
+    /// that the operator described correctly.
+    pub fn builder(
+        id: MemberId,
+        provider: ProviderKind,
+        endpoint: Endpoint,
+        policy: HostPolicy,
+        region: impl Into<String>,
+        bucket: impl Into<String>,
+    ) -> MemberBuilder {
+        MemberBuilder {
+            spec: Self {
+                id,
+                provider,
+                endpoint,
+                allow_insecure: policy.allow_insecure,
+                allow_private_addresses: policy.allow_private_addresses,
+                region: region.into(),
+                bucket: bucket.into(),
+                prefix: String::new(),
+                mode: MemberMode::Managed,
+                weight: 1,
+                capacity_limit: None,
+                failure_domain: None,
+                conditional_writes: ConditionalWriteSupport::Unknown,
+                max_object_bytes: None,
+                max_parts: PROVIDER_MAX_PARTS,
+                supports_multipart: true,
+                cost: Cost::default(),
+            },
+        }
     }
 
     /// The host policy this member was accepted under.
@@ -381,6 +402,30 @@ impl MemberSpec {
     /// The `(endpoint, bucket, prefix)` triple that must be unique in a pool.
     pub fn location_key(&self) -> (&str, &str, &str) {
         (self.endpoint.as_str(), &self.bucket, &self.prefix)
+    }
+}
+
+/// A member being filled in before its single check.
+///
+/// The endpoint flags are fixed by [`MemberSpec::builder`] because a member's
+/// endpoint is only valid relative to them. Set the remaining fields on
+/// [`spec_mut`](MemberBuilder::spec_mut) and call [`build`](MemberBuilder::build)
+/// once; that is the one place the whole spec is validated.
+#[derive(Debug, Clone)]
+pub struct MemberBuilder {
+    spec: MemberSpec,
+}
+
+impl MemberBuilder {
+    /// The spec while it is still unchecked: set the optional fields here.
+    pub fn spec_mut(&mut self) -> &mut MemberSpec {
+        &mut self.spec
+    }
+
+    /// Validate everything once, with the endpoint flags already in place.
+    pub fn build(self) -> Result<MemberSpec, MemberError> {
+        self.spec.validate()?;
+        Ok(self.spec)
     }
 }
 
@@ -620,6 +665,36 @@ mod tests {
         );
         spec.allow_private_addresses = true;
         assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn the_builder_takes_the_policy_before_the_single_validation() {
+        let policy = HostPolicy::strict().with_private_addresses();
+        let endpoint = Endpoint::parse("https://192.168.1.20:9000", &policy).unwrap();
+        let spec = MemberSpec::builder(
+            MemberId::new("lan").unwrap(),
+            ProviderKind::Minio,
+            endpoint.clone(),
+            policy,
+            "auto",
+            "lan-bucket",
+        )
+        .build()
+        .unwrap();
+        assert!(spec.allow_private_addresses);
+        assert_eq!(spec.endpoint, endpoint);
+
+        // the strict default still refuses a private endpoint, as `new` always did
+        assert!(matches!(
+            MemberSpec::new(
+                MemberId::new("lan").unwrap(),
+                ProviderKind::Minio,
+                endpoint,
+                "auto",
+                "lan-bucket",
+            ),
+            Err(MemberError::Endpoint(EndpointError::PrivateAddress { .. }))
+        ));
     }
 
     #[test]
