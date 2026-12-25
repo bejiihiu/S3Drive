@@ -462,3 +462,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// The same digest in the spelling a provider checksum travels in: base64. Hex is for
+/// the assertions that compare digests as text; anything that goes into a `Checksum`,
+/// a request or a header is spelled this way.
+pub fn sha256_wire(data: &[u8]) -> String {
+    s3drive_core::Checksum::from_digest(
+        s3drive_core::ChecksumAlgorithm::Sha256,
+        &sha2::Sha256::digest(data),
+    )
+    .expect("a sha256 digest is a checksum")
+    .value()
+    .to_owned()
+}

@@ -239,12 +239,20 @@ mod tests {
 
     #[test]
     fn first_checksum_picks_first_reported() {
+        // a provider answers base64 ("d41d8cd9..." is the md5 of nothing); the first
+        // algorithm with a value wins, and a value nobody can read is not a value
         let reported = [
             (ChecksumAlgorithm::Sha256, None),
-            (ChecksumAlgorithm::Md5, Some("d41d8cd9")),
+            (ChecksumAlgorithm::Md5, Some("1B2M2Y8AsgTpgAmY7PhCfg==")),
         ];
         let picked = first_checksum(&reported).unwrap().unwrap();
-        assert_eq!(picked.algorithm(), ChecksumAlgorithm::Md5);
+        assert_eq!(picked.clone().algorithm(), ChecksumAlgorithm::Md5);
+        assert_eq!(picked.value(), "1B2M2Y8AsgTpgAmY7PhCfg==");
+        assert!(
+            first_checksum(&[(ChecksumAlgorithm::Md5, Some("not base64 at all"))]).is_err(),
+            "a value in a shape this build cannot read is refused loudly, not carried \
+             into a comparison"
+        );
         assert!(
             first_checksum(&[(ChecksumAlgorithm::Sha256, None)])
                 .unwrap()
