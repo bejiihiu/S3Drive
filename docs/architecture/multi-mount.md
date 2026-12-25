@@ -30,6 +30,10 @@ Why this shape and not the others:
 
 ## What the code does today
 
+> **Status:** this table is the state the design was written against and is
+> kept as a record. The design has landed — see the CHANGELOG entries for
+> multi-volume mounts. `docs/cli.md` describes the surface as it is now.
+
 | Fact | Where |
 | --- | --- |
 | `mount --all` exists in the clap tree and is refused at runtime | `s3drive-cli/src/cli.rs`, `src/mount.rs` |

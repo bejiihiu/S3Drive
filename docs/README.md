@@ -22,6 +22,10 @@ why it was chosen.
 - [Consistency and recovery](architecture/consistency-and-recovery.md)
   — the transaction journal, the atomic commit, the two recovery paths,
   conflict resolution, orphan sweeps and the fault-injection evidence.
+- [Multi-volume mounts](architecture/multi-mount.md) — why one process per
+  mounted volume stays the invariant, how `mount --all` supervises them
+  with a job object and one wait call, and what `unmount --all`, `mounts`
+  and an update do with them.
 - [Windows compatibility](compatibility.md) — what a mounted volume
   supports, what it refuses and with which status, and the known
   differences from NTFS.

@@ -615,7 +615,7 @@ Installed
   ok   config       C:\ProgramData\S3Drive\config.toml
   ok   credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   ok   manifest     C:\ProgramData\S3Drive\install-manifest.toml
-  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in
+  ok   logon task   S3Drive-Mount runs `mount --all` at sign-in: every enabled mount
 
   press Enter to close
 ```
