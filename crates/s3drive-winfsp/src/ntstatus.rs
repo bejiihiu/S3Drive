@@ -23,9 +23,9 @@ use s3drive_storage::StorageError;
 use windows::Win32::Foundation::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_CANCELLED, STATUS_CRC_ERROR, STATUS_DELETE_PENDING,
     STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_FILE_LOCK_CONFLICT, STATUS_INSUFFICIENT_RESOURCES, STATUS_INTERNAL_ERROR,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_IO_TIMEOUT,
-    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+    STATUS_FILE_LOCK_CONFLICT, STATUS_FILE_TOO_LARGE, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INTERNAL_ERROR, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
+    STATUS_IO_TIMEOUT, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_OBJECT_PATH_NOT_FOUND, STATUS_UNEXPECTED_NETWORK_ERROR,
 };
@@ -84,6 +84,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         FsError::WriteOverflow { .. } => STATUS_INVALID_PARAMETER,
         FsError::Conflict { .. } => STATUS_FILE_LOCK_CONFLICT,
         FsError::ConditionalWritesUnavailable { .. } => STATUS_MEDIA_WRITE_PROTECTED,
+        // the endpoint has nowhere to put an object this size: windows has a
+        // status for exactly that, and an app can act on it (split, or skip)
+        FsError::MultipartUnavailable { .. } => STATUS_FILE_TOO_LARGE,
         FsError::Cancelled => STATUS_CANCELLED,
         // the engine's own store deadline expired; the adapter's backstop uses
         // the same status, so it does not matter which layer gave up
