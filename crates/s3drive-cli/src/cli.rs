@@ -45,6 +45,9 @@ pub enum Command {
     /// Look at or trim the on-disk block cache.
     #[command(subcommand)]
     Cache(CacheCommand),
+    /// See and decide the writes that found somebody else's version.
+    #[command(subcommand)]
+    Conflicts(ConflictsCommand),
     /// Config, service, cache and engine state on one screen.
     Status {
         /// Mount to look at; every configured one by default.
@@ -252,6 +255,39 @@ pub enum ConfigCommand {
     /// Print the effective configuration: defaults, then the file, then the
     /// environment.
     Show,
+}
+
+/// `s3drive conflicts`: the files a commit could not publish, and the decision
+/// a person makes about them.
+#[derive(Debug, Subcommand)]
+pub enum ConflictsCommand {
+    /// List the conflicts still waiting for a decision.
+    List {
+        /// Mount to look at; optional when only one is configured.
+        name: Option<String>,
+        /// Print the list as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep one side of a conflict and settle the file.
+    Resolve {
+        /// Mount the conflict belongs to.
+        name: String,
+        /// Record id, as `conflicts list` prints it.
+        id: String,
+        /// Which version to keep.
+        #[arg(long, value_enum)]
+        keep: ConflictKeep,
+    },
+}
+
+/// Which side of a conflict a person chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConflictKeep {
+    /// Keep the edit made on this machine; upload it over the object.
+    Local,
+    /// Keep the version in the bucket; drop the local staging bytes.
+    Remote,
 }
 
 #[cfg(test)]

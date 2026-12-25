@@ -2495,6 +2495,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
  "windows 0.101.0",
 ]
 

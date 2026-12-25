@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod conflicts;
 pub mod credentials;
 pub mod dispatch;
 pub mod doctor;
@@ -30,8 +31,8 @@ pub mod stop;
 pub mod supervise;
 
 pub use cli::{
-    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, ServiceCommand,
-    StartMode,
+    AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, ConflictKeep, ConflictsCommand,
+    MetricsArgs, ServiceCommand, StartMode,
 };
 #[cfg(feature = "update")]
 pub use cli::{UpdateArgs, UpdateCommand};
@@ -67,6 +68,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Update(args) => run_update(args.command),
         Cmd::Config(command) => run_config(command, &config_path),
         Cmd::Cache(command) => run_cache(command, &config_path),
+        Cmd::Conflicts(command) => conflicts::run(command, &config_path),
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor => run_doctor(&config_path),
         Cmd::Probe { mount, write } => probe::run(&config_path, mount.as_deref(), write),
