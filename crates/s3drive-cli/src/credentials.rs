@@ -67,6 +67,8 @@ mod tests {
             retry: s3drive_config::RetryConfig::default(),
             capabilities: s3drive_config::CapabilitiesConfig::default(),
             unconditional_commits: false,
+            revalidate_on_open: true,
+            revalidate_ttl_ms: s3drive_config::mount::DEFAULT_REVALIDATE_TTL_MS,
             use_installer_credentials: use_installer,
             credentials_file,
             pins: Vec::new(),

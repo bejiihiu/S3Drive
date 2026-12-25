@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -77,6 +77,10 @@ pub struct FakeStore {
     /// Calls of each shape: how a commit went out is a behaviour, not an
     /// implementation detail.
     puts: AtomicUsize,
+    heads: AtomicUsize,
+    /// A provider that answers every `head` with a service error: the
+    /// "bucket is down, the volume is not" case.
+    head_broken: AtomicBool,
     multiparts: AtomicUsize,
     parts: AtomicUsize,
     parts_in_flight: AtomicUsize,
@@ -112,6 +116,8 @@ impl FakeStore {
             fault_flag: AtomicU8::new(0),
             delay_ms: AtomicU64::new(0),
             puts: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+            head_broken: AtomicBool::new(false),
             multiparts: AtomicUsize::new(0),
             parts: AtomicUsize::new(0),
             parts_in_flight: AtomicUsize::new(0),
@@ -125,6 +131,18 @@ impl FakeStore {
     /// How many `put` calls the store answered.
     pub fn put_count(&self) -> usize {
         self.puts.load(Ordering::SeqCst)
+    }
+
+    /// How many `head` calls the store answered.
+    pub fn head_count(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    /// Answer every `head` with a service error, as an endpoint that is down
+    /// does (everything else keeps working, so the test can tell a dead
+    /// bucket from a dead volume).
+    pub fn set_head_broken(&self, broken: bool) {
+        self.head_broken.store(broken, Ordering::SeqCst);
     }
 
     /// How many multipart uploads were started.
@@ -232,6 +250,12 @@ impl FakeStore {
             },
         );
         etag
+    }
+
+    /// Somebody else deleted the object (a lifecycle rule, another client,
+    /// a hand in the console).
+    pub fn external_delete(&self, key: &str) {
+        self.state.lock().unwrap().objects.remove(key);
     }
 
     pub fn upload_count(&self) -> usize {
@@ -373,6 +397,14 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<ObjectMetadata>> {
         Box::pin(async move {
+            self.heads.fetch_add(1, Ordering::SeqCst);
+            self.wait().await;
+            if self.head_broken.load(Ordering::SeqCst) {
+                return Err(StorageError::provider(
+                    Some("ServiceUnavailable".into()),
+                    "the endpoint is down",
+                ));
+            }
             let state = self.state.lock().unwrap();
             let Some(object) = state.objects.get(request.key.as_str()) else {
                 return Err(not_found(&request.key));

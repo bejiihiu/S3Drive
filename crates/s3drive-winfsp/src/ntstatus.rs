@@ -79,6 +79,9 @@ pub fn status_for(error: &FsError) -> NTSTATUS {
         // the name is on its way out: windows refuses a new handle with this
         // status and keeps the handles that already have the file
         FsError::DeletePending { .. } => STATUS_DELETE_PENDING,
+        // the index says the file is there, the bucket disagrees: an open must
+        // not turn a vanished object into an empty file
+        FsError::NotFound { .. } => STATUS_OBJECT_NAME_NOT_FOUND,
         FsError::HandleClosed => STATUS_INVALID_HANDLE,
         FsError::NotWritable { .. } => STATUS_ACCESS_DENIED,
         FsError::WriteOverflow { .. } => STATUS_INVALID_PARAMETER,

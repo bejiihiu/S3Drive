@@ -54,6 +54,11 @@ pub const DEFAULT_PUT_THRESHOLD: u64 = 8 * 1024 * 1024;
 /// parallelism than any link needs and still a bounded half gigabyte.
 pub const MAX_PART_CONCURRENCY: usize = 16;
 
+/// How long one look at an object's metadata stands by default. Five seconds
+/// is shorter than a person notices and longer than a burst of opens during
+/// one program start, which is the traffic this check exists for.
+pub const DEFAULT_REVALIDATE_TTL: Duration = Duration::from_secs(5);
+
 /// How the engine is wired.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -83,6 +88,15 @@ pub struct EngineConfig {
     /// rolled back on expiry: staging and journal stay put and recovery can
     /// pick the operation up.
     pub store_timeout: Option<Duration>,
+    /// Ask the bucket what an object looks like the first time a file is
+    /// opened or asked about, and adopt a size/revision that moved. On by
+    /// default: without it a stale index hands out a size and an etag that
+    /// only the next commit would find out about.
+    pub revalidate_on_open: bool,
+    /// How long one such answer stands before the next look asks again.
+    /// [`Duration::ZERO`] asks on every open (and on every `getattr`), which
+    /// is one `head` per call — the honest cost, not the default.
+    pub revalidate_ttl: Duration,
 }
 
 impl EngineConfig {
@@ -96,7 +110,25 @@ impl EngineConfig {
             put_threshold: DEFAULT_PUT_THRESHOLD,
             unconditional_commits: false,
             store_timeout: None,
+            revalidate_on_open: true,
+            revalidate_ttl: DEFAULT_REVALIDATE_TTL,
         }
+    }
+
+    /// Turn the look-at-open on or off. Off is the cheap mode: the index is
+    /// the only answer, and an external change is found out at the next
+    /// commit (as a conflict) instead of at the next open.
+    #[must_use]
+    pub fn with_revalidate_on_open(mut self, check: bool) -> Self {
+        self.revalidate_on_open = check;
+        self
+    }
+
+    /// How long one look stands. [`Duration::ZERO`] looks every time.
+    #[must_use]
+    pub fn with_revalidate_ttl(mut self, ttl: Duration) -> Self {
+        self.revalidate_ttl = ttl;
+        self
     }
 
     /// Cap every store call at `limit`.
@@ -258,6 +290,9 @@ pub(crate) struct Inner {
     pub(crate) config: EngineConfig,
     pub(crate) block_size: u64,
     pub(crate) entries: Mutex<HashMap<EntryId, Arc<OpenEntry>>>,
+    /// When each entry was last checked against the bucket (see
+    /// [`crate::revalidate`]).
+    pub(crate) revalidated: Mutex<crate::revalidate::Stamps>,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -295,6 +330,7 @@ impl FileEngine {
                 config,
                 block_size,
                 entries: Mutex::new(HashMap::new()),
+                revalidated: Mutex::new(crate::revalidate::Stamps::default()),
                 cancel,
             }),
         })
@@ -324,6 +360,7 @@ impl FileEngine {
                 config,
                 block_size,
                 entries: Mutex::new(HashMap::new()),
+                revalidated: Mutex::new(crate::revalidate::Stamps::default()),
                 cancel,
             }),
         })
@@ -351,14 +388,23 @@ impl FileEngine {
 
     /// Open a file by logical path.
     ///
+    /// The entry is checked against the bucket before the handle exists (see
+    /// [`FileEngine::config`]'s `revalidate_on_open`): a size or revision
+    /// another client moved is adopted here, so the caller is not handed the
+    /// state of a file that nobody has looked at since.
+    ///
     /// # Errors
     ///
     /// [`FsError::Index`] when the path does not resolve or names a
     /// directory, [`FsError::DeletePending`] when the entry is marked for
-    /// deletion, io errors adopting a leftover staging file.
+    /// deletion, [`FsError::NotFound`] when the object is gone from the
+    /// bucket, io errors adopting a leftover staging file.
     pub async fn open(&self, path: &str, access: Access) -> Result<FileHandle> {
-        let entry = self.inner.resolve(path).await?;
-        self.open_entry(entry, access).await
+        let entry = self
+            .inner
+            .revalidate(self.inner.resolve(path).await?)
+            .await?;
+        self.attach(entry, access).await
     }
 
     /// Open a file by entry id (the WinFsp adapter's usual entry point).
@@ -366,8 +412,15 @@ impl FileEngine {
     /// # Errors
     ///
     /// [`FsError::NotAFile`] for directories, [`FsError::DeletePending`] when
-    /// the entry is marked for deletion.
+    /// the entry is marked for deletion, [`FsError::NotFound`] when the
+    /// object is gone from the bucket.
     pub async fn open_entry(&self, entry: EntryRecord, access: Access) -> Result<FileHandle> {
+        let entry = self.inner.revalidate(entry).await?;
+        self.attach(entry, access).await
+    }
+
+    /// Turn a resolved (and now revalidated) entry into a handle.
+    async fn attach(&self, entry: EntryRecord, access: Access) -> Result<FileHandle> {
         if entry.kind != EntryKind::File {
             return crate::observe::open(Err(FsError::NotAFile { id: entry.id }));
         }
@@ -385,9 +438,13 @@ impl FileEngine {
     ///
     /// # Errors
     ///
-    /// [`FsError::Index`] when the path does not resolve.
+    /// [`FsError::Index`] when the path does not resolve, [`FsError::NotFound`]
+    /// when the object behind a committed entry is gone from the bucket.
     pub async fn getattr(&self, path: &str) -> Result<EntryRecord> {
-        let entry = self.inner.resolve(path).await?;
+        let entry = self
+            .inner
+            .revalidate(self.inner.resolve(path).await?)
+            .await?;
         Ok(self.inner.with_pending_size(entry).await)
     }
 
@@ -395,9 +452,10 @@ impl FileEngine {
     ///
     /// # Errors
     ///
-    /// [`FsError::Index`] when the id is gone.
+    /// [`FsError::Index`] when the id is gone, [`FsError::NotFound`] when the
+    /// object behind it is gone from the bucket.
     pub async fn getattr_by_id(&self, id: EntryId) -> Result<EntryRecord> {
-        let entry = self.inner.entry(id).await?;
+        let entry = self.inner.revalidate(self.inner.entry(id).await?).await?;
         Ok(self.inner.with_pending_size(entry).await)
     }
 

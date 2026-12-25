@@ -84,6 +84,15 @@ pub enum FsError {
         /// The entry that is going away.
         id: EntryId,
     },
+    /// The object an entry names is no longer in the bucket. the entry itself
+    /// is still in the index (nothing here deletes it), but opening it would
+    /// hand the caller an empty file where their data used to be, so the
+    /// answer is a typed not-found instead.
+    #[error("entry {id} names an object that is no longer in the bucket")]
+    NotFound {
+        /// The entry whose object vanished.
+        id: EntryId,
+    },
     /// The handle was already closed.
     #[error("file handle is closed")]
     HandleClosed,

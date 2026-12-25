@@ -284,6 +284,19 @@ fn default_enabled() -> bool {
     true
 }
 
+/// Five seconds: shorter than a person notices a stale size, longer than a
+/// burst of opens during one program start — which is the traffic the check
+/// exists for.
+pub const DEFAULT_REVALIDATE_TTL_MS: u64 = 5_000;
+
+fn default_revalidate_on_open() -> bool {
+    true
+}
+
+fn default_revalidate_ttl_ms() -> u64 {
+    DEFAULT_REVALIDATE_TTL_MS
+}
+
 /// Size a mount reports to the OS when the document does not say otherwise.
 ///
 /// Public because the installer writes whole documents and must fill the field
@@ -350,6 +363,19 @@ pub struct MountConfig {
     /// provider's last-writer-wins behaviour.
     #[serde(default)]
     pub unconditional_commits: bool,
+    /// Ask the bucket what a file looks like the first time it is opened (or
+    /// asked about), instead of trusting the index until the next write.
+    /// On by default. Off is the cheap mode: no `head` on open, and an
+    /// external change is found at the next commit, as a conflict.
+    #[serde(default = "default_revalidate_on_open")]
+    pub revalidate_on_open: bool,
+    /// How long one such look stands before the next open asks again. `0`
+    /// asks every time (one `head` per open, which is the honest cost); the
+    /// default value is short enough that a person never sees a stale size and
+    /// long enough that a burst of opens during one program start costs one
+    /// call.
+    #[serde(default = "default_revalidate_ttl_ms")]
+    pub revalidate_ttl_ms: u64,
     /// Read the keys from the DPAPI file the installer wrote. Off means "use
     /// whatever the SDK's default chain finds" (environment, shared config,
     /// IMDS), which is how a hand-configured machine or a dev box signs
@@ -579,6 +605,8 @@ mod tests {
             retry: RetryConfig::default(),
             capabilities: CapabilitiesConfig::default(),
             unconditional_commits: false,
+            revalidate_on_open: true,
+            revalidate_ttl_ms: default_revalidate_ttl_ms(),
             use_installer_credentials: true,
             credentials_file: None,
             pins: Vec::new(),
@@ -649,6 +677,26 @@ mod tests {
         mount = valid_mount();
         mount.retry.max_backoff_ms = 1;
         assert!(mount.validate("m").is_err());
+    }
+
+    #[test]
+    fn an_open_rechecks_the_bucket_unless_the_document_says_otherwise() {
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert!(
+            bare.revalidate_on_open,
+            "a fresh mount asks before it trusts"
+        );
+        assert_eq!(bare.revalidate_ttl_ms, 5_000);
+
+        let tuned: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             revalidate_on_open = false\nrevalidate_ttl_ms = 0\n",
+        )
+        .unwrap();
+        assert!(!tuned.revalidate_on_open);
+        assert_eq!(tuned.revalidate_ttl_ms, 0, "zero means every open");
+        assert!(tuned.validate("m").is_ok());
     }
 
     #[test]

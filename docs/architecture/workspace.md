@@ -183,7 +183,7 @@ checksums = []
 addressing = "auto"                 # auto / path
 ```
 
-Three more keys live on `[mounts.<name>]` itself rather than in the
+A few more keys live on `[mounts.<name>]` itself rather than in the
 capabilities table, because they decide what the volume may do rather than
 what the endpoint is:
 
@@ -193,6 +193,8 @@ what the endpoint is:
 unconditional_commits = false       # the documented escape hatch
 use_installer_credentials = true    # read the DPAPI file setup wrote
 # credentials_file = "D:/s3drive/credentials.dpapi"   # default: ProgramData
+revalidate_on_open = true           # ask the bucket on the first open
+revalidate_ttl_ms = 5000            # how long one answer stands; 0 = every open
 ```
 
 A deadline that expires fails the adapter operation with

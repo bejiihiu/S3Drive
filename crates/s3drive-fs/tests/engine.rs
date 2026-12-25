@@ -217,10 +217,11 @@ async fn a_moved_object_turns_a_commit_into_a_conflict() {
     first.close().await.unwrap();
     let base = h.engine.getattr_by_id(file.id).await.unwrap().revision;
 
-    // somebody else overwrites the object between our write and our flush
-    h.store.external_put(&file.object_key, &theirs);
-
+    // somebody else overwrites the object while our writer already holds the
+    // file: the open adopted nothing (a live write keeps its base), so the
+    // commit is based on the revision we committed and must be refused
     let writer = h.engine.open("c.txt", Access::ReadWrite).await.unwrap();
+    h.store.external_put(&file.object_key, &theirs);
     writer.write_at(0, &local).await.unwrap();
     let error = writer.flush().await.unwrap_err();
     assert!(

@@ -72,7 +72,10 @@ async fn a_committed_put_is_settled_instead_of_failing() {
         !staged_path(&h, file.id).exists(),
         "staging must not stay behind"
     );
-    let entry = h.engine.getattr_by_id(file.id).await.unwrap();
+    // read the stored entry, not through a `getattr`: a getattr now asks the
+    // bucket and would adopt the etag this fixture put there, and the claim
+    // here is about what *recovery* left in the index
+    let entry = h.index.lock().await.get(file.id).unwrap();
     assert_eq!(entry.size, PAYLOAD.len() as u64);
     assert_eq!(
         entry.revision, committed,
