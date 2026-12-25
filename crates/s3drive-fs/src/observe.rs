@@ -17,7 +17,7 @@
 mod imp {
     use std::time::Instant;
 
-    use s3drive_telemetry::metrics::{ErrorClass, InFlightGuard, Metrics, RecoveryOutcome};
+    use s3drive_telemetry::metrics::{ErrorClass, GaugeGuard, Metrics, RecoveryOutcome};
 
     use crate::error::{FsError, Result};
     use crate::recovery::RecoveryReport;
@@ -103,8 +103,33 @@ mod imp {
     }
 
     /// Count one engine call as in flight until the guard drops.
-    pub(crate) fn inflight() -> InFlightGuard {
+    pub(crate) fn inflight() -> GaugeGuard {
         Metrics::new().fs_op_started()
+    }
+
+    /// A content read that came back (`Some(bytes)`) or failed (`None`).
+    pub(crate) fn read_finished(bytes: Option<u64>, started: Instant) {
+        Metrics::new().fs_read_finished(bytes, started.elapsed());
+    }
+
+    /// A content write that came back (`Some(bytes)`) or failed (`None`).
+    pub(crate) fn write_finished(bytes: Option<u64>, started: Instant) {
+        Metrics::new().fs_write_finished(bytes, started.elapsed());
+    }
+
+    /// One metadata lookup against the index.
+    pub(crate) fn metadata(started: Instant) {
+        Metrics::new().fs_metadata_finished(started.elapsed());
+    }
+
+    /// One commit queued for upload, counted until the guard drops.
+    pub(crate) fn upload_queued() -> GaugeGuard {
+        Metrics::new().fs_upload_queued()
+    }
+
+    /// One multipart part on the wire, counted until the guard drops.
+    pub(crate) fn upload_active() -> GaugeGuard {
+        Metrics::new().fs_upload_active()
     }
 }
 
@@ -137,9 +162,26 @@ mod imp {
     pub(crate) fn inflight() -> InFlight {
         InFlight
     }
+
+    pub(crate) fn read_finished(_bytes: Option<u64>, _started: Instant) {}
+
+    pub(crate) fn write_finished(_bytes: Option<u64>, _started: Instant) {}
+
+    pub(crate) fn metadata(_started: Instant) {}
+
+    pub(crate) fn upload_queued() -> InFlight {
+        InFlight
+    }
+
+    pub(crate) fn upload_active() -> InFlight {
+        InFlight
+    }
 }
 
-pub(crate) use imp::{commit, error, inflight, open, recovery, write};
+pub(crate) use imp::{
+    commit, error, inflight, metadata, open, read_finished, recovery, upload_active, upload_queued,
+    write, write_finished,
+};
 
 #[cfg(all(test, feature = "metrics"))]
 mod tests {

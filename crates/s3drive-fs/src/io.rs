@@ -82,6 +82,11 @@ impl Inner {
     }
 
     /// Read `len` bytes at `offset` from the file's logical content.
+    ///
+    /// This is the engine's own read: the commit's part assembly uses it to
+    /// pull staged bytes back out, so it is not what the operator's read
+    /// throughput is measured on. [`Inner::read_range_counted`] wraps it for
+    /// the handle paths.
     pub(crate) async fn read_range(
         &self,
         entry: &s3drive_namespace::EntryRecord,
@@ -138,6 +143,26 @@ impl Inner {
         Ok(out.freeze())
     }
 
+    /// [`Inner::read_range`] as the adapter asks for it: one latency sample,
+    /// and the bytes counted when the read came back. The commit's part
+    /// assembly calls `read_range` directly, so uploading a file does not show
+    /// up as somebody reading it.
+    pub(crate) async fn read_range_counted(
+        &self,
+        entry: &s3drive_namespace::EntryRecord,
+        staging: Option<&mut Staging>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes> {
+        let started = std::time::Instant::now();
+        let result = self.read_range(entry, staging, offset, len).await;
+        crate::observe::read_finished(
+            result.as_ref().ok().map(|bytes| bytes.len() as u64),
+            started,
+        );
+        result
+    }
+
     /// One block of committed content, clamped to the entry's committed size
     /// and zero-filled when there is nothing to read there.
     async fn read_committed_block(
@@ -191,6 +216,24 @@ impl Inner {
     ///
     /// staging io failures, committed-block read failures, offset overflow.
     pub(crate) async fn write_locked(
+        &self,
+        entry: &s3drive_namespace::EntryRecord,
+        state: &mut OpenState,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize> {
+        let started = std::time::Instant::now();
+        let result = self.write_staged(entry, state, offset, data).await;
+        crate::observe::write_finished(
+            result.as_ref().ok().map(|written| *written as u64),
+            started,
+        );
+        result
+    }
+
+    /// The write itself: everything [`Inner::write_locked`] promises minus the
+    /// measurement around it.
+    async fn write_staged(
         &self,
         entry: &s3drive_namespace::EntryRecord,
         state: &mut OpenState,

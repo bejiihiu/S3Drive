@@ -613,20 +613,29 @@ impl Inner {
 
     /// Fetch an entry, cloning out of the index lock.
     pub(crate) async fn entry(&self, id: EntryId) -> Result<EntryRecord> {
+        let started = std::time::Instant::now();
         let index = self.index.lock().await;
-        index.get(id).map_err(FsError::from)
+        let result = index.get(id).map_err(FsError::from);
+        crate::observe::metadata(started);
+        result
     }
 
     /// Fetch an entry, `None` if it is gone.
     pub(crate) async fn entry_opt(&self, id: EntryId) -> Result<Option<EntryRecord>> {
+        let started = std::time::Instant::now();
         let index = self.index.lock().await;
-        index.get_entry(id).map_err(FsError::from)
+        let result = index.get_entry(id).map_err(FsError::from);
+        crate::observe::metadata(started);
+        result
     }
 
     /// Resolve a logical path from the root.
     pub(crate) async fn resolve(&self, path: &str) -> Result<EntryRecord> {
+        let started = std::time::Instant::now();
         let index = self.index.lock().await;
-        index.resolve_path_str(path).map_err(FsError::from)
+        let result = index.resolve_path_str(path).map_err(FsError::from);
+        crate::observe::metadata(started);
+        result
     }
 
     /// Overlay the pending local size, if any, onto an entry record. a file

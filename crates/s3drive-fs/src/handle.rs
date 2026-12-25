@@ -145,7 +145,9 @@ impl FileHandle {
         } else {
             None
         };
-        self.inner.read_range(&entry, staging, offset, len).await
+        self.inner
+            .read_range_counted(&entry, staging, offset, len)
+            .await
     }
 
     /// Write at the cursor and advance it.
