@@ -46,6 +46,12 @@
 //! maintenance runs lazily on access, and warming is driven by the explicit
 //! [`CacheEngine::prefetch`] API which the caller can cancel.
 //!
+//! Keeping a file on disk on purpose is the pinned flag, and it comes in two
+//! shapes: [`CacheEngine::pin_blocks_of`] for a live engine, and
+//! [`pin_file_blocks_in_dir`] for a command line that has no engine at all.
+//! Both are the same flag eviction already respects, so a pin never introduces
+//! a second policy -- see the `disk::pin` module.
+//!
 //! All failures are [`CacheError`]; integrity failures are always treated as
 //! a miss, never as data.
 
@@ -65,7 +71,10 @@ mod prefetch;
 mod range;
 
 pub use config::{CacheConfig, CacheMode};
-pub use disk::{CacheClearReport, CacheDirReport, clear_cache_dir_clean, inspect_cache_dir};
+pub use disk::{
+    CacheClearReport, CacheDirReport, PinAction, PinReport, clear_cache_dir_clean,
+    inspect_cache_dir, pin_file_blocks_in_dir,
+};
 pub use engine::{BlockData, BlockSource, CacheEngine, PrefetchReport};
 pub use error::CacheError;
 pub use fetcher::{BlockFetchError, BlockFetcher, FetchRequest};
@@ -126,6 +135,32 @@ mod tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 // Return exactly one block's worth of deterministic payload.
                 Ok(Bytes::from(vec![0x42u8; block_size as usize]))
+            })
+        }
+    }
+
+    /// Answers one block and cancels the caller on the way out: the
+    /// deterministic stand-in for "the user hit Ctrl+C while warming".
+    struct CancellingFetcher {
+        token: CancellationToken,
+        block_size: u64,
+    }
+
+    impl CancellingFetcher {
+        fn new(token: CancellationToken, block_size: u64) -> Arc<Self> {
+            Arc::new(Self { token, block_size })
+        }
+    }
+
+    impl BlockFetcher for CancellingFetcher {
+        fn fetch_block<'a>(
+            &'a self,
+            _request: &'a FetchRequest,
+            _token: CancellationToken,
+        ) -> BoxFuture<'a, Result<Bytes, BlockFetchError>> {
+            Box::pin(async move {
+                self.token.cancel();
+                Ok(Bytes::from(vec![0x42u8; self.block_size as usize]))
             })
         }
     }
@@ -665,5 +700,208 @@ mod tests {
         }
 
         std::fs::remove_file(&root).unwrap();
+    }
+
+    /// Pinning is the whole point of the feature: a block held on purpose must
+    /// outlive pressure that would take every clean block out. The budget here
+    /// is two blocks, so the third insert is eviction pressure by construction
+    /// -- no sleeps, no timing.
+    #[tokio::test]
+    async fn pinning_a_file_keeps_its_blocks_under_pressure() {
+        let block_size = 16u64;
+        let root = std::env::temp_dir().join(format!("s3drive-cache-pin-{}", FileId::new_v7()));
+        let config = CacheConfig::new(
+            block_size,
+            4 * block_size,
+            2 * block_size,
+            CacheMode::Standard,
+        )
+        .unwrap();
+        let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
+            .await
+            .unwrap();
+
+        let kept = test_file();
+        let other = FileId::from_uuid(uuid::Uuid::from_bytes([9u8; 16]));
+        let revision = rev("\"v1\"");
+        let kept_keys: Vec<BlockKey> = (0..2)
+            .map(|index| BlockKey::new(kept, revision.clone(), index))
+            .collect();
+        for key in &kept_keys {
+            engine
+                .put_block(key, Bytes::from(vec![1u8; block_size as usize]), false)
+                .await
+                .unwrap();
+        }
+
+        let pinned = engine.pin_blocks_of(kept).await.unwrap();
+        assert_eq!(pinned.blocks, 2);
+        assert_eq!(pinned.changed, 2);
+        assert_eq!(pinned.unchanged, 0);
+        assert_eq!(pinned.bytes, 2 * block_size);
+        assert_eq!(engine.pinned_bytes(), 2 * block_size);
+
+        // pressure: the unpinned blocks of another file are the only candidates
+        for index in 0..2u64 {
+            let key = BlockKey::new(other, revision.clone(), index);
+            engine
+                .put_block(&key, Bytes::from(vec![2u8; block_size as usize]), false)
+                .await
+                .unwrap();
+        }
+        for key in &kept_keys {
+            assert!(
+                engine.contains_block(key).await,
+                "a pinned block must survive eviction pressure"
+            );
+        }
+        assert_eq!(
+            engine.disk().entry_count(),
+            2,
+            "only the pinned blocks can still be on disk"
+        );
+        assert_eq!(engine.pinned_bytes(), 2 * block_size);
+
+        // unpin hands them back: the next insert evicts from the same set
+        let unpinned = engine.unpin_blocks_of(kept).await.unwrap();
+        assert_eq!(unpinned.changed, 2);
+        assert_eq!(engine.pinned_bytes(), 0);
+        engine
+            .put_block(
+                &BlockKey::new(other, revision.clone(), 2),
+                Bytes::from(vec![2u8; block_size as usize]),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !engine.disk().contains(&kept_keys[0]),
+            "after unpin the block is ordinary eviction fodder again"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Staged bytes are protected by their own flag, so a pin must leave them
+    /// alone: a pin outliving the flush that frees a block would be a leak with
+    /// a friendly name.
+    #[tokio::test]
+    async fn a_pin_skips_dirty_blocks() {
+        let block_size = 16u64;
+        let root =
+            std::env::temp_dir().join(format!("s3drive-cache-pin-dirty-{}", FileId::new_v7()));
+        let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
+        let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
+            .await
+            .unwrap();
+
+        let key = test_key(0);
+        engine
+            .put_block(&key, Bytes::from(vec![3u8; block_size as usize]), true)
+            .await
+            .unwrap();
+
+        let report = engine.pin_blocks_of(test_file()).await.unwrap();
+        assert_eq!(report.blocks, 1);
+        assert_eq!(report.changed, 0);
+        assert_eq!(report.skipped_dirty, 1);
+        assert!(!engine.is_pinned(&key));
+        assert_eq!(engine.pinned_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Warming with the cache empty fetches everything; warming it again fetches
+    /// nothing and says so. The byte total is what the network actually moved,
+    /// which is the number a "prefetch before the flight" story is judged by.
+    #[tokio::test]
+    async fn prefetch_fills_the_cache_and_reports_what_it_moved() {
+        let block_size = 16u64;
+        let (engine, fetcher) = open_engine(block_size, 8 * block_size, CacheMode::Minimal).await;
+        let engine = Arc::new(engine);
+        let keys: Vec<BlockKey> = (0..4)
+            .map(|index| BlockKey::new(test_file(), rev("\"v1\""), index))
+            .collect();
+
+        let first = engine
+            .prefetch(keys.clone(), &CancellationToken::new())
+            .await;
+        assert_eq!(first.requested, 4);
+        assert_eq!(first.fetched_from_network, 4);
+        assert_eq!(first.fetched_bytes, 4 * block_size);
+        assert_eq!(first.already_cached, 0);
+        assert_eq!(first.failed, 0);
+        assert!(!first.cancelled);
+
+        let second = engine.prefetch(keys, &CancellationToken::new()).await;
+        assert_eq!(second.fetched_from_network, 0);
+        assert_eq!(second.already_cached, 4);
+        assert_eq!(second.fetched_bytes, 0);
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            4,
+            "the second pass is served from what the first one warmed"
+        );
+        assert_eq!(engine.stats().await.prefetch_fetches, 4);
+        assert_eq!(engine.stats().await.prefetch_bytes, 4 * block_size);
+    }
+
+    /// A token that fires early stops new launches and reports partial
+    /// progress: whatever got warmed stays warm, and the call does not pretend
+    /// it finished the list.
+    #[tokio::test]
+    async fn prefetch_stops_when_the_caller_cancels() {
+        let block_size = 16u64;
+        let token = CancellationToken::new();
+        let root = std::env::temp_dir().join(format!("s3drive-cache-pf-{}", FileId::new_v7()));
+        let config = CacheConfig::new(
+            block_size,
+            8 * block_size,
+            8 * block_size,
+            CacheMode::Minimal,
+        )
+        .unwrap();
+        let engine = Arc::new(
+            CacheEngine::open(
+                &root,
+                config,
+                CancellingFetcher::new(token.clone(), block_size),
+            )
+            .await
+            .unwrap(),
+        );
+        let keys: Vec<BlockKey> = (0..16)
+            .map(|index| BlockKey::new(test_file(), rev("\"v1\""), index))
+            .collect();
+
+        let report = engine.prefetch(keys, &token).await;
+        assert!(report.cancelled, "cancellation has to be reported");
+        assert_eq!(report.requested, 16);
+        assert!(
+            report.fetched_from_network < 16,
+            "a cancelled warm must not have fetched the whole list: {report:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Cancelling before the call starts fetches nothing at all -- the cheap
+    /// case that has to be cheap.
+    #[tokio::test]
+    async fn prefetch_on_a_cancelled_token_does_nothing() {
+        let block_size = 16u64;
+        let (engine, fetcher) = open_engine(block_size, 64, CacheMode::Minimal).await;
+        let engine = Arc::new(engine);
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let keys: Vec<BlockKey> = (0..4)
+            .map(|index| BlockKey::new(test_file(), rev("\"v1\""), index))
+            .collect();
+        let report = engine.prefetch(keys, &token).await;
+        assert!(report.cancelled);
+        assert_eq!(report.requested, 4);
+        assert_eq!(report.fetched_from_network, 0);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
     }
 }

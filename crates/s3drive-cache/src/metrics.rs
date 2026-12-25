@@ -64,6 +64,16 @@ mod emit {
     pub(super) fn write_failure() {
         Metrics::new().cache_write_failure();
     }
+
+    #[inline]
+    pub(super) fn prefetch(bytes: u64) {
+        Metrics::new().cache_prefetch(bytes);
+    }
+
+    #[inline]
+    pub(super) fn pinned_bytes(bytes: u64) {
+        Metrics::new().cache_pinned_bytes(bytes);
+    }
 }
 
 #[cfg(not(feature = "metrics"))]
@@ -91,6 +101,12 @@ mod emit {
 
     #[inline]
     pub(super) fn write_failure() {}
+
+    #[inline]
+    pub(super) fn prefetch(_bytes: u64) {}
+
+    #[inline]
+    pub(super) fn pinned_bytes(_bytes: u64) {}
 }
 
 /// Point-in-time copy of every counter plus current sizes.
@@ -119,6 +135,15 @@ pub struct CacheStats {
     /// anyway. A climbing counter means the cache is shrinking, not that
     /// anything is broken for the caller.
     pub write_failures: u64,
+    /// Blocks an explicit `prefetch` call fetched from the network.
+    pub prefetch_fetches: u64,
+    /// Bytes those prefetches carried (equal to the same blocks' sizes, so it
+    /// is a lower bound on what the network moved).
+    pub prefetch_bytes: u64,
+    /// Disk bytes held by pinned blocks right now. Pins are the one part of
+    /// the cache a person decides, so this is what tells them the decision is
+    /// still worth its disk.
+    pub pinned_bytes: u64,
     /// Whether the disk layer is in play. `false` means the cache opened
     /// degraded -- the block directory could not be opened -- and reads run
     /// from L1 and the network only.
@@ -143,6 +168,8 @@ pub(crate) struct CacheMetrics {
     evictions: AtomicU64,
     hash_failures: AtomicU64,
     write_failures: AtomicU64,
+    prefetch_fetches: AtomicU64,
+    prefetch_bytes: AtomicU64,
 }
 
 impl CacheMetrics {
@@ -190,11 +217,26 @@ impl CacheMetrics {
         emit::write_failure();
     }
 
+    /// One prefetched block and the bytes it carried.
+    pub(crate) fn prefetch(&self, bytes: u64) {
+        Self::inc(&self.prefetch_fetches);
+        self.prefetch_bytes.fetch_add(bytes, Ordering::Relaxed);
+        emit::prefetch(bytes);
+    }
+
+    /// Republish the pinned byte total. A gauge needs a writer that runs even
+    /// when nothing changed, and the snapshot is the one place that reads the
+    /// index anyway.
+    pub(crate) fn observe_pinned(&self, bytes: u64) {
+        emit::pinned_bytes(bytes);
+    }
+
     pub(crate) fn snapshot(
         &self,
         l1_bytes_estimate: u64,
         l2_bytes: u64,
         l2_entries: usize,
+        pinned_bytes: u64,
         mode: CacheMode,
         l2_available: bool,
     ) -> CacheStats {
@@ -208,6 +250,9 @@ impl CacheMetrics {
             evictions: load(&self.evictions),
             hash_failures: load(&self.hash_failures),
             write_failures: load(&self.write_failures),
+            prefetch_fetches: load(&self.prefetch_fetches),
+            prefetch_bytes: load(&self.prefetch_bytes),
+            pinned_bytes,
             l2_available,
             l1_bytes_estimate,
             l2_bytes,
@@ -241,6 +286,8 @@ mod tests {
             metrics.eviction();
             metrics.hash_failure();
             metrics.write_failure();
+            metrics.prefetch(4096);
+            metrics.observe_pinned(8192);
         });
 
         let snapshot = snapshotter.snapshot().into_vec();
@@ -263,8 +310,21 @@ mod tests {
         assert_eq!(recorded("s3drive_cache_evictions_total"), 1);
         assert_eq!(recorded("s3drive_cache_hash_failures_total"), 1);
         assert_eq!(recorded("s3drive_cache_write_failures_total"), 1);
+        assert_eq!(recorded("s3drive_cache_prefetch_fetches_total"), 1);
+        assert_eq!(recorded("s3drive_cache_prefetch_bytes_total"), 4096);
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|(key, ..)| key.key().name() == "s3drive_cache_pinned_bytes")
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Gauge(value) => value.into_inner(),
+                    other => panic!("the pinned total is not a gauge: {other:?}"),
+                }),
+            Some(8192.0),
+            "the pinned byte total has to reach the surface as a gauge"
+        );
 
-        let stats = metrics.snapshot(0, 0, 0, CacheMode::Standard, true);
+        let stats = metrics.snapshot(0, 0, 0, 8192, CacheMode::Standard, true);
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.l2_hits, 1);
         assert_eq!(stats.misses, 1);
@@ -273,6 +333,9 @@ mod tests {
         assert_eq!(stats.evictions, 1);
         assert_eq!(stats.hash_failures, 1);
         assert_eq!(stats.write_failures, 1);
+        assert_eq!(stats.prefetch_fetches, 1);
+        assert_eq!(stats.prefetch_bytes, 4096);
+        assert_eq!(stats.pinned_bytes, 8192);
         assert!(stats.l2_available);
     }
 }

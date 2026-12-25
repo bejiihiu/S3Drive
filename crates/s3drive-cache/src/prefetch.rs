@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{BlockSource, CacheEngine};
+use crate::engine::{BlockData, BlockSource, CacheEngine};
 use crate::error::CacheError;
 use crate::key::BlockKey;
 
@@ -20,6 +20,10 @@ use crate::key::BlockKey;
 pub struct PrefetchReport {
     pub requested: usize,
     pub fetched_from_network: usize,
+    /// Bytes the fetched blocks carried. What the network moved at the block
+    /// level: already-cached blocks contribute nothing, and a short last block
+    /// contributes what it actually is.
+    pub fetched_bytes: u64,
     pub already_cached: usize,
     pub failed: usize,
     pub cancelled: bool,
@@ -45,7 +49,7 @@ pub(crate) async fn prefetch(
         return report;
     }
     let concurrency = engine.config().prefetch_concurrency.max(1);
-    let mut set: JoinSet<Result<BlockSource, CacheError>> = JoinSet::new();
+    let mut set: JoinSet<Result<BlockData, CacheError>> = JoinSet::new();
     let mut iter = keys.into_iter();
     let mut exhausted = false;
     while !exhausted || !set.is_empty() {
@@ -66,18 +70,20 @@ pub(crate) async fn prefetch(
                 let Ok(_permit) = semaphore.acquire_owned().await else {
                     return Err(CacheError::Cancelled);
                 };
-                engine
-                    .get_block(&key, &task_token)
-                    .await
-                    .map(|block| block.source)
+                engine.get_block(&key, &task_token).await
             });
         }
         let Some(joined) = set.join_next().await else {
             break;
         };
         match joined {
-            Ok(Ok(source)) => match source {
-                BlockSource::Network => report.fetched_from_network += 1,
+            Ok(Ok(block)) => match block.source {
+                BlockSource::Network => {
+                    report.fetched_from_network += 1;
+                    let bytes = block.data.len() as u64;
+                    report.fetched_bytes += bytes;
+                    engine.metrics.prefetch(bytes);
+                }
                 BlockSource::Memory | BlockSource::Disk => report.already_cached += 1,
             },
             Ok(Err(CacheError::Cancelled)) => {

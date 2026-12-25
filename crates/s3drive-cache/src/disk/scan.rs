@@ -79,6 +79,10 @@ pub struct CacheDirReport {
     pub clean_bytes: u64,
     /// Data bytes belonging to valid dirty-or-pinned entries.
     pub protected_bytes: u64,
+    /// Data bytes belonging to valid pinned entries. An entry that is both
+    /// dirty and pinned counts here too: it is held on purpose, not just until
+    /// its flush.
+    pub pinned_bytes: u64,
 }
 
 /// Outcome of [`clear_cache_dir_clean`].
@@ -168,6 +172,7 @@ fn collect_cache_dir(root: &Path) -> Result<(CacheDirReport, Vec<CollectedEntry>
                     }
                     if pinned {
                         report.pinned_entries += 1;
+                        report.pinned_bytes += len;
                     }
                 } else {
                     report.clean_entries += 1;
