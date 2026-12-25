@@ -196,6 +196,58 @@ fn a_timestamp_write_moves_the_write_time_and_nothing_else() {
 }
 
 // ---------------------------------------------------------------------------
+// times a write did not ask for
+// ---------------------------------------------------------------------------
+
+/// Opening a file for writing and closing it without writing a byte leaves the
+/// write time where it was, exactly as NTFS does.
+///
+/// the time is set to a fixed past value first, so the comparison is a value and
+/// not a race: a volume that touched the time on every write-intent open would
+/// move it away from that value.
+#[test]
+fn an_open_that_writes_nothing_leaves_the_write_time_alone() {
+    skip_without_live!();
+    let Some(live) = Live::mount() else {
+        eprintln!("skipping: no free drive letter on this machine");
+        return;
+    };
+    let path = live.root.join("untouched.txt");
+    // an empty file: nothing was staged for it, so no commit is behind this test
+    File::create(&path)
+        .expect("the file is created")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_650_000_000))
+        .expect("the write time is set");
+
+    let when = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+    assert_eq!(
+        fs::metadata(&path).expect("the file has metadata").modified().expect("a write time"),
+        when,
+        "the time did not land before the opens this test is about"
+    );
+
+    // a write-intent open that never writes, twice: closing one of those must
+    // not be a write
+    for attempt in 0..2 {
+        {
+            let held = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("a write-intent open of an existing file");
+            // nothing is written through `held`
+            drop(held);
+        }
+        let after = fs::metadata(&path).expect("the file still has metadata");
+        assert_eq!(
+            after.modified().expect("a write time"),
+            when,
+            "open {attempt} that wrote nothing moved the write time"
+        );
+        assert_eq!(after.len(), 0, "an open that wrote nothing gave the file a size");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // sizes
 // ---------------------------------------------------------------------------
 
