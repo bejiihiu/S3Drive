@@ -8,8 +8,12 @@ use std::collections::BTreeSet;
 
 use rusqlite::params;
 use s3drive_catalog::federation::multipart;
-use s3drive_core::{ObjectKey, UploadId};
-use s3drive_storage::{ListPartsRequest, ListRequest, ListUploadsRequest, StorageError};
+use s3drive_catalog::federation::objects::{self, CommittedLocation, CommittedPut};
+use s3drive_catalog::federation::{LocationRole, LocationState, ObjectOrigin};
+use s3drive_core::{ObjectKey, UploadId, WriteCondition};
+use s3drive_storage::{
+    HeadRequest, ListPartsRequest, ListRequest, ListUploadsRequest, StorageError,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{FederatedStore, MemberStore, StoreError};
@@ -180,16 +184,44 @@ pub(super) async fn sweep_uploads(
                 return Ok(());
             }
             Err(StorageError::NoSuchUpload(_)) => {
-                end_upload(store, &row.upload_key, &row.object_key).await?;
-                report.uploads_ended += 1;
-                report.uploads.push(UploadItem {
-                    member: row.member_id.clone(),
-                    upload_key: row.upload_key.clone(),
-                    outcome: UploadOutcome::Ended,
-                    reason: "the catalog knew the upload and the member does not; the row and \
-                             its claim are gone"
-                        .to_owned(),
-                });
+                // the member forgot the upload. That is not the same as "nothing landed":
+                // a complete that reached the member ends the upload there and leaves the
+                // object behind, so ending the row without looking is how a user's
+                // finished file becomes an orphan that only a report names. Ask the
+                // destination first.
+                match settle_forgotten(store, &row, member, now_ms, cancel).await? {
+                    Forgotten::Landed => {
+                        report.uploads_ended += 1;
+                        report.uploads.push(UploadItem {
+                            member: row.member_id.clone(),
+                            upload_key: row.upload_key.clone(),
+                            outcome: UploadOutcome::Ended,
+                            reason: "the member had already completed this upload; the object it \
+                                     assembled is committed and the row is gone"
+                                .to_owned(),
+                        });
+                    }
+                    Forgotten::Nothing => {
+                        report.uploads_ended += 1;
+                        report.uploads.push(UploadItem {
+                            member: row.member_id.clone(),
+                            upload_key: row.upload_key.clone(),
+                            outcome: UploadOutcome::Ended,
+                            reason: "the catalog knew the upload and the member does not; the row \
+                                     and its claim are gone"
+                                .to_owned(),
+                        });
+                    }
+                    Forgotten::Unknown(reason) => {
+                        report.uploads_reported += 1;
+                        report.uploads.push(UploadItem {
+                            member: row.member_id.clone(),
+                            upload_key: row.upload_key.clone(),
+                            outcome: UploadOutcome::Reported,
+                            reason,
+                        });
+                    }
+                }
             }
             Err(error) => {
                 report.uploads_reported += 1;
@@ -302,6 +334,167 @@ async fn end_upload(
             Ok(())
         })
         .await
+}
+
+/// What a forgotten upload turned out to be.
+enum Forgotten {
+    /// The member had completed it: the object is committed and the row is gone.
+    Landed,
+    /// Nothing landed (or another write won the revision): the row is gone.
+    Nothing,
+    /// The destination could not be asked; the row stays.
+    Unknown(String),
+}
+
+/// Did the upload the member forgot actually land?
+///
+/// An upload is "forgotten" for two very different reasons: its parts were never assembled
+/// (nothing to keep), or a `complete` reached the member and assembled the object there
+/// while the catalog never recorded it (a kill between the member's answer and the commit).
+/// The second case is a user's finished file, and ending the row without looking is how it
+/// becomes an orphan nobody ever names. So: ask the destination, and commit what is there.
+///
+/// The `multipart` row is the record of that attempt — it names the member, the physical
+/// key and the revision the upload started over — which is why this needs no journal row of
+/// its own: the adoption is the same `commit_put` a live complete runs, under the same
+/// condition.
+async fn settle_forgotten(
+    store: &FederatedStore,
+    row: &s3drive_catalog::federation::MultipartRow,
+    member: &MemberStore,
+    now_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<Forgotten, StoreError> {
+    let Ok(physical) = ObjectKey::new(row.physical_key.clone()) else {
+        return Ok(Forgotten::Unknown(
+            "the catalog records a physical key this build cannot use; the rows stay".to_owned(),
+        ));
+    };
+    let head = match member
+        .object_store()
+        .head(HeadRequest::new(physical.clone()), cancel.clone())
+        .await
+    {
+        Ok(head) => head,
+        Err(StorageError::Cancelled) => return Ok(Forgotten::Unknown("cancelled".to_owned())),
+        Err(StorageError::NotFound { .. }) => {
+            return match end_upload(store, &row.upload_key, &row.object_key).await {
+                Ok(()) => Ok(Forgotten::Nothing),
+                Err(error) => Ok(Forgotten::Unknown(error.to_string())),
+            };
+        }
+        Err(error) => {
+            return Ok(Forgotten::Unknown(format!(
+                "the member answered {error} when asked what it holds; the upload is left"
+            )));
+        }
+    };
+
+    let copies = store
+        .pool()
+        .resolve_replication(store.path_of(&physical).as_deref())
+        .copies;
+    let adoption = Adoption {
+        upload_key: row.upload_key.clone(),
+        key: row.object_key.clone(),
+        member: row.member_id.clone(),
+        physical_key: row.physical_key.clone(),
+        size: head.size,
+        copies,
+        expected_version: row.expected_version,
+        now_ms,
+    };
+    store.catalog().write(move |tx| adopt(tx, &adoption)).await
+}
+
+/// One adoption, owned so it can cross to the blocking pool.
+struct Adoption {
+    upload_key: String,
+    key: String,
+    member: String,
+    physical_key: String,
+    size: u64,
+    copies: u8,
+    expected_version: Option<u64>,
+    now_ms: u64,
+}
+
+/// Commit the object a completed upload left, and end the upload, in one transaction.
+fn adopt(tx: &mut rusqlite::Transaction<'_>, adoption: &Adoption) -> Result<Forgotten, StoreError> {
+    let Some(_upload) =
+        multipart::multipart_get(tx, &adoption.upload_key).map_err(StoreError::from)?
+    else {
+        // another pass or a live complete got here first: the desired end state either way
+        return Ok(Forgotten::Nothing);
+    };
+    let version = objects::object_get(tx, &adoption.key)
+        .map_err(StoreError::from)?
+        .filter(|row| !row.is_deleted())
+        .map_or(0, |row| row.version);
+    // the upload started over a revision the object has left: another write published the
+    // key since, so these bytes have no place in the catalog and are left as an orphan
+    if adoption
+        .expected_version
+        .is_some_and(|expected| expected != version)
+    {
+        multipart::multipart_end(tx, &adoption.upload_key).map_err(StoreError::from)?;
+        release_part_claims(tx, &adoption.key)?;
+        return Ok(Forgotten::Nothing);
+    }
+
+    let mut put = CommittedPut::new(
+        &adoption.key,
+        adoption.size,
+        ObjectOrigin::Created,
+        adoption.now_ms,
+    );
+    put.copies_expected = adoption.copies.max(1);
+    put.condition = match adoption.expected_version {
+        Some(expected) => match super::match_etag(expected) {
+            Some(etag) => WriteCondition::MatchEtag(etag),
+            None => {
+                return Ok(Forgotten::Unknown(
+                    "the upload names a revision this build cannot spell; the rows stay".to_owned(),
+                ));
+            }
+        },
+        None => WriteCondition::CreateNew,
+    };
+    let mut location = CommittedLocation::new(
+        &adoption.member,
+        &adoption.physical_key,
+        LocationRole::Primary,
+    );
+    location.member_size = Some(adoption.size);
+    // an adopted object is recorded as unverified: nobody read these bytes back
+    location.state = LocationState::Unverified;
+    put.locations = vec![location];
+
+    match objects::commit_put(tx, put) {
+        Ok(_) => {
+            multipart::multipart_end(tx, &adoption.upload_key).map_err(StoreError::from)?;
+            release_part_claims(tx, &adoption.key)?;
+            Ok(Forgotten::Landed)
+        }
+        // the revision moved under the pass: the upload is spent, and whatever is at the
+        // destination is named by the orphan sweep instead
+        Err(error) if error.is_conflict() => {
+            multipart::multipart_end(tx, &adoption.upload_key).map_err(StoreError::from)?;
+            release_part_claims(tx, &adoption.key)?;
+            Ok(Forgotten::Nothing)
+        }
+        Err(error) => Err(StoreError::Object(error)),
+    }
+}
+
+/// The parts of an upload claimed their bytes with `seq IS NULL`; ending the upload ends
+/// them, so a commit and an abort hand back the same thing.
+fn release_part_claims(tx: &rusqlite::Transaction<'_>, object_key: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM reservations WHERE object_key = ?1 AND seq IS NULL",
+        params![object_key],
+    )?;
+    Ok(())
 }
 
 async fn list_uploads(
