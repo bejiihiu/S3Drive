@@ -10,9 +10,16 @@
 //! Two rules that matter on Windows:
 //!
 //! * the handle that keeps the files open -- a sqlite connection, a staging
-//!   file -- has to be gone before the tree is removed, so a fixture should
-//!   declare its [`TestDir`] *after* the things that open files. Struct fields
-//!   drop in declaration order, so the last field is removed last.
+//!   file -- has to be gone before the tree is removed, and *the order depends
+//!   on how the guard is held*:
+//!   - a **struct field** drops in declaration order, so the guard is the last
+//!     field (after the database, the engine, the cache);
+//!   - a **local** -- including a `let (a, b) = ...` binding -- drops in
+//!     reverse declaration order, so the guard comes *first*, or the tree is
+//!     removed while the handle is still open.
+//!
+//!   Get it backwards and every test still passes while the temp folder fills
+//!   up, so count the directories a run leaves behind, not just its verdict.
 //! * removal is best effort. A file another process still holds cannot be
 //!   deleted, and that is a warning on stderr, never a failed test.
 
@@ -117,6 +124,8 @@ impl AsRef<Path> for TestDir {
     }
 }
 
+/// So a guard can be handed to a constructor that takes `impl AsRef<OsStr>` or
+/// `impl Into<PathBuf>` (`CacheEngine::open`, `Repository::at`, ...).
 impl AsRef<std::ffi::OsStr> for TestDir {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.path().as_os_str()
