@@ -511,7 +511,7 @@ impl From<Unavailable> for OpenError {
 
 /// How a move proves the destination holds the right bytes.
 ///
-/// The design's default is `checksum`, and the document key that would change it
+/// The default is `checksum`, and the document key that would change it
 /// (`[pool.rebalancer] verify`) is refused by the config layer until something
 /// reads it. So the mode is derived from the one fact that decides whether
 /// `checksum` can be honest: whether *every* member confirmed SHA-256. When one has

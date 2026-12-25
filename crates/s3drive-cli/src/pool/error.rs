@@ -1,6 +1,6 @@
 //! What a `pool` verb can refuse with, and the exit code each refusal carries.
 //!
-//! The five codes below are the design's own table (exit codes 20-24) and they
+//! The five codes below are the table this CLI publishes (exit codes 20-24) and they
 //! exist for one reason: a script has to be able to tell "the document is wrong"
 //! from "the endpoint is down" from "the pool is out of room" without parsing
 //! prose. Nothing else in this crate reuses them, and no new code is invented

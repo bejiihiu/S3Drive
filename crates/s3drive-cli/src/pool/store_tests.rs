@@ -536,7 +536,7 @@ fn a_real_import_writes_rows_and_prints_the_mode_change() {
         "the loser landed under the namespace, the winner kept its path"
     );
 
-    // a second pass is the delta of zero the design promises
+    // a second pass is the delta of zero the command promises
     let again = world.run(import(false, false)).unwrap();
     assert!(again.text.contains("0 created"), "{}", again.text);
 }

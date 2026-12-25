@@ -1,4 +1,4 @@
-//! The crash matrix of design §3.5, run against a real catalog file.
+//! The crash matrix, run against a real catalog file.
 //!
 //! A pool catalog is a sqlite file with `synchronous = FULL` and WAL, so a killed
 //! process leaves behind exactly what the last *committed* transaction wrote: the
@@ -10,13 +10,15 @@
 //!
 //! ## The recovery pass lives in this file, not in the crate
 //!
-//! The store that drives this catalog (T14) does not exist yet, so §3.5's decision
-//! rule — ask the destination member about the exact key the intent named, then
-//! roll forward or back — is implemented here on the public journal API
-//! ([`begin_intent`] / [`finish_intent`] / [`open_intents`]). That is the point of
-//! the exercise: the journal row has to be *enough* to settle every row of the
-//! matrix without the store's in-memory knowledge. Where it is not, a test says so
-//! instead of the harness reaching for something the store will not have.
+//! The decision rule — ask the destination member about the exact key the intent
+//! named, then roll forward or back — is implemented here on the public journal API
+//! ([`begin_intent`] / [`finish_intent`] / [`open_intents`]), deliberately rather than
+//! through the store that drives this catalog in production. The rule is a property
+//! of the journal row, so driving it on a bare catalog is the point: the row has to be
+//! *enough* to settle every row of the matrix without the store's in-memory knowledge.
+//! It also keeps this matrix fast (no members, no fleet) and lets a test cut between two
+//! statements. Where a row is not enough, a test says so instead of the harness
+//! reaching for something the store will not have.
 //!
 //! ## What is asserted
 //!
@@ -69,7 +71,7 @@ use s3drive_testkit::TestDir;
 /// A fixed clock. Every entry point takes `now_ms`, so nothing here is racy.
 const NOW: u64 = 1_000_000_000_000;
 
-/// The freshness grace §3.5 gives a live writer, the same 60 s the mount's
+/// The freshness grace the crash matrix gives a live writer, the same 60 s the mount's
 /// recovery pass uses.
 const GRACE_MS: u64 = 60_000;
 
@@ -207,7 +209,7 @@ struct Fake {
 
 /// Every bucket the pool placed something in, flattened. A member is only ever
 /// asked one question here — "is this physical key there, and what does it weigh"
-/// — which is exactly `head()` and the whole input of §3.5.
+/// — which is exactly `head()` and the whole input of the matrix.
 #[derive(Default)]
 struct Members {
     objects: BTreeMap<(String, String), Fake>,
@@ -260,7 +262,7 @@ enum Decision {
     },
 }
 
-/// The §3.5 scan: every open intent outside the live window, settled.
+/// The matrix scan: every open intent outside the live window, settled.
 fn recovery_pass(f: &mut Fixture, members: &Members, now_ms: u64) -> Vec<Decision> {
     let stale_before = now_ms.saturating_sub(GRACE_MS);
     let open = open_intents(&f.db, stale_before, now_ms).unwrap();
@@ -269,7 +271,7 @@ fn recovery_pass(f: &mut Fixture, members: &Members, now_ms: u64) -> Vec<Decisio
         .collect()
 }
 
-/// What §3.5's table says to do about one row, from the member's answer alone.
+/// What the matrix says to do about one row, from the member's answer alone.
 enum Verdict {
     RollBack,
     RollForward { verified: bool },
@@ -310,7 +312,7 @@ fn settle(f: &mut Fixture, members: &Members, row: &JournalRow, now_ms: u64) -> 
             finish_intent(&tx, row.seq, IntentOutcome::Abandoned, now_ms).unwrap();
             tx.commit().unwrap();
             // the claim the dead writer left goes with the rollback, by key: that
-            // is all recovery still knows (`ledger` §4.4)
+            // is all recovery still knows (a claim is released by key, never by id)
             f.catalog.release_for_key(&row.object_key).unwrap();
             Decision::RolledBack { seq: row.seq }
         }
@@ -408,7 +410,7 @@ fn journal_rows(f: &Fixture) -> Vec<JournalRow> {
 // ---------------------------------------------------------------------------
 
 /// `capacity.indexed_used` is derived from the copies, never authored: recompute
-/// it from `locations` and compare (design §3.2 invariant 3).
+/// it from `locations` and compare (one copy per member per key, as the schema says).
 fn assert_ledger_matches_locations(conn: &Connection, why: &str) {
     let mut statement = conn
         .prepare(
@@ -513,7 +515,7 @@ fn place(
 }
 
 /// Commit a place the ordinary way: intent, claim, member write, catalog commit —
-/// §4.4's four steps, each in its own short transaction so a test can cut between
+/// The reservation protocol's four steps, each in its own short transaction so a test can cut between
 /// any two of them.
 fn committed_place(
     f: &mut Fixture,
@@ -563,7 +565,7 @@ fn committed_place(
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 1: after the intent, before the member write
+// matrix row 1: after the intent, before the member write
 // ---------------------------------------------------------------------------
 
 /// Invariant: an intent whose bytes never left is rolled *back*, and settling it
@@ -575,7 +577,7 @@ fn an_intent_that_never_reached_the_member_rolls_back_and_a_second_pass_changes_
     f.member("aws");
     let members = Members::default();
 
-    // steps 1 and 2 of §4.4, and then the process dies before the PUT
+    // steps 1 and 2 of the reservation protocol, and then the process dies before the PUT
     let tx = f.write();
     let seq = begin_intent(
         &tx,
@@ -657,7 +659,7 @@ fn an_intent_that_never_reached_the_member_rolls_back_and_a_second_pass_changes_
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 2: after the intent, before (or right after) the member write
+// matrix row 2: after the intent, before (or right after) the member write
 // ---------------------------------------------------------------------------
 
 /// Invariant: `journal.dst_physical` is written at intent time and is the *only*
@@ -890,18 +892,17 @@ fn two_open_intents_for_one_file_settle_into_one_revision() {
     assert_state_is_whole(&f, "after two intents for one file");
 }
 
-/// Redteam #8 inside the crash window. §3.5's rule rolls back on `NotFound`, and
+/// The unreachable-member case, inside the crash window. The matrix's rule rolls back on `NotFound`, and
 /// that is right when the member answered. It is wrong when the member *did not*:
 /// a broken endpoint, a wrong region or a DNS failure answers 404 too, and then
 /// "there but unreachable" is settled as "never landed" — the intent is abandoned,
-/// the claim is handed to somebody else, and the bytes sit in a bucket with no name
-/// (redteam #4's failure, reached through #8).
+/// the claim is handed to somebody else, and the bytes sit in a bucket with no name.
 ///
 /// The rule has the information it needs and does not use it: `members.health` is a
 /// column of this very schema, and the pass never looks at it. Until it does, a
 /// recovery pass must treat a 404 as a question, not an answer.
 #[test]
-#[ignore = "bug: the §3.5 rule rolls back on a 404 from a member it never proved reachable, so a broken endpoint turns 'there but unreachable' into 'never landed' and the bytes lose their name"]
+#[ignore = "bug: the crash-matrix rule rolls back on a 404 from a member it never proved reachable, so a broken endpoint turns 'there but unreachable' into 'never landed' and the bytes lose their name"]
 fn a_404_from_a_member_that_is_not_healthy_does_not_abandon_the_intent() {
     let mut f = Fixture::new("crash-404-offline");
     f.member("aws");
@@ -948,7 +949,7 @@ fn a_404_from_a_member_that_is_not_healthy_does_not_abandon_the_intent() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 rows 3 and 4: the two halves of a catalog commit
+// matrix rows 3 and 4: the two halves of a catalog commit
 // ---------------------------------------------------------------------------
 
 /// Invariant: a put that did not reach `COMMIT` leaves *nothing* — no location
@@ -1052,7 +1053,7 @@ fn a_put_that_did_not_commit_leaves_no_location_and_no_version() {
     assert_eq!(outcome.version, 2);
 }
 
-/// Invariant §11: "visibility flips at the catalog commit". A reader on another
+/// The pool's promise: "visibility flips at the catalog commit". A reader on another
 /// connection, while the writer's transaction is open, must see the committed
 /// revision and its own copy — never a location for a version nobody can name.
 #[test]
@@ -1171,11 +1172,11 @@ fn a_delete_is_one_commit_so_a_tombstone_never_keeps_its_copies() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 5: a swap interrupted
+// matrix row 5: a swap interrupted
 // ---------------------------------------------------------------------------
 
 /// Invariant: a move lands `location(to)` or keeps `location(from)` — never both,
-/// never neither — and the revision does not move in any outcome (§3.3).
+/// never neither — and the revision does not move in any outcome.
 #[test]
 fn a_swap_lands_one_location_or_the_other_and_never_moves_the_version() {
     let mut f = Fixture::new("crash-swap");
@@ -1443,7 +1444,7 @@ fn a_commit_that_names_one_member_twice_writes_one_copy() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 6 and §4.4: a leaked claim
+// matrix row 6 and a leaked claim: a reservation only a key can recover
 // ---------------------------------------------------------------------------
 
 /// Invariant: `expire` takes exactly the claims nobody touched for the TTL, keeps
@@ -1553,7 +1554,7 @@ fn expire_takes_exactly_the_stale_claim_and_the_room_comes_back() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 7: two writers, one file (redteam #6, end to end)
+// matrix row 7: two writers, one file, end to end
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1743,7 +1744,7 @@ fn reserve_retrying(
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 8: a multipart upload the crash left behind
+// matrix row 8: a multipart upload the crash left behind
 // ---------------------------------------------------------------------------
 
 /// Invariant: the `multipart` row is the only trace a dead uploader leaves, so
@@ -1857,7 +1858,7 @@ fn a_crashed_upload_is_found_ended_once_and_never_misrouted() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 9: a torn WAL triple
+// matrix row 9: a torn WAL triple
 // ---------------------------------------------------------------------------
 
 /// Invariant: a copy of `catalog.db` + `-wal` + `-shm` taken while a transaction is

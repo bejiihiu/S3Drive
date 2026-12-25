@@ -807,8 +807,8 @@ mod tests {
     /// The same interleaving through the `DEFERRED` door: the other connection
     /// commits inside the window, so the version the transaction read is already
     /// stale by the time it writes. Kept as the witness for why the move's commit
-    /// asked for its own door rather than `write` (design §6.5 step 4 asks for
-    /// `BEGIN IMMEDIATE` by name).
+    /// asked for its own door rather than `write`: the commit validates the revision it
+    /// read, so it takes the write lock before it reads.
     #[test]
     #[ignore = "witness: shows the race the IMMEDIATE door closes"]
     fn a_deferred_door_lets_a_second_writer_commit_inside_its_window() {
@@ -849,6 +849,136 @@ mod tests {
                 assert_eq!(
                     end, 2,
                     "the deferred write landed on top of a state it never read"
+                );
+            }
+        }
+    }
+
+    /// One live object at revision 1, on a member the catalog knows: the state every
+    /// "validates a revision" commit needs in order to be interesting.
+    fn one_object(catalog: &mut PoolCatalog) {
+        use s3drive_core::WriteCondition;
+        use s3drive_pool::{Endpoint, HostPolicy, MemberId, MemberSet, MemberSpec, ProviderKind};
+
+        use super::super::objects::{CommittedLocation, CommittedPut, commit_put};
+        use super::super::{LocationRole, ObjectOrigin};
+
+        let endpoint = Endpoint::parse_strict("https://aws.example").unwrap();
+        let mut builder = MemberSpec::builder(
+            MemberId::new("aws").unwrap(),
+            ProviderKind::S3,
+            endpoint,
+            HostPolicy::strict(),
+            "eu-west-1",
+            "pool-aws",
+        );
+        builder.spec_mut().prefix = "data/aws/".to_owned();
+        builder.spec_mut().capacity_limit = Some(1_000_000);
+        let members = MemberSet::new([builder.build().unwrap()]).unwrap();
+        catalog.sync_members(&members, 1_000).unwrap();
+
+        let mut put = CommittedPut::new("docs/a.txt", 8, ObjectOrigin::Created, 1_000);
+        put.condition = WriteCondition::CreateNew;
+        put.locations = vec![CommittedLocation::new(
+            "aws",
+            "data/aws/docs/a.txt",
+            LocationRole::Primary,
+        )];
+        let outcome = catalog.write(|tx| commit_put(tx, put.clone())).unwrap();
+        assert_eq!(outcome.version, 1, "the revision the delete validates");
+    }
+
+    /// The delete and multipart-complete commits validate a pool revision and then
+    /// write, so the store runs them on the `IMMEDIATE` door. Same two connections as
+    /// the witnesses above, with the real commit: inside the window a rival cannot
+    /// move the revision, and the tombstone still honours the revision it read.
+    #[test]
+    fn a_delete_that_validates_a_revision_cannot_be_overtaken() {
+        use s3drive_core::{Etag, WriteCondition};
+
+        use super::super::objects::{commit_delete, object_get};
+
+        let dir = s3drive_testkit::TestDir::new("db-delete-immediate");
+        let path = dir.join("catalog.db");
+        let mut writer = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        one_object(&mut writer);
+        let mut rival = second_connection(&path);
+
+        let expectation = WriteCondition::MatchEtag(Etag::new("\"p1\"").unwrap());
+        let outcome = writer
+            .write_immediate(|tx| {
+                let intrusion = rival.write(bump);
+                assert!(
+                    intrusion.is_err(),
+                    "a second writer committed inside an IMMEDIATE window: {intrusion:?}"
+                );
+                commit_delete(tx, "docs/a.txt", &expectation, 2_000)
+            })
+            .unwrap();
+        assert!(
+            outcome.tombstoned,
+            "the revision the delete validated was still the file's"
+        );
+        let row = object_get(writer.conn(), "docs/a.txt").unwrap().unwrap();
+        assert!(row.is_deleted(), "the tombstone is in the file: {row:?}");
+        assert_eq!(row.version, 1, "a delete does not move the revision");
+    }
+
+    /// The same commit on the deferred door: the rival moves the revision inside the
+    /// window, so the revision the delete validated is stale by the time it writes.
+    /// Kept as the witness for why the store writes this commit on the other door.
+    #[test]
+    #[ignore = "witness: shows the race the IMMEDIATE door closes for the delete commit"]
+    fn a_deferred_delete_commit_lets_a_rival_move_the_revision() {
+        use s3drive_core::{Etag, WriteCondition};
+
+        use super::super::objects::{self, commit_delete, commit_put};
+        use super::super::{LocationRole, ObjectOrigin};
+
+        let dir = s3drive_testkit::TestDir::new("db-delete-deferred-witness");
+        let path = dir.join("catalog.db");
+        let mut writer = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        one_object(&mut writer);
+        let mut rival = second_connection(&path);
+
+        let expectation = WriteCondition::MatchEtag(Etag::new("\"p1\"").unwrap());
+        let answer = writer.write(|tx| {
+            // the read `commit_delete` starts with; it is also what fixes the snapshot
+            // the write later asks to upgrade
+            let before = objects::object_get(tx, "docs/a.txt")?.map(|row| row.version);
+            // the rival commits revision 2 inside the window
+            let intrusion = rival.write(|tx| {
+                let mut put =
+                    objects::CommittedPut::new("docs/a.txt", 9, ObjectOrigin::Created, 1_500);
+                put.condition = WriteCondition::MatchEtag(Etag::new("\"p1\"").unwrap());
+                put.locations = vec![objects::CommittedLocation::new(
+                    "aws",
+                    "data/aws/docs/a.txt",
+                    LocationRole::Primary,
+                )];
+                commit_put(tx, put)
+            });
+            assert!(
+                intrusion.is_ok(),
+                "the deferred door was supposed to let this through: {intrusion:?}"
+            );
+            let outcome = commit_delete(tx, "docs/a.txt", &expectation, 2_000)?;
+            Ok::<_, objects::ObjectError>((before, outcome))
+        });
+
+        // either sqlite refuses the stale upgrade (BUSY_SNAPSHOT) or the tombstone
+        // lands over a revision this transaction never read; both mean the check did
+        // not cover the write
+        match answer {
+            Err(error) => assert!(
+                error.to_string().contains("locked") || error.to_string().contains("busy"),
+                "a refused stale upgrade is an sqlite lock answer, got {error}"
+            ),
+            Ok((seen, outcome)) => {
+                assert_eq!(seen, Some(1), "the revision this commit validated");
+                assert!(
+                    outcome.tombstoned,
+                    "the tombstone landed over a state nobody read"
                 );
             }
         }

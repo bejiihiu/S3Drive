@@ -10,7 +10,7 @@
 //!
 //! 1. **The intent goes down first** (`journal::begin_intent`), before a byte
 //!    moves, so a crash leaves a question recovery can answer by asking a member
-//!    instead of a lost copy (design §3.4, §3.5).
+//!    instead of a lost copy.
 //! 2. **Read the source in windows**, hashing as we go, with the source's own etag
 //!    as `If-Match`: a source that changed under us fails the read loudly instead
 //!    of being copied half-old. Up to one put's worth of bytes is held in one
@@ -21,14 +21,14 @@
 //! 3. **Write the destination with `CreateNew`** and our checksum attached. A move
 //!    never overwrites an object that appeared at the destination — that is a
 //!    different decision, and it is not this function's.
-//! 4. **Verify** (§6.4): the member's own checksum when both ends confirm one,
+//! 4. **Verify**: the member's own checksum when both ends confirm one,
 //!    otherwise a read-back with byte equality. Deciding not to verify is not an
 //!    option: a destination nobody can check is a [`MoveError::VerifyUnavailable`]
 //!    and the move does not start.
 //! 5. **Commit in one catalog transaction**: the revision the move was planned
 //!    against has to still be there, the source location row is dropped, the
 //!    destination recorded, the ledger adjusted. The pool revision does *not* move
-//!    — that is the whole point of a move (§3.3).
+//!    — that is the whole point of a move.
 //! 6. **Delete the source** under its own `If-Match`, then close the journal row.
 //!    A failed delete is reported and the row is left open; nothing loops, and
 //!    nothing counts as done that is not done.
@@ -38,14 +38,14 @@
 //! `applied` is written in the same transaction as the swap and means "the catalog
 //! points at the destination, the source delete is still outstanding"; `committed`
 //! is written after the source is gone. The catalog has no `cleaned` state, so this
-//! is how design §6.5's "`committed` → `cleaned`" lands in the vocabulary that
+//! is how the "`committed` → `cleaned`" lifecycle lands in the vocabulary that
 //! exists: an `applied` move row *is* the crash window between the swap and the
-//! delete, and recovery's forward path settles it (§3.5, row four).
+//! delete, and recovery's forward path settles it (the matrix' fourth row).
 //!
 //! ## Resume
 //!
 //! The same function finishes a move a crash interrupted, and it settles it the way
-//! §3.5 does: by asking the destination member what it holds. An open intent for
+//! the crash matrix does: by asking the destination member what it holds. An open intent for
 //! this exact request is reused, not duplicated; a destination that already has our
 //! bytes of the right size is adopted and read back instead of written again;
 //! nothing is re-derived from memory. A repeated request on a finished move looks
@@ -166,8 +166,11 @@ pub async fn execute_move(
                     (row.seq, true, journaled_upload(&row))
                 }
                 Some(row) => {
-                    // a row an earlier attempt left `failed`: it cannot be moved to
-                    // `applied`, so it is closed and this run writes its own
+                    // a row an earlier attempt left `failed` (or any other finished state).
+                    // the edge into `applied` exists, but nothing in this row says *this*
+                    // run wrote those bytes, so adopting it would claim a write nobody can
+                    // account for. the row is closed and this run writes its own; a copy the
+                    // failed attempt did leave at the destination is what the sweep picks up
                     abandon_intent(ctx, row.seq).await;
                     (begin_intent(ctx, request, kind).await?, false, None)
                 }
@@ -195,7 +198,7 @@ pub async fn execute_move(
                         // failure before that leaves the destination clean and the
                         // intent with nothing to wait for. At or after the complete
                         // the row stays open for recovery, which settles it by
-                        // asking the member (§3.5); a cancelled run keeps the row
+                        // asking the member; a cancelled run keeps the row
                         // and its upload for the next run to resume
                         if failed.ended == multipart::Ended::GaveUp {
                             abandon_intent(ctx, seq).await;

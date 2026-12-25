@@ -58,8 +58,9 @@
 //! ## What the pool refuses to guess
 //!
 //! The seam's `CreateMultipartRequest` carries no object size and no part size, so the
-//! pool cannot claim the whole object up front the way design §3.6 sketches ("admission
-//! for the first part's bytes"). It claims one byte — enough to say "this upload will
+//! pool cannot claim the whole object up front, because admission is decided per part
+//! ("admission for the first part's bytes" was the sketched alternative, and the seam
+//! cannot carry it). It claims one byte — enough to say "this upload will
 //! write something", which is what the map's `NothingReserved` guards — and takes the
 //! real claim at every part, where the bytes are known. A caller that wants an
 //! object-sized claim has to widen the storage contract; until then the honest guarantee

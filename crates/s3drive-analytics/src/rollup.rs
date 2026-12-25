@@ -28,7 +28,7 @@ use crate::traffic::Traffic;
 
 /// One member's part of a day.
 ///
-/// This is the design's per-member rollup row, with the object count and both byte
+/// This is the per-member rollup row, with the object count and both byte
 /// figures sampled at rollup time and the cost that the operator's prices make of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

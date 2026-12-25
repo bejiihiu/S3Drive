@@ -38,7 +38,7 @@ pub struct PlacementEngine {
 impl PlacementEngine {
     /// A chooser for a policy. The policy is validated here, not at the first
     /// write: a duplicate rule path or an affinity rule with no member is a
-    /// document error and is refused at load (§5.5).
+    /// document error and is refused at load.
     pub fn new(policy: PlacementPolicy) -> Result<Self, PlacementError> {
         policy.validate()?;
         Ok(Self {
@@ -176,7 +176,7 @@ impl PlacementEngine {
         pick(&order, self.policy.spread, hash)
     }
 
-    /// An overwrite is not a placement decision (§5.6): it goes back to the
+    /// An overwrite is not a placement decision: it goes back to the
     /// member that holds the object, and two members holding one object is
     /// refused instead of guessed between, because the wrong guess forks the file.
     fn overwrite<'a>(
@@ -212,7 +212,7 @@ impl PlacementEngine {
 impl Placement for PlacementEngine {
     /// Choose one member for one object.
     ///
-    /// `PlacementDecision::candidates` is how many members survived §5.2 and were
+    /// `PlacementDecision::candidates` is how many members survived the hard filters and were
     /// scored: `cost-aware` counts only the members whose price it knows, because
     /// the others were skipped rather than scored.
     fn choose(
@@ -250,7 +250,7 @@ impl Placement for PlacementEngine {
                         considered,
                     });
                 };
-                // the pool refuses to pretend a price it was never given (§5.3)
+                // the pool refuses to pretend a price it was never given
                 return Err(PlacementError::CostDataMissing(named));
             }
             priced

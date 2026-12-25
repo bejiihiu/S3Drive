@@ -326,7 +326,7 @@ pub struct Session {
 impl Session {
     /// A move context over the same catalog and the same (wrapped) members.
     ///
-    /// The drain path is the other writer of this pool, and §3.5 is the one
+    /// The drain path is the other writer of this pool, and the crash matrix is the one
     /// decision procedure for both — so a test that kills a move and then runs
     /// recovery must use both against one catalog.
     pub fn move_ctx(

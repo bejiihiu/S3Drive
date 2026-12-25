@@ -29,7 +29,8 @@
 //! Writes follow the same rule with one difference worth stating: the translation
 //! never invents a guard, so [`s3drive_core::WriteCondition::Unconditional`] stays
 //! unconditional here. Refusing it is the write path's decision (a pool write
-//! carries a condition, §11), not the translator's.
+//! carries a condition — one writer per pool is a promise, not a mechanism — so refusing
+//! it is the write path's business, not the translator's.
 //!
 //! Control keys (`.s3drive/…`) are the exception, and it is a deliberate one: they
 //! are pinned to one member and never move, so their provider etag *is* the stable
@@ -219,7 +220,7 @@ mod tests {
             "p-1",       // sign
             "\"p 7\"",   // space (Etag would refuse it, but the parser must too)
             "P7",        // upper case is not the pool's spelling
-            "fed-3-abc", // the design's older idea
+            "fed-3-abc", // an older revision format
         ] {
             // a space cannot even be an Etag, so that one is checked through the
             // parser's own input rather than through Etag::new

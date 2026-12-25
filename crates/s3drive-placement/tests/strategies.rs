@@ -1,4 +1,4 @@
-//! One test per strategy, each asserting the promise §5.4 makes for it.
+//! One test per strategy, each asserting the promise it makes.
 //!
 //! Every expected member is worked out here by hand from the fixture in `common`,
 //! so the numbers in the comments are the arithmetic the crate is supposed to do.

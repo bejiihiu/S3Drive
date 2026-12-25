@@ -9,7 +9,7 @@
 //!
 //! ## The honesty table is a type
 //!
-//! The design's table of "which figure may be added to which" is [`Figure`], not
+//! The table of "which figure may be added to which" is [`Figure`], not
 //! prose. A figure carries its [`FigureSource`] and its measurement time, and the
 //! only way to combine two of them is [`Figure::checked_add`], which refuses every
 //! pair the table refuses:

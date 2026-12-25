@@ -1,7 +1,7 @@
 //! Attacks 6 and 7: two writers on one catalog file, and a provider that says it
 //! holds more than we indexed.
 //!
-//! §11 promises one writer per pool, and the pool takes an exclusive lock to keep
+//! The pool promises one writer per pool, and it takes an exclusive lock to keep
 //! that promise — but a CLI beside a mount is a second process on the same SQLite
 //! file, and a promise is not a mechanism. What must hold either way:
 //!
@@ -224,7 +224,7 @@ async fn two_writers_on_one_new_key_leave_one_object() {
 // ---------------------------------------------------------------------------
 
 /// **A provider that reports more usage than we indexed is the number `Free` is
-/// computed from** (§4.1: `used = max(indexed, reported)`), so the room our ledger
+/// computed from** (`used = max(indexed, reported)`), so the room our ledger
 /// would otherwise hand out a second time is already gone.
 #[tokio::test]
 async fn a_reported_usage_above_our_index_leaves_no_room_to_hand_out() {

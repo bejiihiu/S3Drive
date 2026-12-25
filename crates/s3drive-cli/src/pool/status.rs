@@ -1,6 +1,6 @@
 //! `s3drive pool status`: what the pool holds, and what each number means.
 //!
-//! Everything the design promises on this screen is here: per member health,
+//! Everything this screen promises is here: per member health,
 //! lifecycle, used and reserved; the pool's total and free *with the formula that
 //! produced them*; journal rows still open; objects holding fewer copies than
 //! their write promised; reserved bytes; and the capacity source with its age.

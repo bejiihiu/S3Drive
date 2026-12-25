@@ -1,8 +1,9 @@
 //! The hard filters: a member that fails one is not a worse choice, it is not a
 //! choice.
 //!
-//! §5.2 lists the reasons a member is dropped, and seven of the pool's eight
-//! filter names fire here. They run before any score is computed, and every one
+//! A member is dropped for one of the reasons the pool's filter names describe,
+//! and seven of those eight names fire here. They run before any score is
+//! computed, and every one
 //! that fires is reported — including the count of members it removed — because
 //! "no member can take this object" is only actionable when it says "three were
 //! full and two would have ignored the condition".
@@ -10,10 +11,10 @@
 //! `mode` is the eighth and it cannot fire here, which is a property of the pool
 //! type rather than a gap: `PlacementCandidate` carries no member mode, so an
 //! `attach` member that must not grow is left out by the caller when it builds the
-//! candidate list (`attach_read_only` in §5.2 is enforced there).
+//! candidate list (`attach_read_only` is enforced there).
 //!
 //! The multipart and part-ceiling refusals are not separate names either, because
-//! `max_object_bytes` already folds them (§5.1: `multipart ? part_size * max_parts
+//! `max_object_bytes` already folds them (`multipart ? part_size * max_parts
 //! : the single-PUT bound`), so they arrive as the one ceiling filter.
 //! `s3drive_pool::AdmissionRefusal` keeps the detailed wording for the caller that
 //! wants to explain which of the three it was.
@@ -125,7 +126,7 @@ fn refusal(
 /// This is the same pass [`PlacementEngine`](crate::PlacementEngine) runs, so a
 /// caller that needs the per-filter counts (a `pool status --verbose`, an error
 /// with more than a bitset in it) gets the real numbers instead of a second
-/// implementation of §5.2.
+/// implementation of the filters.
 pub fn apply_filters<'a>(
     request: &PlacementRequest<'_>,
     affinity: Option<&MemberId>,

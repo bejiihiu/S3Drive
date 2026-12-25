@@ -437,7 +437,7 @@ fn offline(harness: &Harness, member: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 1: after the intent, before the member write
+// matrix row 1: after the intent, before the member write
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -462,7 +462,7 @@ async fn an_intent_whose_bytes_never_left_is_abandoned_and_its_claim_released() 
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 3: after the member write, before the catalog commit
+// matrix row 3: after the member write, before the catalog commit
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -586,7 +586,7 @@ async fn two_open_intents_for_one_key_settle_into_one_revision() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 row 7: a replica that landed, and an orphan nobody claims
+// matrix row 7: a replica that landed, and an orphan nobody claims
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -640,7 +640,7 @@ async fn an_orphan_is_adopted_and_a_foreign_key_is_reported_not_deleted() {
 }
 
 // ---------------------------------------------------------------------------
-// §3.5 rows 5 and 6: a move that already landed / already swapped
+// matrix rows 5 and 6: a move that already landed / already swapped
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

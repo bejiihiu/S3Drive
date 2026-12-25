@@ -86,7 +86,7 @@ async fn a_copy_that_serves_the_wrong_bytes_is_skipped() {
 ///   finding does not apply here — the catalog has no reason to refuse this copy;
 /// - the only evidence that a 32-byte body is the wrong 32 bytes is a digest *of those
 ///   bytes*. The whole-object digest cannot be compared with a slice, and inventing one
-///   comparison per block is the deferred chunk work (`plans/Chunks.md`), not something
+///   comparison per block is the deferred chunk work (a digest per block), not something
 ///   this pass may fake.
 ///
 /// The body below also asserts the defect rather than the invariant (it `unwrap()`s and
@@ -96,7 +96,7 @@ async fn a_copy_that_serves_the_wrong_bytes_is_skipped() {
 /// comment already describes.
 #[tokio::test]
 #[ignore = "deferred: a slice carries no digest, so a right-length wrong-content body cannot be \
-            told from content without the per-block digests of plans/Chunks.md"]
+            told from content without the per-block digests the chunk work owes"]
 async fn a_slice_from_a_lying_copy_is_not_returned_as_content() {
     let fixture = two_copy_fixture("fed-hostile-slice", 42);
     let session = fixture.session();
@@ -266,7 +266,7 @@ async fn a_head_that_lies_about_size_does_not_move_the_catalog() {
     fixture.member(&holder).set_head_size_delta(0);
 }
 
-/// **The same lie, seen by recovery.** A size is the only proof §3.5 has when the
+/// **The same lie, seen by recovery.** A size is the only proof the crash matrix has when the
 /// member reports no checksum, so a member that lies about it decides whether a
 /// write that really landed is committed — and it decides "not ours", leaving our
 /// bytes in place and the row open.

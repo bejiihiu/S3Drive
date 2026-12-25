@@ -1,6 +1,6 @@
 //! The `[pool]` document, as a user writes it.
 //!
-//! One test per row of the design's refused-key table (§8.2), because a refusal
+//! One test per row of the refused-key table, because a refusal
 //! nobody pinned is a refusal that quietly turns into "parsed and ignored". Every
 //! one of them asserts the *document path* in the message: the person reading it
 //! has to find the line.
@@ -306,7 +306,7 @@ namespace = "native"
     assert_eq!(config.mounts.len(), 1);
 }
 
-// ---------------------------------------------------------------- §8.2 rows
+// ---------------------------------------------------------------- refused keys
 
 /// `[pool] namespace` — a pool is catalog-addressed, so any value is refused.
 #[test]

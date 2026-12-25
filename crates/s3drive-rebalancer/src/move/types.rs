@@ -23,12 +23,11 @@ pub const DEFAULT_READ_BUFFER: u64 = 8 * 1024 * 1024;
 /// 4 MiB so a 20 MiB object forces five parts.
 pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 
-/// How a move proves the destination holds the right bytes (§6.4).
+/// How a move proves the destination holds the right bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
     /// Trust the member's own checksum for the stored object, and refuse to start
-    /// when either end has not confirmed the algorithm. This is the design's
-    /// default (§6.3).
+    /// when either end has not confirmed the algorithm. This is the default.
     #[default]
     ProviderChecksum,
     /// Read the destination back and hash it. Always possible, and it costs the
@@ -185,7 +184,7 @@ pub enum MoveError {
         member: String,
     },
     /// The destination would take a write it cannot guard, which the pool never
-    /// does (§11).
+    /// does.
     #[error(
         "{member} has not confirmed conditional writes, so a copy onto it cannot be \
          created-new and a move there would not be safe"
@@ -233,7 +232,7 @@ pub enum MoveError {
         needed: u64,
     },
     /// Verification is not possible the way this run was configured, so the move
-    /// does not start (§6.4).
+    /// does not start.
     #[error("cannot verify with {mode}: {reason}")]
     VerifyUnavailable {
         /// the mode that could not be honoured.

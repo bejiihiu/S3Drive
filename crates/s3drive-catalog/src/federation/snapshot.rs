@@ -68,8 +68,10 @@ pub use restore::snapshot_restore;
 /// The tail is context, not the journal: a restore rebuilds the catalog from the
 /// object and location rows, and the open intents a recovery pass needs are the
 /// ones written in the last few seconds of the dead machine's life. Two hundred and
-/// fifty-six rows is a few minutes of a busy pool and a few days of a quiet one, and
-/// it keeps the document from carrying a second copy of the whole journal.
+/// fifty-six rows is the chosen order of magnitude — large enough that those last
+/// intents are in it, small enough that the document does not carry a second copy of
+/// the whole journal. The "few seconds" part is a guess about how fast a pool
+/// journals, not a measurement.
 pub const JOURNAL_TAIL: usize = 256;
 
 /// How many rows [`snapshot_write`] reads from sqlite at a time.

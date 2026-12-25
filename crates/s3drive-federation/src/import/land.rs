@@ -175,8 +175,9 @@ pub async fn import_member(
 
 /// The mode a pass really uses, and whether it copies bytes.
 ///
-/// `managed` + "yes, this prefix is not empty and I meant it" *is* an import — the design
-/// says so in one sentence, and the alternative (a fourth mode) would be a mode with no
+/// `managed` + "yes, this prefix is not empty and I meant it" *is* an import — a managed
+/// member is declared as owned, so filling it from what is already there is the same
+/// operation by a different door — and the alternative (a fourth mode) would be a mode with no
 /// document behind it.
 fn plan_mode(
     spec: &MemberSpec,

@@ -135,7 +135,7 @@ pub(super) fn create_plan(
     })
 }
 
-/// A live object: its own copies decide, and placement is not asked (§5.6).
+/// A live object: its own copies decide, and placement is not asked.
 pub(super) fn overwrite_plan(
     store: &FederatedStore,
     object: &ObjectRoute,
@@ -238,7 +238,8 @@ fn choose(
     request.path = path;
     request.copies = copies.copies;
     request.domain = copies.failure_domain;
-    // a pool write always carries a condition (§11), so a member that cannot honour one is
+    // a pool write always carries a condition (one writer per pool is a promise), so a
+    // member that cannot honour one is
     // not a candidate — this is what keeps a conditional write off a member that would
     // silently ignore it
     request.require_condition = true;

@@ -193,7 +193,7 @@ pub(crate) fn run_report_with(
 /// act on, and they are the ones this returns.
 ///
 /// A document that does not parse or does not validate is exit 20 for a `pool`
-/// verb: the design's "the pool document is invalid, and the message names the
+/// verb: "the pool document is invalid, and the message names the
 /// key" is the only code the product has for a document a pool lives in, and the
 /// config layer's own wording already names the key.
 pub(crate) fn load_document(context: &Context) -> Result<Config, CliError> {

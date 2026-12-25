@@ -1,7 +1,7 @@
 //! Multipart uploads through the pool, against the fake provider fleet.
 //!
-//! The questions these tests answer, in the order the design asks them
-//! (`design.md` §3.6): does one upload stay on one member, does a part cost the
+//! The questions these tests answer, in the order an upload raises them: does one
+//! upload stay on one member, does a part cost the
 //! member's ledger before it costs the wire, does a failed part keep the upload,
 //! does a complete become visible only at the catalog commit, does an abort give
 //! the bytes back exactly once, and does a resume after a crash continue the

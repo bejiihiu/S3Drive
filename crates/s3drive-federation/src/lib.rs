@@ -273,6 +273,16 @@ impl CatalogHandle {
     /// One call is one transaction — the catalog's whole write protocol — so a
     /// failure anywhere inside leaves the bookkeeping exactly as it was.
     ///
+    /// This is the deferred door, and it is for bookkeeping that reads nothing it then
+    /// checks: a row insert, a watermark, a state transition. A commit that validates a
+    /// revision before it writes belongs on [`Self::write_immediate`]. The one exception is
+    /// the recovery pass, which is single-writer by construction — see
+    /// `crate::recovery::settle`.
+    ///
+    /// Handing out `rusqlite::Transaction` is deliberate, not a leak: the catalog and every
+    /// writer of it are already on rusqlite, so a façade type here would cost a wrapper and
+    /// buy no boundary.
+    ///
     /// # Errors
     ///
     /// whatever `f` answers, or [`StoreError::CatalogTask`] when the blocking task

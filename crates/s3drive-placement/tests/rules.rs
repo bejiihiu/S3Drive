@@ -1,4 +1,4 @@
-//! §5.5: which rule applies has to be decidable without a matcher library, and
+//! Which rule applies has to be decidable without a matcher library, and
 //! identical in the CLI, the rebalancer and the store.
 //!
 //! So: longest matching **segment-aligned** prefix wins, an identical path twice
@@ -233,7 +233,7 @@ fn a_control_key_without_a_control_member_is_refused_not_placed() {
 
 #[test]
 fn a_request_without_a_path_uses_the_strategy_it_carries() {
-    // §5.5: when the path cannot be resolved the rule set does not apply, the
+    // when the path cannot be resolved the rule set does not apply, the
     // caller's strategy is used and the decision says `Default`.
     let engine = s3drive_placement::PlacementEngine::new(policy(vec![PathRule::affinity(
         "archive/",
