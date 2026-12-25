@@ -55,6 +55,14 @@ fn authority(state: LocationState) -> u8 {
     }
 }
 
+/// The primary is preferred, everything else is an extra copy.
+pub(crate) fn role_rank(role: LocationRole) -> u8 {
+    match role {
+        LocationRole::Primary => 0,
+        LocationRole::Replica => 1,
+    }
+}
+
 /// Normalise the rows: one entry per member, ids parsed, reachability resolved,
 /// sorted by member id so every caller starts from the same order.
 ///

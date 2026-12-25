@@ -9,13 +9,101 @@
 use s3drive_catalog::federation::{
     LocationRole, LocationRow, LocationState, ObjectOrigin, ObjectRow, ObjectState,
 };
-use s3drive_pool::{MemberHealth, MemberId};
-use s3drive_replication::{MemberHealthMap, ReplicationError, read_order, status_of};
+use s3drive_pool::{
+    ConditionalWriteSupport, DomainScope, Endpoint, HostPolicy, MemberHealth, MemberId,
+    MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, PlacementCandidate, Pool, PoolId,
+    ProviderKind, ReplicationPolicy, ReplicationRule,
+};
+use s3drive_replication::{MemberHealthMap, ReplicationError, read_order, repair_tasks, status_of};
 
 const KIB: u64 = 1024;
 
 fn id(text: &str) -> MemberId {
     MemberId::new(text).unwrap()
+}
+
+/// A member that would take writes: conditional writes confirmed, managed.
+fn spec(text: &str, provider: ProviderKind, host: &str, bucket: &str) -> MemberSpec {
+    let mut member = MemberSpec::new(
+        id(text),
+        provider,
+        Endpoint::parse(host, &HostPolicy::strict()).unwrap(),
+        "eu-central-1",
+        bucket,
+    )
+    .unwrap();
+    member.conditional_writes = ConditionalWriteSupport::Confirmed;
+    member
+}
+
+/// `aws-a` and `aws-b` are two buckets of *one* provider, so one failure domain;
+/// `r2` and `b2` are two more domains. That is the point of the fixture: two
+/// copies on two members is not two copies in two domains.
+fn members() -> Vec<MemberSpec> {
+    vec![
+        spec("aws-a", ProviderKind::S3, "https://s3.example.com", "one"),
+        spec("aws-b", ProviderKind::S3, "https://s3b.example.com", "two"),
+        spec("r2", ProviderKind::R2, "https://r2.example.com", "three"),
+        spec("b2", ProviderKind::B2, "https://b2.example.com", "four"),
+    ]
+}
+
+fn set() -> MemberSet {
+    MemberSet::new(members()).unwrap()
+}
+
+/// A pool whose default is `copies` copies, each in a different provider domain.
+fn pool(copies: u8) -> Pool {
+    let mut pool = Pool::new(
+        PoolId::new("prod").unwrap(),
+        set(),
+        MetadataPolicy::new(id("aws-a")),
+    )
+    .unwrap();
+    pool.replication = ReplicationPolicy {
+        default_copies: copies,
+        failure_domain: DomainScope::Provider,
+        ..ReplicationPolicy::single_copy()
+    };
+    pool.validate().unwrap();
+    pool
+}
+
+/// The single-copy default, plus one rule that mirrors `important/`.
+fn pool_with_a_rule() -> Pool {
+    let mut pool = pool(1);
+    pool.replication.rules = vec![ReplicationRule {
+        path: "important/".to_owned(),
+        copies: 2,
+        failure_domain: Some(DomainScope::Provider),
+    }];
+    pool.validate().unwrap();
+    pool
+}
+
+fn candidate(member: &str, health: MemberHealth, free: u64) -> PlacementCandidate {
+    PlacementCandidate {
+        id: id(member),
+        health,
+        lifecycle: MemberLifecycle::Attached,
+        free,
+        total: Some(free),
+        weight: 1,
+        latency_ema_micros: None,
+        cost_micros_per_gib_month: None,
+        max_object_bytes: u64::MAX,
+        multipart: true,
+        conditional_writes: ConditionalWriteSupport::Confirmed,
+        current_copies: 0,
+    }
+}
+
+/// Every member of the fixture, healthy and with `free` bytes each.
+fn candidates(free: u64) -> Vec<PlacementCandidate> {
+    members()
+        .iter()
+        .map(|member| candidate(member.id.as_str(), MemberHealth::Healthy, free))
+        .collect()
 }
 
 fn object(key: &str, size: u64, copies_expected: u8) -> ObjectRow {
@@ -402,4 +490,325 @@ fn the_same_rows_in_another_order_give_the_same_order() {
         order(&reversed, &health, &latencies),
         "the tie-break is total, so the input order cannot leak into the read path"
     );
+}
+
+// ---------------------------------------------------------------------------
+// repair: what should happen next
+// ---------------------------------------------------------------------------
+
+fn tasks(
+    obj: &ObjectRow,
+    locs: &[LocationRow],
+    pool: &Pool,
+    path: Option<&str>,
+    health: &MemberHealthMap,
+    candidates: &[PlacementCandidate],
+) -> Vec<(Option<String>, String, String, u64)> {
+    repair_tasks(obj, locs, pool, path, health, candidates)
+        .unwrap()
+        .into_iter()
+        .map(|task| {
+            (
+                task.missing_member.map(|member| member.as_str().to_owned()),
+                task.target.as_str().to_owned(),
+                task.source.as_str().to_owned(),
+                task.bytes,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_lost_copy_is_restored_from_the_copy_that_is_left() {
+    let obj = object("objects/p", 8 * KIB, 2);
+    let locs = [
+        primary("objects/p", "aws-a"),
+        location(
+            "objects/p",
+            "r2",
+            LocationRole::Replica,
+            LocationState::Missing,
+        ),
+    ];
+    // aws-b has the most room but shares aws-a's provider domain, so the new copy
+    // may not go there: two copies on one provider are not two domains.
+    let mut candidates = candidates(64 * KIB);
+    candidates[1].free = 1024 * KIB;
+    candidates[0].free = KIB;
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(2),
+        None,
+        &healthy(&["aws-a", "r2", "aws-b", "b2"]),
+        &candidates,
+    );
+
+    assert_eq!(
+        planned,
+        [(
+            Some("r2".to_owned()),
+            "r2".to_owned(),
+            "aws-a".to_owned(),
+            8 * KIB
+        )],
+        "the lost copy is regrown on the member that lost it, from the copy that is left"
+    );
+}
+
+#[test]
+fn an_offline_copy_is_not_a_lost_copy_and_asks_for_no_repair() {
+    let obj = object("objects/q", 8 * KIB, 2);
+    let locs = [primary("objects/q", "aws-a"), present("objects/q", "r2")];
+    let health = health(&[
+        ("aws-a", MemberHealth::Healthy),
+        ("r2", MemberHealth::Offline),
+    ]);
+
+    let planned = tasks(&obj, &locs, &pool(2), None, &health, &candidates(64 * KIB));
+
+    assert!(
+        planned.is_empty(),
+        "the copy on r2 still exists, we just cannot see it: {planned:?}"
+    );
+
+    // and a single-copy object whose only copy is on that member is no different.
+    let single = object("objects/q2", 8 * KIB, 1);
+    let locs = [present("objects/q2", "r2")];
+    let planned = tasks(
+        &single,
+        &locs,
+        &pool(1),
+        None,
+        &health,
+        &candidates(64 * KIB),
+    );
+    assert!(planned.is_empty(), "{planned:?}");
+}
+
+#[test]
+fn two_copies_on_one_provider_are_not_enough() {
+    let obj = object("objects/r", 8 * KIB, 2);
+    let locs = [primary("objects/r", "aws-a"), present("objects/r", "aws-b")];
+
+    // the copy count is met, so `degraded` (which counts copies) says nothing —
+    // and the policy is still not honoured, which is what repair is for.
+    let status = status_of(&obj, &locs, &healthy(&["aws-a", "aws-b"])).unwrap();
+    assert_eq!(status.copies_present, 2);
+    assert!(!status.degraded);
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(2),
+        None,
+        &healthy(&["aws-a", "aws-b", "r2", "b2"]),
+        &candidates(64 * KIB),
+    );
+
+    assert_eq!(planned.len(), 1, "{planned:?}");
+    let (missing, target, source, bytes) = &planned[0];
+    assert!(missing.is_none(), "nothing was lost, a domain is missing");
+    assert!(
+        ["r2", "b2"].contains(&target.as_str()),
+        "the third copy has to leave provider:aws, got {target}"
+    );
+    assert_eq!(source.as_str(), "aws-a", "the primary is the source");
+    assert_eq!(*bytes, 8 * KIB);
+}
+
+#[test]
+fn a_three_copy_policy_asks_for_one_task_per_missing_domain() {
+    let obj = object("objects/s", 8 * KIB, 3);
+    let locs = [primary("objects/s", "aws-a")];
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(3),
+        None,
+        &healthy(&["aws-a", "aws-b", "r2", "b2"]),
+        &candidates(64 * KIB),
+    );
+
+    let targets: Vec<&str> = planned
+        .iter()
+        .map(|(_, target, _, _)| target.as_str())
+        .collect();
+    assert_eq!(targets, ["b2", "r2"], "one copy per new domain, tie by id");
+}
+
+#[test]
+fn copies_expected_of_one_never_repairs() {
+    let obj = object("objects/t", 8 * KIB, 1);
+    let locs = [primary("objects/t", "aws-a")];
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(1),
+        None,
+        &healthy(&["aws-a", "r2"]),
+        &candidates(64 * KIB),
+    );
+
+    assert!(planned.is_empty(), "{planned:?}");
+}
+
+#[test]
+fn a_repair_never_reads_from_an_unreachable_source() {
+    let obj = object("objects/u", 8 * KIB, 2);
+    let locs = [
+        primary("objects/u", "aws-a"),
+        location(
+            "objects/u",
+            "r2",
+            LocationRole::Replica,
+            LocationState::Missing,
+        ),
+    ];
+    let health = health(&[
+        ("aws-a", MemberHealth::Offline),
+        ("r2", MemberHealth::Healthy),
+    ]);
+
+    let refused = repair_tasks(&obj, &locs, &pool(2), None, &health, &candidates(64 * KIB));
+
+    assert!(
+        matches!(refused, Err(ReplicationError::NoSourceCopy { ref key }) if key == "objects/u"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_policy_the_members_cannot_satisfy_is_refused_by_name() {
+    let obj = object("objects/v", 8 * KIB, 2);
+    let locs = [
+        primary("objects/v", "aws-a"),
+        location(
+            "objects/v",
+            "r2",
+            LocationRole::Replica,
+            LocationState::Missing,
+        ),
+    ];
+    // only the two aws buckets are left: one already holds the object, the other
+    // is in the same domain.
+    let candidates = [
+        candidate("aws-a", MemberHealth::Healthy, 64 * KIB),
+        candidate("aws-b", MemberHealth::Healthy, 64 * KIB),
+    ];
+
+    let refused = repair_tasks(
+        &obj,
+        &locs,
+        &pool(2),
+        None,
+        &healthy(&["aws-a", "aws-b", "r2"]),
+        &candidates,
+    );
+
+    match refused {
+        Err(ReplicationError::PolicyUnsatisfiable {
+            key,
+            needed,
+            used,
+            available,
+            domain,
+        }) => {
+            assert_eq!(key, "objects/v");
+            assert_eq!(needed, 1);
+            assert_eq!(domain, DomainScope::Provider);
+            assert_eq!(used, 1, "provider:aws is already occupied");
+            assert_eq!(available, 0, "aws-b cannot add a second aws domain");
+        }
+        other => panic!("expected PolicyUnsatisfiable, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_holding_a_stale_copy_is_not_a_repair_target() {
+    let obj = object("objects/w", 8 * KIB, 2);
+    let locs = [
+        primary("objects/w", "aws-a"),
+        location(
+            "objects/w",
+            "aws-b",
+            LocationRole::Replica,
+            LocationState::Stale,
+        ),
+    ];
+    // aws-b is the roomiest member and the object "already lives there" as far as
+    // a count is concerned, so it is exactly the wrong target.
+    let candidates = [
+        candidate("aws-a", MemberHealth::Healthy, KIB),
+        candidate("aws-b", MemberHealth::Healthy, 1024 * KIB),
+        candidate("r2", MemberHealth::Healthy, 8 * KIB),
+        candidate("b2", MemberHealth::Healthy, 64 * KIB),
+    ];
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(2),
+        None,
+        &healthy(&["aws-a", "aws-b", "r2", "b2"]),
+        &candidates,
+    );
+
+    assert_eq!(planned.len(), 1, "{planned:?}");
+    assert_eq!(planned[0].1, "b2", "aws-b holds bytes already");
+}
+
+#[test]
+fn the_policy_checked_is_the_one_the_pool_resolved() {
+    let obj = object("objects/x", 8 * KIB, 1);
+    let locs = [primary("objects/x", "aws-a")];
+    let pool = pool_with_a_rule();
+    let candidates = candidates(64 * KIB);
+
+    assert!(
+        tasks(
+            &obj,
+            &locs,
+            &pool,
+            None,
+            &healthy(&["aws-a", "r2"]),
+            &candidates
+        )
+        .is_empty(),
+        "outside the rule the object keeps one copy"
+    );
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool,
+        Some("important/legal/x.bin"),
+        &healthy(&["aws-a", "r2", "b2"]),
+        &candidates,
+    );
+    assert_eq!(
+        planned.len(),
+        1,
+        "inside the rule the same object owes two copies: {planned:?}"
+    );
+}
+
+#[test]
+fn a_tombstone_is_not_repaired() {
+    let mut obj = object("objects/y", 8 * KIB, 2);
+    obj.state = ObjectState::Deleted;
+    let locs = [primary("objects/y", "aws-a")];
+
+    let planned = tasks(
+        &obj,
+        &locs,
+        &pool(2),
+        None,
+        &healthy(&["aws-a", "r2"]),
+        &candidates(64 * KIB),
+    );
+
+    assert!(planned.is_empty(), "a delete is not an under-replication");
 }

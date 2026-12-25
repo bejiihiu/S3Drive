@@ -9,7 +9,7 @@
 use s3drive_catalog::federation::{LocationRole, LocationRow};
 use s3drive_pool::{MemberHealth, MemberId};
 
-use crate::copies::{Copy, copies_of};
+use crate::copies::{Copy, copies_of, role_rank};
 use crate::error::ReplicationError;
 use crate::health_map::MemberHealthMap;
 
@@ -80,12 +80,4 @@ struct Preference {
     latency: u32,
     /// total, so the order never depends on the input order.
     member: MemberId,
-}
-
-/// The primary is preferred, everything else is a replica.
-fn role_rank(role: LocationRole) -> u8 {
-    match role {
-        LocationRole::Primary => 0,
-        LocationRole::Replica => 1,
-    }
 }
