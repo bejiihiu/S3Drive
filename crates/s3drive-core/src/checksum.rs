@@ -42,6 +42,30 @@ impl fmt::Display for ChecksumAlgorithm {
     }
 }
 
+/// The algorithm an S3 checksum tag names, in any case: `sha256`, `SHA256` and
+/// `Sha256` are one answer.
+///
+/// One spelling of the list, so the deserializer below and a caller holding a
+/// stored `algorithm:value` pair (the pool catalog stores exactly that) agree on
+/// what a tag means. `None` is "not an algorithm this build knows", which a caller
+/// must treat as *unverifiable* rather than as a match -- guessing at a digest
+/// nobody can compute is how a checksum check turns into decoration.
+pub fn algorithm_of_tag(tag: &str) -> Option<ChecksumAlgorithm> {
+    Some(match tag.trim().to_ascii_uppercase().as_str() {
+        "CRC32" => ChecksumAlgorithm::Crc32,
+        "CRC32C" => ChecksumAlgorithm::Crc32c,
+        "CRC64NVME" => ChecksumAlgorithm::Crc64Nvme,
+        "MD5" => ChecksumAlgorithm::Md5,
+        "SHA1" => ChecksumAlgorithm::Sha1,
+        "SHA256" => ChecksumAlgorithm::Sha256,
+        "SHA512" => ChecksumAlgorithm::Sha512,
+        "XXHASH3" => ChecksumAlgorithm::Xxhash3,
+        "XXHASH64" => ChecksumAlgorithm::Xxhash64,
+        "XXHASH128" => ChecksumAlgorithm::Xxhash128,
+        _ => return None,
+    })
+}
+
 /// A checksum value together with the algorithm that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Checksum {
@@ -89,23 +113,12 @@ impl<'de> Deserialize<'de> for Checksum {
         let (algo, value) = raw
             .split_once(':')
             .ok_or_else(|| de::Error::custom("checksum must look like ALGO:value"))?;
-        let algorithm = match algo.trim().to_ascii_uppercase().as_str() {
-            "CRC32" => ChecksumAlgorithm::Crc32,
-            "CRC32C" => ChecksumAlgorithm::Crc32c,
-            "CRC64NVME" => ChecksumAlgorithm::Crc64Nvme,
-            "MD5" => ChecksumAlgorithm::Md5,
-            "SHA1" => ChecksumAlgorithm::Sha1,
-            "SHA256" => ChecksumAlgorithm::Sha256,
-            "SHA512" => ChecksumAlgorithm::Sha512,
-            "XXHASH3" => ChecksumAlgorithm::Xxhash3,
-            "XXHASH64" => ChecksumAlgorithm::Xxhash64,
-            "XXHASH128" => ChecksumAlgorithm::Xxhash128,
-            other => {
-                return Err(de::Error::custom(format!(
-                    "unknown checksum algorithm {other:?}"
-                )));
-            }
-        };
+        let algorithm = algorithm_of_tag(algo).ok_or_else(|| {
+            de::Error::custom(format!(
+                "unknown checksum algorithm {:?}",
+                algo.trim().to_ascii_uppercase()
+            ))
+        })?;
         Self::new(algorithm, value).map_err(de::Error::custom)
     }
 }
@@ -138,5 +151,39 @@ mod tests {
     fn algorithm_names_match_provider_spelling() {
         assert_eq!(ChecksumAlgorithm::Crc32c.to_string(), "CRC32C");
         assert_eq!(ChecksumAlgorithm::Xxhash128.to_string(), "XXHASH128");
+    }
+
+    /// The tag parser is the one place that says what a stored algorithm means, so
+    /// every name the enum prints must parse back, and a tag nobody can compute must
+    /// not.
+    #[test]
+    fn every_algorithm_reads_its_tag_back() {
+        for algorithm in [
+            ChecksumAlgorithm::Crc32,
+            ChecksumAlgorithm::Crc32c,
+            ChecksumAlgorithm::Crc64Nvme,
+            ChecksumAlgorithm::Md5,
+            ChecksumAlgorithm::Sha1,
+            ChecksumAlgorithm::Sha256,
+            ChecksumAlgorithm::Sha512,
+            ChecksumAlgorithm::Xxhash3,
+            ChecksumAlgorithm::Xxhash64,
+            ChecksumAlgorithm::Xxhash128,
+        ] {
+            let tag = algorithm.to_string();
+            assert_eq!(algorithm_of_tag(&tag), Some(algorithm), "{tag}");
+            assert_eq!(
+                algorithm_of_tag(&tag.to_ascii_lowercase()),
+                Some(algorithm),
+                "a catalog stores the tag in lower case"
+            );
+        }
+        assert_eq!(algorithm_of_tag("sha256"), Some(ChecksumAlgorithm::Sha256));
+        assert_eq!(
+            algorithm_of_tag("  sha256  "),
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(algorithm_of_tag("blake3"), None);
+        assert_eq!(algorithm_of_tag(""), None);
     }
 }

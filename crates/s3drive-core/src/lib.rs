@@ -15,7 +15,7 @@ pub mod metadata;
 pub mod multipart;
 pub mod range;
 
-pub use checksum::{Checksum, ChecksumAlgorithm};
+pub use checksum::{Checksum, ChecksumAlgorithm, algorithm_of_tag};
 pub use conditional::{ReadCondition, WriteCondition};
 pub use error::CoreError;
 pub use ids::{Etag, FileId, MAX_PART_NUMBER, PartNumber, Revision, UploadId};
