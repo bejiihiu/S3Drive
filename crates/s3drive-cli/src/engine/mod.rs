@@ -328,9 +328,10 @@ impl Prepared {
         readonly: bool,
         now_ms: u64,
     ) -> Result<Self, CliError> {
-        // a pool is catalog-addressed, so its namespace is the managed one and
-        // its service prefix is the one `.s3drive` tree the pool already owns
-        let managed = ManagedConfig::default();
+        // a pool is catalog-addressed, so its namespace is the managed one; the
+        // service prefix is the pool's own file tree, beside -- never inside --
+        // the `.s3drive/` the pool reserves for control objects
+        let managed = pool::pool_namespace()?;
         let pool = document
             .to_pool()
             .map_err(|error| CliError::PoolMount(error.to_string()))?;
@@ -405,7 +406,7 @@ impl Volume<'_> {
     fn namespace_mode(&self, name: &str) -> Result<NamespaceMode, CliError> {
         match self {
             Self::Mount(mount) => namespace_mode(name, mount),
-            Self::Pool(_) => Ok(NamespaceMode::Managed(ManagedConfig::default())),
+            Self::Pool(_) => pool::pool_namespace().map(NamespaceMode::Managed),
         }
     }
 

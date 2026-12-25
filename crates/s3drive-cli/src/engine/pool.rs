@@ -48,6 +48,25 @@ use crate::provider;
 /// one after it costs one local sqlite read. No timer, no thread.
 const REFRESH_MS: u64 = POOL_VOLUME_INFO_TIMEOUT_MS as u64;
 
+/// The managed service prefix a pool's file tree lives under.
+///
+/// Deliberately *not* `.s3drive`: that is the prefix the pool reserves for its
+/// own control objects (the lock, the journal records, the control area), and
+/// the pool's own rules route every key under it to the pinned control member.
+/// Put the file tree there and placement decides nothing -- every object of
+/// every pool would land on one member.
+pub(crate) const POOL_SERVICE_PREFIX: &str = "s3drive";
+
+/// The namespace a pool mount runs in: managed (the catalog addresses the
+/// objects, not the path), under [`POOL_SERVICE_PREFIX`].
+pub(crate) fn pool_namespace() -> Result<ManagedConfig, CliError> {
+    ManagedConfig::new(POOL_SERVICE_PREFIX).map_err(|error| {
+        CliError::PoolMount(format!(
+            "the pool's namespace prefix {POOL_SERVICE_PREFIX:?} is not usable: {error}"
+        ))
+    })
+}
+
 /// One member of the pool with the adapter that serves it.
 pub(crate) struct Member {
     /// The pool's own description of the member; the store validates it again.
@@ -277,16 +296,16 @@ impl Capacity {
 
     /// One read of the ledger, or nothing when it refuses.
     ///
-    /// The lock is taken here rather than through a blocking task because the
-    /// trait this implements is synchronous by contract (the store asks for a
-    /// view in the middle of its own async path). It is one local sqlite read
-    /// over the connection the writer uses -- never a bucket call -- and the
-    /// lock is released before the caller does anything with the answer.
+    /// The lock is *tried*, never waited on: `GetVolumeInfo` runs on a WinFsp
+    /// dispatcher thread, and a thread parked behind somebody's write
+    /// transaction is a thread Windows is waiting on. A busy catalog answers
+    /// from the last view instead -- the ledger's numbers with an age, which is
+    /// what they always are -- and admission is still decided inside the
+    /// ledger's own reservation transaction, so a stale view cannot buy room the
+    /// pool does not have.
     fn read(&self) -> Option<Vec<PoolMember>> {
-        let Ok(catalog) = self.catalog.lock() else {
-            tracing::warn!(
-                "the pool catalog lock was poisoned; capacity falls back to the last view"
-            );
+        let Ok(catalog) = self.catalog.try_lock() else {
+            tracing::debug!("the pool catalog is busy; capacity answers from the last view");
             return None;
         };
         let rows = match catalog.member_capacities() {

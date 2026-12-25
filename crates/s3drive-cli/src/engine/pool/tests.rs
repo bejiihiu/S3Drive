@@ -319,8 +319,27 @@ fn a_read_only_mount_refuses_a_catalog_with_unsettled_work() {
     assert_eq!(error.exit_code(), crate::EXIT_INCOMPLETE_STEPS);
 }
 
-/// The mode survives the assembly: a `virtual` pool's total is the operator's
-/// limit, not the members' sum.
+/// The pool's file tree never lives under the prefix the pool reserves for
+/// control objects.
+///
+/// Everything under `.s3drive/` is routed to the pinned control member by the
+/// pool's own rules, so a data key there would land every object of every pool
+/// on one member and placement would decide nothing. This pins the two prefixes
+/// apart, because the failure is invisible until somebody looks at where the
+/// bytes went.
+#[test]
+fn the_pool_file_tree_sits_beside_the_reserved_prefix() {
+    let document = document(Some(1_000));
+    let pool = document.to_pool().unwrap();
+    let namespace = super::pool_namespace().unwrap();
+    let data = namespace.data_key(s3drive_namespace::EntryId::root());
+    assert!(
+        !pool.is_reserved(&data),
+        "{data} is a control key, so every pool object would land on the control member"
+    );
+    assert!(!namespace.service_prefix().starts_with('.'));
+}
+
 #[test]
 fn a_virtual_pool_claims_the_limit_the_operator_set() {
     let mut document = document(Some(1_000));
