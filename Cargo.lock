@@ -2521,6 +2521,7 @@ dependencies = [
  "s3drive-namespace",
  "s3drive-storage",
  "s3drive-telemetry",
+ "s3drive-testkit",
  "serde",
  "serde_json",
  "thiserror",
