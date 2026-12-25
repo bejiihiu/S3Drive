@@ -89,6 +89,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use s3drive_core::{ByteRange, FileId, Revision};
+    use s3drive_testkit::TestDir;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -165,17 +166,20 @@ mod tests {
         }
     }
 
+    /// One engine over a fresh tree. The tree comes back *first*: locals drop in
+    /// reverse declaration order, so a guard bound after the engine would remove
+    /// the directory while the engine still holds its block files.
     async fn open_engine(
         block_size: u64,
         capacity: u64,
         mode: CacheMode,
-    ) -> (CacheEngine, Arc<FakeFetcher>) {
-        let root = std::env::temp_dir().join(format!("s3drive-cache-test-{}", FileId::new_v7()));
+    ) -> (TestDir, CacheEngine, Arc<FakeFetcher>) {
+        let dir = TestDir::new("cache-test");
         let config = CacheConfig::new(block_size, capacity, capacity, mode).unwrap();
         let fetcher = FakeFetcher::new(block_size);
         let fetcher_arc = Arc::clone(&fetcher);
-        let engine = CacheEngine::open(&root, config, fetcher_arc).await.unwrap();
-        (engine, fetcher)
+        let engine = CacheEngine::open(&dir, config, fetcher_arc).await.unwrap();
+        (dir, engine, fetcher)
     }
 
     /// Always transient, never succeeds: the point is how many times the
@@ -206,7 +210,7 @@ mod tests {
         // miss must reach the fetcher exactly once and hand the typed
         // transient error back up.
         let block_size = 16;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-retry-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-retry");
         let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
         let fetcher = Arc::new(TransientFetcher {
             calls: AtomicUsize::new(0),
@@ -228,13 +232,12 @@ mod tests {
             1,
             "one miss is one fetcher call -- the store owns the retry budget"
         );
-        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
     async fn single_flight_coalesces_parallel_gets() {
         let block_size = 16;
-        let (engine, fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+        let (_dir, engine, fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
         let engine = Arc::new(engine);
         let key = test_key(0);
         let token = CancellationToken::new();
@@ -270,7 +273,7 @@ mod tests {
     async fn l2_stays_within_byte_budget() {
         let block_size = 16;
         let capacity = 64; // 4 blocks of 16 bytes
-        let (engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
 
         // Insert 8 clean blocks -- twice the budget -- via put_block.
         for i in 0..8u64 {
@@ -296,7 +299,7 @@ mod tests {
     async fn dirty_and_pinned_blocks_are_never_evicted() {
         let block_size = 16;
         let capacity = 48; // 3 blocks
-        let (engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
 
         let clean = BlockKey::new(test_file(), rev("\"v1\""), 0);
         let dirty = BlockKey::new(test_file(), rev("\"v1\""), 1);
@@ -355,7 +358,7 @@ mod tests {
         // the limit instead of touching staged data.
         let block_size = 16;
         let capacity = 16; // room for exactly one block
-        let (engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, capacity, CacheMode::Standard).await;
 
         for i in 0..2u64 {
             let key = BlockKey::new(test_file(), rev("\"v1\""), i);
@@ -381,7 +384,7 @@ mod tests {
     #[tokio::test]
     async fn evict_now_without_candidates_is_a_no_op() {
         let block_size = 16;
-        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
 
         // empty cache: nothing to evict and no error about it
         assert_eq!(engine.evict_now().await.unwrap(), 0);
@@ -399,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn offline_mode_never_touches_network() {
         let block_size = 16;
-        let (engine, fetcher) = open_engine(block_size, 64, CacheMode::Offline).await;
+        let (_dir, engine, fetcher) = open_engine(block_size, 64, CacheMode::Offline).await;
         let engine = Arc::new(engine);
         let key = test_key(0);
         let token = CancellationToken::new();
@@ -424,7 +427,7 @@ mod tests {
     #[tokio::test]
     async fn minimal_mode_does_not_persist_read_through() {
         let block_size = 16;
-        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Minimal).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, 64, CacheMode::Minimal).await;
         let key = test_key(0);
         let token = CancellationToken::new();
 
@@ -440,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn standard_mode_persists_read_through() {
         let block_size = 16;
-        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
         let key = test_key(0);
         let token = CancellationToken::new();
 
@@ -452,7 +455,7 @@ mod tests {
     #[tokio::test]
     async fn corrupt_disk_block_is_miss_not_garbage() {
         let block_size = 16;
-        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
         let key = test_key(0);
         let token = CancellationToken::new();
 
@@ -496,7 +499,7 @@ mod tests {
     #[tokio::test]
     async fn get_range_assembles_blocks() {
         let block_size = 4;
-        let (engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
+        let (_dir, engine, _fetcher) = open_engine(block_size, 64, CacheMode::Standard).await;
         let file = test_file();
         let revision = rev("\"v1\"");
         let token = CancellationToken::new();
@@ -531,7 +534,7 @@ mod tests {
     #[tokio::test]
     async fn a_block_over_the_l2_budget_is_served_and_not_persisted() {
         let block_size = 16;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-budget-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-budget");
         let config = CacheConfig::new(block_size, 64, block_size / 4, CacheMode::Standard).unwrap();
         let fetcher = FakeFetcher::new(block_size);
         let calls = Arc::clone(&fetcher);
@@ -559,8 +562,6 @@ mod tests {
             BlockSource::Memory
         );
         assert_eq!(calls.calls.load(Ordering::SeqCst), 1);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A block directory that stops working after the mount costs the L2 and
@@ -569,7 +570,7 @@ mod tests {
     #[tokio::test]
     async fn a_broken_block_directory_costs_the_cache_not_the_read() {
         let block_size = 16;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-broken-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-broken");
         let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
         let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
             .await
@@ -612,8 +613,6 @@ mod tests {
             BlockSource::Network,
             "a block that was never cached takes the same path"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A cache root the host will not give us costs the L2, not the engine:
@@ -623,7 +622,9 @@ mod tests {
     #[tokio::test]
     async fn a_cache_root_the_host_refuses_opens_degraded() {
         let block_size = 16;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-blocked-{}", FileId::new_v7()));
+        let dir = TestDir::new("cache-blocked");
+        // the shape of a host that refuses the root: a file sits on the name
+        let root = dir.join("cache");
         std::fs::write(&root, b"not a directory").unwrap();
 
         let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
@@ -660,8 +661,6 @@ mod tests {
             stats.write_failures, 0,
             "a store into a layer that is not there is not attempted, so nothing is counted"
         );
-
-        std::fs::remove_file(&root).unwrap();
     }
 
     /// One meaning for the whole flag family on a degraded cache: a dirty or
@@ -672,7 +671,8 @@ mod tests {
     #[tokio::test]
     async fn a_degraded_cache_refuses_every_flag_change() {
         let block_size = 16;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-flags-{}", FileId::new_v7()));
+        let dir = TestDir::new("cache-flags");
+        let root = dir.join("cache");
         std::fs::write(&root, b"not a directory").unwrap();
 
         let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
@@ -709,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn pinning_a_file_keeps_its_blocks_under_pressure() {
         let block_size = 16u64;
-        let root = std::env::temp_dir().join(format!("s3drive-cache-pin-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-pin");
         let config = CacheConfig::new(
             block_size,
             4 * block_size,
@@ -778,8 +778,6 @@ mod tests {
             !engine.disk().contains(&kept_keys[0]),
             "after unpin the block is ordinary eviction fodder again"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Staged bytes are protected by their own flag, so a pin must leave them
@@ -788,8 +786,7 @@ mod tests {
     #[tokio::test]
     async fn a_pin_skips_dirty_blocks() {
         let block_size = 16u64;
-        let root =
-            std::env::temp_dir().join(format!("s3drive-cache-pin-dirty-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-pin-dirty");
         let config = CacheConfig::new(block_size, 64, 64, CacheMode::Standard).unwrap();
         let engine = CacheEngine::open(&root, config, FakeFetcher::new(block_size))
             .await
@@ -807,8 +804,6 @@ mod tests {
         assert_eq!(report.skipped_dirty, 1);
         assert!(!engine.is_pinned(&key));
         assert_eq!(engine.pinned_bytes(), 0);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Warming with the cache empty fetches everything; warming it again fetches
@@ -817,7 +812,8 @@ mod tests {
     #[tokio::test]
     async fn prefetch_fills_the_cache_and_reports_what_it_moved() {
         let block_size = 16u64;
-        let (engine, fetcher) = open_engine(block_size, 8 * block_size, CacheMode::Minimal).await;
+        let (_dir, engine, fetcher) =
+            open_engine(block_size, 8 * block_size, CacheMode::Minimal).await;
         let engine = Arc::new(engine);
         let keys: Vec<BlockKey> = (0..4)
             .map(|index| BlockKey::new(test_file(), rev("\"v1\""), index))
@@ -853,7 +849,7 @@ mod tests {
     async fn prefetch_stops_when_the_caller_cancels() {
         let block_size = 16u64;
         let token = CancellationToken::new();
-        let root = std::env::temp_dir().join(format!("s3drive-cache-pf-{}", FileId::new_v7()));
+        let root = TestDir::new("cache-pf");
         let config = CacheConfig::new(
             block_size,
             8 * block_size,
@@ -881,8 +877,6 @@ mod tests {
             report.fetched_from_network < 16,
             "a cancelled warm must not have fetched the whole list: {report:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Cancelling before the call starts fetches nothing at all -- the cheap
@@ -890,7 +884,7 @@ mod tests {
     #[tokio::test]
     async fn prefetch_on_a_cancelled_token_does_nothing() {
         let block_size = 16u64;
-        let (engine, fetcher) = open_engine(block_size, 64, CacheMode::Minimal).await;
+        let (_dir, engine, fetcher) = open_engine(block_size, 64, CacheMode::Minimal).await;
         let engine = Arc::new(engine);
         let token = CancellationToken::new();
         token.cancel();

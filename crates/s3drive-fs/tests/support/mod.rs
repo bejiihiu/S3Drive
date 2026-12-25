@@ -9,7 +9,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs, dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -32,6 +31,7 @@ use s3drive_storage::{
     ListUploadsOutcome, ListUploadsRequest, ObjectStore, PutOutcome, PutRequest, StorageError,
     UploadPartOutcome, UploadPartRequest,
 };
+use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
 /// Block size the harness caches in. small so a few bytes span blocks.
@@ -675,11 +675,14 @@ impl ObjectStore for FakeStore {
 }
 
 /// Everything a test needs, wired like production.
+///
+/// `dir` is a [`TestDir`] and the last field: the engine and its cache drop
+/// first, and only then is the tree (staging files, cache blocks) removed.
 pub struct Harness {
     pub engine: FileEngine,
     pub store: Arc<FakeStore>,
     pub index: SharedIndex,
-    pub dir: PathBuf,
+    pub dir: TestDir,
 }
 
 impl Harness {
@@ -700,7 +703,7 @@ impl Harness {
         store: Arc<FakeStore>,
         tune: impl FnOnce(EngineConfig) -> EngineConfig,
     ) -> Self {
-        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let dir = TestDir::new("fs-it");
         let db = MetadataDb::open_in_memory(
             NamespaceMode::Managed(ManagedConfig::default()),
             SystemTime::now(),
@@ -712,7 +715,7 @@ impl Harness {
     /// A fresh engine whose index runs in `mode` (the native-mode cases: same
     /// engine, different key rules).
     pub async fn in_mode(mode: NamespaceMode) -> Self {
-        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let dir = TestDir::new("fs-it");
         let db = MetadataDb::open_in_memory(mode, SystemTime::now()).unwrap();
         Self::over(shared_index(db), Arc::new(FakeStore::new()), dir).await
     }
@@ -721,7 +724,7 @@ impl Harness {
     /// caller tunes -- the commit-shape cases need a part size and a put
     /// threshold of their own.
     pub async fn tuned(tune: impl FnOnce(EngineConfig) -> EngineConfig) -> Self {
-        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let dir = TestDir::new("fs-it");
         let db = MetadataDb::open_in_memory(
             NamespaceMode::Managed(ManagedConfig::default()),
             SystemTime::now(),
@@ -756,7 +759,7 @@ impl Harness {
 
     /// A second engine over the same metadata and bucket: the "after a
     /// restart" shape.
-    pub async fn over(index: SharedIndex, store: Arc<FakeStore>, dir: PathBuf) -> Self {
+    pub async fn over(index: SharedIndex, store: Arc<FakeStore>, dir: TestDir) -> Self {
         Self::over_tuned(index, store, dir, |config| config).await
     }
 
@@ -765,7 +768,7 @@ impl Harness {
     pub async fn over_tuned(
         index: SharedIndex,
         store: Arc<FakeStore>,
-        dir: PathBuf,
+        dir: TestDir,
         tune: impl FnOnce(EngineConfig) -> EngineConfig,
     ) -> Self {
         let config = CacheConfig::new(BLOCK, 1 << 20, 1 << 20, CacheMode::Standard).unwrap();
@@ -798,7 +801,7 @@ impl Harness {
     /// A fresh engine that gives every store call `limit` before calling it
     /// a timeout.
     pub async fn with_store_timeout(limit: Duration) -> Self {
-        let dir = std::env::temp_dir().join(format!("s3drive-fs-it-{}", uuid::Uuid::now_v7()));
+        let dir = TestDir::new("fs-it");
         let db = MetadataDb::open_in_memory(
             NamespaceMode::Managed(ManagedConfig::default()),
             SystemTime::now(),
@@ -823,8 +826,10 @@ impl Harness {
         self.store.object(&entry.object_key)
     }
 
-    /// Drop the engine, keeping metadata and bucket for a "restart".
-    pub fn restart(self) -> (SharedIndex, Arc<FakeStore>, PathBuf) {
+    /// Drop the engine, keeping metadata and bucket for a "restart". The tree
+    /// moves to the next harness, so it survives the restart and is removed
+    /// when that one goes.
+    pub fn restart(self) -> (SharedIndex, Arc<FakeStore>, TestDir) {
         (self.index, self.store, self.dir)
     }
 }

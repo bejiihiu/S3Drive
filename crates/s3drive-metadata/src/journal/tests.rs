@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::db::MetadataDb;
 use crate::namespace_store::NamespaceStore;
 use s3drive_namespace::{EntryId, EntryState, NamespaceMode, Revision};
+use s3drive_testkit::TestDir;
 
 use super::{JournalOpType, JournalState, JournalStore, PartRecord};
 
@@ -13,28 +13,18 @@ fn ts(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
 }
 
-fn test_db(tag: &str) -> (MetadataDb, PathBuf) {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-journal-{tag}-{}-{nanos}.db",
-        std::process::id()
-    ));
+/// A database in a tree of its own. The tree is first in the tuple so it drops
+/// last: locals drop in reverse declaration order, and a tree removed under an
+/// open connection is a tree that stays behind.
+fn test_db(tag: &str) -> (TestDir, MetadataDb) {
+    let dir = TestDir::new(&format!("metadata-journal-{tag}"));
     let db = MetadataDb::open(
-        &path,
+        &dir.join("meta.db"),
         NamespaceMode::Managed(Default::default()),
         ts(1_000_000_000),
     )
     .unwrap();
-    (db, path)
-}
-
-fn cleanup(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    (dir, db)
 }
 
 fn put_file(db: &mut MetadataDb, name: &str, now: SystemTime) -> EntryId {
@@ -47,7 +37,7 @@ fn put_file(db: &mut MetadataDb, name: &str, now: SystemTime) -> EntryId {
 
 #[test]
 fn abandon_lands_in_cleaned_from_any_live_state() {
-    let (mut db, path) = test_db("abandon");
+    let (_dir, mut db) = test_db("abandon");
     let file_id = put_file(&mut db, "a.txt", ts(1));
 
     // pending -> cleaned in one hop
@@ -76,12 +66,11 @@ fn abandon_lands_in_cleaned_from_any_live_state() {
         matches!(err, crate::error::MetadataError::InvalidTransition { .. }),
         "got {err:?}"
     );
-    cleanup(&path);
 }
 
 #[test]
 fn transition_only_advances_one_step() {
-    let (mut db, path) = test_db("transition");
+    let (_dir, mut db) = test_db("transition");
     let file_id = put_file(&mut db, "a.txt", ts(1));
     let op = db
         .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(1))
@@ -109,12 +98,11 @@ fn transition_only_advances_one_step() {
         matches!(err, crate::error::MetadataError::InvalidTransition { .. }),
         "got {err:?}"
     );
-    cleanup(&path);
 }
 
 #[test]
 fn transition_unknown_id_is_not_found() {
-    let (mut db, path) = test_db("unknown");
+    let (_dir, mut db) = test_db("unknown");
     let err = db
         .transition_journal(uuid::Uuid::nil(), JournalState::Staged, ts(1))
         .unwrap_err();
@@ -122,7 +110,6 @@ fn transition_unknown_id_is_not_found() {
         matches!(err, crate::error::MetadataError::JournalNotFound { .. }),
         "got {err:?}"
     );
-    cleanup(&path);
 }
 
 /// A clock that ran ahead and came back stamps a row in the future. Freshness
@@ -131,7 +118,7 @@ fn transition_unknown_id_is_not_found() {
 /// alternative is parking a crashed write for the whole skew.
 #[test]
 fn recover_takes_an_operation_stamped_in_the_future() {
-    let (mut db, path) = test_db("recover-future");
+    let (_dir, mut db) = test_db("recover-future");
     let file_id = put_file(&mut db, "future.txt", ts(1));
     let op = db
         .begin_journal(
@@ -159,12 +146,11 @@ fn recover_takes_an_operation_stamped_in_the_future() {
         ts(2000),
         "the pass re-stamps with its own clock, which is what ends the skew"
     );
-    cleanup(&path);
 }
 
 #[test]
 fn recover_bumps_retry_count_for_stale_ops_only() {
-    let (mut db, path) = test_db("recover");
+    let (_dir, mut db) = test_db("recover");
     let file_id = put_file(&mut db, "a.txt", ts(1));
 
     // stale operation: updated long ago
@@ -227,12 +213,11 @@ fn recover_bumps_retry_count_for_stale_ops_only() {
     assert_eq!(old_again.retry_count, 1, "retry count bumped");
     let fresh_again = db.get_journal(fresh_id).unwrap().unwrap();
     assert_eq!(fresh_again.retry_count, 0, "fresh op untouched");
-    cleanup(&path);
 }
 
 #[test]
 fn commit_file_updates_entry_and_journal_together() {
-    let (mut db, path) = test_db("commit");
+    let (_dir, mut db) = test_db("commit");
     let file_id = put_file(&mut db, "a.txt", ts(1));
 
     let op = db
@@ -261,12 +246,11 @@ fn commit_file_updates_entry_and_journal_together() {
     let entry_again = db.get_entry(file_id).unwrap().unwrap();
     assert_eq!(entry_again.size, 42);
     assert_eq!(entry_again.revision.etag.as_deref(), Some("etag-2"));
-    cleanup(&path);
 }
 
 #[test]
 fn commit_file_requires_put_op_and_uploading_state() {
-    let (mut db, path) = test_db("commit-bad");
+    let (_dir, mut db) = test_db("commit-bad");
     let file_id = put_file(&mut db, "a.txt", ts(1));
 
     // delete operation: commit_file is wrong op type
@@ -298,12 +282,11 @@ fn commit_file_requires_put_op_and_uploading_state() {
         matches!(err, crate::error::MetadataError::InvalidTransition { .. }),
         "got {err:?}"
     );
-    cleanup(&path);
 }
 
 #[test]
 fn commit_file_rolls_back_on_bad_entry() {
-    let (mut db, path) = test_db("rollback");
+    let (_dir, mut db) = test_db("rollback");
     let file_id = put_file(&mut db, "a.txt", ts(1));
 
     let op = db
@@ -334,7 +317,6 @@ fn commit_file_rolls_back_on_bad_entry() {
     assert_eq!(op_again.state, JournalState::Uploading);
     let entry_again = db.get_entry(file_id).unwrap().unwrap();
     assert_eq!(entry_again.state, EntryState::DeletePending);
-    cleanup(&path);
 }
 
 fn part(number: u32, size: u64) -> PartRecord {
@@ -350,7 +332,7 @@ fn part(number: u32, size: u64) -> PartRecord {
 /// is still known after it, so the next attempt sends only what is missing.
 #[test]
 fn multipart_progress_survives_a_reopen() {
-    let (mut db, path) = test_db("multipart");
+    let (dir, mut db) = test_db("multipart");
     let file_id = put_file(&mut db, "big.bin", ts(1));
     let op = db
         .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
@@ -376,7 +358,7 @@ fn multipart_progress_survives_a_reopen() {
 
     // reopen the file: the records came from sqlite, not from memory
     let mut db = MetadataDb::open(
-        &path,
+        &dir.join("meta.db"),
         NamespaceMode::Managed(Default::default()),
         ts(1_000_000_000),
     )
@@ -402,14 +384,13 @@ fn multipart_progress_survives_a_reopen() {
     assert!(!cleared.multipart.is_resumable());
     assert_eq!(cleared.multipart.object_size, None);
     assert!(cleared.multipart.parts.is_empty());
-    cleanup(&path);
 }
 
 /// Re-recording a part number is how a part re-sent after an etag mismatch is
 /// noted: the same number, the new etag, one record.
 #[test]
 fn recording_a_part_twice_keeps_one_record() {
-    let (mut db, path) = test_db("multipart-repeat");
+    let (_dir, mut db) = test_db("multipart-repeat");
     let file_id = put_file(&mut db, "big.bin", ts(1));
     let op = db
         .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
@@ -428,7 +409,6 @@ fn recording_a_part_twice_keeps_one_record() {
     db.record_journal_part(op.id, &replaced, ts(13)).unwrap();
     let op = db.get_journal(op.id).unwrap().unwrap();
     assert_eq!(op.multipart.parts, vec![replaced]);
-    cleanup(&path);
 }
 
 /// Ten thousand parts is what a 40 GiB object cut at 4 MiB looks like. The v3
@@ -510,7 +490,7 @@ fn ten_thousand_parts_are_recorded_one_row_each() {
 /// accumulate for uploads nothing remembers.
 #[test]
 fn discarding_an_operation_takes_its_parts_along() {
-    let (mut db, path) = test_db("multipart-cascade");
+    let (_dir, mut db) = test_db("multipart-cascade");
     let file_id = put_file(&mut db, "big.bin", ts(1));
     let op = db
         .begin_journal(file_id, JournalOpType::Put, Revision::none(), None, ts(10))
@@ -524,14 +504,13 @@ fn discarding_an_operation_takes_its_parts_along() {
         .query_row("SELECT COUNT(*) FROM journal_parts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(orphans, 0);
-    cleanup(&path);
 }
 
 /// A part belongs to an operation that exists: a row naming nobody is a typed
 /// not-found, and nothing is left behind for a foreign key to keep alive.
 #[test]
 fn recording_a_part_for_an_unknown_operation_is_not_found() {
-    let (mut db, path) = test_db("multipart-unknown");
+    let (_dir, mut db) = test_db("multipart-unknown");
     let error = db
         .record_journal_part(uuid::Uuid::nil(), &part(1, 5), ts(10))
         .unwrap_err();
@@ -544,5 +523,4 @@ fn recording_a_part_for_an_unknown_operation_is_not_found() {
         .query_row("SELECT COUNT(*) FROM journal_parts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(orphans, 0, "nothing was stored for a missing operation");
-    cleanup(&path);
 }

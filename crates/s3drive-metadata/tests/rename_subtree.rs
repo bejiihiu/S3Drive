@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
@@ -28,21 +28,8 @@ fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
 }
 
-fn temp_db_path() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "s3drive-metadata-rename-{}-{nanos}.db",
-        std::process::id()
-    ))
-}
-
-fn cleanup(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+fn temp_dir() -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new("metadata-rename")
 }
 
 fn open(path: &Path) -> MetadataDb {
@@ -104,7 +91,8 @@ fn build_big_dir(db: &mut MetadataDb) -> EntryId {
 /// tree after it is exactly the tree before it, just under a new name.
 #[test]
 fn managed_rename_of_10k_directory_touches_one_row() {
-    let path = temp_db_path();
+    let dir = temp_dir();
+    let path = dir.join("meta.db");
     let mut db = open(&path);
     let big_id = build_big_dir(&mut db);
     let entry_count = db.entry_count().unwrap();
@@ -159,14 +147,13 @@ fn managed_rename_of_10k_directory_touches_one_row() {
         dir.object_key,
         format!(".s3drive/directory-index/{}", dir.id)
     );
-
-    cleanup(&path);
 }
 
 /// A move into another parent is the same story: the subtree keeps its keys.
 #[test]
 fn managed_move_of_a_directory_touches_one_row() {
-    let path = temp_db_path();
+    let dir = temp_dir();
+    let path = dir.join("meta.db");
     let mut db = open(&path);
     let src = db.create_dir(db.root_id(), "src", now()).unwrap();
     let inner = db.create_dir(src.id, "inner", now()).unwrap();
@@ -186,15 +173,14 @@ fn managed_move_of_a_directory_touches_one_row() {
     assert!(moved.object_key.starts_with(".s3drive/data/"));
     assert_eq!(db.resolve_path_str("dst/moved/inner").unwrap().id, inner.id);
     assert_eq!(db.get(inner.id).unwrap().object_key, inner_key);
-
-    cleanup(&path);
 }
 
 /// Native keys are paths, so the walk has to stay: the descendant keys must
 /// follow the rename. Guards against "fixing" managed by deleting the walk.
 #[test]
 fn native_rename_still_rewrites_descendant_keys() {
-    let path = temp_db_path();
+    let dir = temp_dir();
+    let path = dir.join("meta.db");
     let mut db = MetadataDb::open_with_options(
         &path,
         NamespaceMode::Native(s3drive_namespace::NativeConfig::new("ws").unwrap()),
@@ -216,6 +202,4 @@ fn native_rename_still_rewrites_descendant_keys() {
     assert_eq!(db.get(sub.id).unwrap().object_key, "ws/renamed/sub/");
     assert_eq!(db.get(file.id).unwrap().object_key, "ws/renamed/sub/a.txt");
     assert!(validate_segment("renamed").is_ok());
-
-    cleanup(&path);
 }

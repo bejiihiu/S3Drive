@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +17,7 @@ use s3drive_storage::{
     ListUploadsRequest, ListedUpload, ObjectMetadata, ObjectStore, PutOutcome, PutRequest,
     StorageError, UploadPartOutcome, UploadPartRequest,
 };
+use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
 /// A fixed instant, so journal timestamps are readable in failures.
@@ -25,23 +25,22 @@ pub fn ts(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
 }
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// A metadata db in its own temp directory plus staging bytes next to it.
+///
+/// The directory is a [`TestDir`], and it is the *last* field on purpose: the
+/// sqlite handle (`db`) drops before it, so the tree is gone when the guard
+/// removes it. Removing a directory out from under an open database is what
+/// used to leave thousands of `s3drive-consistency-*` trees behind -- and then
+/// hand the next run, on a reused pid, a database full of another test's rows.
 pub struct Fixture {
     pub db: MetadataDb,
-    pub dir: PathBuf,
+    pub dir: TestDir,
     pub now: SystemTime,
 }
 
 impl Fixture {
     pub fn new(tag: &str) -> Self {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "s3drive-consistency-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        let dir = TestDir::new(&format!("consistency-{tag}"));
         let now = SystemTime::now();
         let db = MetadataDb::open(
             &dir.join("meta.db"),
@@ -102,12 +101,6 @@ impl Fixture {
             .into_iter()
             .map(|f| f.path)
             .collect()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

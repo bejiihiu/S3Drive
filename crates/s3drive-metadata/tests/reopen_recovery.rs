@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use s3drive_core::ByteRange;
@@ -18,32 +18,20 @@ fn ts(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
 }
 
-fn temp_db(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "s3drive-metadata-test-reopen-{tag}-{}-{}-{nanos}.db",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
-}
-
-fn cleanup(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
-}
-
 fn mode() -> NamespaceMode {
     NamespaceMode::Managed(Default::default())
 }
 
+/// A database file in a tree of its own; the guard removes the tree (database,
+/// WAL and all) once the fixture's own connections are closed.
+fn temp_db(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("metadata-reopen-{tag}"))
+}
+
 #[test]
 fn journal_and_staging_survive_reopen_then_recover() {
-    let path = temp_db("crash");
+    let dir = temp_db("crash");
+    let path = dir.join("meta.db");
     let staging = Path::new("/staging/inflight.tmp");
     let (file_id, op_id) = {
         let mut db = MetadataDb::open(&path, mode(), ts(1_000_000_000)).unwrap();
@@ -123,13 +111,12 @@ fn journal_and_staging_survive_reopen_then_recover() {
     assert_eq!(recovered[0].retry_count, 1);
     let again = db.get_journal(op_id).unwrap().unwrap();
     assert_eq!(again.retry_count, 1, "bump persisted, not just returned");
-
-    cleanup(&path);
 }
 
 #[test]
 fn cleaned_operations_stay_cleaned_across_reopen() {
-    let path = temp_db("cleaned");
+    let dir = temp_db("cleaned");
+    let path = dir.join("meta.db");
     let op_id = {
         let mut db = MetadataDb::open(&path, mode(), ts(1_000_000_000)).unwrap();
         let root = db.root_id();
@@ -165,6 +152,4 @@ fn cleaned_operations_stay_cleaned_across_reopen() {
         recovered.is_empty(),
         "even a maximally stale sweep ignores cleaned ops"
     );
-
-    cleanup(&path);
 }
