@@ -310,6 +310,12 @@ pub async fn rebuild(
         if let Some(token) = page.done.next_continuation_token
             && page.done.is_truncated
         {
+            if page.cursor.token.as_deref() == Some(token.as_str()) {
+                workers.abort_all();
+                return Err(CatalogError::StuckListing {
+                    prefix: page.cursor.prefix,
+                });
+            }
             pending.push_back(Cursor {
                 prefix: page.cursor.prefix,
                 token: Some(token),

@@ -67,6 +67,13 @@ pub enum CatalogError {
     /// A listing task died instead of returning (a panic in the store).
     #[error("a discovery worker failed: {0}")]
     Worker(String),
+    /// A provider answered a page with the continuation token it was given:
+    /// following it would list the same page forever.
+    #[error("listing {prefix:?} returned the same continuation token twice; the pass stopped")]
+    StuckListing {
+        /// The key prefix being listed when it happened.
+        prefix: String,
+    },
 }
 
 impl CatalogError {

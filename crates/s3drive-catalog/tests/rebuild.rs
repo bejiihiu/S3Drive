@@ -288,6 +288,31 @@ async fn a_dead_endpoint_is_a_typed_error_not_a_panic() {
     );
 }
 
+#[tokio::test]
+async fn a_provider_that_repeats_its_token_stops_the_pass() {
+    let bucket = FakeBucket::new();
+    bucket.put_external("a.txt", b"x");
+    bucket.repeat_tokens();
+    let mode = native("");
+    let mut db = index(&mode);
+
+    let error = rebuild(
+        &mut db,
+        bucket as Arc<dyn ObjectStore>,
+        &mode,
+        options(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(&error, CatalogError::StuckListing { prefix } if prefix.is_empty()),
+        "following the same token forever is an error, not a hang: {error:?}"
+    );
+    assert_eq!(db.entry_count().unwrap(), 1);
+}
+
 /// Progress is reported by the importing loop, so a page counter that never
 /// advances is a pass that never printed anything.
 #[tokio::test]

@@ -43,6 +43,7 @@ pub struct FakeBucket {
     list_calls: AtomicU64,
     puts: AtomicU64,
     broken_lists: AtomicBool,
+    repeat_tokens: AtomicBool,
 }
 
 impl FakeBucket {
@@ -59,6 +60,7 @@ impl FakeBucket {
             list_calls: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             broken_lists: AtomicBool::new(false),
+            repeat_tokens: AtomicBool::new(false),
         })
     }
 
@@ -112,6 +114,12 @@ impl FakeBucket {
         self.broken_lists.store(true, Ordering::SeqCst);
     }
 
+    /// Answer every listing as truncated and hand back the token it was
+    /// given: a provider that would list the same page forever.
+    pub fn repeat_tokens(&self) {
+        self.repeat_tokens.store(true, Ordering::SeqCst);
+    }
+
     /// Everything under `prefix`, the way a test wants to look at it.
     pub fn under(&self, prefix: &str) -> Vec<String> {
         self.keys()
@@ -123,6 +131,18 @@ impl FakeBucket {
     /// One listing answer, with S3's own rules: the delimiter collapses the
     /// rest of a key into a common prefix, and the page counts both.
     fn page(&self, request: &ListRequest) -> ListPageOutcome {
+        if self.repeat_tokens.load(Ordering::SeqCst) {
+            let token = request
+                .continuation_token
+                .clone()
+                .unwrap_or_else(|| "0".to_owned());
+            return ListPageOutcome {
+                entries: Vec::new(),
+                common_prefixes: Vec::new(),
+                is_truncated: true,
+                next_continuation_token: Some(token),
+            };
+        }
         let items = self.items(request);
         let start = request
             .continuation_token

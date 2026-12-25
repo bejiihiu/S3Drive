@@ -93,12 +93,16 @@ pub async fn restore(
         }
     };
 
-    let report = import(index, catalog)?;
+    let report = import(index, mode, catalog)?;
     Ok(RestoreReport { source, ..report })
 }
 
 /// Insert the catalog's entries parents first.
-fn import(index: &mut dyn NamespaceStore, catalog: Vec<CatalogEntry>) -> Result<RestoreReport> {
+fn import(
+    index: &mut dyn NamespaceStore,
+    mode: &NamespaceMode,
+    catalog: Vec<CatalogEntry>,
+) -> Result<RestoreReport> {
     let root = index.root_id();
     let mut by_id: BTreeMap<EntryId, CatalogEntry> = BTreeMap::new();
     let mut files = 0usize;
@@ -119,6 +123,11 @@ fn import(index: &mut dyn NamespaceStore, catalog: Vec<CatalogEntry>) -> Result<
             });
         }
     }
+
+    // everything the inserts could refuse for a reason that does not need the
+    // index is checked first: a restore that fails halfway leaves a tree the
+    // next attempt refuses to touch
+    check_names(&by_id, mode)?;
 
     let mut depth: BTreeMap<EntryId, usize> = BTreeMap::new();
     depth.insert(root, 0);
@@ -149,6 +158,35 @@ fn import(index: &mut dyn NamespaceStore, catalog: Vec<CatalogEntry>) -> Result<
         files,
         dirs: written.saturating_sub(files),
     })
+}
+
+/// Every name the catalog would insert has to be a legal segment, and two
+/// children of one parent cannot fold to the same name under the mount's case
+/// policy — the index would refuse the second one anyway, and refusing here
+/// means nothing was written.
+fn check_names(catalog: &BTreeMap<EntryId, CatalogEntry>, mode: &NamespaceMode) -> Result<()> {
+    let policy = mode.case_policy();
+    let mut seen: BTreeSet<(EntryId, String)> = BTreeSet::new();
+    for entry in catalog.values() {
+        if let Err(error) = s3drive_namespace::validate_segment(&entry.name) {
+            return Err(CatalogError::BadRecord {
+                id: entry.id.to_string(),
+                reason: error.to_string(),
+            });
+        }
+        let Some(parent) = entry.parent_id else {
+            continue;
+        };
+        if !seen.insert((parent, policy.comparison_key(&entry.name))) {
+            return Err(CatalogError::Inconsistent {
+                reason: format!(
+                    "two entries under {parent} fold to the name {:?}",
+                    entry.name
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Depth of one entry, walking its ancestors. A cycle, a missing parent or a
@@ -397,6 +435,33 @@ mod tests {
         let mut newer = snapshot.clone();
         newer.version = SNAPSHOT_FORMAT_VERSION + 1;
         assert!(check_snapshot(&newer, &config, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn duplicate_or_illegal_names_are_refused_before_anything_is_written() {
+        let root = EntryId::root();
+        let mode = NamespaceMode::Managed(ManagedConfig::default());
+        let first = EntryId::new();
+        let second = EntryId::new();
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            first,
+            entry(first, Some(root), "docs", EntryKind::Directory),
+        );
+        catalog.insert(
+            second,
+            entry(second, Some(root), "DOCS", EntryKind::Directory),
+        );
+        let error = check_names(&catalog, &mode).unwrap_err();
+        assert!(
+            matches!(error, CatalogError::Inconsistent { .. }),
+            "managed mode folds case, so these two cannot both exist: {error:?}"
+        );
+
+        let mut illegal = BTreeMap::new();
+        illegal.insert(first, entry(first, Some(root), "CON.txt", EntryKind::File));
+        let error = check_names(&illegal, &mode).unwrap_err();
+        assert!(matches!(error, CatalogError::BadRecord { .. }), "{error:?}");
     }
 
     #[test]
