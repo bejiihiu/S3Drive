@@ -66,6 +66,79 @@ them, and publishes them on its close, and
 `FileEngine::flush_entry` does the same on request. Nothing a reader does
 short of writing can turn them into a revision.
 
+## External changes and the consistency model
+
+The index is a cache of the bucket that only this mount writes. A commit lands
+a new etag in it; nothing else does. Another client, a lifecycle rule or a
+console click moves the object while the volume is mounted, and until somebody
+looks, the entry still claims the size and revision it had. This section says
+exactly what that means.
+
+**What the provider guarantees.** On AWS S3, Cloudflare R2 and the
+S3-compatible endpoints S3Drive targets, a single object is strongly
+consistent: a `GET`/`HEAD`/`LIST` after a successful `PUT` or `DELETE` sees the
+new state, and a listing is consistent with those writes. S3Drive never relies
+on more than that: it does not reconstruct read-after-write from anything else,
+and it needs no second object to make a commit visible.
+
+**What the mount does not guarantee.** `s3drive` is not a sync client:
+
+- the size, times and revision a directory listing or a `getattr` reports come
+  from the index, and the index catches up *when a file is opened*, not
+  continuously. There is no watcher, no poll loop and no background timer: a
+  volume nobody touches asks the bucket nothing, which is deliberate — the
+  design has no timers anywhere;
+- names are not discovered. An object another client *creates* has no entry in
+  the index and the volume will not show it; only changes to objects the index
+  already knows are noticed. Names come from the namespace, and reconciling a
+  listing with it is a job for a future namespace rebuild, not for `open`;
+- native mode has the same per-object check and the same limit; its keys are
+  path-shaped, so an external rename looks like two unrelated events (an entry
+  whose object is gone, and a name nobody has);
+- `s3drive` reports what the bucket says, not what it will say. A change that
+  lands between the check and the next read is a change nobody has seen yet.
+
+**When a change becomes visible.** On the first `open` (or `getattr`, or the
+adapter's open-by-id) after the object moved, and not before:
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `[mounts.<name>] revalidate_on_open` | `true` | ask the bucket for the object's metadata on the first look |
+| `[mounts.<name>] revalidate_ttl_ms` | `5000` | how long one answer stands per entry; `0` asks on every look |
+
+The check is one `HEAD` per entry per TTL window, never per read: reads carry
+the etag they started from and the block fetcher refuses bytes from a moved
+object (`FsError::Cache`), so content is never a mix of two versions. The
+adopted revision is also the base of the next commit, which is why the first
+write after somebody else's change is a *successful* commit instead of a
+conflict against a base nobody holds.
+
+Three outcomes, and each is typed:
+
+- **the object moved** — size, revision and modified time are written into the
+  index and the caller sees the current object;
+- **the object is gone** — `FsError::NotFound` (`STATUS_OBJECT_NAME_NOT_FOUND`
+  to Windows). It is never an empty file: a vanished object reported as zero
+  bytes is a silent data loss the person would act on. The entry itself stays
+  in the index, because removing it is a namespace decision, not a read;
+- **the bucket did not answer** — the index stands and a warning is logged.
+  Reads fail open because a dead endpoint must not cost an open; writes stay
+  fail-closed through the capability gate and the conditional commit, exactly
+  as before.
+
+`revalidate_on_open = false` is the cheap mode: no `head`, no index update,
+zero extra latency, and an external change is found out at the next commit — as
+a conflict, with the local bytes kept. The knob exists for endpoints where a
+`HEAD` on every open costs more than a stale size does.
+
+**Several clients at once.** Optimistic concurrency with a short blind window:
+each mount commits against the revision it last saw. Within the TTL two mounts
+may report different sizes for the same file; whoever writes first wins the
+base, and the second one gets `FsError::Conflict` and keeps its bytes in
+staging (`s3drive-consistency` copies them into the conflict area before any
+resolution is reported). Nothing is merged, retried with a fresh base, or
+repaired behind the user's back.
+
 ## Exclusive mode: one writer, by a lock object
 
 `consistency = "exclusive"` means one writer at a time on one namespace. The

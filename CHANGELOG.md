@@ -15,6 +15,20 @@ version bump and the tag ship together — see
 
 ### Added
 
+- External changes are found at open (`s3drive-fs`, `s3drive-config`,
+  `s3drive-cli`): the first look at a file now `HEAD`s its object and adopts a
+  size, revision and modified time that another client moved, so the volume
+  stops handing out metadata nobody has checked since. The adopted revision is
+  also the base of the next commit, which turns the first write after an
+  external change from a false conflict into a successful commit; a vanished
+  object is `FsError::NotFound` (`STATUS_OBJECT_NAME_NOT_FOUND`) instead of an
+  empty file, and a dead endpoint leaves the index in charge of reads with a
+  warning. `[mounts.<name>] revalidate_on_open` (default `true`) and
+  `revalidate_ttl_ms` (default `5000`, `0` = every open) decide the price; no
+  timers, no polling, one `head` per entry per window. The read model is now
+  written down in
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#external-changes-and-the-consistency-model).
+
 - Live metrics of a mounted volume (`s3drive-cli`, behind the `metrics`
   feature): `s3drive mount --metrics-listen ADDR` answers `GET /metrics`
   from inside the mounting process, on one named thread that exists only
