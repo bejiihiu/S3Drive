@@ -381,6 +381,32 @@ impl FakeMember {
         }
         Ok(())
     }
+
+    /// Whether the member's own ledger has room for `needed` bytes under `key`.
+    ///
+    /// The ledger is `capacity_bytes` minus what the member already holds; an
+    /// overwrite gives its key's bytes back before the new ones are measured,
+    /// so replacing an object the same size is never refused. A profile with no
+    /// configured capacity (`0`) never refuses on room.
+    fn check_capacity(
+        &self,
+        key: &ObjectKey,
+        needed: u64,
+        state: &State,
+    ) -> Result<(), StorageError> {
+        let capacity = self.configured_capacity();
+        if capacity == 0 {
+            return Ok(());
+        }
+        let held = state
+            .used_bytes()
+            .saturating_sub(state.held_at(key.as_str()));
+        let free = capacity.saturating_sub(held);
+        if needed > free {
+            return Err(faults::insufficient_capacity(self.id(), needed, free));
+        }
+        Ok(())
+    }
 }
 
 /// Etags cannot carry spaces or control characters; a member id is a label, so

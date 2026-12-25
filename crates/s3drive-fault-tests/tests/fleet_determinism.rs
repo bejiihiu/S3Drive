@@ -217,8 +217,9 @@ async fn a_fresh_fleet_has_no_writes() {
     fleet.assert_no_writes_for("anything");
 }
 
-/// An offline set of members still reports "unavailable" per member, and the
-/// fleet keeps the ids that are down distinguishable.
+/// An offline member still reports "unavailable" per member, and the fleet keeps
+/// the ids that are down distinguishable: the id is in the error, so a caller
+/// knows which member to route around.
 #[tokio::test]
 async fn an_offline_member_stays_out_of_the_healthy_ones() {
     let fleet = Fleet::example_four(1);
@@ -230,8 +231,11 @@ async fn an_offline_member_stays_out_of_the_healthy_ones() {
         .await
         .unwrap_err();
     assert!(
-        matches!(down, StorageError::Provider { .. })
-            && !matches!(down, StorageError::NotFound { .. }),
+        matches!(&down, StorageError::Unavailable { member, .. } if member == "b2"),
+        "the failure names the member that is down: {down:?}"
+    );
+    assert!(
+        !matches!(down, StorageError::NotFound { .. }),
         "an outage is not a missing file: {down:?}"
     );
 

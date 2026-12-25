@@ -320,6 +320,46 @@ async fn a_complete_over_the_ceiling_writes_nothing() {
     assert_eq!(member.object("big"), None);
 }
 
+/// A complete that would overflow the member's capacity is refused before the
+/// object lands. The upload survives the refusal, so the caller can place the
+/// bytes elsewhere and still abort what it left here.
+#[tokio::test]
+async fn a_complete_past_the_member_capacity_writes_nothing() {
+    let member = s3drive_fault_tests::fleet::FakeMember::new(
+        MemberProfile::new("cramped").capacity_bytes(4),
+    );
+    let created = member
+        .create_multipart(CreateMultipartRequest::new(key("big")), token())
+        .await
+        .unwrap();
+    let part = upload_part(&member, "big", created.upload_id.clone(), 1, b"too long").await;
+
+    let error = member
+        .complete_multipart(
+            CompleteMultipartRequest::new(key("big"), created.upload_id, vec![part]),
+            token(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StorageError::InsufficientCapacity {
+                member: named,
+                needed: 8,
+                free: 4,
+            } if named == "cramped"
+        ),
+        "eight bytes assembled, four of room: {error:?}"
+    );
+    assert_eq!(member.object("big"), None);
+    assert_eq!(
+        member.upload_count(),
+        1,
+        "the upload is still there to be aborted"
+    );
+}
+
 /// A plain put and a completed multipart on the same key produce the same kind
 /// of object: the trait does not leak which path was taken.
 #[tokio::test]

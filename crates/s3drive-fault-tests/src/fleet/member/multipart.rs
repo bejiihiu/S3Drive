@@ -193,6 +193,7 @@ impl FakeMember {
         };
         let size = assembled.len() as u64;
         self.check_object_ceiling(size)?;
+        self.check_capacity(&request.key, size, &state)?;
         let etag = state.next_etag(self.id());
         let modified_ms = self.clock.now_ms();
         state.uploads.remove(request.upload_id.as_str());
