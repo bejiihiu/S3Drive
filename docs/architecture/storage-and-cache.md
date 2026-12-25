@@ -360,8 +360,9 @@ feature and not accidents:
 
 ## Why SQLite holds no file bytes
 
-`s3drive-metadata` is three tables — `entries`, `journal_operations`,
-`staging_files` — and the rule is stated in its module docs:
+`s3drive-metadata` is five tables — `entries`, `journal_operations`,
+`journal_parts`, `staging_files` and `meta` — and the rule is stated in its
+module docs:
 **metadata only, file contents never become blobs here.** The reasons
 are structural rather than stylistic:
 

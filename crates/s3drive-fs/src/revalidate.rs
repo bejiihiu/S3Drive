@@ -110,8 +110,12 @@ impl Inner {
                 if revision == entry.revision && meta.size == entry.size {
                     return Ok(entry);
                 }
+                // the object's own time, not ours: somebody else wrote it, and
+                // reporting the moment we noticed would make every external
+                // change look like it happened while the user was watching
+                let at = meta.last_modified.unwrap_or_else(SystemTime::now);
                 let mut index = self.index.lock().await;
-                Ok(index.update_file(entry.id, meta.size, revision, SystemTime::now())?)
+                Ok(index.update_file(entry.id, meta.size, revision, at)?)
             }
             Err(FsError::Storage(StorageError::NotFound { .. })) => {
                 Err(FsError::NotFound { id: entry.id })

@@ -5,6 +5,8 @@
 //! operation spells it the same way, and nothing in here talks to the
 //! network.
 
+use std::time::SystemTime;
+
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ReadCondition, Revision, WriteCondition};
 use s3drive_storage::StorageError;
 
@@ -134,6 +136,17 @@ pub(crate) fn core_u64(value: i64, what: &str) -> Result<u64, StorageError> {
         .map_err(|_| provider_unexpected(what, format!("provider reported negative size {value}")))
 }
 
+/// The SDK's `LastModified` as a `SystemTime`.
+///
+/// A value the host clock cannot represent becomes `None` rather than an
+/// error: the time is a nicety next to the size and the etag, and refusing a
+/// whole `HEAD` over a timestamp nobody could have written is the wrong trade.
+pub(crate) fn system_time_from(
+    value: Option<aws_sdk_s3::primitives::DateTime>,
+) -> Option<SystemTime> {
+    value.and_then(|time| SystemTime::try_from(time).ok())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -207,6 +220,21 @@ mod tests {
         assert!(sdk_i64(u64::MAX, "size").is_err());
         assert_eq!(core_u64(42, "size").unwrap(), 42);
         assert!(core_u64(-1, "size").is_err());
+    }
+
+    /// The bucket's `LastModified` is what a reader adopts as the file's time,
+    /// so the conversion has to be exact to the second, and an answer without
+    /// the header stays `None` instead of inventing "now".
+    #[test]
+    fn last_modified_maps_to_a_system_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let sdk = aws_sdk_s3::primitives::DateTime::from_secs(1_700_000_000);
+        assert_eq!(
+            system_time_from(Some(sdk)),
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(system_time_from(None), None);
     }
 
     #[test]

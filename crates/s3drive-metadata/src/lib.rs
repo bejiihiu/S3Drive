@@ -4,7 +4,7 @@
 //!
 //! ## what lives here (and what does not)
 //!
-//! three tables, metadata only — file contents never become blobs here:
+//! five tables, metadata only — file contents never become blobs here:
 //!
 //! - `entries` — one row per namespace entry, mirroring the namespace
 //!   crate's `EntryRecord` field for field (id, parent, name + case-fold
@@ -18,9 +18,15 @@
 //!   into `committed` for a put happens in the same sqlite transaction as
 //!   the entry's size/revision update (`commit_file`), so the journal and
 //!   the index cannot disagree about what is remote.
+//! - `journal_parts` — the parts a multipart upload has landed, one row per
+//!   `(op_id, part_number)`. recording a part is one upsert, reading them is
+//!   one `SELECT`, and the rows go with their operation (foreign key). a
+//!   part list is a hint a resume re-checks against the provider.
 //! - `staging_files` — local staging paths with size, dirty ranges, and a
 //!   pinned flag. eviction must never take a dirty or pinned file; the
 //!   registry is how the cache layer asks before it deletes bytes.
+//! - `meta` — the namespace mode this database was created for (a mismatch
+//!   is refused at open) and the schema version's side data.
 //!
 //! ## threading / resource shape
 //!

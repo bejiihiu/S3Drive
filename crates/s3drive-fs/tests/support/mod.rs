@@ -50,6 +50,8 @@ pub enum CompleteFault {
 struct FakeObject {
     data: Bytes,
     etag: String,
+    /// What the bucket would report as the object's `LastModified`.
+    modified: SystemTime,
 }
 
 struct FakePart {
@@ -240,6 +242,13 @@ impl FakeStore {
 
     /// Somebody else wrote the object: new bytes, new etag.
     pub fn external_put(&self, key: &str, data: &[u8]) -> String {
+        self.external_put_at(key, data, SystemTime::now())
+    }
+
+    /// Somebody else wrote the object at a known time — the bucket's
+    /// `LastModified` is part of what an open adopts, so a test needs to say
+    /// when "their" write happened.
+    pub fn external_put_at(&self, key: &str, data: &[u8], at: SystemTime) -> String {
         let mut state = self.state.lock().unwrap();
         let etag = state.next_etag();
         state.objects.insert(
@@ -247,6 +256,7 @@ impl FakeStore {
             FakeObject {
                 data: Bytes::copy_from_slice(data),
                 etag: etag.clone(),
+                modified: at,
             },
         );
         etag
@@ -374,6 +384,7 @@ impl ObjectStore for FakeStore {
                 FakeObject {
                     data: request.data,
                     etag: etag.clone(),
+                    modified: SystemTime::now(),
                 },
             );
             if fault == CompleteFault::LandThenFail {
@@ -418,7 +429,8 @@ impl ObjectStore for FakeStore {
                 request.key.clone(),
                 object.data.len() as u64,
                 revision_of(&object.etag),
-            ))
+            )
+            .with_last_modified(object.modified))
         })
     }
 
@@ -566,6 +578,7 @@ impl ObjectStore for FakeStore {
                 FakeObject {
                     data: Bytes::from(data),
                     etag: etag.clone(),
+                    modified: SystemTime::now(),
                 },
             );
             if fault == CompleteFault::LandThenFail {

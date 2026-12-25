@@ -337,6 +337,24 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- External changes carry the bucket's time (`s3drive-core`, `s3drive-provider-s3`,
+  `s3drive-fs`): an open that adopts an object somebody else moved stamped it
+  with this mount's clock, so a file written last week reported being written the
+  moment it was opened. `ObjectMetadata` now carries the `LastModified` that
+  `HEAD` and `LIST` already report, and revalidation writes that into the index;
+  the local clock is the fallback only when the answer had no time.
+- Multipart progress is recorded one row per part (`s3drive-metadata`, journal
+  schema v4): every recorded part used to rewrite the whole `parts_done` JSON
+  list on the operation row, so a large upload paid quadratic writes — measured
+  1.4 s and a 71 KB blob at 1000 parts, ~3.5 GB of JSON rewritten and a
+  megabyte-wide `UPDATE` by part 10 000. The parts now live in `journal_parts`
+  keyed by `(op_id, part_number)`: one ~60-byte upsert per part, one `SELECT`
+  per resume, a delete when the upload is replaced, and recovery reads every
+  operation's parts in one query. The v3 → v4 migration backfills the old list
+  and empties the column; an unreadable legacy list is ignored rather than
+  failing the open, because the parts are a hint a resume re-checks against
+  `ListParts`. See
+  [docs/architecture/consistency-and-recovery.md](docs/architecture/consistency-and-recovery.md#where-the-parts-live).
 - Timestamps are writable (`s3drive-winfsp`): `SetFileTime` /
   `File::set_modified` failed with `ERROR_ACCESS_DENIED` on every file, so
   `touch`, `tar -x`, `robocopy /COPY:T` and every tool that stamps an output
