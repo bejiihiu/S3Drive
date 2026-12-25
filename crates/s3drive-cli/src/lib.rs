@@ -18,6 +18,7 @@ pub mod error;
 pub mod metrics;
 pub mod mount;
 pub mod paths;
+pub mod presence;
 pub mod provider;
 pub mod recovery;
 pub mod service;
@@ -64,6 +65,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Mounts => run_mounts(&config_path),
         Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
         Cmd::Mount {
@@ -141,6 +143,11 @@ fn run_status(config_path: &Path, name: Option<&str>, json: bool) -> Result<Outc
         status::report(config_path, &layout, &service, name)?
     };
     print!("{text}");
+    Ok(Outcome::DONE)
+}
+
+fn run_mounts(config_path: &Path) -> Result<Outcome, CliError> {
+    print!("{}", presence::mounts_report(config_path)?);
     Ok(Outcome::DONE)
 }
 

@@ -87,6 +87,10 @@ fn reports_config_mounts_service_and_cache() {
     assert!(text.contains("service:  running"), "{text}");
     assert!(text.contains("(empty)"), "{text}");
     assert!(
+        text.contains("(not mounted)"),
+        "the config line says whether the mount is live: {text}"
+    );
+    assert!(
         text.contains("index:") && text.contains("not created yet"),
         "the engine block is part of the screen: {text}"
     );
@@ -275,6 +279,10 @@ fn the_json_document_parses_and_carries_the_same_fields() {
         document["config"]["mounts"][0]["drive_letter"],
         serde_json::json!("S:")
     );
+    assert_eq!(
+        document["config"]["mounts"][0]["presence"],
+        serde_json::json!("not mounted")
+    );
     assert_eq!(document["service"]["state"], serde_json::json!("running"));
     assert_eq!(document["cache"]["present"], serde_json::json!(false));
 
@@ -343,6 +351,7 @@ fn a_degraded_cache_and_stale_staging_read_the_way_the_doctor_says_them() {
                 endpoint: "https://s3.example.com".to_owned(),
                 bucket: "b".to_owned(),
                 drive_letter: "S:".to_owned(),
+                presence: "not mounted".to_owned(),
             }],
         },
         service: ServiceLine {
