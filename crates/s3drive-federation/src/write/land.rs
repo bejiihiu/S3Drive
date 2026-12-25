@@ -14,7 +14,7 @@ use s3drive_catalog::federation::objects::{
     self, CommitOutcome, CommittedLocation, CommittedPut, ObjectError,
 };
 use s3drive_catalog::federation::{
-    Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState,
+    Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState, counters,
 };
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ObjectKey, PutOutcome, WriteCondition};
 use s3drive_pool::{ErrorKind, HealthOutcome, MemberHealth, MemberId, OnReplicaFailure};
@@ -183,6 +183,7 @@ async fn land(
     let content_type = request.content_type.clone();
     let mut version = 0_u64;
     let mut committed = 0_usize;
+    let mut committed_seqs: Vec<u64> = Vec::with_capacity(landed.len());
     for copy in &landed {
         // the primary commits under the caller's own condition; every later copy rides on
         // the revision that commit produced, because a replica of a revision somebody
@@ -209,10 +210,11 @@ async fn land(
         location.state = LocationState::Unverified;
         put.locations = vec![location];
 
-        match commit_one(store, copy.intent, put, now).await {
+        match commit_one(store, copy.intent, put, &copy.target.member, size, now).await {
             Ok(outcome) => {
                 version = outcome.version;
                 committed += 1;
+                committed_seqs.push(copy.intent);
             }
             Err(error) if committed == 0 => {
                 // nothing is committed, so the whole put can still be walked back
@@ -257,6 +259,16 @@ async fn land(
             .collect();
         mark_stale(store, key.as_str(), &left, now).await;
     }
+
+    // the off-machine copy of what just committed: one record for the operation, not
+    // one per copy, so a put pays one extra PUT whatever its copy count. Awaited, so
+    // the record is in the bucket before this call returns; a refused record is a log
+    // line, never a failed write -- the bytes are committed and the local journal is
+    // still the record of that.
+    store.record_control(&committed_seqs, now).await;
+    // and the reads collected since the last flush ride the same moment: one small
+    // transaction per operation, never one per read
+    store.flush_traffic().await;
 
     Ok(PutReport {
         outcome: PutOutcome {
@@ -620,11 +632,21 @@ async fn commit_one(
     store: &FederatedStore,
     intent: u64,
     put: CommittedPut,
+    member: &MemberId,
+    size: u64,
     now: u64,
 ) -> Result<CommitOutcome, StorageError> {
+    let member = member.as_str().to_owned();
+    let day = s3drive_utils::utc_day(now);
     store
         .catalog()
         .write_immediate(move |tx| {
+            // the day's traffic rides in the transaction that already commits the put:
+            // no second transaction, and the count can never land without the row or the
+            // row without the count
+            if let Some(day) = &day {
+                counters::add(tx, day, &member, &counters::Traffic::put(size))?;
+            }
             let outcome = objects::commit_put(tx, put)?;
             commit::settle_committed(tx, intent, JournalState::Pending, now)?;
             Ok(outcome)

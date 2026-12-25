@@ -85,6 +85,15 @@
 //! upload the member does not know is ended, and ending it releases the claim the row
 //! held. A member upload the catalog does not know is reported and never aborted blindly.
 //!
+//! ## Reservations that outlive their writer
+//!
+//! Before anything else the pass asks the ledger to expire claims nobody has touched
+//! for [`s3drive_catalog::federation::ledger::RESERVATION_TTL_MS`] — a reservation is
+//! room the ledger will not admit against, so a claim an orphan left behind would
+//! shrink `Free` for as long as the pool exists. The count is in the report
+//! ([`RecoveryReport::reservations_expired`]); a claim stamped in the future survives,
+//! which is the ledger's own rule, not a second one here.
+//!
 //! ## The promises
 //!
 //! - **idempotent**: every decision is taken from rows and a member answer, never from
@@ -225,6 +234,10 @@ pub struct RecoveryReport {
     pub uploads_ended: usize,
     /// Multipart uploads this pass named but did not end.
     pub uploads_reported: usize,
+    /// Reservations this pass released because nobody had touched them for the
+    /// ledger's TTL: claims an orphan left behind, which would otherwise shrink `Free`
+    /// for as long as the pool exists.
+    pub reservations_expired: u32,
     /// The token fired before the pass finished.
     pub cancelled: bool,
     /// One entry per intent walked.
@@ -247,6 +260,7 @@ impl RecoveryReport {
             && self.orphans == 0
             && self.uploads_ended == 0
             && self.uploads_reported == 0
+            && self.reservations_expired == 0
     }
 
     fn record(&mut self, decision: Decision) {
@@ -296,6 +310,24 @@ pub async fn recover(
     cancel: CancellationToken,
 ) -> Result<RecoveryReport, StoreError> {
     let mut report = RecoveryReport::default();
+    // claims nobody has touched for the ledger's TTL go before the walk: a reservation
+    // is room the ledger will not admit against, and one whose writer is never coming
+    // back would otherwise hold that room for as long as the pool exists. The expiry is
+    // its own short call because the ledger opens an IMMEDIATE transaction; a catalog
+    // that refuses it is a log line, not a reason to skip settling the journal.
+    let expiry = store
+        .catalog()
+        .with_pool(move |catalog| catalog.expire(now_ms))
+        .await;
+    match expiry {
+        Ok(Ok(released)) => report.reservations_expired = released,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the ledger refused to expire the stale reservations");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the stale reservation sweep did not run");
+        }
+    }
     let open = open_intents(store, stale_before_ms, now_ms).await?;
 
     // every destination an open intent claims: a key here is not an orphan, it belongs

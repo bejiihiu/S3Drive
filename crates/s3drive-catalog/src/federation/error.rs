@@ -135,6 +135,15 @@ pub enum FederationError {
         /// The offending timestamp.
         value: u64,
     },
+    /// A counter that does not fit the signed 64-bit column it is stored in. Clamping
+    /// would turn a wrapped count into a plausible number nobody can explain.
+    #[error("counter {column} value {value} does not fit the column it is stored in")]
+    CounterOutOfRange {
+        /// The column the value was going to.
+        column: &'static str,
+        /// The offending value.
+        value: u64,
+    },
     /// The pool dropped a member that still holds copies, so it cannot be detached
     /// yet: its `locations` rows point at it and the operator has to drain it first.
     /// Nothing was written — the whole sync is refused, not half-applied.

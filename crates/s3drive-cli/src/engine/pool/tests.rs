@@ -142,6 +142,7 @@ impl Fixture {
             Arc::clone(&capacity),
             &fleet,
             paths,
+            None,
             NOW,
         )
         .unwrap();

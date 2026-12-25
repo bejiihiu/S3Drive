@@ -1,10 +1,11 @@
 //! Pruning the daily history, by explicit call and never by a timer.
 //!
 //! `[pool.metadata] analytics_days` (90 by default) is the promise: the history
-//! keeps that many days and no more. Keeping it is a call the CLI makes on its own
-//! schedule — this crate has no daemon, no interval and no thread, and a report that
-//! silently deletes rows when a mount happens to be idle would be a surprising place
-//! for data to disappear.
+//! keeps that many days and no more. Keeping it is a call the CLI makes — `pool
+//! analytics` prunes to the window on its own run, and prints the window it stamped
+//! into the catalog — never a timer: this crate has no daemon, no interval and no
+//! thread, and a mount that happened to be idle is not a place where history should
+//! disappear behind the operator's back.
 //!
 //! The pruning call returns how many rows went, so a maintenance command can print
 //! "pruned 12 rows" or "nothing to prune" instead of a shrug.

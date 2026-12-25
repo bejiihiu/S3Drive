@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use s3drive_capacity::{CapacityError, CapacityPolicy, PoolLimits, PoolMember, PoolTotals};
+use s3drive_catalog::federation::control::{ControlArea, MacKey};
 use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
 use s3drive_config::pool::PoolMember as MemberEntry;
 use s3drive_config::{Config, PoolConfig, RetryConfig};
@@ -673,12 +674,17 @@ pub(crate) fn open(
         limits_of(document),
     ));
     let paths = Arc::new(IndexPaths::new(&managed));
+    // the off-machine copy needs a key only the operator has: derived from the control
+    // member's sealed secret, or absent when that member is signed by the SDK chain
+    let chain_key = control_chain_key(document, &pool, layout.root())
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
     let store = build(
         pool.clone(),
         Arc::clone(&catalog),
         Arc::clone(&capacity),
         &fleet,
         Arc::clone(&paths),
+        chain_key,
         now_ms,
     )
     .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
@@ -710,6 +716,7 @@ fn build(
     capacity: Arc<Capacity>,
     fleet: &[Member],
     paths: Arc<IndexPaths>,
+    chain_key: Option<MacKey>,
     now_ms: u64,
 ) -> Result<FederatedStore, CliError> {
     let placement = PlacementEngine::new(pool.placement.clone())
@@ -723,18 +730,99 @@ fn build(
         .with_epoch(pool.epoch);
 
     let mut builder = FederatedStoreBuilder::new(
-        pool,
-        CatalogHandle::from_shared(catalog),
+        pool.clone(),
+        CatalogHandle::from_shared(catalog.clone()),
         capacity,
         Arc::new(placement),
     )
     .paths(paths);
+    if let Some(key) = chain_key {
+        builder = builder.control(Arc::new(control_area(&pool, &catalog, fleet, key)?));
+    }
     for member in fleet {
         builder = builder.member(member.spec.clone(), Arc::clone(&member.store));
     }
     builder
         .build(now_ms)
         .map_err(|error| CliError::PoolMount(format!("the pool store could not be built: {error}")))
+}
+
+/// The off-machine control area: one pinned member, the pool's reserved prefix and the
+/// catalog's epoch.
+///
+/// The store behind it is the *member's own adapter*, not the federated store: the
+/// federation's `list_page` answers from the catalog, and the control records are not
+/// catalog objects, so listing them has to go straight to the one member that holds
+/// them.
+fn control_area(
+    pool: &Pool,
+    catalog: &Arc<Mutex<PoolCatalog>>,
+    fleet: &[Member],
+    key: MacKey,
+) -> Result<ControlArea, CliError> {
+    let control = fleet
+        .iter()
+        .find(|member| member.spec.id == pool.metadata.control_member)
+        .ok_or_else(|| {
+            CliError::PoolMount(format!(
+                "the pool pins member {:?} as the control member and the fleet has no adapter for \
+                 it",
+                pool.metadata.control_member
+            ))
+        })?;
+    let epoch = {
+        let guard = catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.epoch().to_owned()
+    };
+    ControlArea::new(
+        Arc::clone(&control.store),
+        // `ControlArea` writes `<prefix>/journal/<seq>.json`, so the prefix is the
+        // reserved one without its trailing slash
+        pool.reserved_prefix.trim_end_matches('/'),
+        epoch,
+        key,
+    )
+    .map_err(|error| {
+        CliError::PoolMount(format!(
+            "the pool's control area cannot be built from prefix {:?}: {error}",
+            pool.reserved_prefix
+        ))
+    })
+}
+
+/// The chain key for the control records, derived from the control member's sealed
+/// secret.
+///
+/// `None` is a real answer: a member that signs with the SDK's own chain has no key
+/// file, so there is nothing only the operator holds to key the records with, and the
+/// store then writes no control records (the mount says so). A key file that exists and
+/// will not open is an error — the member's adapter would have failed on it already, and
+/// carrying on unsigned would hide that.
+fn control_chain_key(
+    document: &PoolConfig,
+    pool: &Pool,
+    data_dir: &Path,
+) -> Result<Option<MacKey>, CliError> {
+    let id = pool.metadata.control_member.as_str();
+    let Some(entry) = document.members.iter().find(|entry| entry.id == id) else {
+        return Ok(None);
+    };
+    if !entry.use_installer_credentials {
+        return Ok(None);
+    }
+    let path = member_key_file(data_dir, &entry.id, entry.credentials_file.as_ref())?;
+    let keys = s3drive_credentials::read_member_file(&path, &entry.id, &entry.endpoint).map_err(
+        |error| {
+            CliError::PoolMount(format!(
+                "the control member {id:?} reads its keys from {}, and the chain key for the \
+                 off-machine records cannot be derived without them: {error}",
+                path.display()
+            ))
+        },
+    )?;
+    Ok(Some(MacKey::derive(keys.secret_key().as_bytes())))
 }
 
 /// The limits a pool document states, in the shape the arithmetic takes.

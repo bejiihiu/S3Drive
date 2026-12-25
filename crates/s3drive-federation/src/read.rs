@@ -253,6 +253,8 @@ async fn object_range(
                     attempts.push(Attempt::truncated(&member_id, got, wanted));
                     continue;
                 }
+                let bytes = outcome.data.len() as u64;
+                store.note_read(&member_id, bytes, crate::write::now_ms());
                 return Ok(GetRangeOutcome {
                     data: outcome.data,
                     revision: revision::revision_of(route.object.version),

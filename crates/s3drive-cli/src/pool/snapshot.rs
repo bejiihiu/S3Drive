@@ -80,9 +80,11 @@ fn default_snapshot_path(catalog: &Path, seq: u64) -> PathBuf {
 fn text(out: &Path, report: &SnapshotReport, pool: &str) -> String {
     format!(
         "pool:     {pool}\nsnapshot: {} (watermark seq {}, format {})\n  {} members, {} live objects, \
-         {} copies, {} journal rows\nnote:     this file is the catalog; the control area in the \
-         bucket (the lock and the off-machine recovery records) is written by a mount, not by this \
-         command\n",
+         {} copies, {} journal rows\nnote:     this file is the catalog. The control area in the \
+         bucket (the lock and the off-machine recovery records) is written by a mount: one record \
+         per committed operation, a snapshot every [pool.metadata] snapshot_every_mutations, and a \
+         snapshot again on a clean close. This command reads the local file only and checks \
+         nothing against the bucket\n",
         shown(out),
         report.seq,
         s3drive_catalog::federation::schema::FORMAT_VERSION,
@@ -167,9 +169,9 @@ fn restored(target: &Path, from: &Path, report: &RestoreReport, pool: &str) -> S
     format!(
         "pool:     {pool}\nrestored: {} from {}\n  catalog epoch {}, watermark seq {}, membership \
          epoch {}\n  {} members, {} live objects, {} copies, {} journal rows\nnote:     the document \
-         was checked against itself; the control records in the bucket are the mount's witness, and \
-         the first mount replays them over this watermark. A restore here cannot detect a bucket that \
-         has moved past the snapshot\n",
+         was checked against itself, and nothing here read the bucket. A mount writes the control \
+         records and snapshots to the bucket, but this build has no pass that replays them into a \
+         restored catalog, so a snapshot taken here cannot detect a bucket that moved past it\n",
         shown(target),
         shown(from),
         report.epoch,

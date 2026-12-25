@@ -148,6 +148,10 @@ pub struct PoolOpening {
     /// nothing to build the settings for.
     #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
     pub(crate) capacity: Arc<pool::Capacity>,
+    /// The federated store itself: the clean close asks it for the control snapshot
+    /// (and, later, to flush the day's counters).
+    #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
+    pub(crate) store: Arc<FederatedStore>,
     /// The adapter-facing values of the volume: read-only, serial, and the
     /// configured claim the ledger replaces once it has reported.
     pub shape: VolumeShape,
@@ -635,10 +639,19 @@ async fn build(
     // mode's own refusals (a provider pool with a member that states no total
     // cannot answer at all), and the warning about a total nobody stated
     let pool = match stores {
-        Stores::Pool { capacity, .. } => {
+        Stores::Pool { store, capacity } => {
             notices.extend(pool_notices(name, capacity, volume.readonly(), now_ms)?);
+            if store.control_area().is_none() {
+                notices.push(format!(
+                    "  note: pool {name} keeps no control records: the off-machine copy of the \
+                     journal needs a chain key, and the control member signs with the SDK's own \
+                     chain, so there is no sealed secret to derive one from. The local catalog is \
+                     the only record of what commits\n"
+                ));
+            }
             Some(PoolOpening {
                 capacity: Arc::clone(capacity),
+                store: Arc::clone(store),
                 shape: volume.shape(),
                 recovery: pool_recovery,
             })
@@ -713,6 +726,12 @@ fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -
         line.push_str(&format!(
             "; uploads: {} ended, {} left for a person",
             report.uploads_ended, report.uploads_reported
+        ));
+    }
+    if report.reservations_expired > 0 {
+        line.push_str(&format!(
+            "; {} stale reservation(s) released (room the ledger was holding for nobody)",
+            report.reservations_expired
         ));
     }
     line.push('\n');

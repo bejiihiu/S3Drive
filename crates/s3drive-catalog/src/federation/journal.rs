@@ -671,6 +671,28 @@ pub fn open_intents(
     )
 }
 
+/// The rows named by `seqs`, oldest first.
+///
+/// One query per seq, because the list is one operation's rows (a put's copies, a
+/// delete's members), not a range: a caller composing a control record holds the exact
+/// seqs its commit produced. A seq this catalog does not hold is left out — a record
+/// must not carry a row that is not there.
+///
+/// # Errors
+///
+/// sqlite failures and [`FederationError::CorruptRow`] (wrapped).
+pub fn rows_by_seq(conn: &Connection, seqs: &[u64]) -> Result<Vec<JournalRow>> {
+    let mut statement = conn.prepare("SELECT * FROM journal WHERE seq = ?1 ORDER BY seq ASC")?;
+    let mut out = Vec::with_capacity(seqs.len());
+    for seq in seqs {
+        let mut rows = statement.query(params![fits_i64("seq", *seq)?])?;
+        if let Some(row) = rows.next()? {
+            out.push(JournalRow::from_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The intents still open for one object key, oldest first.
 ///
 /// This is the query a store asks before placing a second copy: two rows in the

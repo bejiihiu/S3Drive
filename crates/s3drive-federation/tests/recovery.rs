@@ -108,6 +108,12 @@ impl Harness {
     /// the ledger's `reserve` needs `&mut PoolCatalog` and the store keeps it behind a
     /// mutex; the recovery pass only ever reads `seq`/`object_key`, which this sets.
     async fn claim(&self, member: &str, key: &str, bytes: u64, seq: u64) {
+        self.claim_at(member, key, bytes, seq, NOW).await;
+    }
+
+    /// The same, with the claim's own `touched_at_ms`: a future stamp is how a claim
+    /// whose writer used a skewed clock looks to the ledger.
+    async fn claim_at(&self, member: &str, key: &str, bytes: u64, seq: u64, touched_at: u64) {
         let member = member.to_owned();
         let key = key.to_owned();
         self.store
@@ -116,7 +122,7 @@ impl Harness {
                 tx.execute(
                     "INSERT INTO reservations(id, member_id, object_key, seq, bytes,
                          created_at_ms, touched_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         format!("claim-{seq}"),
                         member,
@@ -124,12 +130,32 @@ impl Harness {
                         i64::try_from(seq).unwrap(),
                         i64::try_from(bytes).unwrap(),
                         i64::try_from(NOW).unwrap(),
+                        i64::try_from(touched_at).unwrap(),
                     ],
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
+    }
+
+    /// The ids of the claims still in the ledger, in id order.
+    async fn claims(&self) -> Vec<String> {
+        self.store
+            .catalog()
+            .read(|catalog| {
+                catalog.read(|conn| {
+                    let mut statement = conn.prepare("SELECT id FROM reservations ORDER BY id")?;
+                    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                    let mut ids = Vec::new();
+                    for id in rows {
+                        ids.push(id?);
+                    }
+                    Ok(ids)
+                })
+            })
+            .await
+            .unwrap()
     }
 
     async fn commit(&self, put: CommittedPut) {
@@ -790,4 +816,36 @@ async fn cancellation_stops_the_walk_before_a_half_decision() {
     );
     assert_eq!(harness.journal(gone_seq).await.state, JournalState::Pending);
     assert!(harness.object("docs/live").await.is_none());
+}
+
+/// Orphan claims do not shrink `Free` forever: the pass expires the stale ones and
+/// leaves a claim stamped in the future alone.
+///
+/// Before this wiring, `PoolCatalog::expire` had tests and no production caller, so a
+/// reservation whose writer never came back held its room for as long as the pool
+/// existed.
+#[tokio::test]
+async fn a_stale_reservation_is_released_and_a_future_stamped_one_survives() {
+    use s3drive_catalog::federation::ledger::RESERVATION_TTL_MS;
+
+    let harness = Harness::two(61).await;
+    // the dead writer's claim, last touched at NOW
+    harness.claim("aws", "docs/stale.bin", 100, 1).await;
+    // a claim whose clock ran ahead of this machine's
+    let beyond_ttl = NOW + RESERVATION_TTL_MS + 1;
+    harness
+        .claim_at("aws", "docs/future.bin", 100, 2, beyond_ttl + 60_000)
+        .await;
+    assert_eq!(harness.claims().await.len(), 2);
+
+    let report = harness.run_at(beyond_ttl).await;
+    assert_eq!(
+        report.reservations_expired, 1,
+        "the stale claim is the one released: {report:?}"
+    );
+    assert_eq!(
+        harness.claims().await,
+        vec!["claim-2".to_owned()],
+        "the future-stamped claim survives, and the stale one is gone"
+    );
 }

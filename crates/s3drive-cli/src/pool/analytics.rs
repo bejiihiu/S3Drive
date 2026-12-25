@@ -8,6 +8,11 @@
 //! prices the operator stated, not a bill**, and every figure prints the source
 //! it came from.
 //!
+//! It is also the command's one write: today's sample is rolled up and the history
+//! is pruned to the retention window before the report is read, so `pool analytics`
+//! is why history exists at all and why it does not grow forever. Both are explicit
+//! calls made by this run — nothing samples or prunes on a timer.
+//!
 //! A number that does not exist prints as words: `configured` when no member
 //! states a limit, `physical_reported` unless *every* member's provider stated a
 //! figure, and a day with no recorded traffic is absent rather than a row of
@@ -16,7 +21,9 @@
 use super::catalog::Catalog;
 use super::{Context, Report, pool_of_document, shown};
 use crate::error::CliError;
-use s3drive_analytics::{CostModel, Figure, Money, PoolAnalytics, ViewRequest, view};
+use s3drive_analytics::{
+    CostModel, Day, Figure, Money, PoolAnalytics, ViewRequest, prune, rollup, view,
+};
 use s3drive_config::PoolConfig;
 use s3drive_pool::{Cost, MemberId};
 use serde::Serialize;
@@ -42,6 +49,31 @@ pub(crate) fn run(
         )));
     };
     let costs = cost_model(&pool)?;
+    // the on-demand half of the analytics promise: `pool analytics` is where a day is
+    // sampled (rollup only writes its own three sample columns) and where the window
+    // the document promises is enforced (prune removes rows older than it). Nothing runs
+    // by itself: a mount opens no timer for this.
+    let day = Day::from_unix_ms(context.now_ms);
+    if let Some(day) = day {
+        rollup(catalog.connection(), day, &costs, context.now_ms).map_err(|error| {
+            CliError::message(format!(
+                "today's sample could not be rolled up in {}: {error}",
+                shown(&path)
+            ))
+        })?;
+        prune(
+            catalog.connection(),
+            s3drive_analytics::DEFAULT_ANALYTICS_DAYS,
+            day,
+        )
+        .map_err(|error| {
+            CliError::message(format!(
+                "the history in {} could not be pruned to the last {} days: {error}",
+                shown(&path),
+                s3drive_analytics::DEFAULT_ANALYTICS_DAYS
+            ))
+        })?;
+    }
     let analytics = view(
         catalog.connection(),
         ViewRequest::new(days, context.now_ms, &costs),

@@ -24,8 +24,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use s3drive_capacity::{CapacityError, CapacityPolicy, MemberCapacity, PoolLimits, PoolMember};
+use s3drive_catalog::federation::control::{ControlArea, MacKey};
 use s3drive_catalog::federation::objects;
-use s3drive_catalog::federation::{LocationRole, LocationState, ObjectRow, PoolCatalog, PoolMeta};
+use s3drive_catalog::federation::{
+    JournalState, LocationRole, LocationState, ObjectRow, PoolCatalog, PoolMeta,
+};
 use s3drive_core::{
     ByteRange, ChecksumAlgorithm, CompletedPart, Etag, ObjectKey, PartNumber, UploadId,
     WriteCondition,
@@ -67,6 +70,8 @@ struct Shape {
     /// Make the non-preferred member's adapter ignore conditional writes while its pool
     /// document claims they are confirmed — the liar a second lock has to catch.
     second_ignores_conditions: bool,
+    /// `[pool.metadata] snapshot_every_mutations`.
+    snapshot_every: u32,
 }
 
 impl Default for Shape {
@@ -75,12 +80,22 @@ impl Default for Shape {
             copies: 1,
             prefer: CONTROL,
             second_ignores_conditions: false,
+            snapshot_every: 5_000,
         }
     }
 }
 
 impl Harness {
     async fn new(seed: u64, shape: Shape) -> Self {
+        Self::open(seed, shape, false).await
+    }
+
+    /// The same store, with the off-machine control area the composition root gives it.
+    async fn with_control(seed: u64, shape: Shape) -> Self {
+        Self::open(seed, shape, true).await
+    }
+
+    async fn open(seed: u64, shape: Shape, control: bool) -> Self {
         let mut second = MemberProfile::new(SECOND)
             .domain("backblaze-account")
             .conditional_writes(!shape.second_ignores_conditions)
@@ -108,17 +123,29 @@ impl Harness {
             .iter()
             .map(|id| spec(id.as_str()))
             .collect();
-        let catalog = CatalogHandle::new(
-            PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), NOW - 1_000).unwrap(),
-        );
+        let catalog = PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), NOW - 1_000).unwrap();
+        let epoch = catalog.epoch().to_owned();
         let mut builder = FederatedStoreBuilder::new(
             pool(&shape, specs.clone()),
-            catalog,
+            CatalogHandle::new(catalog),
             Arc::new(Ledger::of(&specs)),
             Arc::new(Chooser {
                 prefer: shape.prefer,
             }),
         );
+        if control {
+            // the control member's own adapter, exactly as `engine::pool::open` hands it:
+            // the federated store lists from the catalog, and these records are not
+            // catalog objects
+            let store = fleet
+                .stores()
+                .into_iter()
+                .find(|(id, _)| id == CONTROL)
+                .map(|(_, store)| store)
+                .unwrap();
+            let area = ControlArea::new(store, ".s3drive", epoch, MacKey::new([7_u8; 32])).unwrap();
+            builder = builder.control(Arc::new(area));
+        }
         for (id, handle) in fleet.stores() {
             builder = builder.member(spec(&id), handle);
         }
@@ -201,6 +228,37 @@ impl Harness {
             );
         }
     }
+
+    /// One member's traffic summed over every day: puts, gets, deletes, bytes written,
+    /// bytes read.
+    async fn traffic(&self, member: &str) -> (u64, u64, u64, u64, u64) {
+        let member = member.to_owned();
+        self.store
+            .catalog()
+            .read(move |catalog| {
+                catalog.read(|conn| {
+                    conn.query_row(
+                        "SELECT COALESCE(SUM(puts), 0), COALESCE(SUM(gets), 0),
+                                COALESCE(SUM(deletes), 0), COALESCE(SUM(bytes_written), 0),
+                                COALESCE(SUM(bytes_read), 0)
+                           FROM counters_daily WHERE member_id = ?1",
+                        rusqlite::params![member],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                row.get::<_, i64>(1)? as u64,
+                                row.get::<_, i64>(2)? as u64,
+                                row.get::<_, i64>(3)? as u64,
+                                row.get::<_, i64>(4)? as u64,
+                            ))
+                        },
+                    )
+                    .map_err(Into::into)
+                })
+            })
+            .await
+            .unwrap()
+    }
 }
 
 fn key(raw: &str) -> ObjectKey {
@@ -251,7 +309,8 @@ fn spec(id: &str) -> MemberSpec {
 }
 
 fn pool(shape: &Shape, specs: Vec<MemberSpec>) -> Pool {
-    let metadata = MetadataPolicy::new(MemberId::new(CONTROL).unwrap());
+    let mut metadata = MetadataPolicy::new(MemberId::new(CONTROL).unwrap());
+    metadata.snapshot_every_ops = shape.snapshot_every;
     let mut pool = Pool::new(
         PoolId::new("test-pool").unwrap(),
         MemberSet::new(specs).unwrap(),
@@ -659,6 +718,7 @@ async fn a_conditional_write_never_reaches_a_member_that_ignores_conditions() {
             // the liar has more room, so placement reaches for it first
             prefer: SECOND,
             second_ignores_conditions: true,
+            ..Shape::default()
         },
     )
     .await;
@@ -992,4 +1052,163 @@ async fn a_pool_missing_an_adapter_is_refused_at_construction() {
         Err(StoreError::MissingStore { member }) => assert_eq!(member, "ghost"),
         Err(other) => panic!("expected MissingStore, got {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// the day's traffic
+// ---------------------------------------------------------------------------
+
+/// Puts and deletes are counted in the transaction that commits them; reads are held
+/// in memory and added by the next commit — never a transaction per read.
+///
+/// Before this wiring, `counters_daily` had no writer at all and `pool analytics`
+/// could never fill its history.
+#[tokio::test]
+async fn traffic_is_counted_in_the_commit_and_reads_ride_the_next_one() {
+    let harness = Harness::new(21, Shape::default()).await;
+    assert_eq!(harness.traffic(CONTROL).await, (0, 0, 0, 0, 0));
+
+    let seam: &dyn ObjectStore = &harness.store;
+    seam.put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    let (puts, gets, _, written, read) = harness.traffic(CONTROL).await;
+    assert_eq!(
+        (puts, written),
+        (1, 5),
+        "the commit counted the put and its bytes"
+    );
+    assert_eq!((gets, read), (0, 0), "nothing was read yet");
+
+    seam.get_range(whole("docs/a.txt"), cancel()).await.unwrap();
+    let (_, gets, _, _, read) = harness.traffic(CONTROL).await;
+    assert_eq!(
+        (gets, read),
+        (0, 0),
+        "a read costs no transaction: the count sits in memory"
+    );
+
+    // the next commit carries the read, in its own transaction
+    seam.put(creating("docs/b.txt", b"world!"), cancel())
+        .await
+        .unwrap();
+    let (puts, gets, _, written, read) = harness.traffic(CONTROL).await;
+    assert_eq!((puts, written), (2, 11));
+    assert_eq!((gets, read), (1, 5), "the next commit flushed the read");
+
+    seam.delete(DeleteRequest::new(key("docs/a.txt")), cancel())
+        .await
+        .unwrap();
+    let (_, _, deletes, _, _) = harness.traffic(CONTROL).await;
+    assert_eq!(deletes, 1, "the delete was counted with its commit");
+}
+
+/// Below the snapshot interval nothing reads the counters back into a snapshot — and a
+/// clean close flushes what memory still holds.
+#[tokio::test]
+async fn a_clean_close_flushes_the_reads_that_no_commit_carried() {
+    let harness = Harness::new(22, Shape::default()).await;
+    let seam: &dyn ObjectStore = &harness.store;
+    seam.put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    seam.get_range(whole("docs/a.txt"), cancel()).await.unwrap();
+    assert_eq!(
+        harness.traffic(CONTROL).await.1,
+        0,
+        "still in memory before the close"
+    );
+    harness.store.close().await.unwrap();
+    assert_eq!(
+        harness.traffic(CONTROL).await.1,
+        1,
+        "the clean close added the day's reads to the catalog"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the control area
+// ---------------------------------------------------------------------------
+
+/// A committed operation leaves one signed record in the bucket.
+///
+/// Before this wiring existed, `ControlArea::write_record` had no production caller:
+/// the off-machine copy of the journal was a library with tests and nothing else. The
+/// store now records what it commits, one record per operation.
+#[tokio::test]
+async fn a_committed_put_leaves_a_control_record() {
+    let harness = Harness::with_control(11, Shape::default()).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    assert!(
+        area.records_since(0, cancel()).await.unwrap().is_empty(),
+        "a fresh area holds no record"
+    );
+
+    harness
+        .store
+        .put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+
+    let records = area.records_since(0, cancel()).await.unwrap();
+    assert_eq!(records.len(), 1, "one record for the operation");
+    assert_eq!(
+        records[0].rows.len(),
+        1,
+        "carrying the commit's journal row"
+    );
+    assert_eq!(records[0].rows[0].object_key, "docs/a.txt");
+    assert_eq!(records[0].rows[0].state, JournalState::Committed);
+
+    // a delete is an operation too, and its record carries its own row
+    harness
+        .store
+        .delete(DeleteRequest::new(key("docs/a.txt")), cancel())
+        .await
+        .unwrap();
+    let records = area.records_since(0, cancel()).await.unwrap();
+    assert_eq!(records.len(), 2, "one record per committed operation");
+    assert!(records[1].seq > records[0].seq, "the chain moves forward");
+}
+
+/// The snapshot fires where the document says it does, and again on a clean close.
+#[tokio::test]
+async fn the_snapshot_interval_and_the_clean_close_both_land_a_snapshot() {
+    // the interval is one operation, so the first commit reaches it
+    let interval = Shape {
+        snapshot_every: 1,
+        ..Shape::default()
+    };
+    let harness = Harness::with_control(12, interval).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    assert!(area.latest_snapshot(cancel()).await.unwrap().is_none());
+    harness
+        .store
+        .put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    let snapshot = area
+        .latest_snapshot(cancel())
+        .await
+        .unwrap()
+        .expect("the interval fired");
+    assert!(snapshot.seq >= 1, "the snapshot is past the first commit");
+
+    // below the threshold nothing fires, and the clean close is what writes it
+    let harness = Harness::with_control(13, Shape::default()).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    harness
+        .store
+        .put(creating("docs/b.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    assert!(
+        area.latest_snapshot(cancel()).await.unwrap().is_none(),
+        "one commit is far below the default interval"
+    );
+    harness.store.close().await.unwrap();
+    assert!(
+        area.latest_snapshot(cancel()).await.unwrap().is_some(),
+        "a clean close writes the snapshot"
+    );
 }

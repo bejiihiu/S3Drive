@@ -541,6 +541,51 @@ fn a_real_import_writes_rows_and_prints_the_mode_change() {
     assert!(again.text.contains("0 created"), "{}", again.text);
 }
 
+/// A catalog row is not a file, and the report now says so.
+///
+/// Before this, the same pass printed `1 created` and said nothing else: the
+/// namespace sink was a `DiscardSink`, so the operator read a delta and found an
+/// empty `S:\`. The sink now counts keys per shape and the report names the number a
+/// mounted volume will list.
+#[test]
+fn an_import_does_not_read_as_files_in_the_volume() {
+    let world = World::new("import-volume");
+    world.seed("shared.bin", b"one", &["aws"], 1);
+    world.fleet.member("r2").put_external("shared.bin", b"two");
+
+    let report = world.run(import(false, false)).unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(report.text.contains("1 created"), "{}", report.text);
+    assert!(
+        report.text.contains("volume:   0 of 1"),
+        "the volume count is stated and is zero: {}",
+        report.text
+    );
+    assert!(
+        report.text.contains("foreign/r2/shared.bin"),
+        "the example key is the namespace one: {}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("nothing in this build makes them appear"),
+        "the operator is told there is no command that would: {}",
+        report.text
+    );
+
+    // a dry run would create the same keys, and says the same thing about them
+    let dry = World::new("import-volume-dry");
+    dry.seed("shared.bin", b"one", &["aws"], 1);
+    dry.fleet.member("r2").put_external("shared.bin", b"two");
+    let dry = dry.run(import(true, false)).unwrap();
+    assert!(
+        dry.text.contains("volume:   0 of 1"),
+        "a dry run is where the decision is made, so it says it too: {}",
+        dry.text
+    );
+}
+
 /// `--write-config` is what edits the document, and it does so surgically.
 #[test]
 fn write_config_records_the_new_mode() {
@@ -559,4 +604,73 @@ fn write_config_records_the_new_mode() {
         "the rest of the document is intact: {document}"
     );
     assert!(world.dir.join("config.toml.bak").is_file(), "a .bak first");
+}
+
+// ---------------------------------------------------------------------------
+// analytics
+// ---------------------------------------------------------------------------
+
+/// `pool analytics` fills the day it prints and prunes the days it no longer keeps.
+///
+/// Before this wiring, neither `rollup` nor `prune` had a caller: the history table
+/// said "no day has a recorded sample" forever and nothing ever left the table.
+#[test]
+fn analytics_rolls_today_up_and_prunes_the_window_out() {
+    let world = World::new("analytics-day");
+    world.seed("a.bin", b"1234", &["aws"], 1);
+    // a row from before the retention window, as an old session would have left it
+    world
+        .catalog()
+        .write::<(), rusqlite::Error>(|tx| {
+            tx.execute(
+                "INSERT INTO counters_daily(day, member_id, puts) VALUES ('2000-01-01', 'aws', 3)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = world
+        .run(PoolCommand::Analytics {
+            name: Some("prod".to_owned()),
+            days: 7,
+            json: false,
+        })
+        .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        report.text.contains("history:    1 day"),
+        "today's sample was rolled up and printed: {}",
+        report.text
+    );
+    assert!(
+        !report.text.contains("no day has a recorded sample"),
+        "{}",
+        report.text
+    );
+
+    let old: i64 = world
+        .catalog()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM counters_daily WHERE day = '2000-01-01'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(old, 0, "the day outside the window was pruned");
+
+    // and the day the report printed is the day the catalog now holds
+    let today: i64 = world
+        .catalog()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM counters_daily WHERE objects > 0",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(today >= 1, "the rollup wrote its own sample for today");
 }
