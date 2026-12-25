@@ -70,13 +70,26 @@ impl<'a> ViewRequest<'a> {
 
 /// One day of the history table: the stored sample and the model's price for it.
 ///
-/// Object count and logical bytes are *not* here: `counters_daily` stores the
-/// physical sample and the traffic, and a past day's logical usage is not in the
-/// catalog. The live figure is in [`PoolAnalytics::logical`]; this one is history.
+/// Every figure here is what the rollup wrote for that day, never a reading of the
+/// live catalog: that is the whole point of the stored sample, and the live numbers
+/// are [`PoolAnalytics::logical`] and [`PoolAnalytics::physical_indexed`].
+///
+/// `counters_daily` holds one row per member, so the object count and the logical
+/// bytes are *added up over the members that recorded a row*. A replicated object
+/// therefore appears once per member — the row is per member because that is the
+/// shape the catalog stores, and the figure that counts a file once is the live
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DaySummary {
     /// The day.
     pub day: Day,
+    /// Live objects with a copy on any member that day, summed per member.
+    pub objects: u64,
+    /// Σ `counters_daily.logical_bytes` for the day — Σ `objects.size` over the live
+    /// objects each member held, labelled [`crate::FigureSource::Catalog`] and
+    /// stamped with the day it was sampled on (the catalog keeps the day, not the
+    /// second).
+    pub logical_bytes: Figure,
     /// That day's traffic, summed over the members that recorded any.
     pub traffic: Traffic,
     /// Σ `counters_daily.physical_sampled` for the day — the sample the rollup took,
@@ -260,11 +273,19 @@ fn history(conn: &Connection, request: &ViewRequest<'_>) -> Result<Vec<DaySummar
     let mut days = Vec::with_capacity(by_day.len());
     for (day, rows) in by_day {
         let mut traffic = Traffic::ZERO;
+        let mut objects = 0u64;
+        let mut logical: Option<Figure> = None;
         let mut sampled: Option<Figure> = None;
         let mut costs: Vec<Option<Money>> = Vec::with_capacity(rows.len());
         for row in rows {
             let day_traffic = read::traffic_of(row);
             traffic = traffic.plus(day_traffic);
+            objects = objects.saturating_add(row.objects);
+            let logical_figure = Figure::catalog(row.logical_bytes, day.start_ms());
+            logical = Some(match logical {
+                None => logical_figure,
+                Some(sum) => sum.checked_add(logical_figure)?,
+            });
             let figure = Figure::indexed(row.physical_sampled, day.start_ms());
             sampled = Some(match sampled {
                 None => figure,
@@ -278,6 +299,8 @@ fn history(conn: &Connection, request: &ViewRequest<'_>) -> Result<Vec<DaySummar
         }
         days.push(DaySummary {
             day,
+            objects,
+            logical_bytes: logical.unwrap_or_else(|| Figure::catalog(0, day.start_ms())),
             traffic,
             physical_sampled: sampled.unwrap_or_else(|| Figure::indexed(0, day.start_ms())),
             cost: cost::total_cost(costs.iter().map(Option::as_ref))?,

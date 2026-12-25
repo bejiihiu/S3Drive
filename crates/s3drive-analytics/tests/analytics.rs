@@ -50,7 +50,7 @@ impl Pool {
         let path = dir.path().join("catalog.db");
         {
             let catalog = PoolCatalog::open(&path, PoolMeta::new("test"), TODAY_MS).unwrap();
-            assert_eq!(catalog.schema_version(), 1);
+            assert_eq!(catalog.schema_version(), 2);
         }
         let conn = Connection::open(&path).unwrap();
         Self { conn, dir }
@@ -426,6 +426,153 @@ fn the_rollup_reads_back_and_never_touches_somebody_elses_counters() {
         today().start_ms(),
         "a stored sample is stamped with its day: the catalog keeps the day, not the second"
     );
+}
+
+/// Direction one of two: the rollup *stores* what it sampled — the day's logical
+/// bytes and object count next to the physical sample, per member, in the row the
+/// store's traffic counters already live in (and without touching those).
+#[test]
+fn the_rollup_records_the_days_logical_bytes_and_object_count() {
+    let mut pool = Pool::new();
+    pool.member("a", None);
+    pool.member("b", None);
+    pool.counters(
+        today(),
+        "a",
+        Traffic {
+            puts: 2,
+            gets: 0,
+            deletes: 0,
+            bytes_written: 100,
+            bytes_read: 0,
+        },
+    );
+    // a 2 GiB file on both members and a 1 GiB file on a: a holds three of the pool's
+    // three logical GiB, b holds two of them
+    pool.put(
+        "one.bin",
+        2 * GIB,
+        &[("a", Some(2 * GIB)), ("b", Some(2 * GIB))],
+    );
+    pool.put("two.bin", GIB, &[("a", Some(GIB))]);
+
+    let row = rollup(&pool.conn, today(), &CostModel::new(), TODAY_MS).unwrap();
+    let sampled: Vec<(&str, u64, u64)> = row
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.member.as_str(),
+                member.objects,
+                member.logical_bytes.value,
+            )
+        })
+        .collect();
+    assert_eq!(sampled, vec![("a", 2, 3 * GIB), ("b", 1, 2 * GIB)]);
+
+    let stored: Vec<(String, i64, i64, i64, i64)> = pool
+        .conn
+        .prepare(
+            "SELECT member_id, logical_bytes, objects, physical_sampled, puts
+               FROM counters_daily WHERE day = ?1 ORDER BY member_id",
+        )
+        .unwrap()
+        .query_map(rusqlite::params![today().to_string()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            ("a".to_owned(), slot(3 * GIB), 2, slot(3 * GIB), 2),
+            ("b".to_owned(), slot(2 * GIB), 1, slot(2 * GIB), 0),
+        ],
+        "the two new figures sit in the member's row, and the store's counters are intact"
+    );
+}
+
+/// Direction two of two: a past day reads back from what was stored, not from the
+/// live catalog. The pool keeps growing after that day was sampled, so the live
+/// figure and the stored one disagree by design — the stored one is the answer for
+/// that day, which is the whole reason the sample is written at rollup time.
+#[test]
+fn a_sampled_day_keeps_its_logical_usage_after_the_pool_moves_on() {
+    let mut pool = Pool::new();
+    pool.member("a", None);
+    let yesterday = pool.day("2026-12-24");
+
+    pool.put("one.bin", 2 * GIB, &[("a", Some(2 * GIB))]);
+    rollup(&pool.conn, yesterday, &CostModel::new(), TODAY_MS).unwrap();
+
+    pool.put("two.bin", 3 * GIB, &[("a", Some(3 * GIB))]);
+    rollup(&pool.conn, today(), &CostModel::new(), TODAY_MS).unwrap();
+
+    let report = view(&pool.conn, ViewRequest::new(2, TODAY_MS, &CostModel::new())).unwrap();
+    assert_eq!(
+        report.logical.value,
+        5 * GIB,
+        "the live figure counts what the pool holds now"
+    );
+    assert_eq!(report.days.len(), 2);
+
+    assert_eq!(report.days[0].day, yesterday);
+    assert_eq!(
+        report.days[0].logical_bytes.value,
+        2 * GIB,
+        "the day keeps the figure it was sampled with, not the pool's current one"
+    );
+    assert_eq!(report.days[0].objects, 1);
+    assert_eq!(report.days[0].logical_bytes.source, FigureSource::Catalog);
+    assert_eq!(
+        report.days[0].logical_bytes.at_ms,
+        yesterday.start_ms(),
+        "a stored figure is stamped with the day it was sampled on"
+    );
+
+    assert_eq!(report.days[1].day, today());
+    assert_eq!(
+        report.days[1].logical_bytes.value,
+        5 * GIB,
+        "the second day saw both files"
+    );
+    assert_eq!(report.days[1].objects, 2);
+}
+
+/// The stored day figures are per member, so the day total adds the members up: a
+/// replicated object is counted once per member that held it. The figure that counts
+/// a file once stays the live one, `PoolAnalytics::logical`.
+#[test]
+fn a_days_logical_figure_is_the_sum_of_the_members_that_recorded_it() {
+    let mut pool = Pool::new();
+    pool.member("a", None);
+    pool.member("b", None);
+    pool.put(
+        "one.bin",
+        2 * GIB,
+        &[("a", Some(2 * GIB)), ("b", Some(2 * GIB))],
+    );
+    rollup(&pool.conn, today(), &CostModel::new(), TODAY_MS).unwrap();
+
+    let report = view(&pool.conn, ViewRequest::new(1, TODAY_MS, &CostModel::new())).unwrap();
+    assert_eq!(
+        report.logical.value,
+        2 * GIB,
+        "the live figure counts the file once, however many copies it has"
+    );
+    assert_eq!(
+        report.days[0].logical_bytes.value,
+        4 * GIB,
+        "the stored day adds the two members' samples: one object, two copies"
+    );
+    assert_eq!(report.days[0].objects, 2);
 }
 
 // ---------------------------------------------------------------------------

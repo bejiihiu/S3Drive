@@ -2,8 +2,12 @@
 //!
 //! One step per schema version, in order; the runner in `db` walks [`MIGRATIONS`]
 //! from whatever `PRAGMA user_version` says up to [`SCHEMA_VERSION`], one
-//! transaction per step. v1 is the whole schema, so the loop is proven by the
-//! migration tests rather than by a second step.
+//! transaction per step. v1 is the whole schema; v2 is additive — two columns the
+//! analytics rollup had nowhere to put — and every v1 file has to stay openable.
+//!
+//! A step is a shipped contract once a release carried it: v1's DDL is never edited,
+//! only appended to, because a catalog on disk has already run it exactly as it was
+//! written.
 //!
 //! The pragmas a *connection* needs (WAL, `synchronous`, `foreign_keys`,
 //! `busy_timeout`) are applied in `db`, not here: `journal_mode` and
@@ -24,7 +28,7 @@
 //!    the rest.
 
 /// Highest schema version this build understands (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Format stamp stored in `pool_state.format_version`.
 ///
@@ -186,7 +190,17 @@ CREATE TABLE counters_daily (               -- written by the store, read by ana
 );
 ";
 
-pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1];
+pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+
+// v2: what a rollup sampled, next to when it sampled. v1 gave `counters_daily` the
+// physical sample and the store's traffic, and nowhere to put the day's own logical
+// bytes and object count — so history could never say what a past day held, only
+// what it moved. Additive on purpose: a v1 row migrates with zeros, which is exactly
+// "nobody rolled this day up yet", and nothing in v1's DDL moves.
+pub(crate) const MIGRATION_V2: &str = "
+ALTER TABLE counters_daily ADD COLUMN logical_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE counters_daily ADD COLUMN objects INTEGER NOT NULL DEFAULT 0;
+";
 
 // The runner walks `MIGRATIONS` by version, so the table must hold exactly one
 // step per version. Bumping `SCHEMA_VERSION` without appending its step is a

@@ -459,8 +459,8 @@ fn daily_counters_round_trip() {
         .reader
         .execute(
             "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-                 bytes_read, physical_sampled)
-             VALUES ('2026-12-25', 'aws.primary-1', 3, 5, 1, 300, 500, 4096)",
+                 bytes_read, physical_sampled, logical_bytes, objects)
+             VALUES ('2026-12-25', 'aws.primary-1', 3, 5, 1, 300, 500, 4096, 2048, 7)",
             [],
         )
         .unwrap();
@@ -478,6 +478,34 @@ fn daily_counters_round_trip() {
     assert_eq!(row.bytes_written, 300);
     assert_eq!(row.bytes_read, 500);
     assert_eq!(row.physical_sampled, 4096);
+    assert_eq!(row.logical_bytes, 2048);
+    assert_eq!(row.objects, 7);
+}
+
+/// The two figures v2 added are what a rollup sampled; a row written by a build
+/// that never stated them reads back as zeros rather than failing, because that is
+/// exactly what "nobody sampled this day" means.
+#[test]
+fn a_daily_row_without_a_rollup_sample_reads_as_zeroes() {
+    let fixture = Fixture::new("rows-daily-unsampled");
+    fixture.member();
+    fixture
+        .reader
+        .execute(
+            "INSERT INTO counters_daily(day, member_id, puts) VALUES ('2026-12-25', 'aws.primary-1', 3)",
+            [],
+        )
+        .unwrap();
+    let row = read(
+        &fixture.reader,
+        "SELECT * FROM counters_daily",
+        DailyCounterRow::from_row,
+    )
+    .unwrap();
+    assert_eq!(row.puts, 3);
+    assert_eq!(row.physical_sampled, 0);
+    assert_eq!(row.logical_bytes, 0);
+    assert_eq!(row.objects, 0);
 }
 
 #[test]

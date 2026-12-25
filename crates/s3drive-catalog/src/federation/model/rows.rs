@@ -667,6 +667,13 @@ pub struct DailyCounterRow {
     pub bytes_read: u64,
     /// Σ `locations.member_size` sampled at rollup time.
     pub physical_sampled: u64,
+    /// Σ `objects.size` over the live objects with a copy here, sampled at rollup
+    /// time. Counted per member on purpose: this is what one member's day said, and
+    /// adding it up across members counts a replicated object more than once.
+    pub logical_bytes: u64,
+    /// Live objects with a copy here, sampled at rollup time. The same per-member
+    /// reading as [`DailyCounterRow::logical_bytes`].
+    pub objects: u64,
 }
 
 impl DailyCounterRow {
@@ -696,6 +703,13 @@ impl DailyCounterRow {
                 &id,
                 "physical_sampled",
             )?,
+            logical_bytes: u64_of(
+                row.get("logical_bytes")?,
+                "counters_daily",
+                &id,
+                "logical_bytes",
+            )?,
+            objects: u64_of(row.get("objects")?, "counters_daily", &id, "objects")?,
             day,
             member_id,
         })

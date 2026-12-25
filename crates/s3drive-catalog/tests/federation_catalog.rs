@@ -23,7 +23,7 @@ fn a_fresh_path_becomes_a_catalog() {
     let path = dir.join("catalog.db");
     let catalog = PoolCatalog::open(&path, PoolMeta::new("production"), 1_700_000_000_000).unwrap();
 
-    assert_eq!(catalog.schema_version(), 1);
+    assert_eq!(catalog.schema_version(), 2);
     assert_eq!(catalog.path(), Some(path.as_path()));
     assert_eq!(catalog.epoch().len(), 36);
     assert_eq!(catalog.seq().unwrap(), 0);
@@ -90,7 +90,7 @@ fn a_zero_byte_file_is_refused_not_adopted() {
             error,
             FederationError::SchemaTooOld {
                 found: 0,
-                supported: 1
+                supported: 2
             }
         ),
         "{error}"
@@ -127,7 +127,7 @@ fn a_newer_schema_is_refused_by_name() {
     let path = dir.join("catalog.db");
     write_raw(
         &path,
-        "CREATE TABLE probe(x INTEGER); PRAGMA user_version = 2;",
+        "CREATE TABLE probe(x INTEGER); PRAGMA user_version = 3;",
     );
 
     let error = PoolCatalog::open(&path, PoolMeta::new("production"), 0).unwrap_err();
@@ -135,8 +135,8 @@ fn a_newer_schema_is_refused_by_name() {
         matches!(
             error,
             FederationError::SchemaTooNew {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             }
         ),
         "{error}"
@@ -199,7 +199,7 @@ fn a_newer_format_stamp_is_refused() {
 #[test]
 fn an_in_memory_catalog_migrates_too() {
     let catalog = PoolCatalog::open_in_memory(PoolMeta::new("dry-run"), 42).unwrap();
-    assert_eq!(catalog.schema_version(), 1);
+    assert_eq!(catalog.schema_version(), 2);
     assert_eq!(catalog.path(), None);
     assert_eq!(catalog.pool_state().unwrap().name, "dry-run");
     assert_eq!(catalog.seq().unwrap(), 0);

@@ -9,10 +9,11 @@
 //! - **`counters_daily`** — exact traffic for that day, written by the store as it
 //!   did the work.
 //!
-//! The one thing this module writes is its own sample: `physical_sampled` per
-//! member. Traffic columns belong to the store, so the upsert names only its own
-//! column and leaves `puts`/`gets`/`deletes`/bytes alone — a rollup must never be
-//! able to zero somebody else's count.
+//! The one thing this module writes is its own sample: `physical_sampled`,
+//! `logical_bytes` and `objects` per member, which is what makes yesterday's usage
+//! readable tomorrow. The traffic columns belong to the store, so the upsert names
+//! only its own three columns and leaves `puts`/`gets`/`deletes`/bytes alone — a
+//! rollup must never be able to zero somebody else's count.
 
 use std::collections::BTreeSet;
 
@@ -71,22 +72,25 @@ pub struct DailyRow {
     pub members: Vec<MemberDay>,
 }
 
-/// Sample a day and record its physical figure.
+/// Sample a day and record its figures.
 ///
 /// Returns the day as it stands now: object count and logical/physical bytes from
 /// the live catalog, traffic from `counters_daily`, cost from `costs`. A day with
 /// no rows at all — a fresh pool, a day nobody touched — is a row of zeroes, not an
 /// error.
 ///
-/// Writes `counters_daily.physical_sampled` for every member named by the catalog
-/// or by that day's counters, and nothing else — and only once the whole row could
-/// be built, so a refused rollup leaves no half-sample behind.
+/// Writes `counters_daily.physical_sampled`, `.logical_bytes` and `.objects` for
+/// every member named by the catalog or by that day's counters, and nothing else —
+/// and only once the whole row could be built, so a refused rollup leaves no
+/// half-sample behind.
 ///
 /// # Errors
 ///
 /// [`AnalyticsError::MixedCurrencies`] when two priced members disagree on the
 /// currency — the rollup itself is refused rather than storing bytes with a cost
-/// nobody can add up. Catalog and database failures are passed through.
+/// nobody can add up. [`AnalyticsError::ValueTooLarge`] when a figure does not fit
+/// the signed 64-bit column it is stored in, rather than clamping it. Catalog and
+/// database failures are passed through.
 pub fn rollup(conn: &Connection, day: Day, costs: &CostModel, now_ms: u64) -> Result<DailyRow> {
     let live = read::live_usage(conn)?;
     let usage = read::usage_by_member(conn)?;
@@ -104,7 +108,7 @@ pub fn rollup(conn: &Connection, day: Day, costs: &CostModel, now_ms: u64) -> Re
     let mut rows = Vec::with_capacity(members.len());
     let mut traffic = Traffic::ZERO;
     let mut physical: Option<Figure> = None;
-    let mut samples: Vec<(String, u64)> = Vec::with_capacity(members.len());
+    let mut samples: Vec<(String, u64, u64, u64)> = Vec::with_capacity(members.len());
     for member in members {
         let held = usage.get(&member).copied().unwrap_or_default();
         let day_traffic = stored
@@ -126,12 +130,17 @@ pub fn rollup(conn: &Connection, day: Day, costs: &CostModel, now_ms: u64) -> Re
             None => member_physical,
             Some(sum) => sum.checked_add(member_physical)?,
         });
-        samples.push((member, member_physical.value));
+        samples.push((
+            member,
+            member_physical.value,
+            held.logical_bytes,
+            held.copies,
+        ));
     }
 
     let total = cost::total_cost(rows.iter().map(|row| row.cost.as_ref()))?;
-    for (member, bytes) in samples {
-        store_sample(conn, day, &member, bytes)?;
+    for (member, physical_bytes, logical_bytes, objects) in samples {
+        store_sample(conn, day, &member, physical_bytes, logical_bytes, objects)?;
     }
 
     Ok(DailyRow {
@@ -145,20 +154,46 @@ pub fn rollup(conn: &Connection, day: Day, costs: &CostModel, now_ms: u64) -> Re
     })
 }
 
-/// Record this rollup's physical sample for one member.
+/// Record this rollup's sample for one member.
 ///
 /// `ON CONFLICT` keeps the traffic columns of an existing row: a rollup brings its
-/// own number and touches nobody else's.
-fn store_sample(conn: &Connection, day: Day, member: &str, bytes: u64) -> Result<()> {
-    let sampled = i64::try_from(bytes).map_err(|_| AnalyticsError::ValueTooLarge {
-        table: "counters_daily",
-        column: "physical_sampled",
-        value: bytes,
-    })?;
+/// own three numbers and touches nobody else's.
+fn store_sample(
+    conn: &Connection,
+    day: Day,
+    member: &str,
+    physical_bytes: u64,
+    logical_bytes: u64,
+    objects: u64,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO counters_daily (day, member_id, physical_sampled) VALUES (?1, ?2, ?3)
-         ON CONFLICT(day, member_id) DO UPDATE SET physical_sampled = excluded.physical_sampled",
-        rusqlite::params![day.to_string(), member, sampled],
+        "INSERT INTO counters_daily
+             (day, member_id, physical_sampled, logical_bytes, objects)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(day, member_id) DO UPDATE SET
+             physical_sampled = excluded.physical_sampled,
+             logical_bytes = excluded.logical_bytes,
+             objects = excluded.objects",
+        rusqlite::params![
+            day.to_string(),
+            member,
+            sample_slot(physical_bytes, "physical_sampled")?,
+            sample_slot(logical_bytes, "logical_bytes")?,
+            sample_slot(objects, "objects")?,
+        ],
     )?;
     Ok(())
+}
+
+/// One sampled figure as the signed 64-bit integer `counters_daily` stores.
+///
+/// Past `i64::MAX` the rollup is refused rather than clamped: a clamped sample is a
+/// number that never was, and history is read months later by somebody who cannot
+/// tell it from the truth.
+fn sample_slot(value: u64, column: &'static str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| AnalyticsError::ValueTooLarge {
+        table: "counters_daily",
+        column,
+        value,
+    })
 }

@@ -908,6 +908,6 @@ fn the_readers_work_on_a_transaction_and_on_a_connection() {
 #[test]
 fn the_catalog_still_reports_its_own_schema_after_all_of_this() {
     let f = Fixture::new("obj-schema");
-    assert_eq!(f.catalog.schema_version(), 1);
+    assert_eq!(f.catalog.schema_version(), 2);
     assert!(!f.catalog.epoch().is_empty());
 }

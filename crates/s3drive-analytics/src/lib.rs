@@ -2,10 +2,10 @@
 //!
 //! One responsibility: **read-only accounting over what the pool catalog already
 //! recorded**. This crate opens no bucket, starts no timer, calls no provider and
-//! writes exactly one thing — the daily `physical_sampled` figure it samples
-//! itself. Everything else it answers from `objects`, `locations`, `multipart`,
-//! `journal`, `capacity` and `counters_daily`, and every number it prints says
-//! where it came from.
+//! writes exactly one thing — the per-member daily sample it takes itself
+//! (`physical_sampled`, `logical_bytes`, `objects`). Everything else it answers
+//! from `objects`, `locations`, `multipart`, `journal`, `capacity` and
+//! `counters_daily`, and every number it prints says where it came from.
 //!
 //! ## The honesty table is a type
 //!
@@ -63,10 +63,6 @@
 //!   catalog, so [`PoolAnalytics::available`] is the quota-mode arithmetic over the
 //!   configured per-member limits. A `provider` or `virtual` pool has to be asked
 //!   through `pool capacity`, which knows the mode.
-//! - **Yesterday's logical usage.** `counters_daily` stores the physical sample and
-//!   the traffic counters; a past day's logical byte count and object count are not
-//!   in the catalog, so the history table shows what was stored and the *current*
-//!   logical figure comes from the live catalog.
 //! - **The cache.** Cached bytes are a per-mount number the cache crate owns; the
 //!   caller passes it in as [`FigureSource::Local`], and it is never added to
 //!   anything.

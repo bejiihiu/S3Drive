@@ -392,13 +392,13 @@ mod tests {
     #[test]
     fn a_fresh_file_gets_the_schema_and_the_pragmas() {
         let (_dir, catalog) = fresh("db-fresh");
-        assert_eq!(catalog.schema_version(), 1);
+        assert_eq!(catalog.schema_version(), SCHEMA_VERSION);
         assert_eq!(
             catalog
                 .conn()
                 .query_row("PRAGMA user_version", [], |row| { row.get::<_, i64>(0) })
                 .unwrap(),
-            1
+            i64::from(SCHEMA_VERSION)
         );
         let mode: String = catalog
             .conn()
@@ -481,13 +481,13 @@ mod tests {
     #[test]
     fn migrating_twice_changes_nothing() {
         let (_dir, mut catalog) = fresh("db-migrate-idempotent");
-        catalog.migrate(1).unwrap();
+        catalog.migrate(i64::from(SCHEMA_VERSION)).unwrap();
         assert_eq!(
             catalog
                 .conn()
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            1
+            i64::from(SCHEMA_VERSION)
         );
         let rows: i64 = catalog
             .conn()
@@ -496,19 +496,95 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
+    /// A catalog written by a v1 build must open: the v2 step is additive, and a day
+    /// the older build already rolled up keeps its traffic and gains zeros for the
+    /// two figures it had nowhere to put.
+    #[test]
+    fn a_v1_file_migrates_and_keeps_its_daily_counters() {
+        let dir = s3drive_testkit::TestDir::new("db-v1-migrate");
+        let path = dir.join("catalog.db");
+        {
+            // exactly what a v1 build left on disk: v1's DDL, its user_version, and a
+            // day of counters it did write
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::super::schema::MIGRATION_V1)
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO pool_state(id, name, epoch, seq, format_version, created_at_ms,
+                     updated_at_ms)
+                 VALUES (1, 'test-pool', 'b1d4c1a2-0000-4000-8000-000000000000', 0, 1, 10, 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
+                     bytes_read, physical_sampled)
+                 VALUES ('2026-12-24', 'aws', 3, 5, 1, 300, 500, 4096)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut catalog = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        assert_eq!(catalog.schema_version(), 2);
+        assert!(
+            catalog.migrate(i64::from(SCHEMA_VERSION)).is_ok(),
+            "the runner at the current version is a no-op, not a second ALTER"
+        );
+
+        let row: (String, String, i64, i64, i64, i64, i64) = catalog
+            .conn()
+            .query_row(
+                "SELECT day, member_id, puts, physical_sampled, logical_bytes, objects,
+                        bytes_read
+                   FROM counters_daily",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "2026-12-24");
+        assert_eq!(row.1, "aws");
+        assert_eq!(row.2, 3, "the traffic the v1 build wrote survived");
+        assert_eq!(row.3, 4_096, "and so did its physical sample");
+        assert_eq!(row.4, 0, "a v1 row never stated a logical figure");
+        assert_eq!(row.5, 0, "nor an object count");
+        assert_eq!(row.6, 500);
+
+        // and the file is a v2 file from here on: reopening it migrates nothing
+        drop(catalog);
+        let again = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        assert_eq!(again.schema_version(), 2);
+        let kept: i64 = again
+            .conn()
+            .query_row("SELECT COUNT(*) FROM counters_daily", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "the row the v1 build wrote is still there");
+    }
+
     #[test]
     fn a_newer_local_schema_version_is_refused_by_name() {
         let (_dir, catalog) = fresh("db-schema-new");
-        let error = refuse_schema(2, true).unwrap_err();
-        assert!(matches!(
-            error,
-            FederationError::SchemaTooNew {
-                found: 2,
-                supported: 1
+        let error = refuse_schema(i64::from(SCHEMA_VERSION) + 1, true).unwrap_err();
+        match error {
+            FederationError::SchemaTooNew { found, supported } => {
+                assert_eq!(found, i64::from(SCHEMA_VERSION) + 1);
+                assert_eq!(supported, SCHEMA_VERSION);
             }
-        ));
+            other => panic!("expected SchemaTooNew, got {other}"),
+        }
         // and the live catalog is untouched
-        assert_eq!(catalog.schema_version(), 1);
+        assert_eq!(catalog.schema_version(), SCHEMA_VERSION);
     }
 
     #[test]
