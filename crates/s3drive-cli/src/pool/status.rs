@@ -17,10 +17,9 @@
 //!   the refusal on the capacity line and leaves with 0. `pool capacity` is the
 //!   command that exits 22.
 
-use serde::Serialize;
-
 use s3drive_capacity::Confidence;
 use s3drive_replication::UnderReplicationReport;
+use serde::Serialize;
 
 use super::capacity::{self, MemberNumbers};
 use super::catalog::{Catalog, Facts};

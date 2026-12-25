@@ -13,14 +13,13 @@
 //! figure, and a day with no recorded traffic is absent rather than a row of
 //! zeroes.
 
+use super::catalog::Catalog;
+use super::{Context, Report, pool_of_document, shown};
+use crate::error::CliError;
 use s3drive_analytics::{CostModel, Figure, Money, PoolAnalytics, ViewRequest, view};
 use s3drive_config::PoolConfig;
 use s3drive_pool::{Cost, MemberId};
 use serde::Serialize;
-
-use super::catalog::Catalog;
-use super::{Context, Report, pool_of_document, shown};
-use crate::error::CliError;
 
 /// The label that keeps the cost column honest. It is in the text and in the
 /// JSON, because a number copied out of a report loses its paragraph.

@@ -33,6 +33,7 @@ mod command;
 mod document;
 mod error;
 mod member;
+mod members;
 mod snapshot;
 mod status;
 #[cfg(test)]
@@ -122,7 +123,7 @@ pub(crate) fn run_report(context: &Context, command: PoolCommand) -> Result<Repo
             json,
             verbose,
         } => status::run(context, name.as_deref(), json, verbose),
-        PoolCommand::Members { name, json } => member::list(context, name.as_deref(), json),
+        PoolCommand::Members { name, json } => members::list(context, name.as_deref(), json),
         PoolCommand::Capacity {
             name,
             refresh,

@@ -12,8 +12,6 @@
 //! flag therefore re-reads the stored figures and prints each with its age; it
 //! never turns "nobody said" into a number.
 
-use serde::Serialize;
-
 use s3drive_capacity::{
     CapacityInfo, CapacityPolicy, Confidence, MemberCapacity, PoolLimits,
     PoolMember as CapacityMember, PoolTotals, ReportedUsage, UsageSource, capacity_info,
@@ -21,6 +19,7 @@ use s3drive_capacity::{
 };
 use s3drive_config::PoolConfig;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
+use serde::Serialize;
 
 use super::catalog::{self, Facts};
 use super::error::PoolError;
