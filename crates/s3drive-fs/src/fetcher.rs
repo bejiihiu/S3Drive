@@ -155,6 +155,21 @@ fn classify(error: StorageError) -> BlockFetchError {
         StorageError::NoSuchUpload(id) => {
             BlockFetchError::Permanent(format!("no such upload: {id}"))
         }
+        // a full member cannot be fixed by reading again, so a read treats it as
+        // a fact. (A read should not meet this at all; a write does.)
+        StorageError::InsufficientCapacity {
+            member,
+            needed,
+            free,
+        } => BlockFetchError::Permanent(format!(
+            "member {member} has no room on a read: needed {needed} bytes, {free} free"
+        )),
+        // a member is unreachable: the caller retries another copy or another
+        // member, never the same call, so a single-store read cannot retry it in
+        // place and reports it as a fact with the reason kept
+        StorageError::Unavailable { member, reason } => {
+            BlockFetchError::Permanent(format!("member {member} unavailable: {reason}"))
+        }
         StorageError::Provider { .. } => {
             if error.is_retryable() {
                 BlockFetchError::Transient(error.to_string())
