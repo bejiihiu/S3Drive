@@ -40,7 +40,18 @@ pub const IRP_CAPACITY: u32 = 256;
 /// spend seconds in the store, and the adapter's own deadlines are shorter.
 pub const IRP_TIMEOUT_MS: u32 = 600_000;
 /// How long Windows may reuse file info after an operation that touched it.
-pub const FILE_INFO_TIMEOUT_MS: u32 = 1_000;
+///
+/// zero, for the same reason listings are: a stale size outlives the write that
+/// changed it, and the driver has no way to be told otherwise. WinFsp caches
+/// file info in the file node for this long and invalidates it only on a reparse
+/// write or a `FspFileSystemNotify` by name, and neither is reachable from this
+/// crate (the host keeps its `FSP_FILE_SYSTEM` private, and `Notifier` has no
+/// public constructor), while the file-info the interface returns from a write
+/// is not what refreshes that cache. so the volume never lets the driver answer
+/// a metadata query from its own memory: an application that writes a file and
+/// immediately maps it gets the length it just wrote, not the length from a
+/// second ago.
+pub const FILE_INFO_TIMEOUT_MS: u32 = 0;
 /// Listings are never cached: a stale listing hides a delete.
 pub const DIR_INFO_TIMEOUT_MS: u32 = 0;
 /// Volume info and the security descriptor are static per mount, so they are

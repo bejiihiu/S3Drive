@@ -227,13 +227,11 @@ pub(crate) fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 
 /// Wait until Windows reports `expected` as the size of `path`.
 ///
-/// this is a workaround, not a contract: the volume declares a one-second file
-/// info cache and nothing invalidates it when a write changes the size, so the
-/// `stat` right after a write still sees the old length. a real application that
-/// writes a file and immediately maps or reopens it sees the stale number (a
-/// mapping taken in that window is zero bytes long) -- that is reported as a
-/// defect; without this wait the test would be measuring the cache instead of the
-/// thing it is about.
+/// the volume reports the size a write staged the moment the write returns, so
+/// a test that is not about that freshness uses this only to stop depending on
+/// the timing of the commit behind it: a test that reads the file through a
+/// second handle, or that unmounts the volume, is easier to read when the number
+/// has settled first.
 pub(crate) fn wait_for_size(path: &std::path::Path, expected: u64) {
     wait_for(
         &format!("{} to report {expected} bytes", path.display()),

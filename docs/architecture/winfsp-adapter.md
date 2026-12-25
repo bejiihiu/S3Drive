@@ -238,7 +238,7 @@ debug.
 | `volume_creation_time` | root entry's `created_at` | a real value instead of a magic constant |
 | `irp_capacity` | 256 | bounded admission; within the crate's 100–1000 range |
 | `irp_timeout` | 600000 | the maximum the crate accepts; a synchronous callback can legitimately spend seconds in the store |
-| `file_info_timeout` | 1000 ms | default freshness after writes |
+| `file_info_timeout` | 0 | the driver cannot be told to drop a file node's cached info from this crate, and a stale size outlives the write that changed it; a `stat` therefore always asks the volume (a local index read) |
 | `dir_info_timeout` | 0 | listings are never cached: a stale listing hides a delete |
 | `volume_info_timeout`, `security_timeout` | large | both are static per mount |
 | WinFsp cache manager (`u32::MAX`) | never | it exists to hide latency our staging already handles; leaving it off keeps the crash story simple |

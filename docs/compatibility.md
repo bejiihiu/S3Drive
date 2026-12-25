@@ -39,10 +39,10 @@ a `winfsp-host` build with WinFsp 2.2 installed.
 | Operation | Behaviour |
 | --- | --- |
 | Read-only mount attributes | every entry reports `READONLY` on top of its kind bit, and an attribute change on a read-only mount is refused (live) |
-| Timestamps | creation, access and write times are stored in the index and reported from it. **A timestamp write is refused today**: `set_basic_info` arrives with `0xFFFFFFFF` in the attribute word — WinFsp's `INVALID_FILE_ATTRIBUTES`, i.e. "do not touch the attributes" — and `Semantics::attribute_change` reads that as a request for every bit it does not model, so the whole call fails with `STATUS_ACCESS_DENIED`. No application can change a timestamp on this volume until that sentinel is handled; `live_meta::a_timestamp_write_is_refused_by_the_attribute_word_it_never_asked_for` pins the current behaviour and is the test to invert when it is fixed. `change_time` has no separate storage and mirrors `modified_at` |
+| Timestamps | creation, access and write times are stored in the index and reported from it. A timestamp write lands: `set_basic_info` arrives with `0xFFFFFFFF` in the attribute word — WinFsp's `INVALID_FILE_ATTRIBUTES`, i.e. "do not touch the attributes" — and that word (like `0`) is read as "leave the attributes alone" rather than as a request for every bit the adapter does not model, so the write time is stored and the rest of the entry does not move (live: `live_meta::a_timestamp_write_moves_the_write_time_and_nothing_else`). `change_time` has no separate storage and mirrors `modified_at` |
 | Security descriptor | one static self-relative descriptor with a DACL for the whole volume: `SYSTEM`, `BUILTIN\Administrators` (owner) and `Authenticated Users`. A writable mount grants `FILE_ALL_ACCESS`, a read-only mount `FILE_GENERIC_READ`. The descriptor is served by name and by handle, always reporting the full length; `GetFileSecurity` reads it back as three ACEs and a write is refused with `STATUS_ACCESS_DENIED` (live: `live_meta::the_volume_serves_one_dacl_by_name_and_refuses_to_rewrite_it`) |
 | Volume info | derived from configuration, never a bucket query: total and free size are the configured `volume_size` claim (`free = total`), the label is the mount name truncated to 32 UTF-16 units, the serial is a hash of (bucket, prefix) so Explorer's cache survives a remount, the reported filesystem name is `S3DRIVE` |
-| File info | sizes from the entry (with pending staged size overlaid), allocation size rounded to the 4 KiB allocation unit, `index_number` derived from the entry id (stable across renames), file info cached for one second. Directory listings are never cached — a stale listing hides a delete. The one-second cache is *not* invalidated by a write on this volume, so a size (or a timestamp) an application just wrote is not the one the next `stat` sees; see the known gaps below |
+| File info | sizes from the entry (with pending staged size overlaid, including while the close that publishes it is still running), allocation size rounded to the 4 KiB allocation unit, `index_number` derived from the entry id (stable across renames). File info and directory listings are never cached: a stale listing hides a delete, and a stale size outlives the write that changed it. The driver cannot be told to drop its cache from this crate (see the note below), so the volume declares a zero timeout instead — a `stat` right after a write reports the length that write gave the file (live: `live_meta::a_size_a_write_just_gave_is_the_one_the_next_stat_reports`) |
 
 ### Share modes
 
@@ -136,16 +136,22 @@ covers the provider side, not the mount).
 - **Free space is a claim.** The volume reports the configured
   `volume_size` for both total and free space; nothing scans the bucket
   to refine it, and a stable number beats an expensive truth.
-- **A size is stale for a second.** The volume declares a one-second
-  file-info cache and never invalidates it after a write, so `stat`
-  (and anything sized from it, a memory mapping included) can report
-  the previous length of a file this application just wrote. NTFS has
-  no such window. Workaround: reopen after a second.
-- **Timestamps cannot be written (defect).** `SetFileTime` /
-  `File::set_modified` fail with "access denied" for the reason in the
-  metadata table above; until the `INVALID_FILE_ATTRIBUTES` sentinel is
-  handled, a `touch`, a `tar -x` or a build tool that stamps an output
-  will see the failure.
+- **Every `stat` asks the volume.** File info is not cached at the driver
+  (the `file_info_timeout` is zero), because this crate cannot invalidate
+  that cache: WinFsp drops a file node's cached info only on a reparse
+  write or on `FspFileSystemNotify` by name, the host keeps its
+  `FSP_FILE_SYSTEM` private and `Notifier` has no public constructor, and
+  the file info the interface returns from a write does not refresh the
+  cache (measured: a 64 KiB write read back as the previous length for
+  the whole declared second). The price is one metadata query per
+  `stat` — a local index read, since the bucket is asked at most once per
+  `revalidate_ttl_ms`. If the crate ever exposes an invalidation call,
+  this is the knob to put back.
+- **The commit behind a close is asynchronous.** A write's bytes are
+  published by a commit the close hands to the runtime, so `flush` is
+  where durability can still be reported; the size and the write time a
+  `stat` sees in the meantime are the staged ones, which is what the file
+  will have.
 - **One timestamp pair.** `last_write_time` and `change_time` are the
   same stored value; NTFS keeps them separate.
 - **Hard links and reparse-based features** (mount points, symlinks)

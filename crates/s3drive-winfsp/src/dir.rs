@@ -658,7 +658,9 @@ pub(crate) mod tests {
         let volume = Volume::new().await;
         let path = volume.path("\\a.txt");
         let entry = volume.semantics.create_entry(&path, false).unwrap();
-        volume.stage(entry.id, b"0123456789").await;
+        // the writer stays open: a staged size is the entry's answer only while
+        // somebody holds it
+        let _staged = volume.stage(entry.id, b"0123456789").await;
         // the pending staged size is what an application sees
         assert_eq!(volume.semantics.entry(entry.id).unwrap().size, 10);
 

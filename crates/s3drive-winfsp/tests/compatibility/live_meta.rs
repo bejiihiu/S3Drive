@@ -124,21 +124,18 @@ fn two_readers_that_share_reading_open_the_same_file() {
 // timestamps
 // ---------------------------------------------------------------------------
 
-/// A timestamp write reaches `set_basic_info` carrying `0xFFFFFFFF` in the
-/// attribute word, and `0xFFFFFFFF` is WinFsp's `INVALID_FILE_ATTRIBUTES`: "the
-/// caller did not ask to change the attributes". `Semantics::attribute_change`
-/// reads it as a request to set every bit the adapter does not model and refuses
-/// the whole call, so on this volume **no** application can change a timestamp:
-/// `File::set_modified`, `File::set_times`, `touch`, `tar -x`, `robocopy
-/// /COPY:T`, a build tool stamping an output -- all of them get
-/// `ERROR_ACCESS_DENIED`.
+/// A timestamp write is a write this volume stores: the write time lands, the
+/// creation time and the attribute word do not move.
 ///
-/// the promise in `docs/compatibility.md` is the opposite, so this test is a pin
-/// on a known defect rather than on the behaviour we want: it is the one that has
-/// to flip (to "the write time moves and the creation time does not") when the
-/// sentinel is handled. the repro is one line and it is in this test.
+/// the request arrives as `SetFileInformation(FileBasicInformation)` with
+/// `INVALID_FILE_ATTRIBUTES` (`0xFFFFFFFF`) in the attribute word, which is the
+/// driver's way of saying "the caller did not ask to change the attributes".
+/// reading that sentinel as a request for every unmodelled bit refused the
+/// whole call, so `File::set_modified`, `touch`, `tar -x` and every tool that
+/// stamps an output got `ERROR_ACCESS_DENIED`; this test is the promise that
+/// `docs/compatibility.md` makes instead.
 #[test]
-fn a_timestamp_write_is_refused_by_the_attribute_word_it_never_asked_for() {
+fn a_timestamp_write_moves_the_write_time_and_nothing_else() {
     skip_without_live!();
     let Some(live) = Live::mount() else {
         eprintln!("skipping: no free drive letter on this machine");
@@ -146,8 +143,16 @@ fn a_timestamp_write_is_refused_by_the_attribute_word_it_never_asked_for() {
     };
     let path = live.root.join("dated.txt");
     fs::write(&path, b"x").expect("the file is written");
-
+    // how fast a write's size becomes visible is its own promise; waiting for it
+    // here keeps this test about the times only
+    wait_for_size(&path, 1);
     let before = fs::metadata(&path).expect("the file has metadata");
+    let attributes = unsafe { GetFileAttributesW(PCWSTR(wide(&path).as_ptr())) };
+    assert_ne!(
+        attributes, INVALID_FILE_ATTRIBUTES,
+        "the attributes are readable"
+    );
+
     let when = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
     assert_ne!(
         before.modified().expect("a write time"),
@@ -155,28 +160,141 @@ fn a_timestamp_write_is_refused_by_the_attribute_word_it_never_asked_for() {
         "the file was written with the time this test is about to set"
     );
 
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .expect("the file opens for a timestamp change");
-    let refused = file
-        .set_modified(when)
-        .expect_err("BUG: a timestamp write is refused on this volume (see this test's doc)");
-    assert_eq!(
-        refused.raw_os_error(),
-        Some(5),
-        "the refusal is ERROR_ACCESS_DENIED, not a time this volume cannot store: {refused}"
-    );
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("the file opens for a timestamp change");
+        file.set_modified(when)
+            .expect("a timestamp write is a request this volume stores");
+        // the write time is the one that was asked for, while the handle is
+        // still open: the answer came back from the same call
+        assert_eq!(
+            file.metadata()
+                .expect("the open handle has metadata")
+                .modified()
+                .expect("a write time"),
+            when,
+            "the write time did not land"
+        );
+    }
 
-    // and the file does not carry the time that was asked for: the refusal did
-    // not half-apply. (the write-intent open itself moves the entry's write time
-    // in this adapter, which is its own small deviation from NTFS; what this line
-    // is about is that `when` never landed)
     let after = fs::metadata(&path).expect("the file still has metadata");
-    assert_ne!(
+    assert_eq!(
         after.modified().expect("a write time"),
         when,
-        "the refused write time was applied anyway"
+        "the write time did not survive the close"
+    );
+    assert_eq!(
+        after.created().expect("a creation time"),
+        before.created().expect("a creation time"),
+        "a write time request moved the creation time"
+    );
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "a write time request moved the size"
+    );
+    assert_eq!(
+        unsafe { GetFileAttributesW(PCWSTR(wide(&path).as_ptr())) },
+        attributes,
+        "a write time request changed the attribute word"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// times a write did not ask for
+// ---------------------------------------------------------------------------
+
+/// Opening a file for writing and closing it without writing a byte leaves the
+/// write time where it was, exactly as NTFS does.
+///
+/// the time is set to a fixed past value first, so the comparison is a value and
+/// not a race: a volume that touched the time on every write-intent open would
+/// move it away from that value.
+#[test]
+fn an_open_that_writes_nothing_leaves_the_write_time_alone() {
+    skip_without_live!();
+    let Some(live) = Live::mount() else {
+        eprintln!("skipping: no free drive letter on this machine");
+        return;
+    };
+    let path = live.root.join("untouched.txt");
+    // an empty file: nothing was staged for it, so no commit is behind this test
+    File::create(&path)
+        .expect("the file is created")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_650_000_000))
+        .expect("the write time is set");
+
+    let when = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+    assert_eq!(
+        fs::metadata(&path)
+            .expect("the file has metadata")
+            .modified()
+            .expect("a write time"),
+        when,
+        "the time did not land before the opens this test is about"
+    );
+
+    // a write-intent open that never writes, twice: closing one of those must
+    // not be a write
+    for attempt in 0..2 {
+        {
+            let held = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("a write-intent open of an existing file");
+            // nothing is written through `held`
+            drop(held);
+        }
+        let after = fs::metadata(&path).expect("the file still has metadata");
+        assert_eq!(
+            after.modified().expect("a write time"),
+            when,
+            "open {attempt} that wrote nothing moved the write time"
+        );
+        assert_eq!(
+            after.len(),
+            0,
+            "an open that wrote nothing gave the file a size"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sizes
+// ---------------------------------------------------------------------------
+
+/// The length a write just gave the file is the length the very next `stat`
+/// reports, and an application that writes a file and maps it at once gets a
+/// mapping of what it wrote.
+///
+/// two things used to hide that length, and this test asserts the *first*
+/// sample so neither can come back: the driver's file-info cache, which the
+/// volume declared for a second and had no way to invalidate, and the window
+/// between `close` and the commit that publishes the bytes. a bounded wait
+/// would pass even if the length only became visible a second later, which is
+/// exactly the regression this pins.
+#[test]
+fn a_size_a_write_just_gave_is_the_one_the_next_stat_reports() {
+    skip_without_live!();
+    let Some(live) = Live::mount() else {
+        eprintln!("skipping: no free drive letter on this machine");
+        return;
+    };
+    let path = live.root.join("sized.bin");
+    let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+
+    // a file that already exists at a different length, so the number the stat
+    // has to see is a change and not the first value the driver ever cached
+    fs::write(&path, b"short").expect("the first write lands");
+    fs::write(&path, &data).expect("the write that this test is about lands");
+
+    let seen = fs::metadata(&path).expect("the file has metadata").len();
+    assert_eq!(
+        seen,
+        data.len() as u64,
+        "the stat right after a write reported a length from before it"
     );
 }
 
@@ -394,12 +512,9 @@ fn a_memory_mapping_reads_back_the_bytes_that_were_written() {
     let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
     fs::write(&path, &data).expect("the file is written");
 
-    // a mapping is sized from the metadata, and this volume caches file info for
-    // a second: mapping before the size is visible asks for a zero-byte view.
-    // waiting for the size is the application's side of that contract, and the
-    // deadline is what makes it a wait and not a sleep
-    wait_for_size(&path, data.len() as u64);
-
+    // no wait: a mapping is sized from the metadata, so the write has to be the
+    // length the next query sees. an application that writes a file and maps it
+    // in the same breath used to get a zero-byte view here
     let file = File::open(&path).expect("the file opens for mapping");
     // SAFETY: the file is not truncated for as long as the map is alive, which is
     // the one thing `Mmap` asks of its caller
