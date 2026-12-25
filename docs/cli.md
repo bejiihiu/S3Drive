@@ -593,7 +593,8 @@ Rules it keeps:
   `already up` and no second process is started for it — two processes
   would share one stop event and fight over one letter;
 - **with exactly one enabled mount** it mounts in this process, so a
-  single-volume install behaves exactly as before.
+  single-volume install behaves exactly as before (`--metrics-listen` stays
+  refused with `--all` even then — see the mount flags table above).
 
 Exit codes:
 
