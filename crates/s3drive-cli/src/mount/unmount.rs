@@ -16,6 +16,8 @@ use crate::doctor;
 use crate::error::CliError;
 use crate::stop;
 
+use super::volumes::{self, VolumeRef};
+
 /// How long unmount waits for the mounting process to release the letter.
 pub const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
 
@@ -71,26 +73,26 @@ pub(crate) fn unmount_in(
 
     let mut report = UnmountReport::default();
     for target in &targets {
-        let letter = config.mounts[target].normalized_drive_letter();
-        if !stop::trip(target)? {
-            report
-                .text
-                .push_str(&format!("{target}: nothing is mounted in this session\n"));
+        if !stop::trip(&target.name)? {
+            report.text.push_str(&format!(
+                "{}: nothing is mounted in this session\n",
+                target.name
+            ));
             report.idle += 1;
             continue;
         }
-        // one trip and one wait per mount, in order: a fan-out that waited on
+        // one trip and one wait per volume, in order: a fan-out that waited on
         // all of them at once would report a single number for N drives and
         // leave the user guessing which one is stuck
-        match wait_until_released(target, &letter) {
+        match wait_until_released(&target.name, &target.letter) {
             Ok(()) => {
                 report
                     .text
-                    .push_str(&format!("unmounted {target} ({letter})\n"));
+                    .push_str(&format!("unmounted {} ({})\n", target.name, target.letter));
                 report.unmounted += 1;
             }
             Err(error) => {
-                report.text.push_str(&format!("{target}: {error}\n"));
+                report.text.push_str(&format!("{}: {error}\n", target.name));
                 report.failed += 1;
             }
         }
@@ -100,19 +102,23 @@ pub(crate) fn unmount_in(
         return Err(nothing_mounted(
             &targets,
             all,
-            targets.first().map(String::as_str),
+            targets.first().map(|target| target.name.as_str()),
         ));
     }
     Ok(report)
 }
 
 /// The sentence for "the run had nothing to take down".
-fn nothing_mounted(targets: &[String], all: bool, first: Option<&str>) -> CliError {
+fn nothing_mounted(targets: &[VolumeRef], all: bool, first: Option<&str>) -> CliError {
+    let listed = targets
+        .iter()
+        .map(|target| target.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     if all {
         return CliError::message(format!(
             "nothing is mounted in this session; a volume is mounted by a running \
-             `s3drive mount` process or by the logon task, and neither is here ({})",
-            targets.join(", ")
+             `s3drive mount` process or by the logon task, and neither is here ({listed})"
         ));
     }
     let name = first.unwrap_or_default();
@@ -138,56 +144,45 @@ fn wait_until_released(name: &str, letter: &str) -> Result<(), CliError> {
     )))
 }
 
-/// Which mounts the command is about: the named one, or every configured one
+/// Which volumes the command is about: the named one, or every configured one
 /// with `--all`.
+///
+/// `--all` takes every configured volume, the pool included, and does not look
+/// at `enabled`: a volume that is off for the logon task can still have been
+/// mounted by name, and an unmount that skipped it would be a lie.
 pub(crate) fn resolve_targets(
     config: &s3drive_config::Config,
     config_path: &Path,
     name: Option<&str>,
     all: bool,
-) -> Result<Vec<String>, CliError> {
+) -> Result<Vec<VolumeRef>, CliError> {
     if !all {
-        return Ok(vec![resolve_name(config, config_path, name)?]);
+        return Ok(vec![resolve_one(config, config_path, name)?]);
     }
-    if config.mounts.is_empty() {
+    let volumes = volumes::volumes(config);
+    if volumes.is_empty() {
         return Err(CliError::message(format!(
-            "{} has no mounts configured",
+            "{} has no mounts and no [pool] configured",
             config_path.display()
         )));
     }
-    Ok(config.mounts.keys().cloned().collect())
+    Ok(volumes)
 }
 
-/// Which mount a single-mount command is about: the named one, or the only one
-/// there is.
-pub(crate) fn resolve_name(
+/// One volume, by name or because it is the only one.
+pub(crate) fn resolve_one(
     config: &s3drive_config::Config,
     config_path: &Path,
     name: Option<&str>,
-) -> Result<String, CliError> {
-    if let Some(name) = name {
-        if !config.mounts.contains_key(name) {
-            return Err(CliError::message(format!(
-                "no mount named {name:?} in {}; configured: {}",
-                config_path.display(),
-                names(config)
-            )));
-        }
-        return Ok(name.to_owned());
-    }
-    match config.mounts.len() {
-        0 => Err(CliError::message(format!(
-            "{} has no mounts configured",
-            config_path.display()
-        ))),
-        1 => Ok(config.mounts.keys().next().cloned().unwrap_or_default()),
-        _ => Err(CliError::message(format!(
-            "several mounts are configured ({}); name one or pass --all",
-            names(config)
-        ))),
-    }
-}
-
-fn names(config: &s3drive_config::Config) -> String {
-    config.mounts.keys().cloned().collect::<Vec<_>>().join(", ")
+) -> Result<VolumeRef, CliError> {
+    let resolved = volumes::resolve(config, config_path, name)?;
+    let enabled = volumes::volumes(config)
+        .into_iter()
+        .find(|volume| volume.name == resolved.name)
+        .is_some_and(|volume| volume.enabled);
+    Ok(VolumeRef {
+        letter: resolved.letter(),
+        name: resolved.name,
+        enabled,
+    })
 }

@@ -29,13 +29,33 @@ use crate::supervise;
 use crate::{doctor, stop};
 
 mod unmount;
+mod volumes;
 
+#[cfg(test)]
+pub(crate) use unmount::resolve_targets;
 #[cfg(test)]
 pub(crate) use unmount::unmount_in;
 pub use unmount::{UNMOUNT_WAIT, UnmountReport, unmount};
-pub(crate) use unmount::{resolve_name, resolve_targets};
+#[cfg(test)]
+pub(crate) use volumes::resolve as resolve_volume;
+pub(crate) use volumes::volumes;
 
-/// Mount one configured mount.
+/// The flags one `mount` run carries, folded into one value.
+///
+/// They travel together because they answer one question -- "which volume, and
+/// may this process write it" -- and a function that took them apart would be
+/// eight arguments of which four are `bool`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options<'a> {
+    /// `--all`: every enabled volume, each in its own process.
+    pub all: bool,
+    /// `--readonly`: a pool volume this process cannot write.
+    pub readonly: bool,
+    /// `--cache`: refused, because the cache is one budget under `[cache]`.
+    pub cache: Option<&'a str>,
+}
+
+/// Mount one configured volume: a `[mounts.<name>]` table, or the pool.
 ///
 /// `listen` asks for a `/metrics` endpoint inside this process; it is a build
 /// with the `metrics` feature that can honour it. `rebuild_index` asks for a
@@ -44,7 +64,7 @@ pub(crate) use unmount::{resolve_name, resolve_targets};
 pub fn mount(
     config_path: &Path,
     name: Option<&str>,
-    all: bool,
+    options: Options<'_>,
     recovery: Recovery,
     rebuild_index: bool,
     listen: Option<ListenOptions>,
@@ -52,7 +72,7 @@ pub fn mount(
     mount_in(
         config_path,
         name,
-        all,
+        options,
         recovery,
         rebuild_index,
         listen,
@@ -76,7 +96,7 @@ pub struct MountReport {
 fn mount_in(
     config_path: &Path,
     name: Option<&str>,
-    all: bool,
+    options: Options<'_>,
     recovery: Recovery,
     rebuild_index: bool,
     listen: Option<ListenOptions>,
@@ -84,6 +104,15 @@ fn mount_in(
 ) -> Result<MountReport, CliError> {
     let config = config::load(config_path)?;
     require_interactive(mode)?;
+    // the cache is one budget for the whole product, and the document is where
+    // it lives: a per-volume number would be a second one nobody pays for
+    if options.cache.is_some() {
+        return Err(CliError::message(
+            "--cache is not a per-volume budget: the cache is configured once, under [cache] in \
+             the configuration file (`max_size`, `directory`, `block_size`, `cache_mode` per \
+             mount). Set it there and mount again",
+        ));
+    }
     // a build without the feature cannot honour the request, and mounting
     // without the endpoint it asked for would be a quiet lie
     #[cfg(not(feature = "metrics"))]
@@ -93,7 +122,7 @@ fn mount_in(
             crate::metrics::NOT_ENABLED
         )));
     }
-    if all {
+    if options.all {
         // one pass per volume, each in its own process: a flag that silently
         // means "every volume" would index a tree nobody asked about
         if rebuild_index {
@@ -102,10 +131,32 @@ fn mount_in(
                  (or run `s3drive namespace rebuild <name>` per volume)",
             ));
         }
+        if options.readonly {
+            return Err(CliError::message(
+                "--readonly applies to one volume's mount; `--all` starts each volume with the \
+                 mode its own document states. Mount the volume by name to override it",
+            ));
+        }
         return mount_all(&config, config_path, recovery, listen);
     }
-    let name = resolve_name(&config, config_path, name)?;
-    let text = live::mount(&config, &name, recovery, rebuild_index, listen)?;
+    let resolved = volumes::resolve(&config, config_path, name)?;
+    // `--readonly` is a pool flag: a `[mounts.<name>]` table states its own
+    // `consistency`, and a second truth on the command line is not one
+    if options.readonly && !resolved.is_pool() {
+        return Err(CliError::message(format!(
+            "--readonly applies to a pool: [mounts.{}] states its own `consistency`, so set \
+             `consistency = \"readonly\"` there and mount again",
+            resolved.name
+        )));
+    }
+    let text = live::mount(
+        &config,
+        &resolved,
+        recovery,
+        rebuild_index,
+        listen,
+        options.readonly,
+    )?;
     Ok(MountReport {
         text,
         outcome: Outcome::DONE,
@@ -133,7 +184,9 @@ fn mount_all(
     }
     let targets = supervisor_targets(config, config_path)?;
     if targets.len() == 1 {
-        let text = live::mount(config, &targets[0].name, recovery, false, listen)?;
+        let only = &targets[0];
+        let resolved = volumes::resolve(config, config_path, Some(&only.name))?;
+        let text = live::mount(config, &resolved, recovery, false, listen, false)?;
         return Ok(MountReport {
             text,
             outcome: Outcome::DONE,
@@ -148,32 +201,36 @@ fn mount_all(
     })
 }
 
-/// The mounts `--all` covers: every enabled one, with the letter it will take.
+/// The volumes `--all` covers: every enabled one, mounts and the pool alike,
+/// with the letter each will take.
 ///
-/// A disabled mount is skipped here and nowhere else: `s3drive mount <name>`
+/// A disabled volume is skipped here and nowhere else: `s3drive mount <name>`
 /// still mounts it, which is how one volume is brought up for a session without
 /// editing the document.
 fn supervisor_targets(
     config: &s3drive_config::Config,
     config_path: &Path,
 ) -> Result<Vec<supervise::Target>, CliError> {
-    let names = resolve_targets(config, config_path, None, true)?;
-    let targets: Vec<supervise::Target> = names
+    let enabled: Vec<volumes::VolumeRef> = volumes::volumes(config)
         .into_iter()
-        .filter(|name| config.mounts[name].enabled)
-        .map(|name| {
-            let letter = config.mounts[&name].normalized_drive_letter();
-            supervise::Target { name, letter }
-        })
+        .filter(|volume| volume.enabled)
         .collect();
-    if targets.is_empty() {
+    if enabled.is_empty() {
         return Err(CliError::message(format!(
             "{} mount(s) are configured but all are disabled; set `enabled = true` under \
-             [mounts.<name>] or mount one by name",
-            config.mounts.len()
+             [mounts.<name>] (or [pool]) or mount one by name",
+            volumes::volumes(config).len()
         )));
     }
-    Ok(targets)
+    // a document that only names a pool never asked about `[mounts.<name>]`
+    let _ = config_path;
+    Ok(enabled
+        .into_iter()
+        .map(|volume| supervise::Target {
+            name: volume.name,
+            letter: volume.letter,
+        })
+        .collect())
 }
 
 /// Why the foreground mount came to an end.
@@ -202,25 +259,44 @@ impl StopReason {
 
 #[cfg(feature = "winfsp-host")]
 mod live {
-    use s3drive_config::{Config, MountConfig};
+    use std::sync::Arc;
+
+    use s3drive_config::{Config, MountConfig, PoolConfig};
     use s3drive_winfsp::mount::{MountRequest, MountedVolume};
     use s3drive_winfsp::state::AdapterLimits;
+    use s3drive_winfsp::volume::VolumeNumbers;
 
+    use super::volumes::{Resolved, Target};
     use super::{ListenOptions, StopReason, doctor, print_line, stop, wait_for_stop};
-    use crate::engine::{self, Layout};
+    use crate::engine::{self, Layout, Opened};
     use crate::error::CliError;
     use crate::recovery::Recovery;
+
+    /// What a built volume has to say to the adapter, whichever kind it is.
+    struct Volume {
+        /// The letter it takes.
+        letter: String,
+        /// Managed or native: the one namespace fact a callback reads.
+        namespace: s3drive_config::NamespaceMode,
+        /// Where total and free come from: the document, or a pool's ledger.
+        numbers: VolumeNumbers,
+        /// Concurrency, thread count and per-class deadlines.
+        limits: AdapterLimits,
+        /// How long unmount waits for admitted work.
+        drain_budget: std::time::Duration,
+    }
 
     /// Build, settle, mount, wait, unmount.
     pub fn mount(
         config: &Config,
-        name: &str,
+        resolved: &Resolved<'_>,
         recovery: Recovery,
         rebuild_index: bool,
         listen: Option<ListenOptions>,
+        readonly: bool,
     ) -> Result<String, CliError> {
-        let mount = &config.mounts[name];
-        let letter = mount.normalized_drive_letter();
+        let name = resolved.name.as_str();
+        let letter = resolved.letter();
 
         // a letter somebody else holds is the one failure worth finding before
         // touching anything: the engine would open fine and the mount would
@@ -228,7 +304,7 @@ mod live {
         if doctor::drive_letter_in_use(&letter) {
             return Err(CliError::message(format!(
                 "drive {letter} is already in use; umount it first or choose another letter \
-                 in [mounts.{name}]"
+                 in the volume's configuration"
             )));
         }
 
@@ -269,14 +345,31 @@ mod live {
         // the volume appears only once `open` has settled the journal: a drive
         // letter that shows a size nobody can back up is worse than a mount
         // that took a second longer
-        let mut opened = runtime.block_on(engine::open(
-            name,
-            config,
-            mount,
-            &layout,
-            recovery,
-            rebuild_index,
-        ))?;
+        let mut opened = match &resolved.target {
+            Target::Mount(mount) => runtime.block_on(engine::open(
+                name,
+                config,
+                mount,
+                &layout,
+                recovery,
+                rebuild_index,
+            ))?,
+            Target::Pool(pool) => mount_pool(
+                &runtime,
+                name,
+                pool,
+                config,
+                &layout,
+                recovery,
+                rebuild_index,
+                readonly,
+            )?,
+        };
+        if let Some(pool) = &opened.pool
+            && let Some(recovery) = &pool.recovery
+        {
+            print_line(recovery);
+        }
         print_line(&opened.startup.render());
         for notice in &opened.live.notices {
             print_line(notice);
@@ -286,18 +379,19 @@ mod live {
         let lock = opened.live.lock.take();
         // the clean-close half of the catalog needs the engine after the
         // adapter is done with it
-        let engine = std::sync::Arc::clone(&opened.live.engine);
+        let engine = Arc::clone(&opened.live.engine);
 
+        let volume = describe(config, resolved, &opened)?;
         let request = MountRequest {
             mount_name: name.to_owned(),
-            letter: letter.clone(),
-            namespace: mount.namespace,
-            numbers: s3drive_winfsp::volume::VolumeNumbers::Fixed(mount.shape()),
+            letter: volume.letter,
+            namespace: volume.namespace,
+            numbers: volume.numbers,
             engine: opened.live.engine,
-            limits: AdapterLimits::from_config(&config.global, mount),
+            limits: volume.limits,
             root_created: opened.live.root_created,
             cancel: opened.live.cancel,
-            drain_budget: drain_budget(mount),
+            drain_budget: volume.drain_budget,
         };
         let limits = request.limits;
         let mut volume = match MountedVolume::mount(request) {
@@ -399,9 +493,87 @@ mod live {
     /// How long unmount waits for admitted work: the commit class plus a
     /// minute, because the store call it covers is the longest one a volume
     /// makes.
-    fn drain_budget(mount: &MountConfig) -> std::time::Duration {
-        std::time::Duration::from_millis(mount.deadlines.commit_ms)
-            + std::time::Duration::from_secs(60)
+    fn drain_budget(mount: Option<&MountConfig>) -> std::time::Duration {
+        let commit_ms = mount.map_or_else(
+            || s3drive_config::DeadlineConfig::default().commit_ms,
+            |mount| mount.deadlines.commit_ms,
+        );
+        std::time::Duration::from_millis(commit_ms) + std::time::Duration::from_secs(60)
+    }
+
+    /// Open a pool: the engine over the federated store, with the pool's own
+    /// journal settled first.
+    ///
+    /// The order is the whole point, again: the pool catalog's intents settle
+    /// before the fs journal that describes them, and both happen before the
+    /// drive letter exists. `readonly` makes this mount settle nothing, which
+    /// `engine::open_pool` refuses to do over an open journal.
+    fn mount_pool(
+        runtime: &tokio::runtime::Runtime,
+        name: &str,
+        pool: &PoolConfig,
+        config: &Config,
+        layout: &Layout,
+        recovery: Recovery,
+        rebuild_index: bool,
+        readonly: bool,
+    ) -> Result<Opened, CliError> {
+        if rebuild_index {
+            return Err(CliError::message(
+                "--rebuild-index walks one bucket; a pool's object plane is its catalog, and a \
+                 key walk over several members is not what an index rebuild means. Mount the pool \
+                 without it",
+            ));
+        }
+        if readonly && recovery.sweeps() {
+            return Err(CliError::message(
+                "--sweep removes leftovers and --readonly writes nothing: ask for one of them. \
+                 Mount the pool once without --readonly to settle it",
+            ));
+        }
+        runtime.block_on(engine::open_pool(
+            name, pool, config, layout, recovery, readonly,
+        ))
+    }
+
+    /// What the adapter is told about a built volume.
+    fn describe(
+        config: &Config,
+        resolved: &Resolved<'_>,
+        opened: &Opened,
+    ) -> Result<Volume, CliError> {
+        let letter = resolved.letter();
+        match (&resolved.target, &opened.pool) {
+            (Target::Mount(mount), _) => Ok(Volume {
+                letter,
+                namespace: mount.namespace,
+                numbers: VolumeNumbers::Fixed(mount.shape()),
+                limits: AdapterLimits::from_config(&config.global, mount),
+                drain_budget: drain_budget(Some(mount)),
+            }),
+            (Target::Pool(_), Some(pool)) => {
+                // `Capacity` is the pool's ledger view; the adapter only needs
+                // the numbers it answers with
+                let ledger: Arc<crate::engine::pool::Capacity> = Arc::clone(&pool.capacity);
+                let capacity: Arc<dyn s3drive_winfsp::volume::VolumeCapacity> = ledger;
+                Ok(Volume {
+                    letter,
+                    // a pool is catalog-addressed: its keys are the catalog's,
+                    // not a path in a bucket
+                    namespace: s3drive_config::NamespaceMode::Managed,
+                    numbers: VolumeNumbers::Live(pool.shape.clone(), capacity),
+                    // the pool document states no thread count or deadline, so
+                    // the build's defaults apply and the global cap still holds
+                    limits: AdapterLimits::pool(&config.global),
+                    drain_budget: drain_budget(None),
+                })
+            }
+            (Target::Pool(_), None) => Err(CliError::PoolMount(format!(
+                "{} was opened as a pool mount and came back without a capacity source; this is a \
+                 bug, nothing was mounted",
+                resolved.name
+            ))),
+        }
     }
 
     /// The endpoint a `metrics` build was asked for. It is bound here -- before
@@ -462,21 +634,22 @@ mod live {
 mod live {
     use s3drive_config::Config;
 
+    use super::volumes::Resolved;
     use crate::error::CliError;
     use crate::metrics::ListenOptions;
     use crate::recovery::Recovery;
 
     /// This build has no host linked in, so there is nothing to mount with.
     pub fn mount(
-        config: &Config,
-        name: &str,
+        _config: &Config,
+        resolved: &Resolved<'_>,
         _recovery: Recovery,
         _rebuild_index: bool,
         _listen: Option<ListenOptions>,
+        _readonly: bool,
     ) -> Result<String, CliError> {
-        let letter = config.mounts[name].normalized_drive_letter();
         Err(CliError::EngineNotLinked {
-            mount: format!("{name} ({letter})"),
+            mount: format!("{} ({})", resolved.name, resolved.letter()),
         })
     }
 }

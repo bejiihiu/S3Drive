@@ -54,6 +54,21 @@ impl AdapterLimits {
         }
     }
 
+    /// The limits a pool volume runs under.
+    ///
+    /// `[pool]` has no `dispatcher_threads` key and no `[pool.deadlines]` table
+    /// (the document refuses keys nothing reads), so a pool takes the defaults
+    /// this build ships, under the same global concurrency cap a mount gets.
+    #[must_use]
+    pub fn pool(global: &s3drive_config::root::GlobalConfig) -> Self {
+        Self {
+            max_concurrent_requests: usize::try_from(global.max_concurrent_requests)
+                .unwrap_or(usize::MAX),
+            dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
+            deadlines: Deadlines::default(),
+        }
+    }
+
     /// How many operations may be inside the store together.
     #[must_use]
     pub fn max_concurrent_requests(&self) -> usize {

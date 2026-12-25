@@ -96,6 +96,15 @@ pub enum Command {
         /// Every configured mount.
         #[arg(long)]
         all: bool,
+        /// Mount the volume read-only for this process, whatever its document
+        /// says a writer may do (`[pool]` only; a mount table states its own
+        /// `consistency`).
+        #[arg(long)]
+        readonly: bool,
+        /// Refused: the cache is one budget for the whole product, configured
+        /// under `[cache]`, never per volume.
+        #[arg(long, value_name = "SIZE")]
+        cache: Option<String>,
         /// Mount without settling what a crash left behind. Diagnostics only:
         /// a volume that comes up this way can show sizes older than the bytes
         /// on disk.
@@ -632,6 +641,8 @@ mod tests {
             Command::Mount {
                 name,
                 all,
+                readonly,
+                cache,
                 no_recover,
                 sweep,
                 metrics_listen,
@@ -640,11 +651,31 @@ mod tests {
             } => {
                 assert_eq!(name.as_deref(), Some("work"));
                 assert!(!all, "one volume at a time stays the default");
+                assert!(
+                    !readonly,
+                    "a mount writes unless its document says otherwise"
+                );
+                assert!(cache.is_none(), "no per-volume cache budget exists");
                 assert!(!no_recover);
                 assert!(!sweep);
                 assert!(metrics_listen.is_none(), "no endpoint unless asked");
                 assert!(!allow_remote);
                 assert!(!rebuild_index, "indexing a bucket is opt-in");
+            }
+            other => panic!("expected mount, got {other:?}"),
+        }
+
+        // both flags parse; `--readonly` is honoured for a pool and `--cache`
+        // is refused by the command, not by clap
+        let flags =
+            Cli::try_parse_from(["s3drive", "mount", "bulk", "--readonly", "--cache", "2GiB"])
+                .unwrap();
+        match flags.command {
+            Command::Mount {
+                readonly, cache, ..
+            } => {
+                assert!(readonly);
+                assert_eq!(cache.as_deref(), Some("2GiB"));
             }
             other => panic!("expected mount, got {other:?}"),
         }

@@ -41,6 +41,32 @@ enabled = false
 namespace = "native"
 "#;
 
+/// One mount and the pool: the document the pool tasks are about.
+const MOUNT_AND_POOL: &str = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "b1"
+drive_letter = "S:"
+namespace = "native"
+
+[pool]
+name = "bulk"
+drive_letter = "U:"
+consistency = "exclusive"
+
+[pool.metadata]
+member = "aws"
+
+[[pool.members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "pool-aws"
+capacity_limit = "1TB"
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#;
+
 fn temp_config(name: &str, text: &str) -> (s3drive_testkit::TestDir, PathBuf) {
     let dir = s3drive_testkit::TestDir::new(&format!("cli-mount-{name}"));
     let path = dir.join("config.toml");
@@ -52,14 +78,16 @@ fn temp_config(name: &str, text: &str) -> (s3drive_testkit::TestDir, PathBuf) {
 fn the_only_mount_is_the_default_target() {
     let (_dir, path) = temp_config("only", ONE_MOUNT);
     let config = config::load(&path).unwrap();
-    assert_eq!(resolve_name(&config, &path, None).unwrap(), "production");
+    let resolved = resolve_volume(&config, &path, None).unwrap();
+    assert_eq!(resolved.name, "production");
+    assert!(!resolved.is_pool());
 }
 
 #[test]
-fn several_mounts_need_a_name() {
+fn several_volumes_need_a_name() {
     let (_dir, path) = temp_config("several", TWO_MOUNTS);
     let config = config::load(&path).unwrap();
-    let error = resolve_name(&config, &path, None).unwrap_err();
+    let error = resolve_volume(&config, &path, None).unwrap_err();
     assert!(error.to_string().contains("name one"), "{error}");
 }
 
@@ -67,27 +95,66 @@ fn several_mounts_need_a_name() {
 fn an_unknown_name_lists_what_there_is() {
     let (_dir, path) = temp_config("unknown", TWO_MOUNTS);
     let config = config::load(&path).unwrap();
-    let error = resolve_name(&config, &path, Some("nope")).unwrap_err();
+    let error = resolve_volume(&config, &path, Some("nope")).unwrap_err();
     assert!(error.to_string().contains("archive"), "{error}");
 }
 
 #[test]
-fn no_mounts_at_all_is_a_plain_failure() {
+fn no_volumes_at_all_is_a_plain_failure() {
     let (_dir, path) = temp_config("empty", "[cache]\nmax_size = \"1GiB\"\n");
     let config = config::load(&path).unwrap();
-    let error = resolve_name(&config, &path, None).unwrap_err();
+    let error = resolve_volume(&config, &path, None).unwrap_err();
     assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
     assert!(error.to_string().contains("no mounts"), "{error}");
 }
 
 #[test]
-fn all_means_every_configured_mount() {
+fn all_means_every_configured_volume() {
     let (_dir, path) = temp_config("targets", TWO_MOUNTS);
     let config = config::load(&path).unwrap();
     let targets = resolve_targets(&config, &path, None, true).unwrap();
-    assert_eq!(targets, vec!["archive".to_owned(), "production".to_owned()]);
+    let names: Vec<&str> = targets.iter().map(|target| target.name.as_str()).collect();
+    assert_eq!(names, vec!["archive", "production"]);
     let one = resolve_targets(&config, &path, Some("production"), false).unwrap();
-    assert_eq!(one, vec!["production".to_owned()]);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].name, "production");
+}
+
+/// `--all` covers the pool as one more volume: one process, its own letter, in
+/// the same supervisor loop as the mounts.
+#[test]
+fn all_includes_the_pool() {
+    let (_dir, path) = temp_config("all-pool", MOUNT_AND_POOL);
+    let config = config::load(&path).unwrap();
+    let targets = supervisor_targets(&config, &path).unwrap();
+    let seen: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|target| (target.name.as_str(), target.letter.as_str()))
+        .collect();
+    assert_eq!(seen, vec![("production", "S:"), ("bulk", "U:")]);
+}
+
+/// `unmount --all` asks the pool's process to let go of its letter too: a run
+/// that skipped it would leave a pool mounted after "everything is down".
+#[test]
+fn unmounting_everything_includes_the_pool() {
+    let (_dir, path) = temp_config("unmount-all-pool", MOUNT_AND_POOL);
+    let error = unmount_in(&path, None, true, RunMode::Interactive).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("bulk"), "{text}");
+    assert!(text.contains("production"), "{text}");
+}
+
+/// The pool is a volume by name too, and its letter is the one from `[pool]`.
+#[test]
+fn the_pool_resolves_by_name() {
+    let (_dir, path) = temp_config("pool-by-name", MOUNT_AND_POOL);
+    let config = config::load(&path).unwrap();
+    let resolved = resolve_volume(&config, &path, Some("bulk")).unwrap();
+    assert!(resolved.is_pool());
+    assert_eq!(resolved.letter(), "U:");
+    let one = resolve_targets(&config, &path, Some("bulk"), false).unwrap();
+    assert_eq!(one[0].letter, "U:");
 }
 
 /// A disabled mount is not started by `--all` and is still mountable by
@@ -104,13 +171,15 @@ fn a_disabled_mount_is_skipped_by_all_and_still_mountable_by_name() {
 
     // by name it is a normal mount: resolution does not look at the flag
     assert_eq!(
-        resolve_name(&config, &path, Some("archive")).unwrap(),
+        resolve_volume(&config, &path, Some("archive"))
+            .unwrap()
+            .name,
         "archive"
     );
 }
 
 #[test]
-fn a_document_where_every_mount_is_disabled_starts_nothing_and_says_why() {
+fn a_document_where_every_volume_is_disabled_starts_nothing_and_says_why() {
     let (_all_off_dir, all_off) = temp_config(
         "enabled-all-off",
         r#"
@@ -222,7 +291,7 @@ fn both_verbs_refuse_a_service_session() {
     let mounting = mount_in(
         &path,
         None,
-        false,
+        Options::default(),
         Recovery::default(),
         false,
         None,
@@ -242,6 +311,91 @@ fn both_verbs_refuse_a_service_session() {
     }
 }
 
+/// The cache is one budget for the whole product, and the message says where
+/// it lives: a per-volume number nobody enforces is the kind of knob this
+/// project refuses.
+#[test]
+fn a_per_volume_cache_budget_is_refused_and_names_cache() {
+    let (_dir, path) = temp_config("cache-flag", ONE_MOUNT);
+    let error = mount_in(
+        &path,
+        None,
+        Options {
+            cache: Some("2GiB"),
+            ..Options::default()
+        },
+        Recovery::default(),
+        false,
+        None,
+        RunMode::Interactive,
+    )
+    .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("[cache]"), "{text}");
+    assert!(text.contains("max_size"), "{text}");
+}
+
+/// `--readonly` is a statement about a pool, not about a `[mounts.<name>]`
+/// table: a mount states its own `consistency`, and overriding it from a command
+/// line would be a second truth.
+#[test]
+fn read_only_is_refused_for_a_mount_table() {
+    let (_dir, path) = temp_config("readonly-mount", ONE_MOUNT);
+    let error = mount_in(
+        &path,
+        Some("production"),
+        Options {
+            readonly: true,
+            ..Options::default()
+        },
+        Recovery::default(),
+        false,
+        None,
+        RunMode::Interactive,
+    )
+    .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("consistency"), "{text}");
+    assert!(text.contains("production"), "{text}");
+}
+
+/// A pool and a mount cannot share a letter: the document refuses it, which is
+/// why `mount <name>` never has to guess which volume the letter belongs to.
+#[test]
+fn a_pool_and_a_mount_cannot_share_a_drive_letter() {
+    let (_dir, path) = temp_config(
+        "letter-collision",
+        r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "b1"
+drive_letter = "S:"
+namespace = "native"
+
+[pool]
+name = "bulk"
+drive_letter = "S:"
+consistency = "exclusive"
+
+[pool.metadata]
+member = "aws"
+
+[[pool.members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "pool-aws"
+capacity_limit = "1TB"
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#,
+    );
+    let error = config::load(&path).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("S:"), "{text}");
+    assert!(text.contains("bulk"), "{text}");
+}
+
 /// One endpoint means one volume, and `--all` is several: the flag is refused
 /// before anything is started rather than quietly folded into one volume.
 #[cfg(feature = "metrics")]
@@ -259,6 +413,8 @@ fn a_metrics_endpoint_names_one_volume_under_all() {
         Recovery::default(),
         false,
         Some(listen),
+        false,
+        None,
         RunMode::Interactive,
     )
     .unwrap_err();
@@ -287,6 +443,8 @@ fn a_metrics_endpoint_is_refused_under_all_with_one_mount_too() {
         Recovery::default(),
         false,
         Some(listen),
+        false,
+        None,
         RunMode::Interactive,
     )
     .unwrap_err();
