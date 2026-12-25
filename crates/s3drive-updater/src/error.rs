@@ -103,6 +103,14 @@ pub enum UpdateError {
     #[error("updater configuration {path}: {message}")]
     Config { path: PathBuf, message: String },
 
+    /// A drive is still mounted, so the image on disk is still in use:
+    /// `ReplaceFileW` would fail on it.
+    #[error(
+        "a drive is still mounted: {detail}. An update replaces the executable every mount runs \
+         from, so the drives have to come down first"
+    )]
+    MountInUse { detail: String },
+
     #[error("service control: {message}")]
     Service { message: String },
 

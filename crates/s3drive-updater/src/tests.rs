@@ -11,6 +11,78 @@ use std::sync::Mutex;
 
 // ---- fakes -------------------------------------------------------------
 
+/// The mounts an apply has to take down first.
+#[derive(Default)]
+struct FakeMounts {
+    calls: Mutex<Vec<&'static str>>,
+    /// What `unmount_all` answers.
+    refuse: Option<&'static str>,
+    /// What `restart_logon_task` answers.
+    task_fails: bool,
+}
+
+impl FakeMounts {
+    fn ok() -> Self {
+        Self::default()
+    }
+
+    fn refusing(detail: &'static str) -> Self {
+        Self {
+            refuse: Some(detail),
+            ..Self::default()
+        }
+    }
+
+    fn with_broken_task() -> Self {
+        Self {
+            task_fails: true,
+            ..Self::default()
+        }
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn record(&self, call: &'static str) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl MountControl for FakeMounts {
+    fn unmount_all(&self) -> Result<(), UpdateError> {
+        self.record("unmount_all");
+        match self.refuse {
+            Some(detail) => Err(UpdateError::MountInUse {
+                detail: detail.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn restart_logon_task(&self) -> Result<(), UpdateError> {
+        self.record("restart_task");
+        if self.task_fails {
+            return Err(UpdateError::Service {
+                message: "the scheduler said no".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `Box<Arc<T>>` would need `Arc<T>: MountControl`; the harness hands the same
+/// fake to one updater, so it forwards.
+impl MountControl for std::sync::Arc<FakeMounts> {
+    fn unmount_all(&self) -> Result<(), UpdateError> {
+        (**self).unmount_all()
+    }
+
+    fn restart_logon_task(&self) -> Result<(), UpdateError> {
+        (**self).restart_logon_task()
+    }
+}
+
 struct FakeHttp {
     replies: Mutex<Vec<(u16, Vec<u8>)>>,
     calls: Mutex<usize>,
@@ -153,7 +225,6 @@ struct FakeHealth {
     timed_out: bool,
     checks: Mutex<usize>,
 }
-
 impl FakeHealth {
     fn healthy() -> Self {
         Self {
@@ -205,7 +276,6 @@ impl HealthCheck for FakeHealth {
 }
 
 // ---- harness -----------------------------------------------------------
-
 const VERSION: &str = "0.2.0";
 const BODY: &[u8] = b"the new binary, honestly not an exe";
 
@@ -237,6 +307,7 @@ fn release_json() -> String {
 struct Harness {
     dir: PathBuf,
     config: UpdaterConfig,
+    mounts: std::sync::Arc<FakeMounts>,
 }
 
 impl Harness {
@@ -252,7 +323,22 @@ impl Harness {
             state: dir.join("update-state.json"),
             ..UpdaterConfig::default()
         };
-        Self { dir, config }
+        Self {
+            dir,
+            config,
+            mounts: std::sync::Arc::new(FakeMounts::ok()),
+        }
+    }
+
+    /// The same harness with a configured mount seam.
+    fn with_mounts(name: &str, installed: &str, mounts: FakeMounts) -> Self {
+        let mut harness = Self::new(name, installed);
+        harness.mounts = std::sync::Arc::new(mounts);
+        harness
+    }
+
+    fn mounts(&self) -> &std::sync::Arc<FakeMounts> {
+        &self.mounts
     }
 
     fn updater(
@@ -268,6 +354,7 @@ impl Harness {
             Box::new(std::sync::Arc::clone(service)),
             Box::new(std::sync::Arc::clone(replacer)),
             Box::new(std::sync::Arc::clone(health)),
+            Box::new(std::sync::Arc::clone(&self.mounts)),
         )
     }
 
@@ -649,6 +736,107 @@ fn a_staged_file_swapped_before_the_swap_is_refused() {
         vec!["stop", "start"],
         "the service comes back up after the refusal"
     );
+}
+
+/// A running volume is a process running the image the swap replaces, so the
+/// mounts come down before the service does — and come back afterwards.
+#[test]
+fn an_apply_takes_the_mounts_down_first_and_asks_the_task_to_restart() {
+    let harness = Harness::new("mounts-first", "0.1.0");
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    updater.apply(&harness.plan(), false).unwrap();
+
+    assert_eq!(
+        harness.mounts().calls(),
+        vec!["unmount_all", "restart_task"]
+    );
+    assert_eq!(
+        service.calls(),
+        vec!["stop", "start"],
+        "the service still stops around the swap"
+    );
+}
+
+/// A drive that would not let go is reported, not retried, and nothing is
+/// swapped: the staged file is thrown away and the service is never stopped.
+#[test]
+fn a_drive_that_will_not_let_go_stops_the_apply_before_the_service() {
+    let harness = Harness::with_mounts(
+        "mounts-refuse",
+        "0.1.0",
+        FakeMounts::refusing("`s3drive unmount --all` exited 4"),
+    );
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let service = std::sync::Arc::new(FakeService::elevated());
+    let replacer = std::sync::Arc::new(FakeReplacer::ok());
+    let health = std::sync::Arc::new(FakeHealth::healthy());
+    let updater = harness.updater(&http, &service, &replacer, &health);
+
+    let error = updater.apply(&harness.plan(), false).unwrap_err();
+
+    assert!(matches!(error, UpdateError::MountInUse { .. }), "{error}");
+    assert!(
+        error.to_string().contains("drive is still mounted"),
+        "{error}"
+    );
+    assert!(service.calls().is_empty(), "the service is not bounced");
+    assert!(replacer.calls().is_empty(), "nothing is swapped");
+    assert_eq!(harness.mounts().calls(), vec!["unmount_all"]);
+    assert!(
+        !harness.staging().join("s3drive.exe").exists(),
+        "the staged download is discarded"
+    );
+}
+
+/// The drives are back on disk after the swap; a scheduler that refuses the
+/// task must not turn a healthy update into a failed one.
+#[test]
+fn a_task_that_will_not_restart_does_not_fail_a_healthy_update() {
+    let harness = Harness::with_mounts("task-refuses", "0.1.0", FakeMounts::with_broken_task());
+    let http = std::sync::Arc::new(FakeHttp::sequence(vec![(200, BODY.to_vec())]));
+    let updater = harness.updater(
+        &http,
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    let report = updater.apply(&harness.plan(), false).unwrap();
+
+    assert_eq!(report.to, Version::parse(VERSION).unwrap());
+    assert_eq!(
+        crate::state::read(&harness.config.state)
+            .unwrap()
+            .unwrap()
+            .installed_version,
+        VERSION,
+        "the applied version is recorded even when the task refuses"
+    );
+    assert_eq!(
+        harness.mounts().calls(),
+        vec!["unmount_all", "restart_task"]
+    );
+}
+
+/// A dry run asks nothing of the mounts either.
+#[test]
+fn a_dry_run_does_not_touch_the_mounts() {
+    let harness = Harness::new("dry-run-mounts", "0.1.0");
+    let updater = harness.updater(
+        &std::sync::Arc::new(FakeHttp::sequence(vec![])),
+        &std::sync::Arc::new(FakeService::elevated()),
+        &std::sync::Arc::new(FakeReplacer::ok()),
+        &std::sync::Arc::new(FakeHealth::healthy()),
+    );
+
+    updater.apply(&harness.plan(), true).unwrap();
+
+    assert!(harness.mounts().calls().is_empty());
 }
 
 #[test]

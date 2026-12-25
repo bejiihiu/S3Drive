@@ -39,6 +39,7 @@ pub mod download;
 pub mod error;
 pub mod health;
 pub mod http;
+pub mod mounts;
 pub mod release;
 pub mod replace;
 pub mod service;
@@ -54,6 +55,7 @@ pub use config::UpdaterConfig;
 pub use error::UpdateError;
 pub use health::{DoctorHealthCheck, HealthCheck, ProcessRunner, SystemProcessRunner};
 pub use http::{HttpClient, UreqClient};
+pub use mounts::{MountControl, SystemMountControl};
 pub use release::Release;
 pub use replace::FileReplacer;
 pub use service::{ServiceControl, ServiceState};
@@ -90,6 +92,7 @@ pub struct Updater {
     pub(crate) service: Box<dyn ServiceControl>,
     pub(crate) replacer: Box<dyn FileReplacer>,
     pub(crate) health: Box<dyn HealthCheck>,
+    pub(crate) mounts: Box<dyn MountControl>,
 }
 
 impl Updater {
@@ -99,6 +102,7 @@ impl Updater {
         service: Box<dyn ServiceControl>,
         replacer: Box<dyn FileReplacer>,
         health: Box<dyn HealthCheck>,
+        mounts: Box<dyn MountControl>,
     ) -> Self {
         Self {
             config,
@@ -106,6 +110,7 @@ impl Updater {
             service,
             replacer,
             health,
+            mounts,
         }
     }
 
@@ -119,12 +124,17 @@ impl Updater {
             std::time::Duration::from_secs(config.health_timeout_secs),
         ));
         let http = UreqClient::with_budget(config.download_budget(config.max_download_bytes));
+        let mounts = SystemMountControl::new(
+            config.binary.clone(),
+            std::time::Duration::from_secs(config.stop_timeout_secs),
+        );
         Self::new(
             config,
             Box::new(http),
             Box::new(service),
             Box::new(replace::WindowsReplacer::new()),
             Box::new(health),
+            Box::new(mounts),
         )
     }
 

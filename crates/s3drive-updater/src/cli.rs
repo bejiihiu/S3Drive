@@ -330,6 +330,15 @@ mod tests {
         }
     }
 
+    impl crate::mounts::MountControl for NeverAsked {
+        fn unmount_all(&self) -> Result<(), UpdateError> {
+            Ok(())
+        }
+        fn restart_logon_task(&self) -> Result<(), UpdateError> {
+            Ok(())
+        }
+    }
+
     impl FileReplacer for NeverAsked {
         fn replace(
             &self,
@@ -368,6 +377,7 @@ mod tests {
         Updater::new(
             config,
             Box::new(Offline),
+            Box::new(NeverAsked),
             Box::new(NeverAsked),
             Box::new(NeverAsked),
             Box::new(NeverAsked),
