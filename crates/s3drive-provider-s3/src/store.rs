@@ -30,6 +30,7 @@ use s3drive_storage::{
 use s3drive_utils::retry::{RetryError, retry};
 use tokio_util::sync::CancellationToken;
 
+use crate::error::{classify_sdk, should_retry};
 use crate::listing;
 use crate::multipart;
 use crate::objects;
@@ -94,6 +95,29 @@ impl S3Store {
     /// The one retry budget every operation on this store runs under.
     pub fn retry_policy(&self) -> &s3drive_utils::RetryPolicy {
         &self.retry_policy
+    }
+
+    /// Ask whether this bucket exists and the caller may use it.
+    ///
+    /// The cheapest request the endpoint offers: no key, no body, one status
+    /// code. The capability probe uses it to tell "this endpoint does not answer
+    /// this bucket" from "this endpoint does not do conditional writes", which
+    /// is the difference between a broken install and a read-only provider.
+    pub async fn head_bucket(&self, cancel: CancellationToken) -> Result<(), StorageError> {
+        self.run(
+            &cancel,
+            |e| should_retry(e, false),
+            || async {
+                self.client
+                    .head_bucket()
+                    .bucket(&self.bucket)
+                    .send()
+                    .await
+                    .map_err(|error| classify_sdk(error, None, None))?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Run one logical operation: acquire a semaphore permit, then run
