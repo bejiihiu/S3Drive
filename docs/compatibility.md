@@ -22,7 +22,7 @@ a `winfsp-host` build with WinFsp 2.2 installed.
 | Write at an arbitrary offset | extending past EOF is legal and leaves the gap as zeros; `write_to_eof` (append) resolves the offset against the file's current size |
 | Truncate / extend | through the engine's staging, so the durability story (journal, dirty ranges) is the commit path's |
 | Flush | the durability point: commits staged bytes; a conflict maps to a status the application can see |
-| Memory-mapped I/O | reads through a mapping return the bytes that were written (`live_meta::a_memory_mapping_reads_back_the_bytes_that_were_written`), with one caveat: a mapping is sized from the metadata, and a `stat` taken in the one-second file-info window after a write still reports the old length, so mapping a file in that window asks for a zero-byte view. Wait for the size to appear, or reopen after a second; the cache is the known gap below |
+| Memory-mapped I/O | reads through a mapping return the bytes that were written (`live_meta::a_memory_mapping_reads_back_the_bytes_that_were_written`). A mapping is sized from the same metadata a `stat` reads, and there is no file-info cache to grow stale (see the file-info row below): the entry's size already includes the staged one while the close that publishes it is still running, so mapping straight after a write asks for the view the write gave. The write time inside that window is still the committed one — the one gap [known differences](#known-differences-from-ntfs) records |
 
 ### Names and namespace
 
