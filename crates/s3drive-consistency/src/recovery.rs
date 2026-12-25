@@ -34,11 +34,11 @@ use s3drive_namespace::EntryId;
 use s3drive_storage::{
     AbortMultipartRequest, HeadRequest, ListUploadsRequest, ObjectStore, StorageError,
 };
+use s3drive_utils::time::parse_rfc3339;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{ConsistencyError, Result};
-use crate::time::parse_rfc3339;
 
 /// What a pass does with staged bytes it finds after a crash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
