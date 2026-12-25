@@ -13,6 +13,12 @@
 //! while the run is starting. After that the process is one thread in one
 //! blocking wait, which costs nothing while the volumes are up.
 //!
+//! The check is progress, not the verdict: a mount that is still settling when
+//! the budget runs out is not a failure, because the volume can appear a second
+//! later. What the run decides is the child's own exit code -- `mount` only
+//! exits 0 after a volume served and went down -- so a slow start is reported
+//! separately and counted at the end.
+//!
 //! The Job Object is the safety net under the supervisor: with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` a supervisor that dies (a crash, Task
 //! Manager, a logoff that does not deliver Ctrl+C) takes its children with it,
@@ -41,6 +47,10 @@ use crate::stop;
 /// waiting for it. A mount that settles a full journal can legitimately take
 /// seconds; a mount that is not going to appear at all is worth reporting
 /// rather than waiting on forever.
+///
+/// Passing this is not a failure: it is the point where the start-up check
+/// stops watching and the run goes on to wait for the child. Whether the volume
+/// ever appeared is decided afterwards, from the child's exit code.
 pub const START_BUDGET: Duration = Duration::from_secs(30);
 
 /// How often the start-up check looks. It only decides how quickly the report
@@ -122,17 +132,41 @@ impl Probe for EventProbe {
 pub struct Summary {
     /// The closing line.
     pub text: String,
-    /// The exit code: 0 every mount came up and ended with 0, 4 something did
-    /// not reach its target, 1 nothing could be started at all.
+    /// The exit code: 0 every target either was already up or ended cleanly,
+    /// 4 one of them never came up or ended with an error, 1 nothing could be
+    /// started at all.
     pub code: u8,
 }
 
 /// Where a child is in the start-up check.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
+    /// Still starting when the bounded check gave up. Not a verdict: the
+    /// volume may still appear, and the child's exit code says what happened.
     Waiting,
+    /// The probe saw its letter during the check.
     Up,
+    /// The process was gone before the check ended.
     Gone,
+}
+
+/// What a finished run has to say: the counts behind both the closing line and
+/// the exit code.
+#[derive(Clone, Copy)]
+struct Tally {
+    /// Mounts the document asked for.
+    targets: usize,
+    /// Children this run started.
+    started: usize,
+    /// Targets accounted for as a volume: already up, seen up by the check, or
+    /// a child that ended cleanly -- `mount` only exits 0 after a volume served
+    /// and went down, so a clean exit is the evidence a slow start owes.
+    came_up: usize,
+    /// How many of `came_up` the start check never saw (a slow start, or a
+    /// mount that came up and went down between two looks).
+    late: usize,
+    /// Children that ended non-zero: a failed start or a volume that broke.
+    ended_badly: usize,
 }
 
 /// The policy: spawn, check once for a bounded while, then wait once.
@@ -218,9 +252,14 @@ impl<'a> Supervisor<'a> {
         let mut place = vec![Place::Waiting; children.len()];
         self.await_start(&mut children, &mut place);
 
-        let came_up = already + place.iter().filter(|place| **place == Place::Up).count();
+        let mut tally = Tally {
+            targets: targets.len(),
+            started: children.len(),
+            came_up: already + place.iter().filter(|place| **place == Place::Up).count(),
+            late: 0,
+            ended_badly: 0,
+        };
         let mut text = String::new();
-        let mut ended_badly = 0_usize;
         if !children.is_empty() {
             // only worth saying when something is actually up to supervise: a
             // start-up where every child already died would read as if a
@@ -234,29 +273,26 @@ impl<'a> Supervisor<'a> {
             let handles: Vec<usize> = children.iter().map(|child| child.wait_handle()).collect();
             self.spawner.wait_all(&handles)?;
 
-            for child in children.iter_mut() {
+            // the run is over, so every child has ended: the exit code is the
+            // one piece of evidence the start-up check could not give a slow
+            // mount, and it is what the verdict is made of
+            for (index, child) in children.iter_mut().enumerate() {
                 let code = child.exit_code()?;
+                let seen = place[index] == Place::Up;
                 if code != 0 {
-                    ended_badly += 1;
+                    tally.ended_badly += 1;
+                } else if !seen {
+                    tally.late += 1;
+                    tally.came_up += 1;
                 }
-                text.push_str(&format!(
-                    "{} (pid {}): ended with {code}\n",
-                    child.name(),
-                    child.pid()
-                ));
+                text.push_str(&ending(child.name(), child.pid(), seen, code));
             }
         }
-        text.push_str(&closing(came_up, targets.len(), ended_badly));
-
-        let code = if came_up == 0 && children.is_empty() {
-            // nothing ran at all: no spawn succeeded and nobody was up already
-            crate::EXIT_FAILURE
-        } else if came_up < targets.len() || ended_badly > 0 {
-            crate::EXIT_INCOMPLETE_STEPS
-        } else {
-            0
-        };
-        Ok(Summary { text, code })
+        text.push_str(&closing(&tally));
+        Ok(Summary {
+            text,
+            code: exit_code(&tally),
+        })
     }
 
     /// The one bounded loop: look every [`START_STEP`] for at most `budget`,
@@ -278,7 +314,8 @@ impl<'a> Supervisor<'a> {
                     Ok(Some(code)) => {
                         place[index] = Place::Gone;
                         print_line(&format!(
-                            "{}: the mount process ended with {code} before the volume appeared\n",
+                            "{}: the mount process ended with {code} before this check saw its \
+                             volume\n",
                             child.name()
                         ));
                     }
@@ -299,7 +336,8 @@ impl<'a> Supervisor<'a> {
         for (index, child) in children.iter().enumerate() {
             if place[index] == Place::Waiting {
                 print_line(&format!(
-                    "{}: no volume after {}s; it may still be settling\n",
+                    "{}: no volume after {}s; it may still be settling, and the run reports what \
+                     it did when the mount process ends\n",
                     child.name(),
                     self.budget.as_secs()
                 ));
@@ -308,18 +346,61 @@ impl<'a> Supervisor<'a> {
     }
 }
 
+/// The line one child gets when the run ends, which depends on what the
+/// start-up check managed to see.
+fn ending(name: &str, pid: u32, seen: bool, code: i32) -> String {
+    if seen {
+        return format!("{name} (pid {pid}): ended with {code}\n");
+    }
+    if code == 0 {
+        // a clean exit the check never matched to a volume: the mount did come
+        // up (before or after the check gave up) and then went down as asked
+        format!(
+            "{name} (pid {pid}): ended with 0; this run never saw its volume, and a mount only \
+             ends with 0 once one has served\n"
+        )
+    } else {
+        format!("{name} (pid {pid}): ended with {code} and this run never saw a volume\n")
+    }
+}
+
+/// The exit code the run deserves.
+fn exit_code(tally: &Tally) -> u8 {
+    if tally.came_up == 0 && tally.started == 0 {
+        // nothing ran at all: no spawn succeeded and nobody was up already
+        crate::EXIT_FAILURE
+    } else if tally.came_up < tally.targets || tally.ended_badly > 0 {
+        crate::EXIT_INCOMPLETE_STEPS
+    } else {
+        0
+    }
+}
+
 /// The last line of the run.
-fn closing(came_up: usize, targets: usize, ended_badly: usize) -> String {
-    if came_up == targets && ended_badly == 0 {
+fn closing(tally: &Tally) -> String {
+    let targets = tally.targets;
+    if tally.came_up == targets && tally.ended_badly == 0 {
+        if tally.started == 0 {
+            // nothing was started, so nothing here came up because of this run
+            return format!("all {targets} mounts were already up\n");
+        }
+        if tally.late > 0 {
+            return format!(
+                "all {targets} mounts came up ({} that the start check never saw) and ended \
+                 cleanly\n",
+                tally.late
+            );
+        }
         return format!("all {targets} mounts came up and ended cleanly\n");
     }
-    let errors = if ended_badly == 0 {
+    let errors = if tally.ended_badly == 0 {
         String::new()
     } else {
-        format!(", {ended_badly} ended with an error")
+        format!(", {} ended with an error", tally.ended_badly)
     };
     format!(
-        "{came_up} of {targets} mounts came up{errors}; run `s3drive mounts` to see what is live\n"
+        "{} of {targets} mounts came up{errors}; run `s3drive mounts` to see what is live\n",
+        tally.came_up
     )
 }
 

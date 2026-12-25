@@ -116,7 +116,8 @@ fn block_keys(entry: &EntryRecord, block_size: u64) -> Result<Vec<BlockKey>, Cli
 /// file stays local across eviction. A file that would push the pinned total
 /// past the cache budget is skipped with a notice instead of pushing the cache
 /// permanently over its limit -- that is the one decision a person has to make
-/// themselves.
+/// themselves. A cache with no disk layer cannot keep anything at all, so the
+/// whole list is refused in one line that names every path.
 ///
 /// Returns the lines the operator should read; empty when nothing is pinned.
 pub async fn apply(
@@ -148,17 +149,25 @@ pub async fn apply(
         Err(error) => return vec![format!("pins: {error}")],
     };
 
+    // a pin is a promise that bytes stay on disk, and the disk layer is the
+    // only place they can stay. A cache that came up without one (an unusable
+    // cache root degrades instead of failing the mount) cannot keep any of the
+    // list, so the list is turned down once, by name -- not path by path, and
+    // not by dropping the lines already collected for the paths before it
+    if !cache.l2_available() {
+        let listed: Vec<String> = mount.pins.iter().map(|path| format!("{path:?}")).collect();
+        return vec![format!(
+            "pins: the block cache has no disk layer, so nothing pinned here can be kept ({})",
+            listed.join(", ")
+        )];
+    }
+
     let mut notices = Vec::new();
     let mut files_pinned = 0usize;
     let mut blocks_pinned = 0usize;
     let mut bytes_pinned = 0u64;
     for (pin, files) in mount.pins.iter().zip(resolved) {
         for entry in files {
-            if !cache.l2_available() {
-                return vec![format!(
-                    "pins: the block cache has no disk layer, so nothing can be kept for {pin:?}"
-                )];
-            }
             let held = cache.pinned_bytes();
             if held.saturating_add(entry.size) > budget {
                 notices.push(format!(

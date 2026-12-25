@@ -126,7 +126,10 @@ struct Wiring<'a> {
 /// An `exclusive` mount takes its namespace lock before any of that: a second
 /// writer has to be turned away before it settles a journal that is not its
 /// own. A failed mount gives the lock back -- a namespace locked by a volume
-/// that never appeared would be the same lie as no lock at all.
+/// that never appeared would be the same lie as no lock at all -- and a release
+/// that fails on the way out is announced on stderr rather than dropped: the
+/// object stays in the bucket and keeps the namespace locked until its TTL
+/// runs out.
 ///
 /// # Errors
 ///
@@ -179,8 +182,11 @@ pub async fn open(
             Ok(opened)
         }
         Err(error) => {
-            if let Some(taken) = taken {
-                let _ = taken.lock.release().await;
+            // the lock goes back on the way out, and a release that does not
+            // come off is said out loud: the object keeps the namespace locked
+            // until its TTL runs out, which is the same lie as no lock at all
+            if let Some(note) = exclusive::give_back(taken).await {
+                eprintln!("{note}");
             }
             Err(error)
         }

@@ -246,12 +246,40 @@ fn both_verbs_refuse_a_service_session() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// One endpoint means one process, and `--all` is several: the flag is refused
+/// One endpoint means one volume, and `--all` is several: the flag is refused
 /// before anything is started rather than quietly folded into one volume.
 #[cfg(feature = "metrics")]
 #[test]
 fn a_metrics_endpoint_names_one_volume_under_all() {
     let path = temp_config("all-listen", TWO_MOUNTS);
+    let listen = ListenOptions {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        allow_remote: false,
+    };
+    let error = mount_in(
+        &path,
+        None,
+        true,
+        Recovery::default(),
+        Some(listen),
+        RunMode::Interactive,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("mount a volume by name"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The same refusal when `--all` happens to cover one volume: the meaning of a
+/// flag must not depend on how many tables the document has, so `--all
+/// --metrics-listen` is an error either way instead of silently mounting with
+/// an endpoint in one case and refusing in the other.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_metrics_endpoint_is_refused_under_all_with_one_mount_too() {
+    let path = temp_config("all-listen-one", ONE_MOUNT);
     let listen = ListenOptions {
         addr: "127.0.0.1:0".parse().unwrap(),
         allow_remote: false,

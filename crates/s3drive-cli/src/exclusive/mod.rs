@@ -224,6 +224,20 @@ pub fn release_note(key: &ObjectKey, outcome: Result<Released, StorageError>) ->
     }
 }
 
+/// Give the lock back on a path that is not an unmount: a mount that failed
+/// after taking it. Returns the sentence the operator is owed, or `None` when
+/// there is nothing to say (no lock was taken, or the namespace is free again).
+///
+/// Same sentence as the unmount path on purpose -- "the lock did not come off"
+/// means the same thing whichever way the mount ended -- and callable without
+/// the WinFsp host, so the failure path has a test in every build.
+pub async fn give_back(taken: Option<Taken>) -> Option<String> {
+    let taken = taken?;
+    let key = taken.lock.key().clone();
+    let outcome = taken.lock.release().await;
+    release_note(&key, outcome)
+}
+
 /// What a successful take gave us.
 #[derive(Debug)]
 pub struct Taken {
