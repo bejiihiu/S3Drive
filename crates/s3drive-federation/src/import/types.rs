@@ -85,6 +85,10 @@ pub struct ImportedEntry<'a> {
     pub physical_key: &'a str,
     /// Logical size in bytes.
     pub size: u64,
+    /// The pool revision the row now carries; `"p<version>"` is its etag.
+    pub version: u64,
+    /// The object's last-modified time, ms since the unix epoch.
+    pub modified_at_ms: u64,
     /// How the object entered the pool.
     pub via: ImportVia,
 }
