@@ -44,9 +44,39 @@ pub fn mount(
     mount_in(config_path, name, all, recovery, RunMode::detect())
 }
 
-/// Unmount one configured mount.
-pub fn unmount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
+/// Unmount one configured mount, or every one of them with `--all`.
+pub fn unmount(
+    config_path: &Path,
+    name: Option<&str>,
+    all: bool,
+) -> Result<UnmountReport, CliError> {
     unmount_in(config_path, name, all, RunMode::detect())
+}
+
+/// What an unmount did, one line per mount.
+///
+/// `idle` is a mount nobody was listening on: nothing to take down, and not a
+/// failure — the run asked and the answer was "not mounted". `failed` is a
+/// mount that was asked and did not let go of its letter, which is what makes
+/// the whole run incomplete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnmountReport {
+    /// Ready to print.
+    pub text: String,
+    /// Mounts that were up and came down.
+    pub unmounted: usize,
+    /// Mounts that had no listener in this session.
+    pub idle: usize,
+    /// Mounts that were asked and did not release the letter.
+    pub failed: usize,
+}
+
+impl UnmountReport {
+    /// True when at least one mount that was up refused to come down.
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.failed > 0
+    }
 }
 
 fn mount_in(
@@ -57,7 +87,12 @@ fn mount_in(
     mode: RunMode,
 ) -> Result<String, CliError> {
     let config = config::load(config_path)?;
-    let name = resolve_name(&config, config_path, name, all)?;
+    if all {
+        return Err(CliError::message(
+            "mount one volume at a time: pass the mount name instead of --all",
+        ));
+    }
+    let name = resolve_name(&config, config_path, name)?;
     require_interactive(mode)?;
     live::mount(&config, &name, recovery)
 }
@@ -67,20 +102,62 @@ fn unmount_in(
     name: Option<&str>,
     all: bool,
     mode: RunMode,
-) -> Result<String, CliError> {
+) -> Result<UnmountReport, CliError> {
     let config = config::load(config_path)?;
-    let name = resolve_name(&config, config_path, name, all)?;
+    let targets = resolve_targets(&config, config_path, name, all)?;
     require_interactive(mode)?;
 
-    let letter = config.mounts[&name].normalized_drive_letter();
-    if !stop::trip(&name)? {
-        return Err(CliError::message(format!(
-            "nothing is mounted as {name:?} in this session; a volume is mounted by a running \
-             `s3drive mount {name}` process or by the logon task, and neither is here"
-        )));
+    let mut report = UnmountReport::default();
+    for target in &targets {
+        let letter = config.mounts[target].normalized_drive_letter();
+        if !stop::trip(target)? {
+            report
+                .text
+                .push_str(&format!("{target}: nothing is mounted in this session\n"));
+            report.idle += 1;
+            continue;
+        }
+        // one trip and one wait per mount, in order: a fan-out that waited on
+        // all of them at once would report a single number for N drives and
+        // leave the user guessing which one is stuck
+        match wait_until_released(target, &letter) {
+            Ok(()) => {
+                report
+                    .text
+                    .push_str(&format!("unmounted {target} ({letter})\n"));
+                report.unmounted += 1;
+            }
+            Err(error) => {
+                report.text.push_str(&format!("{target}: {error}\n"));
+                report.failed += 1;
+            }
+        }
     }
-    wait_until_released(&name, &letter)?;
-    Ok(format!("unmounted {name} ({letter})\n"))
+
+    if report.unmounted == 0 && report.failed == 0 {
+        return Err(nothing_mounted(
+            &targets,
+            all,
+            targets.first().map(String::as_str),
+        ));
+    }
+    Ok(report)
+}
+
+/// The sentence for "the run had nothing to take down".
+fn nothing_mounted(targets: &[String], all: bool, first: Option<&str>) -> CliError {
+    if all {
+        return CliError::message(format!(
+            "nothing is mounted in this session; a volume is mounted by a running \
+             `s3drive mount` process or by the logon task, and neither is here ({})",
+            targets.join(", ")
+        ));
+    }
+    let name = first.unwrap_or_default();
+    CliError::message(format!(
+        "nothing is mounted as {name:?} in this session; a volume is mounted by a running \
+         `s3drive mount {name}` process or by the logon task, and neither is here"
+    ))
 }
 
 /// Wait for the mounting process to give the letter back.
@@ -99,18 +176,33 @@ fn wait_until_released(name: &str, letter: &str) -> Result<(), CliError> {
     )))
 }
 
-/// Which mount the command is about: the named one, or the only one there is.
-fn resolve_name(
+/// Which mounts the command is about: the named one, or every configured one
+/// with `--all`.
+fn resolve_targets(
     config: &s3drive_config::Config,
     config_path: &Path,
     name: Option<&str>,
     all: bool,
-) -> Result<String, CliError> {
-    if all {
-        return Err(CliError::message(
-            "mount one volume at a time: pass the mount name instead of --all",
-        ));
+) -> Result<Vec<String>, CliError> {
+    if !all {
+        return Ok(vec![resolve_name(config, config_path, name)?]);
     }
+    if config.mounts.is_empty() {
+        return Err(CliError::message(format!(
+            "{} has no mounts configured",
+            config_path.display()
+        )));
+    }
+    Ok(config.mounts.keys().cloned().collect())
+}
+
+/// Which mount a single-mount command is about: the named one, or the only one
+/// there is.
+fn resolve_name(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+    name: Option<&str>,
+) -> Result<String, CliError> {
     if let Some(name) = name {
         if !config.mounts.contains_key(name) {
             return Err(CliError::message(format!(
@@ -342,10 +434,7 @@ drive_letter = "S:"
     fn the_only_mount_is_the_default_target() {
         let path = temp_config("only", ONE_MOUNT);
         let config = config::load(&path).unwrap();
-        assert_eq!(
-            resolve_name(&config, &path, None, false).unwrap(),
-            "production"
-        );
+        assert_eq!(resolve_name(&config, &path, None).unwrap(), "production");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -353,9 +442,10 @@ drive_letter = "S:"
     fn several_mounts_need_a_name_and_all_is_not_one() {
         let path = temp_config("several", TWO_MOUNTS);
         let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, None, false).unwrap_err();
+        let error = resolve_name(&config, &path, None).unwrap_err();
         assert!(error.to_string().contains("name one"), "{error}");
-        let error = resolve_name(&config, &path, None, true).unwrap_err();
+        let error =
+            mount_in(&path, None, true, Recovery::default(), RunMode::Interactive).unwrap_err();
         assert!(
             error.to_string().contains("one volume at a time"),
             "{error}"
@@ -367,7 +457,7 @@ drive_letter = "S:"
     fn an_unknown_name_lists_what_there_is() {
         let path = temp_config("unknown", TWO_MOUNTS);
         let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, Some("nope"), false).unwrap_err();
+        let error = resolve_name(&config, &path, Some("nope")).unwrap_err();
         assert!(error.to_string().contains("archive"), "{error}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -376,9 +466,20 @@ drive_letter = "S:"
     fn no_mounts_at_all_is_a_plain_failure() {
         let path = temp_config("empty", "[cache]\nmax_size = \"1GiB\"\n");
         let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, None, false).unwrap_err();
+        let error = resolve_name(&config, &path, None).unwrap_err();
         assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
         assert!(error.to_string().contains("no mounts"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn all_means_every_configured_mount() {
+        let path = temp_config("targets", TWO_MOUNTS);
+        let config = config::load(&path).unwrap();
+        let targets = resolve_targets(&config, &path, None, true).unwrap();
+        assert_eq!(targets, vec!["archive".to_owned(), "production".to_owned()]);
+        let one = resolve_targets(&config, &path, Some("production"), false).unwrap();
+        assert_eq!(one, vec!["production".to_owned()]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -389,6 +490,80 @@ drive_letter = "S:"
         assert!(error.to_string().contains("nothing is mounted"), "{error}");
         assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `unmount --all` on a session where nothing listens anywhere is one
+    /// honest failure, not a silent success: the caller asked to take drives
+    /// down and none were there.
+    #[test]
+    fn unmounting_everything_on_an_idle_session_is_a_failure() {
+        let path = temp_config("unmount-all-idle", TWO_MOUNTS);
+        let error = unmount_in(&path, None, true, RunMode::Interactive).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("nothing is mounted"), "{text}");
+        assert!(text.contains("archive"), "{text}");
+        assert!(text.contains("production"), "{text}");
+        assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// One live mount and one that nobody mounted: the live one comes down,
+    /// the idle one is reported as such, and the run is a success.
+    #[test]
+    fn unmounting_everything_takes_down_what_is_up() {
+        // the wait this path runs watches the real drive letters, so the test
+        // asks the machine which two are free instead of assuming
+        let Some((live_letter, idle_letter)) = two_free_letters() else {
+            eprintln!("skipping: this machine has no two free drive letters");
+            return;
+        };
+        let tag = std::process::id();
+        let live = format!("live-{tag}");
+        let idle = format!("idle-{tag}");
+        let path = temp_config(
+            "unmount-all-live",
+            &format!(
+                "[mounts.{live}]\nendpoint = \"https://s3.example.com\"\nbucket = \"b1\"\n\
+                 drive_letter = \"{live_letter}\"\n\n\
+                 [mounts.{idle}]\nendpoint = \"https://s3.example.com\"\nbucket = \"b2\"\n\
+                 drive_letter = \"{idle_letter}\"\n"
+            ),
+        );
+        // the listening end of one mount, as a running `s3drive mount` holds it
+        let signal = stop::StopSignal::create(&live).unwrap();
+        let report = unmount_in(&path, None, true, RunMode::Interactive).unwrap();
+        assert_eq!(report.unmounted, 1, "{}", report.text);
+        assert_eq!(report.idle, 1, "{}", report.text);
+        assert_eq!(report.failed, 0, "{}", report.text);
+        assert!(!report.incomplete());
+        assert!(
+            report
+                .text
+                .contains(&format!("unmounted {live} ({live_letter})")),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains(&format!("{idle}: nothing is mounted")),
+            "{}",
+            report.text
+        );
+        drop(signal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Two drive letters nothing on this machine holds, for tests that watch
+    /// the real letters.
+    fn two_free_letters() -> Option<(String, String)> {
+        let free: Vec<String> = ('D'..='Z')
+            .rev()
+            .map(|letter| format!("{letter}:"))
+            .filter(|letter| !doctor::drive_letter_in_use(letter))
+            .collect();
+        match free.as_slice() {
+            [first, second, ..] => Some((first.clone(), second.clone())),
+            _ => None,
+        }
     }
 
     /// A drive letter belongs to a user's session, and the SCM starts services

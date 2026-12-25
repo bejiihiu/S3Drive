@@ -223,8 +223,16 @@ fn run_mount(
 }
 
 fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
-    print!("{}", mount::unmount(config_path, name, all)?);
-    Ok(Outcome::DONE)
+    let report = mount::unmount(config_path, name, all)?;
+    print!("{}", report.text);
+    // a mount that did not let go is "ran, did not reach the target": the same
+    // code the rest of the CLI uses for a partial run, so a wrapper script can
+    // tell it apart from a refusal before any work started
+    Ok(if report.incomplete() {
+        Outcome::new(EXIT_INCOMPLETE_STEPS)
+    } else {
+        Outcome::DONE
+    })
 }
 
 fn to_service_start(mode: StartMode) -> ServiceStart {
