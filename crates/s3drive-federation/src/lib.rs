@@ -61,12 +61,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
 use s3drive_catalog::federation::{
-    FederationError, PoolCatalog, Result as CatalogResult, objects::ObjectError,
+    FederationError, PoolCatalog, Result as CatalogResult, SyncReport, objects::ObjectError,
 };
 use s3drive_core::ObjectKey;
 use s3drive_pool::{
-    LifecycleError, MemberHealth, MemberId, MemberLifecycle, MemberRuntime, MemberSpec, Placement,
-    Pool,
+    LifecycleError, MemberHealth, MemberId, MemberLifecycle, MemberRuntime, MemberSet, MemberSpec,
+    Placement, Pool,
 };
 use s3drive_replication::MemberHealthMap;
 use s3drive_storage::{Capabilities, ObjectStore};
@@ -267,6 +267,24 @@ impl CatalogHandle {
             Ok(answer) => answer,
             Err(error) => Err(StoreError::CatalogTask(error.to_string())),
         }
+    }
+
+    /// Make the catalog's `members` rows agree with the pool document.
+    ///
+    /// Synchronous, and deliberately not a `spawn_blocking` hop: this runs while a
+    /// store is being built, on the thread doing the building, so there is no runtime
+    /// worker to keep off the file. Every later catalog call is a request and goes
+    /// through [`Self::read`] / [`Self::write`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] when the catalog refuses the member set — a member the
+    /// pool dropped still holds copies, or two members describe one place.
+    pub fn sync_members(&self, members: &MemberSet, now_ms: u64) -> Result<SyncReport, StoreError> {
+        let mut catalog = lock(&self.inner);
+        catalog
+            .sync_members(members, now_ms)
+            .map_err(StoreError::Catalog)
     }
 }
 
@@ -571,12 +589,22 @@ impl FederatedStoreBuilder {
 
     /// Finish the store, computing the capabilities once from the member facts.
     ///
+    /// `now_ms` is the instant the store is opened, and it is not decoration: the
+    /// catalog is told which members this pool declares before the store is handed
+    /// back ([`CatalogHandle::sync_members`]), and that call stamps `added_at_ms` on a
+    /// member the catalog sees for the first time. A store therefore never runs against
+    /// a catalog that does not know its members — `locations.member_id` is a foreign key
+    /// into `members`, so a pool that could not register itself would refuse its first
+    /// copy instead of failing here.
+    ///
     /// # Errors
     ///
     /// [`StoreError::MissingStore`] when the pool names a member with no adapter,
     /// [`StoreError::UnknownMember`] when an adapter was handed for a member the pool
-    /// does not describe.
-    pub fn build(self) -> Result<FederatedStore, StoreError> {
+    /// does not describe (both before anything is written), and [`StoreError::Catalog`]
+    /// when the catalog refuses the member set — a dropped member that still holds
+    /// copies, or two members describing one place.
+    pub fn build(self, now_ms: u64) -> Result<FederatedStore, StoreError> {
         for spec in self.pool.members.iter() {
             if !self.members.contains_key(&spec.id) {
                 return Err(StoreError::MissingStore {
@@ -591,6 +619,9 @@ impl FederatedStoreBuilder {
                 });
             }
         }
+
+        // opening a store is the one place a pool document reaches the catalog
+        self.catalog.sync_members(&self.pool.members, now_ms)?;
 
         let facts: Vec<caps::MemberFacts<'_>> = self
             .members
