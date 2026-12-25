@@ -40,6 +40,7 @@ use crate::byte_size::ByteSize;
 use crate::capability::{Addressing, CapabilitiesConfig, CapabilityState};
 use crate::error::ConfigError;
 use crate::mount::{ConsistencyMode, NamespaceMode};
+use crate::shape::VolumeShape;
 
 fn default_true() -> bool {
     true
@@ -571,6 +572,43 @@ impl PoolConfig {
     /// The member with this id, as written in the document.
     pub fn member(&self, id: &str) -> Option<&PoolMember> {
         self.members.iter().find(|member| member.id == id)
+    }
+
+    /// What the volume reports before a live capacity source says anything.
+    ///
+    /// `virtual` states it, `quota` sums what the members declare, and
+    /// `provider` states nothing it could claim -- the ledger fills it in at
+    /// mount, so `0` here is honest rather than a placeholder.
+    pub fn static_capacity_claim(&self) -> u64 {
+        match self.capacity.mode {
+            CapacityMode::Virtual => self.capacity.limit.map(ByteSize::as_bytes).unwrap_or(0),
+            CapacityMode::Quota => self
+                .members
+                .iter()
+                .filter_map(|member| member.capacity_limit)
+                .fold(0, |total, limit| total.saturating_add(limit.as_bytes())),
+            CapacityMode::Provider => 0,
+        }
+    }
+
+    /// The adapter-facing shape of the volume.
+    ///
+    /// A pool is always a managed, catalog-addressed volume, so `case_sensitive`
+    /// is false and the serial inputs are the pool's name and nothing else. No
+    /// synthetic endpoint or bucket is invented for the adapter: this is the
+    /// whole reason [`VolumeShape`] exists instead of reusing `MountConfig`.
+    ///
+    /// The size here is the *claim*, not the live number: a pool's total and free
+    /// come from the ledger through the adapter's capacity source, and this is
+    /// what fills the gap between "mounted" and "the ledger has reported once".
+    pub fn shape(&self) -> VolumeShape {
+        VolumeShape {
+            volume_size: self.static_capacity_claim(),
+            read_only: matches!(self.consistency, ConsistencyMode::Readonly),
+            case_sensitive: false,
+            serial_scope: self.name.clone(),
+            serial_prefix: String::new(),
+        }
     }
 
     /// Check the document. Every refusal names the key it is about.

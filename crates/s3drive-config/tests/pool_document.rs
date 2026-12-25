@@ -673,6 +673,49 @@ fn a_member_endpoint_is_judged_by_the_endpoint_policy() {
     assert!(Config::from_toml_str(&loopback_allowed).is_ok());
 }
 
+// ------------------------------------------------------------------- the shape
+
+/// A pool needs an adapter-facing shape with no invented endpoint. Its size is
+/// whatever the capacity mode can honestly claim, and a pool is always the
+/// managed, case-insensitive volume.
+#[test]
+fn the_shape_carries_the_capacity_claim_and_nothing_from_a_mount() {
+    let quota = Config::from_toml_str(MINIMAL).unwrap();
+    let shape = quota.pool.as_ref().unwrap().shape();
+    assert_eq!(shape.volume_size, 100 * 1000u64.pow(3));
+    assert!(!shape.read_only);
+    assert!(
+        !shape.case_sensitive,
+        "a pool is catalog-addressed, so lookups are not path lookups"
+    );
+    assert_eq!(shape.serial_scope, "production");
+    assert_eq!(shape.serial_prefix, "");
+
+    let virtual_pool = with_section("[pool.capacity]\nmode = \"virtual\"\nlimit = \"90GB\"");
+    let config = Config::from_toml_str(&virtual_pool).unwrap();
+    assert_eq!(
+        config.pool.as_ref().unwrap().shape().volume_size,
+        90_000_000_000
+    );
+
+    let minio = MINIMAL
+        .replace("provider = \"s3\"", "provider = \"minio\"")
+        .replace(
+            "[pool.metadata]",
+            "[pool.capacity]\nmode = \"provider\"\n\n[pool.metadata]",
+        );
+    let config = Config::from_toml_str(&minio).unwrap();
+    assert_eq!(
+        config.pool.as_ref().unwrap().shape().volume_size,
+        0,
+        "provider mode claims nothing; the ledger fills it in at mount"
+    );
+
+    let readonly = with_pool_key("consistency = \"readonly\"");
+    let config = Config::from_toml_str(&readonly).unwrap();
+    assert!(config.pool.as_ref().unwrap().shape().read_only);
+}
+
 // ------------------------------------------------------------- environment
 
 /// `S3DRIVE_*` overrides reach mounts. A pool's member set is not an environment
