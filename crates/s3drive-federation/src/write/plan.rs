@@ -35,6 +35,10 @@ pub(super) struct Plan {
     /// the federation key every copy belongs to
     pub(super) key: String,
     pub(super) targets: Vec<CopyTarget>,
+    /// the members that already hold a copy of this key, whether or not this write can
+    /// reach them. An overwrite rewrites every copy it can, and a copy it cannot reach
+    /// keeps the previous revision's bytes: the row is what has to say so.
+    pub(super) previous_copies: Vec<String>,
     /// the revision the caller's condition is checked against; `0` means "no live row"
     pub(super) version: u64,
     /// where the object row came from, kept as it was on an overwrite
@@ -122,6 +126,7 @@ pub(super) fn create_plan(
     Ok(Plan {
         key: key.as_str().to_owned(),
         targets,
+        previous_copies: Vec::new(),
         version: 0,
         origin: ObjectOrigin::Created,
         created: true,
@@ -196,6 +201,13 @@ pub(super) fn overwrite_plan(
     Ok(Plan {
         key: object.object.key.clone(),
         targets,
+        // every copy the object had, including the ones this write has no adapter for:
+        // a copy nobody rewrote is not a copy of the revision this put publishes
+        previous_copies: object
+            .copies
+            .iter()
+            .map(|copy| copy.member_id.clone())
+            .collect(),
         version: object.object.version,
         origin: object.object.origin,
         created: false,

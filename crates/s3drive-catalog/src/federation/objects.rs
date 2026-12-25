@@ -665,6 +665,46 @@ pub fn commit_delete_keeping(
     })
 }
 
+/// Drop one copy the member confirmed it deleted.
+///
+/// The tombstone row a delete writes keeps every copy ([`commit_delete_keeping`]) because
+/// only a *confirmed* delete may take a row away: the bytes are still in that bucket until
+/// the member says otherwise, and a row that goes early takes them out of `indexed_used`
+/// and turns them into an orphan no catalog row can name again. This is the confirmation —
+/// the member answered, and the copy is not there any more. The row goes, and the bytes it
+/// accounted for go with it.
+///
+/// Idempotent: a copy this catalog does not hold (a second delete, a row a sweep already
+/// dropped) is already the desired end state.
+///
+/// # Errors
+///
+/// [`ObjectError::Catalog`] for a refused key or member, or a ledger that has drifted.
+pub fn commit_deleted_copy(
+    tx: &mut Transaction<'_>,
+    key: &str,
+    member: &str,
+) -> Result<(), ObjectError> {
+    validate_key("object key", key)?;
+    validate_member_id(member)?;
+    let Some(row) = object_get(tx, key)? else {
+        return Ok(());
+    };
+    let Some(copy) = locations_of(tx, key)?
+        .into_iter()
+        .find(|location| location.member_id == member)
+    else {
+        return Ok(());
+    };
+    let size = accounted(copy.accounted_size(row.size), key)?;
+    tx.execute(
+        "DELETE FROM locations WHERE object_key = ?1 AND member_id = ?2",
+        params![key, member],
+    )?;
+    adjust_indexed_in(tx, member, -size)?;
+    Ok(())
+}
+
 /// Move one copy from one member to another, keeping the revision.
 ///
 /// A swap is the catalog half of a rebalance: the mover copied and verified the

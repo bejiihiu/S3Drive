@@ -611,10 +611,15 @@ impl Session {
 
     /// **The catalog's copy count is the member's object count.**
     ///
-    /// Per member: the number of location rows of live objects equals the number
-    /// of keys the member really holds. A mismatch in one direction is an orphan
-    /// nobody will ever read; in the other, a file that reads as present and is
-    /// not.
+    /// Per member: the number of location rows equals the number of keys the member
+    /// really holds. A mismatch in one direction is an orphan nobody will ever read; in
+    /// the other, a file that reads as present and is not.
+    ///
+    /// Every row counts, whatever the object's state: a delete a member refused keeps the
+    /// copy row under the tombstone on purpose (the bytes are still in that bucket, and
+    /// dropping the row would take them out of the ledger and out of every name), so a
+    /// check that only counted live objects would report the honest case as a violation
+    /// and miss the dishonest one — a delete that dropped the row while the bytes stayed.
     ///
     /// The count comes from the member's own state, not from a listing, so a
     /// member that is down is still counted — its bytes are there whether or not
@@ -623,14 +628,10 @@ impl Session {
     /// while the accounting is being checked.
     pub fn location_count_matches_members(&self) -> Vec<Violation> {
         let mut out = Vec::new();
-        let live: BTreeSet<String> = self.live_objects().into_iter().map(|row| row.key).collect();
         let copies = self.all_locations();
         for id in self.fleet.member_ids() {
-            let named: Vec<&LocationRow> = copies
-                .iter()
-                .filter(|copy| live.contains(&copy.object_key))
-                .filter(|copy| copy.member_id == id)
-                .collect();
+            let named: Vec<&LocationRow> =
+                copies.iter().filter(|copy| copy.member_id == id).collect();
             let member = self.fleet.member(&id);
             let held = member.object_count();
             if held != named.len() {

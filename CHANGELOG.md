@@ -15,6 +15,45 @@ version bump and the tag ship together — see
 
 ### Fixed
 
+- A pool no longer loses track of bytes it wrote (`s3drive-catalog`,
+  `s3drive-federation`). Nine defects found by a soak and fault pass over the
+  federated store are closed, and every one of them was a way for the catalog to
+  stop telling the truth about a member:
+  - a copy a failed overwrite could not rewrite stayed `unverified` and kept
+    serving the *previous* revision's bytes under the new pool revision. It is now
+    marked `stale`, and the read path serves no byte from a copy the catalog cannot
+    vouch for — a whole read steps to another copy, and a read with no trustworthy
+    copy is a typed `Unavailable`, never bytes under a revision they do not belong
+    to. (A ranged read still cannot see *wrong content of the right length*: a slice
+    carries no digest, and closing that needs the per-block digests of the deferred
+    chunk work — the one witness left `#[ignore]`, with the reason on it.)
+  - a member that stored the bytes and lost the answer was treated as a failed
+    write: the bytes stayed on the member unnamed and the ledger forgot them, so
+    `Free` overstated the room. The write path now asks the destination what it
+    holds and commits what is there, using one decision (`evidence`) that the
+    recovery pass asks the same way — digest first, size second, and the member etag
+    the catalog recorded before the write as the tie-break.
+  - `failed` was a trap. A replica rewrite that a member answered with an error left
+    a journal row recovery refused to commit *and* refused to abandon, and a read-only
+    mount refuses a pool with open rows; so one member hiccup during an overwrite
+    locked the pool out of read-only use until somebody edited the catalog by hand. A
+    `failed` row is now settled like any other — committed when the bytes are provably
+    ours (the journal has the `failed -> applied` edge for it, which its own transition
+    table refused), abandoned when they are not.
+  - a member that misreports the size of the object it holds could strand a write
+    that really landed; the content digest now outranks the member's size claim.
+  - a multipart `complete` that reached the member and not the catalog left the
+    user's finished file as an orphan named only in a report. A forgotten upload is
+    now asked about: if the object is there, it is committed under the upload's own
+    expected revision, and the claim ends in the same transaction.
+  - a delete a healthy member refused dropped the location row and kept the bytes,
+    so the volume over-reported free space. Only a *confirmed* delete removes a row;
+    a member that answers and refuses leaves its copy `unverified` and counted, and
+    the attempt is closed rather than left open for a pass that would only be refused
+    again.
+- A ranged read now refuses an answer shorter (or longer) than the range owes. The
+  seam's contract is "fewer bytes only at EOF", and the store was returning 31 bytes
+  for a 32-byte request as success.
 - A pool move no longer refuses its own bytes (`s3drive-core`, `s3drive-catalog`,
   `s3drive-federation`, `s3drive-rebalancer`, `s3drive-provider-s3`). One digest
   was being written in two encodings: the catalog stored the sha256 in base64 (as

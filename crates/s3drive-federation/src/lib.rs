@@ -58,6 +58,7 @@
 
 pub mod caps;
 mod commit;
+mod evidence;
 pub mod import;
 pub mod listing;
 pub mod multipart;

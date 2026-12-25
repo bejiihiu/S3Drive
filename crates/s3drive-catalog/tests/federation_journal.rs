@@ -111,7 +111,7 @@ fn the_transition_table_is_exactly_the_table() {
         (JournalState::Committed, IntentOutcome::Committed, false),
         (JournalState::Committed, IntentOutcome::Failed, false),
         (JournalState::Committed, IntentOutcome::Abandoned, false),
-        (JournalState::Failed, IntentOutcome::Applied, false),
+        (JournalState::Failed, IntentOutcome::Applied, true),
         (JournalState::Failed, IntentOutcome::Committed, false),
         (JournalState::Failed, IntentOutcome::Failed, false),
         (JournalState::Failed, IntentOutcome::Abandoned, true),

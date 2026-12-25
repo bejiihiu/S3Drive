@@ -68,8 +68,6 @@ fn holder(session: &fed_support::Session, raw: &str) -> String {
 /// commit a failed attempt"). The bytes stay on the member with no row, so
 /// `indexed_used` — what `Free` is computed from — no longer knows they exist.
 #[tokio::test]
-#[ignore = "bug: a put whose bytes landed but whose answer was lost is recorded as a failure; the \
-            bytes stay on the member unnamed and the ledger forgets them"]
 async fn a_put_that_landed_but_lost_its_answer_is_not_a_failed_write() {
     let fixture = Fixture::four("fed-crash-lost", 31);
     let session = fixture.session();
@@ -154,8 +152,6 @@ async fn a_write_that_never_reached_the_member_is_abandoned_by_recovery() {
 /// transient member error during a rewrite is enough to lock the pool out of
 /// read-only use until somebody edits the catalog by hand.
 #[tokio::test]
-#[ignore = "bug: a failed intent whose destination holds bytes is never settled — recovery will \
-            not commit it and will not abandon it, so the row stays open forever"]
 async fn a_failed_intent_whose_bytes_are_there_is_settled_one_way_or_the_other() {
     let fixture = Fixture::four("fed-crash-stuck", 38);
     let session = fixture.session();
@@ -310,8 +306,6 @@ async fn an_intent_whose_bytes_never_left_is_abandoned_and_its_claim_released() 
 /// exist on the member, the catalog has no object, and the only trace is an
 /// upload row for an upload the member has already forgotten.
 #[tokio::test]
-#[ignore = "bug: a multipart complete that landed and did not commit is neither rolled forward \
-            nor rolled back: recovery ends the upload row and the object stays an orphan"]
 async fn a_completed_upload_that_never_reached_the_catalog_is_not_lost() {
     let fixture = Fixture::four("fed-crash-mp", 35);
     let session = fixture.session();

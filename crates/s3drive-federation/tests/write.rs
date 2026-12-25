@@ -1143,13 +1143,28 @@ async fn delete_tombstones_and_clears_every_reachable_copy() {
     .await
     .unwrap();
 
-    // the key is a tombstone that names no copy
+    // the key is a tombstone; the copy the delete confirmed is gone from the catalog, and
+    // the copy it could not ask about keeps its row — those bytes are still in that bucket
     assert_eq!(
         harness.object_state("photos/2024.jpg"),
         Some((1, "deleted".to_owned()))
     );
-    assert_eq!(harness.locations("photos/2024.jpg"), Vec::new());
+    let kept: Vec<(String, String)> = harness
+        .locations("photos/2024.jpg")
+        .into_iter()
+        .map(|(member, state, _etag)| (member, state))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![(REPLICA.to_owned(), "unverified".to_owned())],
+        "the offline copy's row stays: its bytes are there and nothing else names them"
+    );
     assert_eq!(harness.indexed_used(CONTROL), 0);
+    assert_eq!(
+        harness.indexed_used(REPLICA),
+        b"real bytes".len() as i64,
+        "a bucket holding the bytes of a deleted object still has that much less room"
+    );
 
     // the reachable copy is gone
     assert!(harness.member(CONTROL).object("photos/2024.jpg").is_none());
