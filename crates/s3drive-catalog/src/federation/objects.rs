@@ -13,6 +13,14 @@
 //! that moves that number, [`super::ledger::adjust_indexed`], and these paths call
 //! it: a location row has no second way to change it.
 //!
+//! The delta every write hands that hook is the difference between the rows the
+//! object has now and the rows it will have once the statement lands, both keyed by
+//! member. That shape is the point: a *list* of copies can name one member twice (a
+//! move onto a member that already holds a copy, a commit that names the same
+//! destination for a primary and a replica), and the table will hold one row for it.
+//! Walking the two lists and summing an incremental delta would count the copy
+//! twice and hand `Free` a number no row explains.
+//!
 //! ## The condition is checked before the first write
 //!
 //! A condition is a statement about [`ObjectRow::version`], never about a member's
@@ -36,7 +44,7 @@
 //! this module's own because a failed *condition* is a different fact from a
 //! broken catalog, and the write path above has to tell them apart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, Transaction, params};
 use s3drive_core::{Etag, WriteCondition};
@@ -472,9 +480,8 @@ pub fn commit_put(
         .clone()
         .or_else(|| existing.as_ref().and_then(|row| row.content_type.clone()));
 
-    // the ledger delta, already summed per member: every location that changes
-    // contributes its old size (negatively) and its new size, and a location the
-    // commit does not touch still moves when the object's own size fallback does
+    // the ledger delta, per member, from the rows this object has now against the
+    // rows the commit will leave behind
     let deltas = ledger_deltas(
         &put.key,
         &previous,
@@ -482,6 +489,9 @@ pub fn commit_put(
         &put.locations,
         put.size,
     )?;
+    // the table holds one row per member, whatever the list said: the count is the
+    // rows this commit writes, not the copies it named
+    let written = committed_members(&put.locations).len();
 
     tx.execute(
         "INSERT INTO objects(key, size, version, checksum, content_type, created_at_ms,
@@ -529,7 +539,7 @@ pub fn commit_put(
         version,
         bumped,
         created,
-        locations: put.locations.len(),
+        locations: written,
     })
 }
 
@@ -656,19 +666,24 @@ pub fn swap_location(tx: &mut Transaction<'_>, swap: LocationSwap) -> Result<(),
         state: LocationState::Present,
     };
 
-    // the ledger delta for a swap: the source leaves, the destination arrives, and
-    // a copy already sitting on the destination member is replaced, not doubled
-    let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
-    for location in &previous {
-        let size = accounted(location.accounted_size(row.size), &swap.key)?;
-        add_delta(&mut deltas, &location.member_id, -size, &swap.key)?;
-        if location.member_id != swap.from {
-            let size = accounted(location.accounted_size(row.size), &swap.key)?;
-            add_delta(&mut deltas, &location.member_id, size, &swap.key)?;
-        }
-    }
-    let landed = accounted(destination.member_size.unwrap_or(row.size), &swap.key)?;
-    add_delta(&mut deltas, &destination.member, landed, &swap.key)?;
+    // the ledger delta for a swap, from the rows the object has now against the ones
+    // it will have left: the source row leaves, the destination row arrives, and a
+    // copy already sitting on the destination member is replaced, not added to. The
+    // object's size does not move here, so both sides are priced with it
+    let before = contributions(
+        &swap.key,
+        previous
+            .iter()
+            .map(|location| (location.member_id.as_str(), location.member_size)),
+        row.size,
+    )?;
+    let mut after = before.clone();
+    after.remove(&swap.from);
+    after.insert(
+        destination.member.clone(),
+        accounted(destination.member_size.unwrap_or(row.size), &swap.key)?,
+    );
+    let deltas = deltas_between(&before, &after);
 
     tx.execute(
         "DELETE FROM locations WHERE object_key = ?1 AND member_id = ?2",
@@ -821,9 +836,16 @@ fn write_location(
 
 /// The per-member change in `capacity.indexed_used` a put implies.
 ///
-/// A copy contributes `member_size` when the member reported one and the object's
-/// own size otherwise, so a commit that changes the object's size moves every copy
-/// that has no size of its own — including the ones this commit does not touch.
+/// Both sides are what the object's copies add up to per member: the rows it has
+/// now, priced with the size it had, and the rows it will have once the rows are
+/// written, priced with the size it is getting. A copy contributes `member_size`
+/// when the member reported one and the object's own size otherwise, so a commit
+/// that changes the object's size moves every copy that has no size of its own —
+/// including the ones this commit does not touch.
+///
+/// One member is one row (`PRIMARY KEY (object_key, member_id)`), so both sides are
+/// maps, and a member the commit names twice — or names a copy that is already
+/// there — collapses into one difference instead of counting a copy twice.
 fn ledger_deltas(
     key: &str,
     previous: &[LocationRow],
@@ -831,28 +853,78 @@ fn ledger_deltas(
     committed: &[CommittedLocation],
     new_size: u64,
 ) -> Result<BTreeMap<String, i64>, ObjectError> {
-    let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
-    for location in previous {
-        // a location only exists under an object row, so `previous_size` is `Some`
-        // whenever this loop runs; the fallback keeps the arithmetic total
-        let before = accounted(
-            location.accounted_size(previous_size.unwrap_or(new_size)),
-            key,
-        )?;
-        add_delta(&mut deltas, &location.member_id, -before, key)?;
-    }
+    // a location row only exists under an object row, so `previous_size` is `Some`
+    // whenever this runs; the fallback keeps the arithmetic total
+    let before = contributions(
+        key,
+        previous
+            .iter()
+            .map(|location| (location.member_id.as_str(), location.member_size)),
+        previous_size.unwrap_or(new_size),
+    )?;
+    let mut after = contributions(
+        key,
+        previous
+            .iter()
+            .map(|location| (location.member_id.as_str(), location.member_size)),
+        new_size,
+    )?;
     for location in committed {
-        let after = accounted(location.member_size.unwrap_or(new_size), key)?;
-        add_delta(&mut deltas, &location.member, after, key)?;
+        after.insert(
+            location.member.clone(),
+            accounted(location.member_size.unwrap_or(new_size), key)?,
+        );
     }
-    for location in previous {
-        if !committed.iter().any(|put| put.member == location.member_id) {
-            // untouched copy: its contribution still follows the object's size
-            let after = accounted(location.accounted_size(new_size), key)?;
-            add_delta(&mut deltas, &location.member_id, after, key)?;
-        }
+    Ok(deltas_between(&before, &after))
+}
+
+/// What a set of copies adds up to per member, keyed by member.
+///
+/// The input is the shape the tables hand back — one `(member, member_size)` per
+/// row — and a repeat of a member replaces the earlier one, which is exactly what
+/// the location upsert does with the second row for that member.
+fn contributions<'a>(
+    key: &str,
+    rows: impl IntoIterator<Item = (&'a str, Option<u64>)>,
+    object_size: u64,
+) -> Result<BTreeMap<String, i64>, ObjectError> {
+    let mut contributions: BTreeMap<String, i64> = BTreeMap::new();
+    for (member, member_size) in rows {
+        contributions.insert(
+            member.to_owned(),
+            accounted(member_size.unwrap_or(object_size), key)?,
+        );
     }
-    Ok(deltas)
+    Ok(contributions)
+}
+
+/// `after - before` per member, over the members either side names.
+///
+/// This is the one place the ledger's delta is derived: a member on both sides
+/// contributes its difference and nothing else, so no number reaches
+/// `indexed_used` that is not the size of a row that exists.
+fn deltas_between(
+    before: &BTreeMap<String, i64>,
+    after: &BTreeMap<String, i64>,
+) -> BTreeMap<String, i64> {
+    let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
+    for member in before.keys().chain(after.keys()) {
+        let delta =
+            after.get(member).copied().unwrap_or(0) - before.get(member).copied().unwrap_or(0);
+        // the entry stays even at zero: the row this member holds is rewritten by
+        // the same transaction either way, and a skipped write is one more path
+        // where the two can drift apart
+        deltas.insert(member.clone(), delta);
+    }
+    deltas
+}
+
+/// The distinct members a commit writes a row for, in id order.
+fn committed_members(committed: &[CommittedLocation]) -> BTreeSet<&str> {
+    committed
+        .iter()
+        .map(|location| location.member.as_str())
+        .collect()
 }
 
 fn add_delta(
