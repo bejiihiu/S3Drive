@@ -17,12 +17,10 @@
 //!   the reserve kept back so a member is never filled to the last byte;
 //! - a write that cannot be honoured is refused with the numbers attached, never
 //!   clamped.
-//! - a write that cannot be honoured is refused with the numbers attached, never
-//!   clamped.
 //!
 //! ```
-//! use s3drive_capacity::{MemberCapacity, PoolLimits, capacity_info, free_of};
-//! use s3drive_pool::MemberId;
+//! use s3drive_capacity::{AdmissionRequest, MemberCapacity, PoolLimits, PoolMember, admit};
+//! use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
 //!
 //! let member = MemberCapacity {
 //!     limit: Some(1_000),
@@ -30,17 +28,32 @@
 //!     ..MemberCapacity::new(MemberId::new("fast").expect("valid id"))
 //! };
 //! let limits = PoolLimits::default();
-//! assert_eq!(free_of(&member, &limits), 600);
-//! assert_eq!(capacity_info(&member, &limits, 0).available, 600);
+//! let admitted = admit(&AdmissionRequest {
+//!     limits: &limits,
+//!     members: &[PoolMember::new(
+//!         member,
+//!         MemberHealth::Healthy,
+//!         MemberLifecycle::Attached,
+//!     )],
+//!     target: None,
+//!     bytes: 500,
+//! })
+//! .expect("500 bytes fit in 600 free");
+//! assert_eq!(admitted.bytes, 500);
+//! assert_eq!(admitted.member.as_str(), "fast");
 //! ```
 
 #![warn(missing_docs)]
 
+mod admission;
 mod arithmetic;
 mod error;
 mod info;
 mod limits;
+mod reservation;
+mod totals;
 
+pub use admission::{Admission, AdmissionRequest, admit};
 pub use arithmetic::{claimed_bytes, free_of, member_total, reserve_floor};
 pub use error::{CapacityError, MemberList};
 pub use info::{
@@ -48,6 +61,8 @@ pub use info::{
     capacity_info,
 };
 pub use limits::PoolLimits;
+pub use reservation::{Reservation, ReservationBook, ReservationKind};
+pub use totals::{PoolMember, PoolTotals, pool_totals};
 
 // The mode and its policy rules are one vocabulary, owned by `s3drive-pool`.
 // They are re-exported so a caller wiring the pool together needs one import,
