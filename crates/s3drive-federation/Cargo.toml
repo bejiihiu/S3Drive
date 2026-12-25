@@ -30,7 +30,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# the bytes a test hands to a put: the seam's own payload type
+# the payload the tests hand across the seam: a put's bytes and a part's, both Bytes
 bytes = { workspace = true }
 # the fake provider fleet: real ObjectStore members with fault knobs, so the read
 # path is exercised against a member that lies rather than against a mock
