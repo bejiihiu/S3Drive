@@ -29,8 +29,14 @@
 //! verification is the thing being tested. A ranged read is a slice, and a
 //! whole-object digest says nothing about a slice, so the field is left empty there:
 //! pretending otherwise would fail every block read of a large file. What protects a
-//! ranged read is the pool revision (the layer above compares it) and the block's own
-//! length against the object size.
+//! ranged read is the pool revision (the layer above compares it), the block's own
+//! length against the object size, and — the part that actually matters — the state of
+//! the copy it came from, below.
+//!
+//! The answer's length is checked against the range that was asked for: the seam's
+//! contract is "fewer bytes only at EOF" (an open-ended range, or a range that reaches
+//! past the object's last byte), and a body that stops short of that is a truncated
+//! answer, not content. A short body is refused and the next copy is tried.
 //!
 //! A copy that fails a check is marked in an in-memory set for this call and the next
 //! copy is tried. Nothing is written to the catalog: a read must not put a write into
@@ -74,9 +80,9 @@ use crate::{
 /// [`StorageError::NotFound`] only when the object is unknown to the catalog, or when
 /// every copy it holds was provably reachable and answered "no such object";
 /// [`StorageError::Unavailable`] naming every copy that was tried otherwise (a member
-/// that is not provably reachable answering `404` included);
-/// [`StorageError::PreconditionFailed`] / [`StorageError::InvalidRequest`] from the read
-/// condition, before any member is asked.
+/// that is not provably reachable answering `404` included, and an answer that carries
+/// fewer bytes than the range owes); [`StorageError::PreconditionFailed`] /
+/// [`StorageError::InvalidRequest`] from the read condition, before any member is asked.
 pub async fn get_range(
     store: &FederatedStore,
     request: GetRangeRequest,
@@ -152,9 +158,10 @@ async fn object_range(
     request: GetRangeRequest,
     cancel: CancellationToken,
 ) -> Result<GetRangeOutcome, StorageError> {
-    let copies = known_copies(store, &route.copies);
+    let copies = readable_copies(store, &route.copies);
     let order = order_copies(store, &copies)?;
     let expected = expected_checksum(&route.object, request.range)?;
+    let wanted = expected_length(request.range, route.object.size);
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut tried: BTreeSet<MemberId> = BTreeSet::new();
 
@@ -209,6 +216,21 @@ async fn object_range(
                     attempts.push(Attempt::wrong_bytes(&member_id, actual));
                     continue;
                 }
+                if let Some((got, wanted)) = truncated(&outcome.data, wanted) {
+                    // the status line promised the range and the body stopped short of
+                    // what the object's own size says it holds: a truncated answer is
+                    // not content, and the next copy may have the whole of it
+                    tracing::warn!(
+                        key = %route.object.key,
+                        member = %member_id,
+                        got,
+                        wanted,
+                        "a copy answered fewer bytes than the range asked for; \
+                         trying the next one"
+                    );
+                    attempts.push(Attempt::truncated(&member_id, got, wanted));
+                    continue;
+                }
                 return Ok(GetRangeOutcome {
                     data: outcome.data,
                     revision: revision::revision_of(route.object.version),
@@ -243,7 +265,7 @@ async fn object_head(
     // revision costs no round trip
     revision::read_condition(&request.condition, route.object.version, None)?;
 
-    let copies = known_copies(store, &route.copies);
+    let copies = readable_copies(store, &route.copies);
     let order = order_copies(store, &copies)?;
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut tried: BTreeSet<MemberId> = BTreeSet::new();
@@ -386,13 +408,36 @@ fn mismatch(expected: &Checksum, data: &[u8]) -> Option<String> {
 
 /// The copies this store can actually ask: a row for a member the pool no longer holds
 /// cannot be read, and dropping it here is what keeps `read_order` total.
-fn known_copies(store: &FederatedStore, rows: &[LocationRow]) -> Vec<LocationRow> {
+fn readable_copies(store: &FederatedStore, rows: &[LocationRow]) -> Vec<LocationRow> {
     rows.iter()
         .filter(|row| {
             MemberId::new(row.member_id.clone()).is_ok_and(|member| store.member(&member).is_some())
         })
         .cloned()
         .collect()
+}
+
+/// How many bytes an answer to this range has to carry, given the object's own size.
+///
+/// The seam's contract is "fewer bytes only at EOF": a closed range that reaches past the
+/// object's last byte, and an open-ended range, are both clipped by the size, and every
+/// other range owes exactly its length. This is the number a member's answer is measured
+/// against — not the range's length, which would refuse the legal short answer at EOF.
+fn expected_length(range: ByteRange, size: u64) -> u64 {
+    let start = range.start().min(size);
+    let available = size - start;
+    range.len().map_or(available, |len| len.min(available))
+}
+
+/// The `(got, wanted)` pair when an answer is shorter than the range owed, `None` when the
+/// length is what the object's size says it should be.
+///
+/// A body *longer* than the range is refused on the same grounds: the member was asked for
+/// a slice and answered more, which means its answer is not about the bytes it was asked
+/// for.
+fn truncated(data: &[u8], wanted: u64) -> Option<(u64, u64)> {
+    let got = data.len() as u64;
+    (got != wanted).then_some((got, wanted))
 }
 
 /// The order to try them in, as the replication crate ranks copies.
@@ -469,6 +514,14 @@ impl Attempt {
         Self {
             member: member.clone(),
             reason: format!("the bytes are not the catalog's (got {actual})"),
+            gone: false,
+        }
+    }
+
+    fn truncated(member: &MemberId, got: u64, wanted: u64) -> Self {
+        Self {
+            member: member.clone(),
+            reason: format!("the answer carries {got} of the {wanted} bytes the range owes"),
             gone: false,
         }
     }
