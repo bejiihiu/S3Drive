@@ -46,7 +46,8 @@ two majors in the shipped documentation and one major in the pipeline.
 - Multi-call exe: pure `prog_of`, verbs gated on features, exit codes preserved.
 - Standards: `thiserror` everywhere, no `anyhow` in `crates/`, no `unwrap` in new
   production paths, no new god files, metrics spawn no thread and arm no timer,
-  fault tests barrier-driven, no notes/agent traces in the diff.
+  fault tests barrier-driven, no internal scratch references or agent traces
+  in the diff.
 
 ## Decisions taken in response
 
