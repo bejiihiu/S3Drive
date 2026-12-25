@@ -25,13 +25,21 @@ disk first.
   stays on your disk and opens fast; the cache never grows past its limit.
 - Recovery after crashes, lost connections and reboots — the drive picks up
   where it stopped.
-- Changes made by other people or programs in the same bucket are noticed,
-  and you work from the current version instead of silently overwriting theirs.
+- Changes made by other people or programs in the same bucket are noticed
+  when you open a file, and you work from the current version instead of
+  silently overwriting theirs. If you and someone else save the same file at
+  once, your changes are kept and shown for resolution instead of being
+  thrown away.
 - A command-line tool for status and diagnostics: what is mounted, what the
   cache holds, and what is wrong when something is.
 - A setup wizard that asks for the bucket, the access keys, the drive letter,
   the cache size and autostart — and checks what your provider actually
   supports before it installs anything.
+- Two ways a drive can map onto a bucket: one that keeps the bucket readable
+  by any other S3 tool — index it once with the rebuild command — and one
+  owned entirely by S3Drive, which supports real empty folders and renaming
+  whole folders in one step, but is meant for a single writer. Both are one
+  choice in the wizard.
 - Automatic updates from GitHub Releases.
 - Metrics on demand, if you want to see what the drive is doing.
 - Works with AWS S3, Cloudflare R2, Backblaze B2, MinIO and Wasabi — and with
@@ -99,8 +107,9 @@ also come from releases, and the program can check for and apply them itself.
 
 In active development. The first release is 0.1.0. What is not there yet,
 briefly: not every NTFS-style feature is present (no alternate data streams
-and a few similar niceties), the Windows service currently registers without
-mounting anything — the drive comes back through the logon task — and an
+and a few similar niceties), a bucket that already has files must be indexed
+once before a drive can show it, and the Windows service currently registers
+without mounting anything — the drive comes back through the logon task. An
 endpoint capability that has not been measured stays off until the probe or
 the wizard confirms it.
 
