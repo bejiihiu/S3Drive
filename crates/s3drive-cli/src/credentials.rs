@@ -102,4 +102,28 @@ mod tests {
         assert!(text.contains("s3drive setup reconfigure"), "{text}");
         assert!(text.contains("use_installer_credentials = false"), "{text}");
     }
+
+    /// A member's sealed file is not a mount's key file: it names a member and
+    /// an endpoint, and a mount that signed with it would sign as somebody whose
+    /// binding nobody checked. The mount path refuses it and says which member.
+    #[cfg(windows)]
+    #[test]
+    fn a_member_blob_is_not_mounted_as_the_mounts_keys() {
+        let dir = s3drive_testkit::TestDir::new("cli-credentials-member-blob");
+        let path = dir.join("keys.dpapi");
+        let blob = s3drive_credentials::encrypt_for_member(
+            &Keys::new("AKIAEXAMPLE", "top-secret-value"),
+            "aws-primary",
+            "https://s3.example",
+            s3drive_credentials::Scope::CurrentUser,
+        )
+        .unwrap();
+        std::fs::write(&path, blob).unwrap();
+
+        let error = load("work", &mount(Some(path), true)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("aws-primary"), "{text}");
+        assert!(text.contains("pool member"), "{text}");
+        assert!(!text.contains("top-secret-value"), "{text}");
+    }
 }
