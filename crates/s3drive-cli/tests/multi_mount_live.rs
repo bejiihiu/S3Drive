@@ -17,6 +17,8 @@
 //! `--test-threads=1` is what the CI step uses: a drive letter is a
 //! process-global resource.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
