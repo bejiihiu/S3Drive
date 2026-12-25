@@ -24,7 +24,7 @@ branch on them:
 | `1` | plain failure: configuration, I/O, a refused operation, `doctor` findings |
 | `2` | the command line did not parse (clap prints its own usage error) |
 | `3` | "engine not linked" — the mount needs a build with `winfsp-host`; only reachable in a build without it |
-| `4` | `s3drive setup` ran and finished, but some steps did not reach their target (the report lines above say which) |
+| `4` | the command ran to the end, but part of what it was asked for did not reach its target: `setup` steps that failed, a `mount --all` run where some mount did not come up, an `unmount --all` where a letter held on, `cache pin` that matched no cached block, `cache prefetch` with failed or cancelled blocks |
 | `10` | `s3drive update check` found a newer release |
 
 `2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
@@ -358,7 +358,7 @@ off).
 | (none) | settle the journal, count the leftovers, finish the interrupted writes |
 | `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
 | `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
-| `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Refused under `--all`, where every volume is a process of its own - see [Reading metrics](#reading-metrics) |
+| `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Under `--all` it works when exactly one mount is enabled — that run mounts in this process — and is refused when several volumes would be spawned; see [Reading metrics](#reading-metrics) |
 
 The bucket is optional throughout: everything except aborting remote
 uploads is local work, so a mount whose endpoint is unreachable still
@@ -533,9 +533,10 @@ upload queue - answered by the mounting process itself. It has the same rules
 as `--serve`: `/metrics` only, loopback unless `--allow-remote`, refused (with
 exit 1) on a non-loopback address without the flag, and stopped by the same
 `unmount` or Ctrl+C that ends the mount. It is the one background thread in a
-mounting process and only exists when the flag is given. `mount --all` starts
-one process per volume and therefore refuses the flag; mount a volume by name
-with its own address. See
+mounting process and only exists when the flag is given. `mount --all` runs
+one process per volume, so the flag is refused when several volumes would be
+spawned; with exactly one enabled mount `--all` mounts in this process and
+the flag behaves exactly as for a named mount. See
 [observability](observability.md#watching-a-mounted-volume) for the catalogue
 and the thread/shutdown story.
 
@@ -630,6 +631,7 @@ a mount only falls back to the SDK's own credential chain when its
 - Shell completion generation.
 - A scheduled update check: today `s3drive update check` runs on an explicit
   event, never on a timer.
-- A scrape endpoint inside the mounting process (and inside the service), so a
-  running volume's counters can be pulled without a second process. Today the
-  endpoint belongs to `s3drive metrics --serve`.
+- A scrape endpoint inside the service process. The mounting process already
+  serves its volume's counters (`--metrics-listen`, see
+  [Reading metrics](#reading-metrics)); the service body runs no volumes and
+  exposes nothing today.
