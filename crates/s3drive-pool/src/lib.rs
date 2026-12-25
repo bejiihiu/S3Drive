@@ -27,6 +27,7 @@ pub mod lifecycle;
 pub mod member;
 pub mod member_set;
 pub mod path;
+pub mod placement;
 pub mod provider;
 pub mod runtime;
 
@@ -50,6 +51,10 @@ pub use member_set::{MemberSet, MemberSetError};
 pub use path::{
     DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
     normalize_prefix, path_is_under, validate_rule_paths,
+};
+pub use placement::{
+    Filter, FilterMask, PathRule, Placement, PlacementCandidate, PlacementDecision, PlacementError,
+    PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis, Strategy,
 };
 pub use provider::ProviderKind;
 pub use runtime::MemberRuntime;
