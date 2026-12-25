@@ -68,3 +68,9 @@ pub use totals::{PoolMember, PoolTotals, pool_totals};
 // They are re-exported so a caller wiring the pool together needs one import,
 // not two, and so nobody is tempted to define a second `CapacityMode`.
 pub use s3drive_pool::{CapacityMode, CapacityPolicy};
+
+// Same reason, one step further: `MemberCapacity` is keyed by a `MemberId`, and a
+// caller that holds member ids as strings (the catalog does) has to build one to
+// ask the arithmetic anything. Re-exported so such a caller does not need a
+// second direct dependency on `s3drive-pool` to spell the key.
+pub use s3drive_pool::MemberId;

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use s3drive_catalog::federation::ledger::LedgerError;
 use s3drive_catalog::federation::objects::{
     CommittedLocation, CommittedPut, LocationSwap, ObjectError, commit_delete, commit_put,
     locations_of, mark_location, object_get, swap_location,
@@ -813,6 +814,37 @@ fn the_ledger_invariant_catches_a_location_written_outside_the_commit() {
         caught.is_err(),
         "a location without its ledger adjustment must not pass the invariant"
     );
+}
+
+#[test]
+fn a_delete_that_would_drive_the_ledger_negative_is_refused_not_clamped() {
+    let mut f = Fixture::new("obj-ledger-negative");
+    let mut tx = f.write();
+    commit_put(&mut tx, primary("docs/a", 8, "a", "aws", "data/docs/a")).unwrap();
+    tx.commit().unwrap();
+
+    // somebody else's hand moved the number under the copy: the delete that takes
+    // the copy away must refuse, because a clamp would hide the drift
+    f.db.execute(
+        "UPDATE capacity SET indexed_used = 0 WHERE member_id = 'aws'",
+        [],
+    )
+    .unwrap();
+    let mut tx = f.write();
+    let refused =
+        commit_delete(&mut tx, "docs/a", &WriteCondition::Unconditional, 6_000).unwrap_err();
+    tx.rollback().unwrap();
+    assert!(
+        matches!(
+            refused,
+            ObjectError::Ledger(LedgerError::IndexedBelowZero { .. })
+        ),
+        "expected the ledger's refusal, got {refused:?}"
+    );
+
+    // the rollback left the object and its copy exactly where they were
+    assert_eq!(f.locations("docs/a").len(), 1);
+    assert!(!f.object("docs/a").unwrap().is_deleted());
 }
 
 #[test]

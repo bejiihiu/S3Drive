@@ -16,6 +16,9 @@ bytes = { workspace = true }
 # the pool catalog is its own sqlite file, migrated by the same hand-rolled
 # runner the metadata store uses (a migration crate would pin another rusqlite)
 rusqlite = { workspace = true }
+# the free-space arithmetic lives in s3drive-capacity; the ledger calls it rather
+# than keeping a second copy of the same sum
+s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }

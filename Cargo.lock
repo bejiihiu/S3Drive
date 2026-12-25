@@ -2617,6 +2617,7 @@ dependencies = [
  "blake3",
  "bytes",
  "rusqlite",
+ "s3drive-capacity",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",
