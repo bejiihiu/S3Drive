@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::byte_size::ByteSize;
-use crate::capability::CapabilitiesConfig;
+use crate::capability::{CapabilitiesConfig, CapabilityState};
 use crate::error::ConfigError;
 
 /// Smallest multipart part size any provider accepts (AWS: 5 MiB; the last
@@ -418,7 +418,30 @@ impl MountConfig {
             ));
         }
         self.validate_credentials(&field)?;
+        self.validate_consistency(&field)?;
         Ok(())
+    }
+
+    /// `exclusive` is enforced by a conditional create of the namespace lock, so
+    /// an endpoint that never confirmed conditional writes cannot provide it.
+    ///
+    /// A document that asks for it anyway is refused here rather than at the
+    /// second mount: the adapter would refuse the create, and a lock that
+    /// cannot be taken is exactly the silent lie this mode used to be.
+    fn validate_consistency(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        if self.consistency != ConsistencyMode::Exclusive {
+            return Ok(());
+        }
+        if self.capabilities.conditional_writes == CapabilityState::Confirmed {
+            return Ok(());
+        }
+        Err(ConfigError::invalid(
+            field("consistency"),
+            "exclusive needs capabilities.conditional_writes = \"confirmed\": the mount lock is \
+             a conditional create, and an endpoint that ignores the condition would hand one \
+             namespace to two machines at once. Probe the endpoint and record the answer, or use \
+             consistency = \"optimistic\"",
+        ))
     }
 
     /// The key file only exists on the path that reads it. A `credentials_file`
@@ -699,5 +722,33 @@ mod tests {
         // and no path at all is fine on either path
         mount.credentials_file = None;
         assert!(mount.validate("m").is_ok());
+    }
+
+    /// An exclusive mount is enforced by a conditional create, so a document
+    /// that asks for one on an endpoint nobody confirmed is refused here --
+    /// with the field and the way out named, not at the second writer.
+    #[test]
+    fn exclusive_needs_confirmed_conditional_writes() {
+        let mut mount = valid_mount();
+        mount.consistency = ConsistencyMode::Exclusive;
+        let error = mount.validate("m").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("consistency"), "{text}");
+        assert!(text.contains("conditional_writes"), "{text}");
+
+        // "we probed it and it does not do this" is an answer, but not the one
+        // exclusive needs
+        mount.capabilities.conditional_writes = CapabilityState::Unavailable;
+        assert!(mount.validate("m").is_err());
+
+        mount.capabilities.conditional_writes = CapabilityState::Confirmed;
+        assert!(mount.validate("m").is_ok());
+
+        // the other two modes never ask about the lock
+        for mode in [ConsistencyMode::Optimistic, ConsistencyMode::Readonly] {
+            let mut mount = valid_mount();
+            mount.consistency = mode;
+            assert!(mount.validate("m").is_ok(), "{mode:?}");
+        }
     }
 }
