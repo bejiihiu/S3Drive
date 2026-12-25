@@ -41,11 +41,13 @@ fn write_support(state: CapabilityState) -> ConditionalWriteSupport {
     }
 }
 
-/// What a mount says when the document never confirmed a single capability.
+/// What a mount says when the document never confirmed conditional writes.
 ///
-/// `None` means the document stated something, so there is nothing to warn
-/// about; a profile that says `unavailable` is just as deliberate as one that
-/// says `confirmed`.
+/// `None` means the document answered that one question, so there is nothing
+/// to warn about; a profile that says `unavailable` is just as deliberate as
+/// one that says `confirmed`. Stating `multipart` or `conditional_complete`
+/// on its own is not an answer here: neither of them lets a put carry a
+/// condition, and a put is where every commit starts.
 pub fn unproven_notice(name: &str, mount: &MountConfig) -> Option<String> {
     if !mount.capabilities.is_unproven() {
         return None;
@@ -56,11 +58,11 @@ pub fn unproven_notice(name: &str, mount: &MountConfig) -> Option<String> {
         return None;
     }
     Some(format!(
-        "  note: [mounts.{name}] states no provider capabilities, so the volume will mount and \
-         refuse to write.\n        Probe the endpoint and record what it honours in \
-         [mounts.{name}.capabilities]\n        (conditional_writes, conditional_complete, \
-         multipart = \"confirmed\"), or set\n        `unconditional_commits = true` to accept \
-         last-writer-wins.\n"
+        "  note: [mounts.{name}.capabilities] never confirms conditional_writes, so the volume \
+         will mount and\n        refuse to write. Probe the endpoint and record \
+         `conditional_writes = \"confirmed\"` there\n        (and `conditional_complete` / \
+         `multipart` if they were probed too), or set\n        `unconditional_commits = true` \
+         to accept last-writer-wins.\n"
     ))
 }
 
@@ -143,9 +145,9 @@ mod tests {
         assert!(notice.contains("[mounts.work.capabilities]"), "{notice}");
         assert!(notice.contains("unconditional_commits"), "{notice}");
 
-        // a stated profile says nothing
+        // an answered put says nothing
         let stated = CapabilitiesConfig {
-            multipart: CapabilityState::Unavailable,
+            conditional_writes: CapabilityState::Confirmed,
             ..CapabilitiesConfig::default()
         };
         assert!(unproven_notice("work", &mount(stated)).is_none());
@@ -154,5 +156,19 @@ mod tests {
         let mut accepted = mount(CapabilitiesConfig::default());
         accepted.unconditional_commits = true;
         assert!(unproven_notice("work", &accepted).is_none());
+    }
+
+    #[test]
+    fn stating_only_multipart_does_not_silence_the_write_notice() {
+        // the document mentions the endpoint, but not the answer a commit
+        // needs: the volume still mounts and refuses every save, so the note
+        // is still owed
+        let profile = CapabilitiesConfig {
+            multipart: CapabilityState::Confirmed,
+            conditional_complete: CapabilityState::Confirmed,
+            ..CapabilitiesConfig::default()
+        };
+        let notice = unproven_notice("work", &mount(profile)).unwrap();
+        assert!(notice.contains("conditional_writes"), "{notice}");
     }
 }
