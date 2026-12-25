@@ -1062,7 +1062,11 @@ mod tests {
     fn on_conflict_defaults_to_manual_and_refuses_a_word_it_does_not_know() {
         let bare: MountConfig =
             toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
-        assert_eq!(bare.on_conflict, OnConflict::Manual, "nobody decided for you");
+        assert_eq!(
+            bare.on_conflict,
+            OnConflict::Manual,
+            "nobody decided for you"
+        );
         assert!(bare.validate("m").is_ok());
 
         for (word, expected) in [
