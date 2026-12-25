@@ -12,12 +12,14 @@ workspace = true
 
 [dependencies]
 bytes = { workspace = true }
+sha2 = { workspace = true }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-fs = { path = "../s3drive-fs" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-storage = { path = "../s3drive-storage" }
+s3drive-utils = { path = "../s3drive-utils" }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 
