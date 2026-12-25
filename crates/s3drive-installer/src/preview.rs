@@ -83,8 +83,15 @@ fn tidy(frames: Vec<String>, root: &str) -> Vec<String> {
 }
 
 /// A machine with the sample install on it, for the scenarios that need one.
-fn installed(name: &str) -> (crate::Layout, Context, Arc<FakeHost>) {
-    let (layout, source) = temp_layout(name);
+fn installed(
+    name: &str,
+) -> (
+    s3drive_testkit::TestDir,
+    crate::Layout,
+    Context,
+    Arc<FakeHost>,
+) {
+    let (dir, layout, source) = temp_layout(name);
     let host = Arc::new(FakeHost::new());
     let ctx = context(&layout, &source, &host, false);
     let request = InstallRequest {
@@ -93,7 +100,7 @@ fn installed(name: &str) -> (crate::Layout, Context, Arc<FakeHost>) {
         replace_existing: true,
     };
     install(&ctx, &request).expect("install the sample machine");
-    (layout, ctx, host)
+    (dir, layout, ctx, host)
 }
 
 fn capture() -> Vec<Screen> {
@@ -107,7 +114,7 @@ fn capture() -> Vec<Screen> {
 }
 
 fn menu_screens() -> Vec<Screen> {
-    let (layout, source) = temp_layout("preview-menu");
+    let (_dir, layout, source) = temp_layout("preview-menu");
     let host = Arc::new(FakeHost::new());
     let ctx = context(&layout, &source, &host, false);
     // down moves the bar onto Install, 7 is not a choice, escape backs out
@@ -134,7 +141,7 @@ fn menu_screens() -> Vec<Screen> {
 /// The install flow, with the answers a person would give: the free-text fields
 /// come in as lines, the four pick-one fields as keys.
 fn install_screens() -> Vec<Screen> {
-    let (layout, source) = temp_layout("preview-install");
+    let (_dir, layout, source) = temp_layout("preview-install");
     let host = Arc::new(FakeHost::new());
     let ctx = context(&layout, &source, &host, false);
     let cache = format!("{DEFAULT_ROOT}\\cache");
@@ -223,7 +230,7 @@ fn install_screens() -> Vec<Screen> {
 }
 
 fn repair_screens() -> Vec<Screen> {
-    let (layout, ctx, host) = installed("preview-repair");
+    let (_dir, layout, ctx, host) = installed("preview-repair");
     // a machine that lost the binary, the config and the logon task
     std::fs::remove_file(layout.binary()).expect("remove the binary");
     std::fs::write(layout.config(), "this is not a configuration\n").expect("break the config");
@@ -249,7 +256,7 @@ fn repair_screens() -> Vec<Screen> {
 }
 
 fn reconfigure_screens() -> Vec<Screen> {
-    let (layout, ctx, _) = installed("preview-reconfigure");
+    let (_dir, layout, ctx, _) = installed("preview-reconfigure");
     // q on the first question: the prefilled screens plus the way back out
     let frames = tidy(
         play(&ctx, Some(Scenario::Reconfigure), &["q"], &[]),
@@ -276,7 +283,7 @@ fn reconfigure_screens() -> Vec<Screen> {
 }
 
 fn uninstall_screens() -> Vec<Screen> {
-    let (layout, ctx, _) = installed("preview-uninstall");
+    let (_dir, layout, ctx, _) = installed("preview-uninstall");
     // keep the configuration (down, Enter), keep the cache (Enter), then confirm
     let keys = [Key::Down, Key::Enter, Key::Enter, Key::Down, Key::Enter];
     let frames = tidy(

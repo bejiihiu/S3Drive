@@ -198,15 +198,15 @@ impl FakeHost {
     }
 }
 
-/// A fresh install root with a stand-in release binary in it.
-pub fn temp_layout(name: &str) -> (Layout, PathBuf) {
-    let root = std::env::temp_dir().join(format!("s3drive-installer-{name}"));
-    let _ = std::fs::remove_dir_all(&root);
-    let layout = Layout::rooted(&root);
+/// A fresh install root with a stand-in release binary in it. The tree goes
+/// away with the guard, so a run leaves the temp folder as it found it.
+pub fn temp_layout(name: &str) -> (s3drive_testkit::TestDir, Layout, PathBuf) {
+    let dir = s3drive_testkit::TestDir::new(&format!("installer-{name}"));
+    let layout = Layout::rooted(&dir);
     layout.create_dirs().expect("create dirs");
-    let source = root.join("release-s3drive.exe");
+    let source = dir.join("release-s3drive.exe");
     std::fs::write(&source, b"fake binary").expect("write source");
-    (layout, source)
+    (dir, layout, source)
 }
 
 /// A plan a person could have filled in, for tests that care about the

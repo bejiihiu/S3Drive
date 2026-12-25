@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn the_linear_wizard_asks_every_field_and_installs() {
-        let (layout, source) = temp_layout("wizard-linear");
+        let (_dir, layout, source) = temp_layout("wizard-linear");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache = layout.default_cache_dir();
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn the_wizard_measures_the_endpoint_before_the_document_is_written() {
-        let (layout, source) = temp_layout("wizard-probe");
+        let (_dir, layout, source) = temp_layout("wizard-probe");
         let host = Arc::new(FakeHost::new());
         let probe = Arc::new(FakeProber::confirming());
         let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
@@ -1177,7 +1177,7 @@ mod tests {
 
     #[test]
     fn a_probe_that_cannot_run_asks_and_installs_a_read_only_volume() {
-        let (layout, source) = temp_layout("wizard-probe-failed");
+        let (_dir, layout, source) = temp_layout("wizard-probe-failed");
         let host = Arc::new(FakeHost::new());
         let probe = Arc::new(FakeProber::failing("connection refused"));
         let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn stopping_at_the_probe_question_installs_nothing() {
-        let (layout, source) = temp_layout("wizard-probe-stop");
+        let (_dir, layout, source) = temp_layout("wizard-probe-stop");
         let host = Arc::new(FakeHost::new());
         let probe = Arc::new(FakeProber::failing("timed out"));
         let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
@@ -1231,7 +1231,7 @@ mod tests {
 
     #[test]
     fn a_bad_answer_re_asks_the_same_field_only() {
-        let (layout, source) = temp_layout("wizard-retry");
+        let (_dir, layout, source) = temp_layout("wizard-retry");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1257,7 +1257,7 @@ mod tests {
 
     #[test]
     fn the_main_menu_uses_the_arrow_keys() {
-        let (layout, source) = temp_layout("wizard-keys");
+        let (_dir, layout, source) = temp_layout("wizard-keys");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         // start on Quit: up, up, down, down brings the bar back to Quit
@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn the_main_menu_can_pick_by_number() {
-        let (layout, source) = temp_layout("wizard-number");
+        let (_dir, layout, source) = temp_layout("wizard-number");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         // 4 = uninstall; keep config: No (1); keep cache: Yes (2); confirm: Yes (2)
@@ -1289,7 +1289,7 @@ mod tests {
 
     #[test]
     fn saying_no_at_the_summary_installs_nothing() {
-        let (layout, source) = temp_layout("wizard-cancel");
+        let (_dir, layout, source) = temp_layout("wizard-cancel");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1310,7 +1310,7 @@ mod tests {
 
     #[test]
     fn repair_and_reconfigure_run_from_the_menu() {
-        let (layout, source) = temp_layout("wizard-repair");
+        let (_dir, layout, source) = temp_layout("wizard-repair");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         // install through the library, then repair through the wizard
@@ -1333,7 +1333,7 @@ mod tests {
 
     #[test]
     fn the_unattended_scenario_reads_its_answers_from_a_file() {
-        let (layout, source) = temp_layout("wizard-unattended");
+        let (_dir, layout, source) = temp_layout("wizard-unattended");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let keys = layout.data_dir().join("keys.toml");
@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn an_unattended_file_that_asks_for_a_probe_gets_the_measured_profile() {
-        let (layout, source) = temp_layout("wizard-unattended-probe");
+        let (_dir, layout, source) = temp_layout("wizard-unattended-probe");
         let host = Arc::new(FakeHost::new());
         let probe = Arc::new(FakeProber::confirming());
         let ctx = context_with_probe(&layout, &source, &host, true, Arc::clone(&probe));
@@ -1395,7 +1395,7 @@ mod tests {
 
     #[test]
     fn an_unattended_probe_that_fails_is_a_failed_step_not_a_silent_install() {
-        let (layout, source) = temp_layout("wizard-unattended-probe-failed");
+        let (_dir, layout, source) = temp_layout("wizard-unattended-probe-failed");
         let host = Arc::new(FakeHost::new());
         let probe = Arc::new(FakeProber::failing("no route to host"));
         let ctx = context_with_probe(&layout, &source, &host, true, Arc::clone(&probe));
@@ -1431,7 +1431,7 @@ mod tests {
 
     #[test]
     fn service_mode_without_elevation_is_offered_the_logon_task_instead() {
-        let (layout, source) = temp_layout("wizard-no-admin");
+        let (_dir, layout, source) = temp_layout("wizard-no-admin");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1462,7 +1462,7 @@ mod tests {
     /// task, whatever the elevation.
     #[test]
     fn the_default_autostart_is_the_logon_task_even_when_elevated() {
-        let (layout, source) = temp_layout("wizard-default-task");
+        let (_dir, layout, source) = temp_layout("wizard-default-task");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1495,7 +1495,7 @@ mod tests {
 
     #[test]
     fn picking_the_service_warns_before_and_after_the_install() {
-        let (layout, source) = temp_layout("wizard-service-warn");
+        let (_dir, layout, source) = temp_layout("wizard-service-warn");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1518,7 +1518,7 @@ mod tests {
 
     #[test]
     fn no_autostart_installs_the_files_and_says_the_drive_waits_for_a_manual_mount() {
-        let (layout, source) = temp_layout("wizard-no-autostart");
+        let (_dir, layout, source) = temp_layout("wizard-no-autostart");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache_text = layout.default_cache_dir().display().to_string();
@@ -1539,7 +1539,7 @@ mod tests {
 
     #[test]
     fn the_secret_is_asked_without_echo() {
-        let (layout, source) = temp_layout("wizard-secret");
+        let (_dir, layout, source) = temp_layout("wizard-secret");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let cache_text = layout.default_cache_dir().display().to_string();

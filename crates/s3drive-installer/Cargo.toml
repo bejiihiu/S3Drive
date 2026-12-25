@@ -30,3 +30,6 @@ toml = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 
+[dev-dependencies]
+s3drive-testkit = { path = "../s3drive-testkit" }
+

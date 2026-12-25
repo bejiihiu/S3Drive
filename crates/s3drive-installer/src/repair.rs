@@ -197,8 +197,13 @@ mod tests {
     fn installed(
         name: &str,
         autostart: AutostartMode,
-    ) -> (crate::Layout, std::path::PathBuf, Arc<FakeHost>) {
-        let (layout, source) = temp_layout(name);
+    ) -> (
+        s3drive_testkit::TestDir,
+        crate::Layout,
+        std::path::PathBuf,
+        Arc<FakeHost>,
+    ) {
+        let (dir, layout, source) = temp_layout(name);
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let request = InstallRequest {
@@ -207,12 +212,12 @@ mod tests {
             replace_existing: true,
         };
         install(&ctx, &request).unwrap();
-        (layout, source, host)
+        (dir, layout, source, host)
     }
 
     #[test]
     fn a_machine_with_no_autostart_repairs_only_its_files() {
-        let (layout, source, host) = installed("repair-no-autostart", AutostartMode::None);
+        let (_dir, layout, source, host) = installed("repair-no-autostart", AutostartMode::None);
         let ctx = context(&layout, &source, &host, false);
         let report = repair(&ctx).unwrap();
         assert!(report.all_ok(), "{}", report.render());
@@ -225,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_service_install_is_repaired_with_the_warning_it_carries() {
-        let (layout, source, host) = installed("repair-service-warn", AutostartMode::Service);
+        let (_dir, layout, source, host) = installed("repair-service-warn", AutostartMode::Service);
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
         assert!(report.all_ok(), "{}", report.render());
@@ -236,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_healthy_install_repairs_nothing() {
-        let (layout, source, host) = installed("repair-healthy", AutostartMode::Service);
+        let (_dir, layout, source, host) = installed("repair-healthy", AutostartMode::Service);
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
         assert!(report.all_ok(), "{}", report.render());
@@ -248,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_deleted_binary_is_restored_from_the_installer() {
-        let (layout, source, host) = installed("repair-binary", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("repair-binary", AutostartMode::LogonTask);
         std::fs::remove_file(layout.binary()).unwrap();
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
@@ -263,7 +268,7 @@ mod tests {
     /// from.
     #[test]
     fn repair_restores_the_single_named_binary() {
-        let (layout, source, host) = installed("repair-one-binary", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("repair-one-binary", AutostartMode::LogonTask);
         let manifest = Manifest::load(&layout.manifest()).unwrap();
         assert_eq!(manifest.binary, layout.binary());
         std::fs::remove_file(layout.binary()).unwrap();
@@ -281,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_is_started_again() {
-        let (layout, source, host) = installed("repair-service", AutostartMode::Service);
+        let (_dir, layout, source, host) = installed("repair-service", AutostartMode::Service);
         *host.running.lock().unwrap() = false;
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
@@ -293,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_missing_logon_task_is_put_back() {
-        let (layout, source, host) = installed("repair-task", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("repair-task", AutostartMode::LogonTask);
         *host.task_present.lock().unwrap() = false;
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
@@ -304,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_broken_config_is_reported_not_guessed() {
-        let (layout, source, host) = installed("repair-config", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("repair-config", AutostartMode::LogonTask);
         std::fs::write(layout.config(), "not = [toml").unwrap();
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
@@ -321,7 +326,7 @@ mod tests {
 
     #[test]
     fn missing_credentials_are_reported_not_guessed() {
-        let (layout, source, host) = installed("repair-creds", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("repair-creds", AutostartMode::LogonTask);
         std::fs::remove_file(layout.credentials()).unwrap();
         let ctx = context(&layout, &source, &host, true);
         let report = repair(&ctx).unwrap();
@@ -332,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_repair_that_cannot_restore_the_task_reports_it() {
-        let (layout, source, _host) = installed("repair-refused", AutostartMode::LogonTask);
+        let (_dir, layout, source, _host) = installed("repair-refused", AutostartMode::LogonTask);
         let refusing = Arc::new(FakeHost::new().refusing_tasks());
         let ctx = context(&layout, &source, &refusing, false);
         let report = repair(&ctx).unwrap();
@@ -349,7 +354,7 @@ mod tests {
 
     #[test]
     fn repairing_a_machine_without_a_manifest_is_refused() {
-        let (layout, source) = temp_layout("repair-absent");
+        let (_dir, layout, source) = temp_layout("repair-absent");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let error = repair(&ctx).unwrap_err();

@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn reconfiguring_an_installed_machine_rewrites_the_config() {
-        let (layout, source) = temp_layout("reconfigure");
+        let (_dir, layout, source) = temp_layout("reconfigure");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn switching_to_logon_task_removes_the_service_registration() {
-        let (layout, source) = temp_layout("reconfigure-to-task");
+        let (_dir, layout, source) = temp_layout("reconfigure-to-task");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         install(&ctx, &request(AutostartMode::Service)).unwrap();
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn switching_to_service_removes_the_logon_task() {
-        let (layout, source) = temp_layout("reconfigure-to-service");
+        let (_dir, layout, source) = temp_layout("reconfigure-to-service");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn switching_to_no_autostart_removes_the_service_and_the_task() {
-        let (layout, source) = temp_layout("reconfigure-to-none");
+        let (_dir, layout, source) = temp_layout("reconfigure-to-none");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         install(&ctx, &request(AutostartMode::Service)).unwrap();
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn reconfiguring_a_machine_that_was_never_installed_is_refused() {
-        let (layout, source) = temp_layout("reconfigure-absent");
+        let (_dir, layout, source) = temp_layout("reconfigure-absent");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let error = reconfigure(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
