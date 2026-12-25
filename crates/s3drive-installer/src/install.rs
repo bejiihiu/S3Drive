@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_fresh_install_lays_down_everything() {
-        let (layout, source) = temp_layout("install-fresh");
+        let (_dir, layout, source) = temp_layout("install-fresh");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let report = install(&ctx, &request(AutostartMode::Service)).unwrap();
@@ -341,7 +341,7 @@ mod tests {
     /// logon task, because that is what puts the drive back.
     #[test]
     fn the_default_plan_registers_the_logon_task_and_not_the_service() {
-        let (layout, source) = temp_layout("install-default");
+        let (_dir, layout, source) = temp_layout("install-default");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let report = install(&ctx, &request(AutostartMode::default())).unwrap();
@@ -361,7 +361,7 @@ mod tests {
     /// but it does not mount, and the report says so instead of implying a drive.
     #[test]
     fn a_service_install_says_the_volume_will_not_appear_on_its_own() {
-        let (layout, source) = temp_layout("install-service-warn");
+        let (_dir, layout, source) = temp_layout("install-service-warn");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let report = install(&ctx, &request(AutostartMode::Service)).unwrap();
@@ -383,7 +383,7 @@ mod tests {
     /// at it and the install stays green.
     #[test]
     fn a_refused_start_now_leaves_the_task_for_the_next_sign_in() {
-        let (layout, source) = temp_layout("install-run-refused");
+        let (_dir, layout, source) = temp_layout("install-run-refused");
         let host = Arc::new(FakeHost::new().refusing_run());
         let ctx = context(&layout, &source, &host, false);
         let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn running_the_default_install_twice_creates_one_task_and_one_run() {
-        let (layout, source) = temp_layout("install-default-twice");
+        let (_dir, layout, source) = temp_layout("install-default-twice");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         install(&ctx, &request(AutostartMode::default())).unwrap();
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn no_autostart_registers_nothing_and_needs_no_elevation() {
-        let (layout, source) = temp_layout("install-no-autostart");
+        let (_dir, layout, source) = temp_layout("install-no-autostart");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let report = install(&ctx, &request(AutostartMode::None)).unwrap();
@@ -439,7 +439,7 @@ mod tests {
     /// nothing else sits next to it.
     #[test]
     fn the_install_holds_one_binary_and_the_manifest_names_it() {
-        let (layout, source) = temp_layout("install-one-binary");
+        let (_dir, layout, source) = temp_layout("install-one-binary");
         // stand in for a copy named installer.exe: the bytes are what matters
         let source_as_installer = layout.data_dir().join("installer.exe");
         std::fs::copy(&source, &source_as_installer).unwrap();
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn an_old_install_loses_its_per_program_copies() {
-        let (layout, source) = temp_layout("install-legacy");
+        let (_dir, layout, source) = temp_layout("install-legacy");
         // what a machine installed by an older release still has
         std::fs::write(layout.bin_dir().join("installer.exe"), b"old setup").unwrap();
         std::fs::write(layout.bin_dir().join("updater.exe"), b"old updater").unwrap();
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn running_install_twice_does_not_duplicate_anything() {
-        let (layout, source) = temp_layout("install-twice");
+        let (_dir, layout, source) = temp_layout("install-twice");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         install(&ctx, &request(AutostartMode::Service)).unwrap();
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_logon_task_install_needs_no_elevation_and_leaves_the_service_alone() {
-        let (layout, source) = temp_layout("install-task");
+        let (_dir, layout, source) = temp_layout("install-task");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn service_mode_without_elevation_is_refused_before_anything_is_written() {
-        let (layout, source) = temp_layout("install-no-admin");
+        let (_dir, layout, source) = temp_layout("install-no-admin");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, false);
         let error = install(&ctx, &request(AutostartMode::Service)).unwrap_err();
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn an_existing_config_is_only_replaced_on_request() {
-        let (layout, source) = temp_layout("install-existing");
+        let (_dir, layout, source) = temp_layout("install-existing");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let mut request = request(AutostartMode::LogonTask);
@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_refused_logon_task_says_what_to_do() {
-        let (layout, source) = temp_layout("install-task-refused");
+        let (_dir, layout, source) = temp_layout("install-task-refused");
         let host = Arc::new(FakeHost::new().refusing_tasks());
         let ctx = context(&layout, &source, &host, false);
         let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_missing_release_binary_is_an_error_not_an_empty_install() {
-        let (layout, _source) = temp_layout("install-no-source");
+        let (_dir, layout, _source) = temp_layout("install-no-source");
         let host = Arc::new(FakeHost::new());
         let ctx = Context {
             layout: layout.clone(),

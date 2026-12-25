@@ -1,9 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use s3drive_cache::fetcher::BoxFuture;
@@ -39,14 +38,8 @@ impl BlockFetcher for FakeFetcher {
     }
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("s3drive-cli-pins-{tag}-{nanos}"));
-    std::fs::create_dir_all(&root).unwrap();
-    root
+fn scratch(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("cli-pins-{tag}"))
 }
 
 fn document(root: &Path, pins: &str) -> Config {
@@ -149,7 +142,6 @@ fn a_directory_resolves_to_every_file_below_it() {
         missing.to_string().contains("not in this mount's index"),
         "{missing}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The CLI path against a real index and a real block directory: pin marks
@@ -238,9 +230,6 @@ fn pin_and_unpin_work_on_the_block_directory() {
         "a pin that kept nothing must not read as done: {text}"
     );
     assert!(text.contains("no cached blocks yet"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&other);
 }
 
 /// A mount applies its pin list: the file's blocks are fetched and pinned
@@ -337,8 +326,6 @@ pins = ["photos"]
         skipped.iter().any(|line| line.contains("past the")),
         "a pin that does not fit has to be reported, not half-applied: {skipped:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A cache that came up without its disk layer (an unusable cache root
@@ -389,8 +376,6 @@ async fn a_cache_without_a_disk_layer_refuses_the_whole_pin_list() {
         "every pin in the list is named: {line}"
     );
     assert_eq!(cache.pinned_bytes(), 0, "nothing was pinned");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

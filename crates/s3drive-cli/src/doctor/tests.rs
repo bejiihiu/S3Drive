@@ -27,13 +27,11 @@ drive_letter = "S:"
 namespace = "native"
 "#;
 
-fn temp_config(name: &str, text: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("s3drive-cli-doctor-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_config(name: &str, text: &str) -> (s3drive_testkit::TestDir, PathBuf) {
+    let dir = s3drive_testkit::TestDir::new(&format!("cli-doctor-{name}"));
     let path = dir.join("config.toml");
     std::fs::write(&path, text).unwrap();
-    path
+    (dir, path)
 }
 
 fn free_letters(_: &str) -> bool {
@@ -99,7 +97,7 @@ fn check_named<'a>(report: &'a Report, prefix: &str) -> &'a Check {
 
 #[test]
 fn a_healthy_machine_passes_every_check() {
-    let path = temp_config("healthy", ONE_MOUNT);
+    let (_dir, path) = temp_config("healthy", ONE_MOUNT);
     let report = run(&path, &probes(&free_letters, &reachable, &untouched));
     assert!(report.all_ok(), "{}", report.render());
     assert_eq!(report.warnings(), 0, "{}", report.render());
@@ -114,7 +112,6 @@ fn a_healthy_machine_passes_every_check() {
             .contains("drive letter S: (production): free")
     );
     assert!(report.render().contains("10 checks, 0 failed, 0 warnings"));
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// A mount nobody probed is a volume that will mount and refuse to save, so
@@ -122,7 +119,7 @@ fn a_healthy_machine_passes_every_check() {
 /// failure: a read-only volume is a legitimate setup.
 #[test]
 fn an_unproven_profile_is_a_warning_with_the_recipe() {
-    let path = temp_config("unproven", UNPROVEN_MOUNT);
+    let (_dir, path) = temp_config("unproven", UNPROVEN_MOUNT);
     let report = run(&path, &probes(&free_letters, &reachable, &untouched));
     assert!(report.all_ok(), "{}", report.render());
     assert_eq!(report.warnings(), 1, "{}", report.render());
@@ -135,21 +132,19 @@ fn an_unproven_profile_is_a_warning_with_the_recipe() {
             .contains("s3drive probe --mount production --write"),
         "{check:?}"
     );
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
 fn a_read_only_mount_or_an_accepted_trade_is_not_a_warning() {
-    let readonly = temp_config(
+    let (_readonly_dir, readonly) = temp_config(
         "readonly",
         "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
          drive_letter = \"S:\"\nnamespace = \"native\"\nconsistency = \"readonly\"\n",
     );
     let report = run(&readonly, &probes(&free_letters, &reachable, &untouched));
     assert_eq!(report.warnings(), 0, "{}", report.render());
-    let _ = std::fs::remove_dir_all(readonly.parent().unwrap());
 
-    let unguarded = temp_config(
+    let (_unguarded_dir, unguarded) = temp_config(
         "unconditional",
         "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
          drive_letter = \"S:\"\nnamespace = \"native\"\nunconditional_commits = true\n",
@@ -159,12 +154,11 @@ fn a_read_only_mount_or_an_accepted_trade_is_not_a_warning() {
     let check = check_named(&report, "capabilities");
     assert_eq!(check.level, Level::Pass, "{check:?}");
     assert!(check.detail.contains("unguarded"), "{check:?}");
-    let _ = std::fs::remove_dir_all(unguarded.parent().unwrap());
 }
 
 #[test]
 fn a_taken_letter_and_a_dead_endpoint_are_both_reported() {
-    let path = temp_config("taken", ONE_MOUNT);
+    let (_dir, path) = temp_config("taken", ONE_MOUNT);
     let report = run(&path, &probes(&taken_letters, &unreachable, &untouched));
     assert!(!report.all_ok());
     assert_eq!(report.failures(), 2);
@@ -172,12 +166,11 @@ fn a_taken_letter_and_a_dead_endpoint_are_both_reported() {
     assert!(text.contains("FAIL drive letter S:"), "{text}");
     assert!(text.contains("timed out"), "{text}");
     assert!(text.contains("10 checks, 2 failed, 0 warnings"), "{text}");
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
 fn a_broken_config_stops_before_the_mount_checks() {
-    let path = temp_config(
+    let (_dir, path) = temp_config(
         "broken",
         "[mounts.bad]\nendpoint = \"ftp://x\"\nbucket = \"b\"\n",
     );
@@ -185,7 +178,6 @@ fn a_broken_config_stops_before_the_mount_checks() {
     assert!(!report.all_ok());
     assert_eq!(report.failures(), 1);
     assert_eq!(report.checks.len(), 2, "version and config only");
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -384,7 +376,7 @@ fn the_state_probe_gets_the_mount_and_the_cache_directory() {
             .push(format!("{name}|{}|{}", mount.bucket, cache.display()));
         MountState::default()
     };
-    let path = temp_config(
+    let (_dir, path) = temp_config(
         "probe",
         "[cache]\ndirectory = \"D:/cache\"\n\
          [mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
@@ -396,7 +388,6 @@ fn the_state_probe_gets_the_mount_and_the_cache_directory() {
     assert_eq!(seen.len(), 1);
     assert!(seen[0].starts_with("production|b|"), "{seen:?}");
     assert!(seen[0].ends_with("D:/cache"), "{seen:?}");
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]

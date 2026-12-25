@@ -20,20 +20,14 @@ use s3drive_storage::{
 
 use super::*;
 
-/// A fresh index and staging root per test.
+/// A fresh index and staging root per test; the tree goes when the guard does.
 struct Sandbox {
-    root: PathBuf,
+    root: s3drive_testkit::TestDir,
 }
 
 impl Sandbox {
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!(
-            "s3drive-cli-recovery-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = s3drive_testkit::TestDir::new(&format!("cli-recovery-{tag}"));
         std::fs::create_dir_all(root.join("staging")).unwrap();
         Self { root }
     }
@@ -56,12 +50,6 @@ impl Sandbox {
         let path = self.staging().join(name);
         std::fs::write(&path, vec![7u8; len]).unwrap();
         path
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

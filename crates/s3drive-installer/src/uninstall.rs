@@ -206,8 +206,13 @@ mod tests {
     fn installed(
         name: &str,
         autostart: AutostartMode,
-    ) -> (crate::Layout, std::path::PathBuf, Arc<FakeHost>) {
-        let (layout, source) = temp_layout(name);
+    ) -> (
+        s3drive_testkit::TestDir,
+        crate::Layout,
+        std::path::PathBuf,
+        Arc<FakeHost>,
+    ) {
+        let (dir, layout, source) = temp_layout(name);
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let mut plan = sample_plan(autostart);
@@ -219,12 +224,12 @@ mod tests {
         };
         install(&ctx, &request).unwrap();
         std::fs::create_dir_all(layout.default_cache_dir()).unwrap();
-        (layout, source, host)
+        (dir, layout, source, host)
     }
 
     #[test]
     fn uninstall_removes_the_service_the_task_the_keys_and_the_config() {
-        let (layout, source, host) = installed("uninstall-full", AutostartMode::Service);
+        let (_dir, layout, source, host) = installed("uninstall-full", AutostartMode::Service);
         let ctx = context(&layout, &source, &host, true);
         let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
         assert!(report.all_ok(), "{}", report.render());
@@ -238,7 +243,7 @@ mod tests {
 
     #[test]
     fn uninstall_can_keep_the_config_and_the_cache() {
-        let (layout, source, host) = installed("uninstall-keep", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("uninstall-keep", AutostartMode::LogonTask);
         let ctx = context(&layout, &source, &host, true);
         let options = UninstallOptions {
             keep_config: true,
@@ -257,7 +262,7 @@ mod tests {
 
     #[test]
     fn uninstall_sweeps_the_per_program_copies_of_older_releases() {
-        let (layout, source, host) = installed("uninstall-legacy", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) = installed("uninstall-legacy", AutostartMode::LogonTask);
         std::fs::write(layout.bin_dir().join("installer.exe"), b"old setup").unwrap();
         std::fs::write(layout.bin_dir().join("updater.exe"), b"old updater").unwrap();
         let ctx = context(&layout, &source, &host, true);
@@ -269,7 +274,7 @@ mod tests {
 
     #[test]
     fn uninstall_of_an_uninstalled_machine_is_a_no_op() {
-        let (layout, source) = temp_layout("uninstall-absent");
+        let (_dir, layout, source) = temp_layout("uninstall-absent");
         let host = Arc::new(FakeHost::new());
         let ctx = context(&layout, &source, &host, true);
         let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
@@ -285,7 +290,8 @@ mod tests {
 
     #[test]
     fn a_cache_outside_the_install_root_is_never_deleted() {
-        let (layout, source, host) = installed("uninstall-foreign-cache", AutostartMode::LogonTask);
+        let (_dir, layout, source, host) =
+            installed("uninstall-foreign-cache", AutostartMode::LogonTask);
         let outside = std::env::temp_dir().join("s3drive-installer-foreign-cache");
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
@@ -303,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_service_uninstall_without_elevation_reports_what_is_missing() {
-        let (layout, source, host) = installed("uninstall-no-admin", AutostartMode::Service);
+        let (_dir, layout, source, host) = installed("uninstall-no-admin", AutostartMode::Service);
         let ctx = context(&layout, &source, &host, false);
         let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
         assert!(!report.all_ok());

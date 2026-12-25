@@ -298,14 +298,8 @@ mod tests {
         .unwrap()
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "s3drive-cli-conflicts-{tag}-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(tag: &str) -> s3drive_testkit::TestDir {
+        s3drive_testkit::TestDir::new(&format!("cli-conflicts-{tag}"))
     }
 
     /// A parked conflict with both copies, as the engine leaves it.

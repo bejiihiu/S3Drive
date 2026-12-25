@@ -82,4 +82,5 @@ metrics = [
 ]
 
 [dev-dependencies]
+s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

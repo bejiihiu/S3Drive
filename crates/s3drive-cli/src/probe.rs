@@ -367,11 +367,8 @@ mod tests {
         }
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("s3drive-cli-probe-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> s3drive_testkit::TestDir {
+        s3drive_testkit::TestDir::new(&format!("cli-probe-{name}"))
     }
 
     #[test]
@@ -447,7 +444,6 @@ mod tests {
                 .count(),
             1
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

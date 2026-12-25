@@ -39,18 +39,8 @@ fn not_installed() -> ServiceManager {
 
 /// A scratch tree with the config inside it, so the cache directory the
 /// document names is a directory no machine has ever written to.
-fn tree(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "s3drive-cli-status-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tree(tag: &str) -> s3drive_testkit::TestDir {
+    s3drive_testkit::TestDir::new(&format!("cli-status-{tag}"))
 }
 
 fn config_with(root: &Path, mounts: &str) -> PathBuf {
@@ -94,7 +84,6 @@ fn reports_config_mounts_service_and_cache() {
         text.contains("index:") && text.contains("not created yet"),
         "the engine block is part of the screen: {text}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -105,7 +94,6 @@ fn missing_config_and_missing_service_are_reported_not_fatal() {
     assert!(text.contains("not created yet"), "{text}");
     assert!(text.contains("service:  not installed"), "{text}");
     assert!(!text.contains("engine:"), "no config, no mounts: {text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -118,7 +106,6 @@ fn an_invalid_config_is_a_failure_with_its_reason() {
     assert!(text.contains("invalid configuration"), "{text}");
     assert!(text.contains("endpoint"), "{text}");
     assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -130,7 +117,6 @@ fn a_name_no_mount_answers_to_is_a_message_not_an_empty_screen() {
     let text = error.to_string();
     assert!(text.contains("no mount named \"staging\""), "{text}");
     assert!(text.contains("production"), "{text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -147,7 +133,6 @@ fn one_name_shows_one_mount() {
     let text = report(&path, &layout, &running(), Some("second")).unwrap();
     assert!(text.contains("engine:   second"), "{text}");
     assert!(!text.contains("engine:   first"), "{text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The engine block against a real index: a journal operation and a staged
@@ -192,7 +177,6 @@ fn the_engine_block_reads_a_live_index() {
     assert!(text.contains("no open conflicts"), "{text}");
     assert!(text.contains("no block cache yet"), "{text}");
     assert!(text.contains("no recovery pass recorded"), "{text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -257,7 +241,6 @@ fn a_conflict_and_a_staged_file_show_up_in_the_engine_block() {
         !text.contains("conflicts: no open conflicts"),
         "a parked conflict is open: {text}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -302,7 +285,6 @@ fn the_json_document_parses_and_carries_the_same_fields() {
         engine["cache"]["write_failures"].is_null(),
         "only a live engine knows that counter: {engine}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -428,5 +410,4 @@ fn a_cache_directory_that_cannot_be_read_is_unknown_and_not_fatal() {
     std::fs::write(root.join("cache"), b"not a directory").unwrap();
     let text = report(&path, &layout, &running(), None).unwrap();
     assert!(text.contains("engine:   production"), "{text}");
-    let _ = std::fs::remove_dir_all(&root);
 }
