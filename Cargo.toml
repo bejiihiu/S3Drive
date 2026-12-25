@@ -101,6 +101,11 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 # update checks: blocking HTTPS client, same rustls/aws-lc-rs stack as the S3 SDK
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
+# testing
+# property tests for the capacity invariants (and later for placement). dev-only:
+# it never reaches the shipped binary. MIT OR Apache-2.0, MSRV 1.88.
+proptest = "1.12.0"
+
 # cache / rate limiting
 moka = { version = "0.12.16", features = ["future"] }
 governor = { version = "0.10.4", default-features = false, features = ["std", "jitter"] }

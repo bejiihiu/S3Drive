@@ -13,3 +13,6 @@ workspace = true
 s3drive-pool = { path = "../s3drive-pool" }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
