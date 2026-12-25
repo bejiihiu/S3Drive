@@ -20,8 +20,8 @@
 //!
 //! ## Bounded, and why one page at a time
 //!
-//! The pass keeps a page budget ([`ImportOptions::max_pages`]) so a bucket that keeps
-//! claiming another page cannot run for ever, and it checks cancellation between
+//! The pass keeps a page budget ([`crate::import::ImportOptions::max_pages`]) so a bucket
+//! that keeps claiming another page cannot run for ever, and it checks cancellation between
 //! pages. [`MAX_PAGES_IN_FLIGHT`] is the ceiling on listings on the wire: a single
 //! member's listing is a *chain* — page N+1's token only exists once page N answered —
 //! so a walk holds one listing in flight at a time, and four is what a fan-out over

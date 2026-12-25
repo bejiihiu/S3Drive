@@ -14,7 +14,7 @@
 //! Three phases per batch of scanned keys, and the boundary between them is the rule
 //! "no transaction is ever held across a member call":
 //!
-//! 1. **decide** — one catalog *read* of the whole batch ([`super::decide`]): for each
+//! 1. **decide** — one catalog *read* of the whole batch (the `decide` module): for each
 //!    key, does the pool know it, is this member's copy the same one, and if not, where
 //!    the policy puts it. Nothing is written.
 //! 2. **move** — the only member calls of the pass: a copy needs the bytes, and a

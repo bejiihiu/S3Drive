@@ -45,6 +45,12 @@ pub fn member_namespace(member: &MemberId) -> String {
 }
 
 /// The catalog key a member's `raw` key is exposed at.
+///
+/// Applied evenly, with one consequence worth knowing: a key that is *already* under the
+/// member's namespace (`foreign/<member>/…`) resolves to
+/// `foreign/<member>/foreign/<member>/…` when it conflicts, because the rule does not
+/// special-case its own output. Refusing there would be a second rule with a second
+/// reason; a doubled prefix is visible in the report and harmless.
 #[must_use]
 pub fn namespace_key(member: &MemberId, raw: &str) -> String {
     format!("{IMPORT_NAMESPACE}{}/{raw}", member.as_str())
