@@ -10,6 +10,9 @@
 
 use s3drive_provider_s3::probe::{ProbeCheck, ProbeReport, ProbeRequest, ProbeState};
 
+use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_pool::MemberHealth;
+
 use super::command::{CreateArgs, MemberArgs, MemberCommand, NewMember, ProbeArgs, UpdateArgs};
 use super::fixtures::*;
 use super::run_report;
@@ -407,4 +410,48 @@ fn a_member_that_does_not_answer_is_exit_21() {
         pool_document(),
         "no capabilities were recorded"
     );
+}
+
+/// `pool member probe` is the operator's way to bring a member back: a probe that
+/// answers clears `offline` in the catalog, and one that does not sets it. Neither
+/// touches a catalog that was never created.
+#[test]
+fn probe_restores_and_drops_a_members_health_in_the_catalog() {
+    let fixture = Fixture::new("probe-health");
+    let context = fixture.document(&pool_document());
+
+    // a catalog exists (the pool was opened once) and aws was marked offline
+    let document = s3drive_config::Config::from_toml_str(&pool_document()).unwrap();
+    let pool = document.pool.unwrap().to_pool().unwrap();
+    let path = context.catalog_path("prod");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut catalog = PoolCatalog::open(&path, PoolMeta::new("prod"), NOW).unwrap();
+    catalog.sync_members(&pool.members, NOW).unwrap();
+    catalog
+        .set_health("aws", MemberHealth::Offline, NOW)
+        .unwrap();
+
+    let args = ProbeArgs {
+        pool: "prod".to_owned(),
+        id: Some("aws".to_owned()),
+    };
+
+    // a probe that answers brings it back
+    super::member::probe(&context, &args, &measured).unwrap();
+    assert_eq!(health_at(&path, "aws"), "healthy");
+
+    // and one that does not answer takes it offline again
+    let down = |_: &ProbeRequest| Err("connection refused".to_owned());
+    super::member::probe(&context, &args, &down).unwrap();
+    assert_eq!(health_at(&path, "aws"), "offline");
+}
+
+/// A member's health, read fresh from the catalog file the probe wrote to.
+fn health_at(path: &std::path::Path, member: &str) -> String {
+    PoolCatalog::open(path, PoolMeta::new("prod"), NOW)
+        .unwrap()
+        .member(member)
+        .unwrap()
+        .unwrap()
+        .health
 }

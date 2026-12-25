@@ -24,10 +24,11 @@ use super::document;
 use super::error::PoolError;
 use super::{Context, Report, load_document, pool_of, shown};
 use crate::error::{CliError, Outcome};
+use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
 use s3drive_config::pool::{MetadataSection, PoolMember};
 use s3drive_config::{Config, PoolConfig};
 use s3drive_credentials::{Keys, Scope};
-use s3drive_pool::{FailureDomain, MemberMode, ProviderKind};
+use s3drive_pool::{FailureDomain, MemberHealth, MemberMode, ProviderKind};
 
 /// A refusal that means "the pool document is invalid", naming the key.
 fn document_error(message: impl std::fmt::Display) -> CliError {
@@ -317,6 +318,7 @@ pub(crate) fn probe(
     let mut lines = String::new();
     let mut unreachable: Vec<String> = Vec::new();
     let mut measured = 0usize;
+    let mut healths: Vec<(String, MemberHealth)> = Vec::new();
     for id in &targets {
         let Some(index) = pool.members.iter().position(|member| &member.id == id) else {
             continue;
@@ -345,18 +347,25 @@ pub(crate) fn probe(
                 lines.push_str(&format!("{id}: measured {}\n", verdict(&report)));
                 pool.members[index].capabilities = profile;
                 measured += 1;
+                healths.push((id.clone(), MemberHealth::Healthy));
             }
             Err(reason) => {
                 unreachable.push(id.clone());
                 lines.push_str(&format!("{id}: did not answer: {reason}\n"));
+                healths.push((id.clone(), MemberHealth::Offline));
             }
         }
     }
 
+    // the catalog is where placement and Explorer read a member's health, so a probe
+    // is the one thing that can clear `offline`. Written only when a catalog already
+    // exists: measuring an endpoint does not bring one into being.
+    let health_lines = record_probe_health(context, &pool, &healths);
+
     if measured == 0 {
         return Ok(Report {
             text: format!(
-                "pool:     {} -- nothing was measured and the document was left alone\n{lines}",
+                "pool:     {} -- nothing was measured and the document was left alone\n{lines}{health_lines}",
                 pool.name
             ),
             outcome: Outcome::new(super::error::EXIT_MEMBER_UNREACHABLE),
@@ -368,7 +377,7 @@ pub(crate) fn probe(
         &config,
         &pool,
         &format!(
-            "{lines}{} member{} measured, capabilities recorded\n",
+            "{lines}{health_lines}{} member{} measured, capabilities recorded\n",
             measured,
             if measured == 1 { "" } else { "s" }
         ),
@@ -421,6 +430,50 @@ fn credentials_of(
         access_key: keys.access_key().to_owned(),
         secret_key: keys.secret_key().to_owned(),
     }))
+}
+
+/// Write a probe's verdict into the pool catalog, when a catalog exists.
+///
+/// A probe that answered clears `offline`; one that did not sets it. Only the catalog
+/// row moves here — the document's capabilities are `probe`'s other half. The write is
+/// skipped when there is no catalog: probing an endpoint must not create the file a
+/// mount owns.
+///
+/// The lines it returns are warnings, never a failure: the probe's job is measuring,
+/// and a catalog that will not take the row must not turn a good measurement into an
+/// error.
+fn record_probe_health(
+    context: &Context,
+    pool: &PoolConfig,
+    healths: &[(String, MemberHealth)],
+) -> String {
+    if healths.is_empty() {
+        return String::new();
+    }
+    let path = context.catalog_path(&pool.name);
+    if !path.exists() {
+        return String::new();
+    }
+    let mut catalog = match PoolCatalog::open(
+        &path,
+        PoolMeta::new(pool.name.clone()),
+        context.now_ms,
+    ) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return format!(
+                "member health was not recorded: the pool catalog at {} would not open: {error}\n",
+                shown(&path)
+            );
+        }
+    };
+    let mut lines = String::new();
+    for (id, health) in healths {
+        if let Err(error) = catalog.set_health(id, *health, context.now_ms) {
+            lines.push_str(&format!("{id}: health not recorded: {error}\n"));
+        }
+    }
+    lines
 }
 
 // ---------------------------------------------------------------------------

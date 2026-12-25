@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use s3drive_capacity::CapacityMode;
 use s3drive_catalog::federation::journal::{self, NewIntent};
-use s3drive_catalog::federation::{JournalOp, PoolCatalog, PoolMeta};
+use s3drive_catalog::federation::objects::{CommittedLocation, CommittedPut, commit_put};
+use s3drive_catalog::federation::{JournalOp, LocationRole, ObjectOrigin, PoolCatalog, PoolMeta};
 use s3drive_config::{ByteSize, Config, PoolConfig};
 use s3drive_core::{ObjectKey, WriteCondition};
 use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
 use s3drive_federation::CapacitySource as _;
 use s3drive_namespace::ManagedConfig;
-use s3drive_pool::MemberId;
+use s3drive_pool::{MemberHealth, MemberId};
 use s3drive_storage::{ObjectStore, PutRequest};
 use s3drive_testkit::TestDir;
 use s3drive_winfsp::volume::VolumeCapacity as _;
@@ -85,14 +86,29 @@ struct Fixture {
 
 impl Fixture {
     fn new(limit: Option<u64>) -> Self {
+        Self::with_profiles(
+            limit,
+            MemberProfile::new("aws").domain("aws"),
+            MemberProfile::new("cold").domain("cold"),
+        )
+    }
+
+    /// The same fixture, with the members' own behaviour chosen by the test — a fake
+    /// member can be told its bucket is nearly full, which is what a write path that has
+    /// to mark a member `full` needs.
+    fn with_profiles(
+        limit: Option<u64>,
+        aws_profile: MemberProfile,
+        cold_profile: MemberProfile,
+    ) -> Self {
         let document = document(limit);
         let pool = document.to_pool().unwrap();
         let dir = TestDir::new("cli-pool-mount");
         let catalog_path = dir.join("pools/bulk/catalog.db");
         let catalog = open_catalog(&catalog_path, "bulk", NOW).unwrap();
 
-        let aws = Arc::new(FakeMember::new(MemberProfile::new("aws").domain("aws")));
-        let cold = Arc::new(FakeMember::new(MemberProfile::new("cold").domain("cold")));
+        let aws = Arc::new(FakeMember::new(aws_profile));
+        let cold = Arc::new(FakeMember::new(cold_profile));
         let fleet = vec![
             Member {
                 spec: pool.member(&id("aws")).unwrap().clone(),
@@ -129,16 +145,65 @@ impl Fixture {
         }
     }
 
+    fn fake(&self, member: &str) -> &FakeMember {
+        match member {
+            "aws" => self.aws.as_ref(),
+            "cold" => self.cold.as_ref(),
+            other => panic!("the fixture has no member {other}"),
+        }
+    }
+
     /// One object through the seam, the way a commit would write it.
     async fn put(&self, key: &str, bytes: &[u8]) {
-        let object = ObjectKey::new(key).unwrap();
-        let mut request = PutRequest::new(object, Bytes::copy_from_slice(bytes));
-        // every pool write carries a condition: the fake members honour it
-        request.condition = WriteCondition::CreateNew;
         self.store
-            .put(request, CancellationToken::new())
+            .put(put_request(key, bytes), CancellationToken::new())
             .await
             .unwrap();
+    }
+
+    /// As [`Self::put`], keeping the refusal the pool gave.
+    async fn put_err(&self, key: &str, bytes: &[u8]) -> s3drive_storage::StorageError {
+        self.store
+            .put(put_request(key, bytes), CancellationToken::new())
+            .await
+            .unwrap_err()
+    }
+
+    /// Put an object's bytes on one member and the catalog row that points at them —
+    /// what a completed write leaves behind, without the placement question.
+    fn seed_on(&self, member: &str, key: &str, bytes: &[u8]) {
+        let etag = self.fake(member).put_external(key, bytes);
+        let mut put = CommittedPut::new(key, bytes.len() as u64, ObjectOrigin::Created, NOW);
+        put.copies_expected = 1;
+        let mut location = CommittedLocation::new(member, key, LocationRole::Primary);
+        location.member_etag = Some(etag);
+        location.member_size = Some(bytes.len() as u64);
+        put.locations.push(location);
+        self.catalog
+            .lock()
+            .unwrap()
+            .write(|tx| commit_put(tx, put))
+            .unwrap();
+    }
+
+    /// Record a member's health the way a probe or the write path would.
+    fn set_health(&self, member: &str, health: MemberHealth) {
+        self.catalog
+            .lock()
+            .unwrap()
+            .set_health(member, health, NOW)
+            .unwrap();
+    }
+
+    /// A member's health as the catalog spells it.
+    fn health(&self, member: &str) -> String {
+        self.catalog
+            .lock()
+            .unwrap()
+            .member(member)
+            .unwrap()
+            .unwrap()
+            .health
     }
 
     /// The wreckage a crash leaves: an intent that was written and never
@@ -168,6 +233,14 @@ impl Fixture {
 
 fn id(raw: &str) -> MemberId {
     MemberId::new(raw).unwrap()
+}
+
+/// A pool write request: the caller's condition is `CreateNew`, which every fake member
+/// here honours.
+fn put_request(key: &str, bytes: &[u8]) -> PutRequest {
+    let mut request = PutRequest::new(ObjectKey::new(key).unwrap(), Bytes::copy_from_slice(bytes));
+    request.condition = WriteCondition::CreateNew;
+    request
 }
 
 fn config() -> Config {
@@ -379,4 +452,97 @@ fn a_read_only_mount_settles_nothing() {
     // it refuses on, and this is the same count
     assert_eq!(open_intents(&fixture.catalog_path).unwrap(), 1);
     assert!(!Recovery::Off.settles());
+}
+
+/// A member that refuses a write for space is `full` in the catalog, and the next
+/// placement stops offering it — the refusal names the member, so the operator can see
+/// which one went full.
+#[test]
+fn a_write_refused_for_space_marks_the_member_full_and_placement_skips_it() {
+    // aws is at its own ceiling: every put is refused `InsufficientCapacity`
+    let fixture = Fixture::with_profiles(
+        Some(1_000),
+        MemberProfile::new("aws").domain("aws").capacity_bytes(10),
+        MemberProfile::new("cold").domain("cold"),
+    );
+    // the pool starts knowing only aws can take this write; cold is out until it comes back
+    fixture.set_health("cold", MemberHealth::Offline);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let first = fixture.put_err("objects/one", &[7u8; 400]).await;
+        assert!(
+            matches!(
+                first,
+                s3drive_storage::StorageError::InsufficientCapacity { ref member, .. }
+                    if member == "aws"
+            ),
+            "the refusal names the full member: {first:?}"
+        );
+        assert_eq!(
+            fixture.health("aws"),
+            "full",
+            "the refusal is the catalog's fact, not just the store's memory"
+        );
+
+        // cold comes back and the retry has to land there, not on the full member
+        fixture.set_health("cold", MemberHealth::Healthy);
+        fixture.put("objects/one", &[7u8; 400]).await;
+        assert_eq!(fixture.aws.object_count(), 0, "aws is skipped");
+        assert_eq!(fixture.cold.object_count(), 1, "the retry lands on cold");
+    });
+}
+
+/// An offline member stops being offered space in the capacity view, and the volume's
+/// free number drops by its share — but the bytes it still holds stay counted as used.
+#[test]
+fn an_offline_member_stops_offering_space_but_still_counts_its_bytes() {
+    let fixture = Fixture::new(Some(1_000));
+    // one object on aws, written behind the seam like a completed put
+    fixture.seed_on("aws", "objects/one", &[7u8; 400]);
+    fixture.set_health("aws", MemberHealth::Offline);
+
+    let view = fixture.capacity.view(NOW).unwrap();
+    assert_eq!(view.totals.total, Some(2_000), "total does not shrink");
+    assert_eq!(
+        view.totals.used, 400,
+        "the bytes are still there, so they are used"
+    );
+    assert_eq!(
+        view.totals.free, 1_000,
+        "only cold's free space is reachable; aws offers nothing"
+    );
+    assert_eq!(fixture.capacity.free(), 1_000);
+    let eligible: Vec<_> = view.write_eligible().cloned().collect();
+    assert_eq!(eligible, [id("cold")]);
+}
+
+/// A pool whose members are all offline shows `0` free (not a fake number) and a create
+/// says why — naming an offline member — instead of failing with a made-up "disk full".
+#[test]
+fn a_pool_with_every_member_offline_shows_zero_free_and_says_why() {
+    let fixture = Fixture::new(Some(1_000));
+    fixture.seed_on("aws", "objects/one", &[7u8; 400]);
+    fixture.set_health("aws", MemberHealth::Offline);
+    fixture.set_health("cold", MemberHealth::Offline);
+
+    let view = fixture.capacity.view(NOW).unwrap();
+    assert_eq!(
+        view.totals.free, 0,
+        "nothing is reachable, so nothing is free"
+    );
+    assert_eq!(view.totals.total, Some(2_000));
+    assert_eq!(view.totals.used, 400);
+    assert_eq!(fixture.capacity.free(), 0);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let error = runtime.block_on(fixture.put_err("objects/two", &[7u8; 10]));
+    assert!(
+        matches!(error, s3drive_storage::StorageError::Unavailable { .. }),
+        "an unreachable pool is not a full one: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("offline"),
+        "the refusal says the member is offline: {error}"
+    );
 }

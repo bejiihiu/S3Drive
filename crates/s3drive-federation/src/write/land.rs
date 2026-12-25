@@ -3,6 +3,8 @@
 //! Steps 4 to 8 of the write order the parent module documents, plus the two entry points
 //! the seam calls. The [`Plan`] this executes was decided by [`super::plan`].
 
+use std::time::{Duration, Instant};
+
 use s3drive_capacity::{AdmissionRequest, CapacityError, PoolLimits, admit};
 use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::ledger::{
@@ -15,7 +17,7 @@ use s3drive_catalog::federation::{
     Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState,
 };
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ObjectKey, PutOutcome, WriteCondition};
-use s3drive_pool::{MemberHealth, MemberId, OnReplicaFailure};
+use s3drive_pool::{ErrorKind, HealthOutcome, MemberHealth, MemberId, OnReplicaFailure};
 use s3drive_storage::{DeleteRequest, HeadRequest, PutRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
@@ -323,27 +325,36 @@ async fn write_copy(
     };
 
     // step 6: the bytes, outside any transaction
+    let started = Instant::now();
     let answer = member
         .object_store()
         .put(member_request, cancel.clone())
         .await;
+    let latency = started.elapsed();
 
     match answer {
-        Ok(outcome) if outcome.size == size => Ok(Landed {
-            target: CopyTarget {
-                member: target.member.clone(),
-                physical_key: target.physical_key.clone(),
-                role: target.role,
-                recorded_etag: target.recorded_etag.clone(),
-            },
-            intent,
-            reservation,
-            member_etag: outcome
-                .revision
-                .etag
-                .as_ref()
-                .map(|etag| etag.as_str().to_owned()),
-        }),
+        Ok(outcome) if outcome.size == size => {
+            // the member took the bytes: one success on its health record, which is what
+            // pays for a recovery after a spell of failures
+            store
+                .note_call(&target.member, HealthOutcome::Ok { latency }, now)
+                .await;
+            Ok(Landed {
+                target: CopyTarget {
+                    member: target.member.clone(),
+                    physical_key: target.physical_key.clone(),
+                    role: target.role,
+                    recorded_etag: target.recorded_etag.clone(),
+                },
+                intent,
+                reservation,
+                member_etag: outcome
+                    .revision
+                    .etag
+                    .as_ref()
+                    .map(|etag| etag.as_str().to_owned()),
+            })
+        }
         Ok(outcome) => {
             // a member that answers a different size than it was sent is not a member
             // whose numbers the ledger may adopt
@@ -362,9 +373,12 @@ async fn write_copy(
         }
         Err(error) => {
             if matches!(error, StorageError::InsufficientCapacity { .. }) {
-                // §4.5: a member that refuses for space is full until somebody clears the
-                // flag, and placement must stop choosing it
-                member.set_health(MemberHealth::Full);
+                // a provider that refused for space is `full` until somebody clears the
+                // flag, and placement must stop choosing it — this is the one health state
+                // the error-rate tracker cannot infer, so it is set from the refusal itself
+                store
+                    .mark_health(&target.member, MemberHealth::Full, now)
+                    .await;
             }
             // an error is not a verdict about the bytes. The member may have stored them
             // and lost the answer (a reset connection, a killed process, a timeout that
@@ -382,18 +396,45 @@ async fn write_copy(
                 None
             };
             match decided {
-                Some(member_etag) => Ok(Landed {
-                    target: CopyTarget {
-                        member: target.member.clone(),
-                        physical_key: target.physical_key.clone(),
-                        role: target.role,
-                        recorded_etag: target.recorded_etag.clone(),
-                    },
-                    intent,
-                    reservation,
-                    member_etag,
-                }),
+                Some(member_etag) => {
+                    // the follow-up head was answered: whatever the put's answer was, the
+                    // member is up, and this call is a success for its health
+                    store
+                        .note_call(
+                            &target.member,
+                            HealthOutcome::Ok {
+                                latency: Duration::ZERO,
+                            },
+                            now,
+                        )
+                        .await;
+                    Ok(Landed {
+                        target: CopyTarget {
+                            member: target.member.clone(),
+                            physical_key: target.physical_key.clone(),
+                            role: target.role,
+                            recorded_etag: target.recorded_etag.clone(),
+                        },
+                        intent,
+                        reservation,
+                        member_etag,
+                    })
+                }
                 None => {
+                    if let Some(kind) = fault_of(&error) {
+                        // a run of these is what takes a member `degraded` and then
+                        // `offline`; the tracker's thresholds decide when
+                        store
+                            .note_call(
+                                &target.member,
+                                HealthOutcome::Err {
+                                    kind,
+                                    at: Instant::now(),
+                                },
+                                now,
+                            )
+                            .await;
+                    }
                     release(store, &reservation).await;
                     finish_best_effort(store, intent, IntentOutcome::Failed, now).await;
                     Err(error)
@@ -401,6 +442,31 @@ async fn write_copy(
             }
         }
     }
+}
+
+/// Which failures say something about the member rather than about the request.
+///
+/// Only the shapes a working member would not produce: an unreachable member, a timeout,
+/// a 5xx, a throttle. A precondition, a checksum mismatch, a bad request and a full
+/// member are all answers from a member that is up, so they must not move health — the
+/// full case is `mark_health`'s, from the refusal itself.
+fn fault_of(error: &StorageError) -> Option<ErrorKind> {
+    match error {
+        StorageError::Unavailable { .. } => Some(ErrorKind::Transport),
+        StorageError::Provider { code, .. } if error.is_retryable() => match code.as_deref() {
+            Some(code) if is_throttle(code) => Some(ErrorKind::Throttled),
+            _ => Some(ErrorKind::Server),
+        },
+        _ => None,
+    }
+}
+
+/// Codes that mean "the member asked us to slow down", as opposed to "the member broke".
+fn is_throttle(code: &str) -> bool {
+    matches!(
+        code,
+        "SlowDown" | "RequestThrottled" | "Throttling" | "ThrottlingException" | "429"
+    )
 }
 
 /// Did this put failure leave the bytes undecided?

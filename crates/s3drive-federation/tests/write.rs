@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rusqlite::Connection;
@@ -28,8 +29,9 @@ use s3drive_federation::{
 };
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{
-    ConditionalWriteSupport, Endpoint, HostPolicy, MemberHealth, MemberId, MemberLifecycle,
-    MemberSet, MemberSpec, MetadataPolicy, OnReplicaFailure, Pool, PoolId, ProviderKind,
+    ConditionalWriteSupport, Endpoint, ErrorKind, HealthOutcome, HostPolicy, MemberHealth,
+    MemberId, MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, OnReplicaFailure, Pool,
+    PoolId, ProviderKind,
 };
 use s3drive_replication::status_of;
 use s3drive_storage::{
@@ -239,6 +241,21 @@ impl Harness {
             use rusqlite::OptionalExtension as _;
             conn.query_row(
                 "SELECT indexed_used FROM capacity WHERE member_id = ?1",
+                [member],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+        })
+    }
+
+    /// A member's health as the catalog records it.
+    fn health(&self, member: &str) -> String {
+        let member = member.to_owned();
+        self.query(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            conn.query_row(
+                "SELECT health FROM members WHERE id = ?1",
                 [member],
                 |row| row.get(0),
             )
@@ -1210,4 +1227,67 @@ async fn a_delete_naming_a_stale_revision_is_refused() {
         Some((1, "live".to_owned())),
         "the object is untouched"
     );
+}
+
+/// A run of failed calls takes a member `offline` in the catalog, and a run of successes
+/// brings it back. The write count is the transition, not the call: the tracker's own
+/// thresholds are the gate, so twenty failures are one row write, not twenty.
+#[tokio::test]
+async fn a_run_of_failures_takes_a_member_offline_and_successes_bring_it_back() {
+    let harness = Harness::simple().await;
+    let aws = MemberId::new(CONTROL).unwrap();
+    let now = 5_000;
+
+    assert_eq!(harness.health(CONTROL), "healthy", "nobody measured it yet");
+
+    // a couple of failures are not an outage
+    for _ in 0..3 {
+        harness
+            .store
+            .note_call(
+                &aws,
+                HealthOutcome::Err {
+                    kind: ErrorKind::Transport,
+                    at: Instant::now(),
+                },
+                now,
+            )
+            .await;
+    }
+    assert_ne!(
+        harness.health(CONTROL),
+        "offline",
+        "a few faults are not offline"
+    );
+
+    // a sustained run is
+    for _ in 0..25 {
+        harness
+            .store
+            .note_call(
+                &aws,
+                HealthOutcome::Err {
+                    kind: ErrorKind::Transport,
+                    at: Instant::now(),
+                },
+                now,
+            )
+            .await;
+    }
+    assert_eq!(harness.health(CONTROL), "offline");
+
+    // and a sustained run of successes pays for the recovery
+    for _ in 0..60 {
+        harness
+            .store
+            .note_call(
+                &aws,
+                HealthOutcome::Ok {
+                    latency: Duration::from_millis(3),
+                },
+                now,
+            )
+            .await;
+    }
+    assert_eq!(harness.health(CONTROL), "healthy");
 }
