@@ -13,7 +13,6 @@ use s3drive_pool::{
 use super::{capacity_error, corrupt_member, object_row, storage_from_store};
 use crate::FederatedStore;
 use crate::router::{self, Route};
-use s3drive_capacity::free_of;
 use s3drive_catalog::federation::LocationRole;
 use s3drive_core::ObjectKey;
 use s3drive_storage::StorageError;
@@ -122,8 +121,9 @@ fn strategy_of(store: &FederatedStore, rule: RuleRef) -> Strategy {
 
 /// Every member the pool holds, as the placement chooser wants them.
 ///
-/// The numbers come from the store's capacity source — the same one `pool status` reads —
-/// so placement and the per-part room check cannot disagree about how full a member is.
+/// The list is [`crate::candidates::of`]'s — the same builder the whole-object put uses —
+/// over the store's capacity source, so the two write paths cannot disagree about a
+/// member's free space, its price or its object ceiling.
 async fn candidates(
     store: &FederatedStore,
     now: u64,
@@ -133,31 +133,5 @@ async fn candidates(
         .capacity()
         .view(now)
         .map_err(|error| capacity_error(&error))?;
-    let mut candidates = Vec::with_capacity(view.members.len());
-    for member in &view.members {
-        let Some(spec) = store.pool().member(&member.capacity.id) else {
-            continue;
-        };
-        candidates.push(PlacementCandidate {
-            id: member.capacity.id.clone(),
-            health: member.health,
-            lifecycle: member.lifecycle,
-            free: free_of(&member.capacity, &limits),
-            total: s3drive_capacity::member_total(&member.capacity, &limits),
-            weight: spec.weight,
-            // the placement engine feeds this from real calls; this path made none
-            latency_ema_micros: None,
-            cost_micros_per_gib_month: spec
-                .cost
-                .has_figures()
-                .then_some(spec.cost.storage_per_gib_month_micros),
-            // the multipart ceiling needs a part size this seam does not carry; the part
-            // path enforces the member's `max_parts` instead (see the module doc)
-            max_object_bytes: spec.max_object_bytes.unwrap_or(u64::MAX),
-            multipart: spec.supports_multipart,
-            conditional_writes: spec.conditional_writes,
-            current_copies: 0,
-        });
-    }
-    Ok(candidates)
+    Ok(crate::candidates::of(store, &view, &limits))
 }

@@ -437,7 +437,13 @@ impl Store {
                 total: spec.capacity_limit,
                 weight: spec.weight,
                 latency_ema_micros: None,
-                cost_micros_per_gib_month: Some(spec.cost.storage_per_gib_month_micros),
+                // an unpriced member is not "free of charge": None is what the
+                // strategy reads as "cannot be scored", the same rule the write path
+                // applies through its own builder
+                cost_micros_per_gib_month: spec
+                    .cost
+                    .has_figures()
+                    .then_some(spec.cost.storage_per_gib_month_micros),
                 max_object_bytes: spec.max_object_bytes.unwrap_or(u64::MAX),
                 multipart: spec.supports_multipart,
                 conditional_writes: spec.conditional_writes,

@@ -56,6 +56,7 @@
 
 #![warn(missing_docs)]
 
+mod candidates;
 pub mod caps;
 mod commit;
 mod evidence;
