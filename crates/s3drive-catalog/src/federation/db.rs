@@ -283,7 +283,54 @@ impl PoolCatalog {
     where
         E: From<rusqlite::Error>,
     {
-        let mut transaction = self.conn_mut().transaction()?;
+        self.write_with(TransactionBehavior::Deferred, f)
+    }
+
+    /// Open one `BEGIN IMMEDIATE` transaction, run `f`, and commit it when `f`
+    /// answers `Ok`.
+    ///
+    /// Same contract as [`Self::write`] with one difference that matters to a
+    /// commit which *validates a version*: sqlite takes the write lock when the
+    /// transaction opens, not at its first mutating statement.
+    ///
+    /// A `DEFERRED` transaction reads a snapshot and only then asks for the
+    /// write lock. When another connection commits in that window the upgrade is
+    /// refused by sqlite (`SQLITE_BUSY_SNAPSHOT`) — or, outside WAL, the whole
+    /// transaction waits and can time out — and the version it validated was the
+    /// one from *before* that writer. `IMMEDIATE` makes the read and the write
+    /// one lock window, so "the object is still at revision N" is still true
+    /// when the transaction commits: the other writer either finished before the
+    /// check or waits behind it (the connection's own `busy_timeout`, 5 s).
+    ///
+    /// The cost is that the write lock is held from the first statement rather
+    /// than from the first write; every caller of this door commits something, so
+    /// it would take that lock anyway. Read-only work stays on
+    /// [`Self::read`]/[`Self::write`].
+    ///
+    /// # Errors
+    ///
+    /// `f`'s refusal, or a sqlite failure opening or committing the transaction —
+    /// including `SQLITE_BUSY` when another writer holds the lock past the busy
+    /// timeout.
+    pub fn write_immediate<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut rusqlite::Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        self.write_with(TransactionBehavior::Immediate, f)
+    }
+
+    fn write_with<T, E>(
+        &mut self,
+        behavior: TransactionBehavior,
+        f: impl FnOnce(&mut rusqlite::Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        let mut transaction = self.conn_mut().transaction_with_behavior(behavior)?;
         let value = f(&mut transaction)?;
         transaction.commit()?;
         Ok(value)
@@ -694,6 +741,116 @@ mod tests {
             row.get(0)
         })?;
         Ok(u64::try_from(stored).unwrap_or(0))
+    }
+
+    /// A second connection on the same file, with a short patience: the test wants
+    /// "is the lock there" as an answer, not a five-second wait.
+    fn second_connection(path: &Path) -> PoolCatalog {
+        let catalog = PoolCatalog::open(path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        catalog
+            .conn()
+            .busy_timeout(Duration::from_millis(25))
+            .unwrap();
+        catalog
+    }
+
+    /// One bump of `pool_state.seq`, the smallest write this file has.
+    fn bump(tx: &mut rusqlite::Transaction<'_>) -> Result<u64> {
+        tx.execute("UPDATE pool_state SET seq = seq + 1 WHERE id = 1", [])?;
+        let stored: i64 = tx.query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
+        Ok(u64::try_from(stored).unwrap())
+    }
+
+    fn seq_of(tx: &mut rusqlite::Transaction<'_>) -> Result<u64> {
+        let stored: i64 = tx.query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
+        Ok(u64::try_from(stored).unwrap())
+    }
+
+    /// The property the `IMMEDIATE` door exists for: a version read inside the
+    /// window is still the version the window writes, because no other connection
+    /// can commit in between. A second connection is asked, inside the open
+    /// transaction, to bump the same row, and its refusal is the answer.
+    #[test]
+    fn an_immediate_door_holds_the_write_lock_before_it_reads() {
+        let dir = s3drive_testkit::TestDir::new("db-immediate");
+        let path = dir.join("catalog.db");
+        let mut writer = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        let mut rival = second_connection(&path);
+
+        let validated = writer
+            .write_immediate(|tx| {
+                let seen = seq_of(tx)?;
+                let intrusion = rival.write(bump);
+                assert!(
+                    intrusion.is_err(),
+                    "a second writer committed inside an IMMEDIATE window: {intrusion:?}"
+                );
+                let written = bump(tx)?;
+                assert_eq!(seen, 0, "nothing moved between the check and the write");
+                Ok::<_, FederationError>((seen, written))
+            })
+            .unwrap();
+        assert_eq!(validated, (0, 1), "the check and the write see one state");
+
+        // and the lock is gone once the transaction committed: the rival's write is
+        // the next one, on top of ours
+        let after = rival.write(bump).unwrap();
+        assert_eq!(after, 2, "the second writer's bump follows, never overlaps");
+        assert_eq!(writer.read(catalog_seq).unwrap(), 2);
+    }
+
+    /// The same interleaving through the `DEFERRED` door: the other connection
+    /// commits inside the window, so the version the transaction read is already
+    /// stale by the time it writes. Kept as the witness for why the move's commit
+    /// asked for its own door rather than `write` (design §6.5 step 4 asks for
+    /// `BEGIN IMMEDIATE` by name).
+    #[test]
+    #[ignore = "witness: shows the race the IMMEDIATE door closes"]
+    fn a_deferred_door_lets_a_second_writer_commit_inside_its_window() {
+        let dir = s3drive_testkit::TestDir::new("db-deferred-witness");
+        let path = dir.join("catalog.db");
+        let mut writer = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
+        let mut rival = second_connection(&path);
+
+        let answer = writer.write(|tx| {
+            let seen = seq_of(tx)?;
+            assert_eq!(seen, 0);
+            let intrusion = rival.write(bump);
+            assert!(
+                intrusion.is_ok(),
+                "the deferred door was supposed to let this through: {intrusion:?}"
+            );
+            bump(tx)?;
+            Ok::<_, FederationError>(seen)
+        });
+
+        // either sqlite refuses the stale upgrade (BUSY_SNAPSHOT) or the write
+        // lands over a state the transaction never saw; both mean "the check did
+        // not cover the write", which is the whole point
+        let end = writer.read(catalog_seq).unwrap();
+        match answer {
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("locked") || error.to_string().contains("busy"),
+                    "a refused stale upgrade is an sqlite lock answer, got {error}"
+                );
+                assert_eq!(
+                    end, 1,
+                    "the rival's commit is in the file and the stale write was refused"
+                );
+            }
+            Ok(seen) => {
+                assert_eq!(seen, 0, "the version this transaction validated");
+                assert_eq!(
+                    end, 2,
+                    "the deferred write landed on top of a state it never read"
+                );
+            }
+        }
     }
 
     #[test]
