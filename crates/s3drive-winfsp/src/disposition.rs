@@ -470,7 +470,10 @@ mod tests {
 
         let stored = volume.semantics.entry(file.id).unwrap();
         assert_eq!(stored.modified_at, when, "the write time did not move");
-        assert_eq!(stored.created_at, file.created_at, "the creation time moved");
+        assert_eq!(
+            stored.created_at, file.created_at,
+            "the creation time moved"
+        );
         // and the attributes stay the ones the mount derives
         assert_eq!(info.file_attributes, FILE_ATTRIBUTE_ARCHIVE.0);
     }

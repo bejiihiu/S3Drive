@@ -148,7 +148,10 @@ fn a_timestamp_write_moves_the_write_time_and_nothing_else() {
     wait_for_size(&path, 1);
     let before = fs::metadata(&path).expect("the file has metadata");
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide(&path).as_ptr())) };
-    assert_ne!(attributes, INVALID_FILE_ATTRIBUTES, "the attributes are readable");
+    assert_ne!(
+        attributes, INVALID_FILE_ATTRIBUTES,
+        "the attributes are readable"
+    );
 
     let when = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
     assert_ne!(
@@ -187,7 +190,11 @@ fn a_timestamp_write_moves_the_write_time_and_nothing_else() {
         before.created().expect("a creation time"),
         "a write time request moved the creation time"
     );
-    assert_eq!(after.len(), before.len(), "a write time request moved the size");
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "a write time request moved the size"
+    );
     assert_eq!(
         unsafe { GetFileAttributesW(PCWSTR(wide(&path).as_ptr())) },
         attributes,
@@ -221,7 +228,10 @@ fn an_open_that_writes_nothing_leaves_the_write_time_alone() {
 
     let when = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
     assert_eq!(
-        fs::metadata(&path).expect("the file has metadata").modified().expect("a write time"),
+        fs::metadata(&path)
+            .expect("the file has metadata")
+            .modified()
+            .expect("a write time"),
         when,
         "the time did not land before the opens this test is about"
     );
@@ -243,7 +253,11 @@ fn an_open_that_writes_nothing_leaves_the_write_time_alone() {
             when,
             "open {attempt} that wrote nothing moved the write time"
         );
-        assert_eq!(after.len(), 0, "an open that wrote nothing gave the file a size");
+        assert_eq!(
+            after.len(),
+            0,
+            "an open that wrote nothing gave the file a size"
+        );
     }
 }
 
