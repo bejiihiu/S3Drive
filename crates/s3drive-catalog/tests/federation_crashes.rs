@@ -1250,13 +1250,13 @@ fn a_swap_lands_one_location_or_the_other_and_never_moves_the_version() {
 /// construction (`PRIMARY KEY (object_key, member_id)`), and the ledger has to
 /// follow the rows.
 ///
-/// It does not: `swap_location` subtracts every old copy, adds back the ones that
-/// survive, and then adds the landed destination on top of a copy that is already
-/// counted there. `indexed_used` of the destination grows by a copy that does not
-/// exist, so `Free` shrinks permanently and the pool over-commits — the exact lie
-/// the ledger exists to prevent.
+/// The delta is computed from the rows the object has now against the rows it will
+/// have once the statement lands, so the destination's existing copy collapses into
+/// the landed one. An incremental delta walked over the two lists would subtract
+/// every old copy, add the survivors back and then add the destination on top of a
+/// copy already counted there, inflating `indexed_used` by a copy that does not
+/// exist — `Free` shrinks permanently and the pool refuses writes it could take.
 #[test]
-#[ignore = "bug: swap_location adds the destination copy without removing the one it replaces, so indexed_used grows by a copy that does not exist"]
 fn a_move_onto_a_member_that_already_holds_a_copy_does_not_double_the_bytes() {
     let mut f = Fixture::new("crash-swap-occupied");
     f.member("aws");
@@ -1306,6 +1306,151 @@ fn a_move_onto_a_member_that_already_holds_a_copy_does_not_double_the_bytes() {
     );
     assert_eq!(f.indexed_used("aws"), 0);
     assert_state_is_whole(&f, "after a move onto an occupied member");
+}
+
+/// Invariant, mirrored: a move whose destination already holds a copy is one
+/// difference whichever role the copy that moves has. Moving the *replica* onto the
+/// member that holds the primary replaces the row there, so the member holds one
+/// copy and the ledger says one copy — the same double-count shows up with the
+/// destination on the other side.
+#[test]
+fn a_replica_moved_onto_the_member_holding_the_primary_does_not_double_the_bytes() {
+    let mut f = Fixture::new("crash-swap-mirrored");
+    f.member("aws");
+    f.member("r2");
+
+    let mut put = CommittedPut::new("docs/a", 8, ObjectOrigin::Created, NOW);
+    put.checksum = Some(checksum("a"));
+    put.copies_expected = 2;
+    put.locations = vec![
+        CommittedLocation::new("aws", "data/docs/a", LocationRole::Primary),
+        CommittedLocation::new("r2", "data/docs/a", LocationRole::Replica),
+    ];
+    let mut tx = f.write();
+    commit_put(&mut tx, put).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(f.indexed_used("aws"), 8);
+    assert_eq!(f.indexed_used("r2"), 8);
+
+    // the other direction: the replica leaves r2 for aws, where the primary sits
+    let mut tx = f.write();
+    swap_location(
+        &mut tx,
+        LocationSwap {
+            key: "docs/a".to_owned(),
+            from: "r2".to_owned(),
+            to: "aws".to_owned(),
+            physical_key: "aws/docs/a.replica".to_owned(),
+            key_digest: None,
+            endpoint_fingerprint: None,
+            member_etag: Some("\"e9\"".to_owned()),
+            member_size: Some(8),
+            expected_version: 1,
+            now_ms: NOW + 1,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let locations = f.locations("docs/a");
+    assert_eq!(locations.len(), 1, "one copy per member, by construction");
+    assert_eq!(locations[0].member_id, "aws");
+    // the row carries the role of the copy that moved; a swap decides where a copy
+    // lives, not what it is for, and a rebalancer drops a redundant replica instead
+    // of moving one onto the primary's member
+    assert_eq!(locations[0].role, LocationRole::Replica);
+    assert_eq!(
+        f.indexed_used("aws"),
+        8,
+        "aws holds one 8-byte copy after the move, so the ledger must say 8, not 12 or 16"
+    );
+    assert_eq!(f.indexed_used("r2"), 0);
+    assert_state_is_whole(&f, "after a replica moved onto the primary's member");
+}
+
+/// Invariant: a move that names the same member twice changes no row that matters —
+/// the copy stays on the member with the key and size the mover verified, the
+/// revision does not move, and the ledger has nothing to add or subtract.
+#[test]
+fn a_move_onto_the_member_it_starts_from_leaves_the_ledger_alone() {
+    let mut f = Fixture::new("crash-swap-in-place");
+    f.member("aws");
+    let mut put = CommittedPut::new("docs/a", 8, ObjectOrigin::Created, NOW);
+    put.checksum = Some(checksum("a"));
+    put.copies_expected = 1;
+    put.locations = vec![CommittedLocation::new(
+        "aws",
+        "data/docs/a",
+        LocationRole::Primary,
+    )];
+    let mut tx = f.write();
+    commit_put(&mut tx, put).unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = f.write();
+    swap_location(
+        &mut tx,
+        LocationSwap {
+            key: "docs/a".to_owned(),
+            from: "aws".to_owned(),
+            to: "aws".to_owned(),
+            physical_key: "data/docs/a".to_owned(),
+            key_digest: None,
+            endpoint_fingerprint: None,
+            member_etag: Some("\"e9\"".to_owned()),
+            member_size: Some(8),
+            expected_version: 1,
+            now_ms: NOW + 1,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let locations = f.locations("docs/a");
+    assert_eq!(locations.len(), 1, "the row is replaced, not duplicated");
+    assert_eq!(locations[0].physical_key, "data/docs/a");
+    assert_eq!(f.object("docs/a").unwrap().version, 1);
+    assert_eq!(
+        f.indexed_used("aws"),
+        8,
+        "one 8-byte copy before, one 8-byte copy after: the ledger does not move"
+    );
+    assert_state_is_whole(&f, "after a move onto the member it started from");
+}
+
+/// Invariant, on the put path: a commit whose copy list names one member twice
+/// leaves one row there and the ledger counts one copy. The table is keyed by
+/// `(key, member)`, so the count follows the rows, never the list — the same shape
+/// that makes the move above one difference.
+#[test]
+fn a_commit_that_names_one_member_twice_writes_one_copy() {
+    let mut f = Fixture::new("crash-put-twice");
+    f.member("aws");
+
+    // a placement that decided "primary on aws" and, in the same list, "a replica on
+    // aws": the upsert leaves one row, so one copy is what exists
+    let mut put = CommittedPut::new("docs/a", 8, ObjectOrigin::Created, NOW);
+    put.checksum = Some(checksum("a"));
+    put.copies_expected = 2;
+    put.locations = vec![
+        CommittedLocation::new("aws", "data/docs/a", LocationRole::Primary),
+        CommittedLocation::new("aws", "data/docs/a.replica", LocationRole::Replica),
+    ];
+    let mut tx = f.write();
+    let outcome = commit_put(&mut tx, put).unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(
+        outcome.locations, 1,
+        "one location row per member, so the commit wrote one row"
+    );
+    assert_eq!(f.locations("docs/a").len(), 1);
+    assert_eq!(
+        f.indexed_used("aws"),
+        8,
+        "aws holds one 8-byte copy, so the ledger must say 8, not 16"
+    );
+    assert_state_is_whole(&f, "after a commit that named one member twice");
 }
 
 // ---------------------------------------------------------------------------
