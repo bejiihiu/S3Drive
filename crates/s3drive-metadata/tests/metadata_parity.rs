@@ -57,11 +57,14 @@ fn child_shapes_idx(idx: &InMemoryIndex, parent: EntryId) -> Vec<Shape> {
     out
 }
 
-fn open_both(mode: NamespaceMode) -> (MetadataDb, InMemoryIndex, s3drive_testkit::TestDir) {
+fn open_both(mode: NamespaceMode) -> (s3drive_testkit::TestDir, MetadataDb, InMemoryIndex) {
     let dir = s3drive_testkit::TestDir::new("metadata-parity");
     let db = MetadataDb::open(&dir.join("meta.db"), mode.clone(), now()).unwrap();
     let idx = InMemoryIndex::new(mode, now()).unwrap();
-    (db, idx, dir)
+    // the directory is first in the tuple so it drops *last*: locals drop in
+    // reverse declaration order, and a tree removed under an open connection is
+    // a tree that stays on disk
+    (dir, db, idx)
 }
 
 /// Unwrap the inner [`IndexError`] from a [`MetadataError`] so it can be
@@ -90,7 +93,7 @@ fn collision_shape(err: &s3drive_namespace::IndexError) -> String {
 }
 
 fn run_sequence(mode: NamespaceMode) {
-    let (mut db, mut idx, _dir) = open_both(mode);
+    let (_dir, mut db, mut idx) = open_both(mode);
     let n = now();
 
     // root shape matches
@@ -233,7 +236,7 @@ fn parity_native_mode() {
 
 fn collision_parity(mode: NamespaceMode) {
     let case_policy = mode.case_policy();
-    let (mut db, mut idx, _dir) = open_both(mode);
+    let (_dir, mut db, mut idx) = open_both(mode);
     let n = now();
 
     // first creation succeeds
@@ -303,7 +306,7 @@ fn collision_parity_sensitive() {
 
 #[test]
 fn entry_id_semantics_match() {
-    let (db, idx, _dir) = open_both(NamespaceMode::Managed(Default::default()));
+    let (_dir, db, idx) = open_both(NamespaceMode::Managed(Default::default()));
     assert!(db.root_id().is_root());
     assert!(idx.root_id().is_root());
     assert_eq!(db.root_id(), EntryId::root());
@@ -344,7 +347,7 @@ fn keys_at(db: &MetadataDb, idx: &InMemoryIndex) -> Vec<(String, String)> {
 /// both indexes must agree on *shape*, and the sqlite store must not be
 /// leaving descendants behind under the old path name.
 fn object_key_parity(mode: NamespaceMode) {
-    let (mut db, mut idx, _dir) = open_both(mode.clone());
+    let (_dir, mut db, mut idx) = open_both(mode.clone());
     let mapper = s3drive_namespace::NamespaceMapper::from_mode(&mode);
     let n = now();
 

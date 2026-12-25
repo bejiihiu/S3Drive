@@ -15,9 +15,10 @@ fn now() -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000)
 }
 
-/// A writer database in a tree of its own. The tuple order is the drop order:
-/// the connection closes before the directory is removed.
-fn writer_db(tag: &str) -> (MetadataDb, TestDir) {
+/// A writer database in a tree of its own. The tree is first in the tuple so it
+/// drops last: locals drop in reverse declaration order, so a guard bound after
+/// the connection would remove the directory while sqlite still holds it.
+fn writer_db(tag: &str) -> (TestDir, MetadataDb) {
     let dir = TestDir::new(&format!("metadata-wal-{tag}"));
     let db = MetadataDb::open_with_options(
         &dir.join("meta.db"),
@@ -29,12 +30,12 @@ fn writer_db(tag: &str) -> (MetadataDb, TestDir) {
         },
     )
     .unwrap();
-    (db, dir)
+    (dir, db)
 }
 
 #[test]
 fn concurrent_readers_never_see_busy() {
-    let (mut db, dir) = writer_db("readers");
+    let (dir, mut db) = writer_db("readers");
     let barrier = std::sync::Arc::new(Barrier::new(3));
 
     // seed some entries first
@@ -107,13 +108,13 @@ fn concurrent_readers_never_see_busy() {
 
 #[test]
 fn journal_mode_is_wal() {
-    let (db, _dir) = writer_db("mode");
+    let (_dir, db) = writer_db("mode");
     let mode = db.journal_mode().unwrap();
     assert_eq!(mode, "wal", "journal mode must be WAL");
 }
 
 #[test]
 fn foreign_keys_are_on() {
-    let (db, _dir) = writer_db("fk");
+    let (_dir, db) = writer_db("fk");
     assert_eq!(db.foreign_keys_enabled().unwrap(), 1);
 }
