@@ -20,4 +20,5 @@
 mod io;
 mod live;
 mod live_harness;
+mod live_meta;
 mod support;
