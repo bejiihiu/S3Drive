@@ -21,11 +21,26 @@
 //! Not "imported safely": a member's keys are pool-owned after an adopt, and an
 //! external rename of one of them will show up as a missing object. The closing line
 //! says that in words, because it is the cost of not copying the bytes.
+//!
+//! ## Where the imported keys are, and where they are not
+//!
+//! This pass writes the pool catalog. A pool mount lists its tree from its own
+//! index (`mounts/<pool>/index.db`), where every file is a pool data key
+//! (`<prefix>/data/<entry id>`) — and the keys an import writes are the member's
+//! own names (`photos/a.jpg`, `foreign/r2/photos/a.jpg`). No pass in this build
+//! rebuilds a pool's index from its catalog, so a mounted volume will not list what
+//! this pass just adopted, and the report says that instead of implying otherwise.
+//! The sink counts rows per shape so the two numbers cannot be confused.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use s3drive_config::Config;
 use s3drive_federation::import::{
-    ConflictPolicy, DiscardSink, ImportError, ImportOptions, ImportReport, import_member,
+    ConflictDeposit, ConflictPolicy, ImportError, ImportOptions, ImportReport, ImportSink,
+    ImportedEntry, REPORTED_EXAMPLES, import_member,
 };
+use s3drive_namespace::EntryId;
 use s3drive_pool::MemberMode;
 use s3drive_storage::StorageError;
 use tokio_util::sync::CancellationToken;
@@ -57,17 +72,19 @@ pub(crate) fn run(
 
     let options = options(args, mode.policy(), context.now_ms)?;
     let runtime = super::runtime()?;
+    let sink = VolumeSink::new();
     let report = runtime
         .block_on(import_member(
             store.federation(),
             &options,
-            &DiscardSink,
+            &sink,
             CancellationToken::new(),
         ))
         .map_err(refusal)?;
 
     let mut text = header(&store, args);
     text.push_str(&body(&report, args));
+    text.push_str(&volume(&sink, &report));
     if copy_ignored {
         text.push_str(
             "note:     --copy does not apply to an attach member: attach mirrors the bucket where it \
@@ -109,6 +126,160 @@ pub(crate) fn run(
         new_mode,
     )?);
     Ok(Report::done(text))
+}
+
+/// What a mounted volume will do with the keys a pass wrote, counted instead of
+/// assumed.
+///
+/// The pass fills the pool catalog; a pool mount lists its tree from its own index,
+/// where a file is `<data prefix><entry id>`. So a key can be in the catalog and not
+/// be a file the volume shows, and this sink keeps the two counts apart. It never
+/// claims more than it counted.
+struct VolumeSink {
+    /// `<service>/data/`: the shape a mounted volume can address.
+    data_prefix: String,
+    /// Keys the catalog now holds (one per `imported`).
+    announced: AtomicU64,
+    /// Of those, the ones whose key a mount could address at all.
+    addressable: AtomicU64,
+    /// Losing copies handed to the conflict area.
+    conflicts: AtomicU64,
+    /// The first few keys that keep their member name, for the report.
+    examples: Mutex<Vec<String>>,
+    /// What the sink could not do, as it said it.
+    failures: Mutex<String>,
+}
+
+impl VolumeSink {
+    fn new() -> Self {
+        let data_prefix = crate::engine::pool::pool_namespace()
+            .map(|namespace| namespace.data_prefix())
+            .unwrap_or_default();
+        Self {
+            data_prefix,
+            announced: AtomicU64::new(0),
+            addressable: AtomicU64::new(0),
+            conflicts: AtomicU64::new(0),
+            examples: Mutex::new(Vec::new()),
+            failures: Mutex::new(String::new()),
+        }
+    }
+
+    /// Could a mounted volume address this key, whatever its index holds?
+    fn addressable(&self, key: &str) -> bool {
+        key.strip_prefix(self.data_prefix.as_str())
+            .and_then(|id| id.parse::<EntryId>().ok())
+            .is_some()
+    }
+
+    fn note_failure(&self, message: String) {
+        if let Ok(mut slot) = self.failures.lock() {
+            if !slot.is_empty() {
+                slot.push_str("; ");
+            }
+            slot.push_str(&message);
+        }
+    }
+}
+
+impl ImportSink for VolumeSink {
+    fn imported(&self, entry: &ImportedEntry<'_>) -> Result<(), String> {
+        self.announced.fetch_add(1, Ordering::Relaxed);
+        if self.addressable(entry.key) {
+            self.addressable.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if let Ok(mut examples) = self.examples.lock()
+            && examples.len() < REPORTED_EXAMPLES
+        {
+            examples.push(short(entry.key));
+        }
+        Ok(())
+    }
+
+    fn conflicted(&self, _deposit: &ConflictDeposit<'_>) -> Result<(), String> {
+        // the conflict area belongs to a mount this command does not open: the bytes
+        // are already read by the pass and there is nowhere here to put them, which is
+        // counted rather than dropped in silence
+        self.conflicts.fetch_add(1, Ordering::Relaxed);
+        self.note_failure(
+            "a losing copy reached the conflict area, and this command has no mount to hand it \
+             to; nothing was deposited"
+                .to_owned(),
+        );
+        Ok(())
+    }
+}
+
+/// The paragraph that keeps the catalog count from reading as a volume count.
+///
+/// A dry run writes no row, so the sink sees nothing; the keys a pass *would* create
+/// keep their member names in the same way, and the line says so in the conditional.
+fn volume(sink: &VolumeSink, report: &ImportReport) -> String {
+    let mut announced = sink.announced.load(Ordering::Relaxed);
+    if announced == 0 && report.dry_run {
+        announced = report.created;
+    }
+    let addressable = sink.addressable.load(Ordering::Relaxed);
+    if announced == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    if addressable < announced {
+        out.push_str(&format!(
+            "volume:   {} of {} key(s) this pass {} will appear in S:\\ -- a pool mount lists its \
+             own index, where a file is a pool data key, and these keys keep their member names\n",
+            addressable,
+            announced,
+            if report.dry_run {
+                "would put in the catalog"
+            } else {
+                "put in the catalog"
+            }
+        ));
+        if let Ok(examples) = sink.examples.lock()
+            && !examples.is_empty()
+        {
+            out.push_str(&format!("  for instance: {}\n", examples.join(", ")));
+        }
+        out.push_str(
+            "  what to run: nothing in this build makes them appear -- a pool's index is not \
+             rebuilt from the pool catalog, so an imported key is reachable through `pool verify`, \
+             `pool repair` and `pool rebalance`, not through the volume\n",
+        );
+    }
+    let conflicts = sink.conflicts.load(Ordering::Relaxed);
+    if conflicts > 0 {
+        out.push_str(&format!(
+            "  {} losing copy/copies were not deposited: this command has no conflict area to \
+             write them to\n",
+            conflicts
+        ));
+    }
+    if let Ok(failures) = sink.failures.lock()
+        && !failures.is_empty()
+    {
+        out.push_str(&format!("warning:  {failures}\n"));
+    }
+    out
+}
+
+/// A member's key, safe for a report line: control characters escaped, long values cut.
+fn short(value: &str) -> String {
+    const LIMIT: usize = 120;
+    let mut out = String::with_capacity(value.len() + 2);
+    for (index, c) in value.chars().enumerate() {
+        if index == LIMIT {
+            out.push('…');
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The policy as the command line spells it.
