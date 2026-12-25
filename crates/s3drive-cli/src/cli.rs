@@ -64,6 +64,9 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         bundle: Option<PathBuf>,
     },
+    /// The pool document and the pool catalog: one federated volume.
+    #[command(subcommand)]
+    Pool(crate::pool::PoolCommand),
     /// Measure what this endpoint supports, and record the answer.
     Probe {
         /// Mount to probe; optional when only one is configured.

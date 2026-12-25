@@ -23,6 +23,7 @@ pub mod mount;
 pub mod namespace;
 pub mod paths;
 pub mod pins;
+pub mod pool;
 pub mod presence;
 pub mod probe;
 pub mod provider;
@@ -74,6 +75,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor { bundle } => run_doctor(&config_path, bundle.as_deref()),
         Cmd::Probe { mount, write } => probe::run(&config_path, mount.as_deref(), write),
+        Cmd::Pool(command) => pool::run(&pool::Context::machine(config_path.clone()), command),
         Cmd::Mounts => run_mounts(&config_path),
         Cmd::Namespace(command) => namespace::run(&config_path, command),
         Cmd::Metrics(args) => metrics::run(&args),

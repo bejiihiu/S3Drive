@@ -71,6 +71,10 @@ pub enum CliError {
     #[error("object store error: {0}")]
     Store(#[from] s3drive_storage::StorageError),
 
+    /// A refusal of a `pool` verb, with its own exit code (20-24).
+    #[error("{0}")]
+    Pool(#[from] crate::pool::PoolError),
+
     #[error("service error: {0}")]
     Service(#[from] s3drive_service::ServiceError),
 
@@ -103,6 +107,7 @@ impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::EngineNotLinked { .. } => EXIT_ENGINE_NOT_LINKED,
+            Self::Pool(error) => error.exit_code(),
             _ => EXIT_FAILURE,
         }
     }
