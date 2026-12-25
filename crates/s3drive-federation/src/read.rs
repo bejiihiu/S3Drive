@@ -38,6 +38,27 @@
 //! past the object's last byte), and a body that stops short of that is a truncated
 //! answer, not content. A short body is refused and the next copy is tried.
 //!
+//! ## A copy the catalog cannot vouch for is not read from
+//!
+//! A location row is the catalog's statement about bytes: `member_etag` is the member's
+//! own version stamp for the copy, and the state says how much that statement is worth.
+//!
+//! - `present` — verified against the member;
+//! - `unverified` — written by the pool under that etag and never read back. The write
+//!   path vouches for it: this is the copy *this* revision put there;
+//! - `stale` — the catalog knows the copy is **not** this revision's bytes: a rewrite
+//!   that failed left the previous revision in place, or a verify pass saw the member
+//!   move on. Nothing above this call can tell (a slice carries no digest), so the copy
+//!   is not asked at all — not for a whole read and not for a range;
+//! - `missing` — the member said the bytes are gone.
+//!
+//! The rule is one line: **bytes are only served from a copy the catalog can vouch
+//! for**. A `stale` copy is skipped like an offline member, and when no copy is left the
+//! answer is [`StorageError::Unavailable`] — a typed refusal, never bytes from a copy
+//! whose contents the catalog cannot name. Serving them would be the worst kind of lie:
+//! the caller gets a `p<version>` it asked for with the previous version's content under
+//! it, and nothing in this process can tell.
+//!
 //! A copy that fails a check is marked in an in-memory set for this call and the next
 //! copy is tried. Nothing is written to the catalog: a read must not put a write into
 //! a cache miss, and "this copy is missing" is `pool verify`'s finding to record, not
@@ -55,7 +76,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use s3drive_catalog::federation::{
-    Checksum as StoredChecksum, DigestShape, LocationRole, LocationRow, ObjectRow,
+    Checksum as StoredChecksum, DigestShape, LocationRole, LocationRow, LocationState, ObjectRow,
 };
 use s3drive_core::{ByteRange, Checksum, ChecksumAlgorithm, ObjectKey, ObjectMetadata};
 use s3drive_pool::MemberId;
@@ -80,9 +101,10 @@ use crate::{
 /// [`StorageError::NotFound`] only when the object is unknown to the catalog, or when
 /// every copy it holds was provably reachable and answered "no such object";
 /// [`StorageError::Unavailable`] naming every copy that was tried otherwise (a member
-/// that is not provably reachable answering `404` included, and an answer that carries
-/// fewer bytes than the range owes); [`StorageError::PreconditionFailed`] /
-/// [`StorageError::InvalidRequest`] from the read condition, before any member is asked.
+/// that is not provably reachable answering `404` included, a copy the catalog marks
+/// `stale`, and an answer that carries fewer bytes than the range owes, all of them);
+/// [`StorageError::PreconditionFailed`] / [`StorageError::InvalidRequest`] from the read
+/// condition, before any member is asked.
 pub async fn get_range(
     store: &FederatedStore,
     request: GetRangeRequest,
@@ -408,8 +430,15 @@ fn mismatch(expected: &Checksum, data: &[u8]) -> Option<String> {
 
 /// The copies this store can actually ask: a row for a member the pool no longer holds
 /// cannot be read, and dropping it here is what keeps `read_order` total.
+///
+/// A copy the catalog cannot vouch for goes too — see the module docs. A `stale` row is
+/// the catalog saying "those bytes are not this revision's", and serving them would hand
+/// the caller the previous version's content under the revision it named. A `missing` row
+/// is dropped by `read_order` itself, but filtering it here as well is what makes the two
+/// states one rule: what is left is exactly the copies a read may use.
 fn readable_copies(store: &FederatedStore, rows: &[LocationRow]) -> Vec<LocationRow> {
     rows.iter()
+        .filter(|row| row.state != LocationState::Stale)
         .filter(|row| {
             MemberId::new(row.member_id.clone()).is_ok_and(|member| store.member(&member).is_some())
         })
