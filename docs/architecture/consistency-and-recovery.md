@@ -247,6 +247,10 @@ the checksum of the parts it actually sent, without reading staging twice.
 
 An endpoint that never confirmed SHA-256 gets no checksum at all, on the parts
 or on the complete: a value a provider silently ignores is worse than none.
+A resumed upload stays homogeneous for the same reason: if a part it already
+holds was sent without a digest (an attempt from before the provider was
+probed), the remaining parts go without one too, rather than leaving the
+provider a half-checksummed upload it can neither combine nor validate.
 
 
 ### The capability gate

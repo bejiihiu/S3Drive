@@ -111,6 +111,11 @@ impl Inner {
                 (upload_id, BTreeMap::new())
             }
         };
+        // an upload whose parts were sent without checksums (an older attempt, a
+        // provider probed since) stays that way: mixing digests into one upload
+        // is how a provider ends up with parts it can neither combine nor
+        // validate
+        let algorithm = algorithm.filter(|_| done.values().all(|record| record.checksum.is_some()));
         let upload = Upload {
             key,
             upload_id,
