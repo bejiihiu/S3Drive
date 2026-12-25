@@ -343,3 +343,11 @@ jobs:
         env:
           S3DRIVE_LIVE_MOUNT: "1"
         run: cargo test -p s3drive-winfsp --features winfsp-host --test compatibility -- --test-threads=1
+
+      # The supervisor: two configured mounts, one `mount --all`, both letters,
+      # `mounts` reporting both, `unmount --all` taking both down. Same gate and
+      # same single-thread rule as above, for the same reason.
+      - name: Live multi-mount supervisor test
+        env:
+          S3DRIVE_LIVE_MOUNT: "1"
+        run: cargo test -p s3drive-cli --features winfsp-host --test multi_mount_live -- --test-threads=1
