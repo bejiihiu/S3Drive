@@ -61,7 +61,12 @@ version bump and the tag ship together — see
 - `s3drive pool import` takes a bucket that already has files into the
   pool, with a policy for the paths two members both hold: keep the later
   member's tree visible under its own prefix, rename the later copy, or
-  hand the loser to the conflict area.
+  hand the loser to the conflict area. Every adopted key is bound into the
+  volume's index, so it appears in `S:\` at its own path without a byte
+  moving. `s3drive pool rebuild-index <pool>` adopts what the catalog already
+  holds (attached, restored or written from another host) into that index:
+  bounded, idempotent, and it never replaces a path the index binds to a
+  different key.
 - `s3drive pool catalog snapshot|restore` write the pool catalog as a
   snapshot document and rebuild a catalog file from one — a fresh file
   only, refused when the snapshot and the journal disagree.

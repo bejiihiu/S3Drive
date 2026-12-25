@@ -675,6 +675,7 @@ s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-move
 s3drive pool repair <name> [--dry-run] [--object KEY] [--max-bytes B] [--max-moves N]
 s3drive pool verify <name> [--member ID] [--sample N | --full] [--json]
 s3drive pool import <pool> <member> [--adopt] [--copy] [--policy P] [--dry-run] [--write-config]
+s3drive pool rebuild-index <name>
 ```
 
 The verbs fall into three kinds, and the difference is the one that
@@ -756,7 +757,7 @@ stops when either is spent — the next run continues.
 | `pool repair` | finds the objects holding fewer copies than promised and replicates a missing copy from a verified one in a different failure domain, through the same mover a rebalance uses | the missing copy, and its catalog row; `--object KEY` narrows the run to one object |
 | `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
 | `pool member detach` | lets an emptied, verified member go — refused with exit `23` while any location remains | the member's lifecycle state in the catalog |
-| `pool import` | takes an existing bucket into the pool's layout: scans the member, creates the catalog rows, and reports every path two members both hold. Without `--copy` the bytes stay where they lie and are adopted in place; with `--copy` they move once | catalog rows, and the member's mode in the document — but only with `--write-config` |
+| `pool import` | takes an existing bucket into the pool's layout: scans the member, creates the catalog rows, binds each adopted key into the volume's index (`mounts/<pool>/index.db`) so it appears in `S:\` at its key's path, and reports every path two members both hold. Without `--copy` the bytes stay where they lie and are adopted in place; with `--copy` they move once | catalog rows, the volume's index, and the member's mode in the document — but only with `--write-config` |
 
 `--dry-run` means the same thing on every verb that has it: the plan is
 computed and printed, and nothing is written — no catalog row, no member
@@ -772,6 +773,26 @@ nothing. A sampled pass (`--sample N`) is a spot check; the default
 (`--full`) walks the member's whole bucket, and **only a full pass may be
 the basis of a detach decision** — a clean sample does not make a member
 empty.
+
+### The volume's index
+
+A pool mount lists its own index, `mounts/<pool>/index.db`, and a managed
+entry names its object by entry id; the catalog knows objects by key
+(`photos/a.jpg`). Two things bridge the gap without moving a byte:
+
+- `pool import` binds every key it adopts into that index as the pass commits
+  it. The report says how many of the keys the volume now lists, and why any
+  did not appear — a path already bound to another file, a name Windows
+  cannot represent, or a key under the managed service prefix. A dry run
+  writes neither the catalog nor the index, and says so.
+- `pool rebuild-index <name>` walks the catalog's live rows in bounded pages
+  and adopts what the index does not know yet: imported, attached, restored
+  or written from another host. It is local (no member is asked), idempotent
+  (a second run adopts nothing) and never replaces a path the index already
+  holds for a different key — those are reported as conflicts. Files written
+  through the mount are already indexed and are skipped as the pool's own
+  keys. It writes only the volume's index; the catalog and the members are
+  read, never changed.
 
 ### Mounting the pool
 

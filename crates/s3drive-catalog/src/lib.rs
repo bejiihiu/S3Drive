@@ -32,6 +32,19 @@
 //! [`federation::PoolCatalog`]. Nothing here reuses the mount's index, and the
 //! discovery / mirror side above is untouched by it.
 //!
+//! ## Adopting catalog keys into a pool's index ([`pool_index`])
+//!
+//! A pool mount's tree is its own index, and a managed entry names its data
+//! object by entry id; the catalog knows objects by key, and an imported,
+//! attached or restored object keeps the member's name. [`pool_index`] bridges
+//! the two: [`adopt_object`] creates an index entry bound to an existing catalog
+//! key (`entries.object_key` holds that key; managed mode only, never under the
+//! service prefix), and [`rebuild_pool_index`] walks the catalog in bounded,
+//! cancellable pages and adopts what the index does not know yet. A path the
+//! index already holds for a different key is a counted conflict, never an
+//! overwrite. Files created through the mount still get id-shaped keys — read
+//! the module doc for why that needs no second path-to-key rule.
+//!
 //! ## what this crate is not
 //!
 //! - no timers and no threads: every entry point is an explicit call, and the
