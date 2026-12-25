@@ -26,7 +26,7 @@ pub use s3drive_credentials::Scope;
 pub const fn scope_for(mode: AutostartMode) -> Scope {
     match mode {
         AutostartMode::Service => Scope::LocalMachine,
-        AutostartMode::LogonTask => Scope::CurrentUser,
+        AutostartMode::LogonTask | AutostartMode::None => Scope::CurrentUser,
     }
 }
 
@@ -204,6 +204,8 @@ mod tests {
     fn the_scope_follows_the_autostart_mode() {
         assert_eq!(scope_for(AutostartMode::Service), Scope::LocalMachine);
         assert_eq!(scope_for(AutostartMode::LogonTask), Scope::CurrentUser);
+        // nobody mounts at boot, but whoever runs the mount is the user
+        assert_eq!(scope_for(AutostartMode::None), Scope::CurrentUser);
     }
 
     #[test]

@@ -8,6 +8,8 @@ pub enum State {
     Repaired,
     /// There was nothing to do; the desired state already held.
     Skipped,
+    /// The step holds, but the state it left has a catch the user has to know.
+    Warn,
     /// The step could not reach the desired state.
     Failed,
 }
@@ -18,6 +20,7 @@ impl State {
             Self::Done => "ok  ",
             Self::Repaired => "fix ",
             Self::Skipped => "skip",
+            Self::Warn => "warn",
             Self::Failed => "FAIL",
         }
     }

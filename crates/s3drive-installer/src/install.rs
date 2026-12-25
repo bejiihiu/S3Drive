@@ -107,6 +107,16 @@ pub fn install(ctx: &Context, request: &InstallRequest) -> Result<Report, Instal
     match plan.autostart {
         AutostartMode::Service => start_service(ctx, &mut report)?,
         AutostartMode::LogonTask => start_logon_task(ctx, &mut report)?,
+        AutostartMode::None => report.push(
+            State::Skipped,
+            "autostart",
+            "off; start the mount yourself with `s3drive mount --all`",
+        ),
+    }
+    // a mode whose promise stops short of a drive says so in the report, not
+    // only in the docs
+    for warning in plan.warnings() {
+        report.push(State::Warn, "autostart", warning);
     }
     Ok(report)
 }
@@ -151,7 +161,10 @@ pub(crate) fn write_config(
 }
 
 /// Register the service with the SCM (if it is not there yet) and make sure it
-/// runs. `start= auto` is what brings the mount back at boot.
+/// runs. `start= auto` is what makes the service come up at boot; it does not
+/// put a drive on the machine -- nothing runs in a user session from session 0
+/// -- which is why the report carries a warning and the logon task is the
+/// default.
 pub(crate) fn start_service(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
     let service = ctx.service();
     let binary = ctx.layout.binary();
@@ -182,7 +195,9 @@ pub(crate) fn start_service(ctx: &Context, report: &mut Report) -> Result<(), In
     Ok(())
 }
 
-/// The per-user fallback: a Task Scheduler entry with a logon trigger.
+/// The per-user fallback. It runs `mount --all` in the user's own session at
+/// sign-in, and tries to start it right away so the drive is there without a
+/// sign-out.
 pub(crate) fn start_logon_task(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
     let autostart = ctx.autostart();
     let binary = ctx.layout.binary();
@@ -204,6 +219,17 @@ pub(crate) fn start_logon_task(ctx: &Context, report: &mut Report) -> Result<(),
         "logon task",
         format!("{MOUNT_TASK_NAME} runs `{MOUNT_TASK_ARGS}` at sign-in"),
     );
+    // a run now means the drive is there before the next sign-in; the scheduler
+    // can refuse (the task is elevated, this console may not be), and a refusal
+    // is no reason to fail the install -- the logon still runs it
+    match autostart.run_now() {
+        Ok(()) => report.push(State::Done, "mount", "started through the logon task"),
+        Err(error) => report.push(
+            State::Skipped,
+            "mount",
+            format!("starts at your next sign-in ({error})"),
+        ),
+    }
     Ok(())
 }
 
@@ -243,6 +269,83 @@ mod tests {
         // manifest remembers the mode
         let manifest = Manifest::load(&layout.manifest()).unwrap();
         assert_eq!(manifest.autostart_mode(), AutostartMode::Service);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// The default plan is the one a person gets when they answer nothing: the
+    /// logon task, because that is what puts the drive back.
+    #[test]
+    fn the_default_plan_registers_the_logon_task_and_not_the_service() {
+        let (layout, source) = temp_layout("install-default");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let report = install(&ctx, &request(AutostartMode::default())).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(*host.task_present.lock().unwrap());
+        assert_eq!(host.count("sc.exe", "create"), 0, "{:?}", host.verbs());
+        assert_eq!(report.state_of("logon task"), Some(State::Done));
+        // and the mount is asked for right away, so there is no wait for a
+        // sign-out
+        assert_eq!(report.state_of("mount"), Some(State::Done));
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// `service` is still a real mode -- it registers and starts the service --
+    /// but it does not mount, and the report says so instead of implying a drive.
+    #[test]
+    fn a_service_install_says_the_volume_will_not_appear_on_its_own() {
+        let (layout, source) = temp_layout("install-service-warn");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let report = install(&ctx, &request(AutostartMode::Service)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("service"), Some(State::Done));
+        assert_eq!(report.state_of("autostart"), Some(State::Warn));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "autostart")
+            .unwrap();
+        assert!(line.detail.contains("mounts no drive"), "{}", line.detail);
+        assert!(line.detail.contains("logon task"), "{}", line.detail);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// An elevated task cannot always be started from a console that is not
+    /// elevated; the sign-in trigger is still the promise, so the report points
+    /// at it and the install stays green.
+    #[test]
+    fn a_refused_start_now_leaves_the_task_for_the_next_sign_in() {
+        let (layout, source) = temp_layout("install-run-refused");
+        let host = Arc::new(FakeHost::new().refusing_run());
+        let ctx = context(&layout, &source, &host, false);
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("logon task"), Some(State::Done));
+        assert_eq!(report.state_of("mount"), Some(State::Skipped));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "mount")
+            .unwrap();
+        assert!(line.detail.contains("sign-in"), "{}", line.detail);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn no_autostart_registers_nothing_and_needs_no_elevation() {
+        let (layout, source) = temp_layout("install-no-autostart");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let report = install(&ctx, &request(AutostartMode::None)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(!*host.task_present.lock().unwrap());
+        assert_eq!(host.count("sc.exe", "create"), 0, "{:?}", host.verbs());
+        assert_eq!(report.state_of("autostart"), Some(State::Skipped));
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::None);
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

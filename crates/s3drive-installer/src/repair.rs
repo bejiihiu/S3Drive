@@ -29,8 +29,21 @@ pub fn repair(ctx: &Context) -> Result<Report, InstallerError> {
     check_config(ctx, &mut report)?;
     check_credentials(ctx, &mut report)?;
     match manifest.autostart_mode() {
-        AutostartMode::Service => check_service(ctx, &mut report)?,
+        AutostartMode::Service => {
+            check_service(ctx, &mut report)?;
+            report.push(
+                State::Warn,
+                "autostart",
+                "the service mounts no drive: the volume appears when you run `s3drive mount`. \
+                 Switch to the logon task with `s3drive setup reconfigure` to get it at sign-in",
+            );
+        }
         AutostartMode::LogonTask => check_logon_task(ctx, &mut report)?,
+        AutostartMode::None => report.push(
+            State::Skipped,
+            "autostart",
+            "off; run `s3drive mount --all` when you want the drive",
+        ),
     }
     if manifest.version != crate::VERSION {
         report.push(
@@ -195,6 +208,30 @@ mod tests {
         };
         install(&ctx, &request).unwrap();
         (layout, source, host)
+    }
+
+    #[test]
+    fn a_machine_with_no_autostart_repairs_only_its_files() {
+        let (layout, source, host) = installed("repair-no-autostart", AutostartMode::None);
+        let ctx = context(&layout, &source, &host, false);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("autostart"), Some(State::Skipped));
+        // repair restores what the manifest names and invents no autostart
+        assert!(!*host.task_present.lock().unwrap());
+        assert_eq!(host.count("sc.exe", "create"), 0, "{:?}", host.verbs());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn a_service_install_is_repaired_with_the_warning_it_carries() {
+        let (layout, source, host) = installed("repair-service-warn", AutostartMode::Service);
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("service"), Some(State::Done));
+        assert_eq!(report.state_of("autostart"), Some(State::Warn));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
     #[test]

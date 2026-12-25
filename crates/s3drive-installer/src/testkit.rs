@@ -27,6 +27,8 @@ pub struct FakeHost {
     pub fail_acl: bool,
     /// The scheduler says no to new tasks (a locked-down machine).
     pub refuse_tasks: bool,
+    /// The scheduler accepts the task but will not start it now.
+    pub refuse_run: bool,
 }
 
 impl FakeHost {
@@ -45,6 +47,14 @@ impl FakeHost {
     pub fn refusing_tasks(self) -> Self {
         Self {
             refuse_tasks: true,
+            ..self
+        }
+    }
+
+    /// A machine that lets a person register the task but not start it now.
+    pub fn refusing_run(self) -> Self {
+        Self {
+            refuse_run: true,
             ..self
         }
     }
@@ -167,6 +177,11 @@ impl FakeHost {
                 *present = true;
                 ok("SUCCESS")
             }
+            // a task created with HIGHEST run level cannot always be started
+            // by a console that is not elevated
+            "/Run" if !*present => failed("ERROR: cannot find the file specified"),
+            "/Run" if self.refuse_run => failed("ERROR: Access is denied."),
+            "/Run" => ok("SUCCESS"),
             "/Delete" if !*present => failed("ERROR: cannot find the file specified"),
             "/Delete" => {
                 *present = false;
