@@ -363,7 +363,7 @@ off).
 | (none) | settle the journal, count the leftovers, finish the interrupted writes |
 | `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
 | `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
-| `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Under `--all` it works when exactly one mount is enabled — that run mounts in this process — and is refused when several volumes would be spawned; see [Reading metrics](#reading-metrics) |
+| `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Refused together with `--all`, whatever the mount count: a supervised run spawns children and none of them owns the endpoint; see [Reading metrics](#reading-metrics) |
 
 The bucket is optional throughout: everything except aborting remote
 uploads is local work, so a mount whose endpoint is unreachable still
@@ -441,7 +441,7 @@ Exit codes:
 | `0` | every enabled mount came up and every child ended with `0` |
 | `4` | the run finished, but some mount did not reach its target |
 | `1` | nothing could be started, or no mount is enabled |
-| `3` | this build has no `winfsp-host` feature, so a child cannot mount |
+| `3` | this build has no `winfsp-host` feature; a supervised child exits with it, and the supervisor reports the run as incomplete (`4`) |
 
 `unmount --all` sets every configured mount's event — enabled or not, since
 a disabled mount may have been started by name — and prints one line per
@@ -541,9 +541,8 @@ as `--serve`: `/metrics` only, loopback unless `--allow-remote`, refused (with
 exit 1) on a non-loopback address without the flag, and stopped by the same
 `unmount` or Ctrl+C that ends the mount. It is the one background thread in a
 mounting process and only exists when the flag is given. `mount --all` runs
-one process per volume, so the flag is refused when several volumes would be
-spawned; with exactly one enabled mount `--all` mounts in this process and
-the flag behaves exactly as for a named mount. See
+one process per volume, so the flag is refused together with `--all`
+unconditionally - before anything starts - whatever the mount count. See
 [observability](observability.md#watching-a-mounted-volume) for the catalogue
 and the thread/shutdown story.
 

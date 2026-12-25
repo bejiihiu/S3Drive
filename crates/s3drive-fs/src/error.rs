@@ -140,7 +140,8 @@ pub enum FsError {
     #[error(
         "a {size}-byte commit needs a multipart upload, but the provider never confirmed multipart \
          (capabilities.multipart is not Confirmed); without one only commits up to {threshold} bytes \
-         can land -- state multipart = \"confirmed\" for an endpoint that has it"
+         can land -- run `s3drive probe --mount <name> --write` to measure and record the profile, \
+         or state multipart = \"confirmed\" by hand if you know the endpoint supports it"
     )]
     MultipartUnavailable {
         /// Size of the commit that was refused.

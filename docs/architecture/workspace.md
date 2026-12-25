@@ -200,11 +200,12 @@ revalidate_on_open = true           # ask the bucket on the first open
 revalidate_ttl_ms = 5000            # how long one answer stands; 0 = every open
 ```
 
-One honest limit on the parsing itself: `[cache]` refuses unknown keys
-(`deny_unknown_fields`), so a typo there stops the load with the key named.
-The `[mounts.<name>]` tables do not yet — an unknown key inside a mount is
-ignored quietly, which `s3drive config validate` cannot catch either. A
-misnamed mount key is the one spelling mistake this document swallows.
+One honest limit on the parsing itself: both `[cache]` and every
+`[mounts.<name>]` table refuse unknown keys (`deny_unknown_fields`), so a typo -
+`enable = true`, `driveletter = "S:"` - stops the load with the key named
+instead of being read past. Before 0.1.0 the mount tables accepted anything;
+that is no longer true, and `s3drive config validate` reports the same error the
+mount would.
 
 A deadline that expires fails the adapter operation with
 `STATUS_IO_TIMEOUT`, so the classes mean something: `metadata_ms`

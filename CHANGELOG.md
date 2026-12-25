@@ -493,9 +493,11 @@ version bump and the tag ship together — see
   and a copy named `installer.exe` or `updater.exe` still answers as those
   verbs. No release has been published yet.
 - Exit codes stay distinguishable for scripts: `2` is a command line that did
-  not parse, `3` is "engine not linked", `4` is a `setup` run that finished
-  with failed steps (it used to share `2` with the usage error), and `10` is
-  "a newer release exists" from `update check`.
+  not parse, `3` is "engine not linked", `4` is a run that finished with
+  incomplete steps (`setup`, `mount --all`, `unmount --all`, `cache pin` or
+  `cache prefetch`; it used to share `2` with the usage error), `5` is a probe
+  that ran and could not prove the endpoint accepts writes, and `10` is "a newer
+  release exists" from `update check`.
 - Metrics are a library surface plus an opt-in `s3drive metrics` verb: the
   facade and instrumentation compile behind per-crate `metrics` features and
   Prometheus export is a `prometheus` feature. A default build installs no

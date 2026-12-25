@@ -156,8 +156,11 @@ s3drive service autostart status   # is the logon task in the scheduler?
 
 The wizard measures the endpoint before it writes the configuration, so a
 fresh install can save: `[mounts.<name>.capabilities]` is a measurement,
-not an empty table. If you configure the document by hand, `s3drive
-probe --mount <name> --write` fills it in; until it does, the volume mounts
+not an empty table. The wizard measures the read side only, so a fresh
+install saves files up to 8 MiB and refuses larger ones until you run
+`s3drive probe --mount <name> --write`, which also proves multipart,
+conditional complete and checksums. If you configure the document by hand,
+the same command fills the table in; until it does, the volume mounts
 read-only and `s3drive doctor` says so.
 
 These commands exist and are tested. The mount commands work too, in a

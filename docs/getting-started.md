@@ -29,11 +29,13 @@ Build from source (below), then:
 
 1. Set it up: `s3drive setup` asks for the bucket, the drive letter, the
    cache and the autostart, stores the keys with DPAPI, registers the
-   service or the logon task — and, before it writes the configuration,
-   asks the endpoint what it supports, so the volume it installs can
-   actually save. If the check cannot run (no network, keys refused) the
-   wizard says so and offers a read-only volume instead of one that fails
-   at the first save.
+   logon task (the service mode starts at boot but mounts no drive yet) — and,
+   before it writes the configuration, asks the endpoint what it supports, so
+   the volume it installs can actually save. The wizard measures the read side,
+   so a fresh install saves files up to 8 MiB out of the box; larger commits
+   need `s3drive probe --mount <name> --write` once. If the check cannot run
+   (no network, keys refused) the wizard says so and offers a read-only volume
+   instead of one that fails at the first save.
 2. Write or edit a configuration file by hand? The format — global
    settings, cache, per-mount sections with multipart and retry
    subsections — is documented with an annotated example in the

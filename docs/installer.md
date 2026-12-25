@@ -81,6 +81,14 @@ reference](cli.md#provider-capabilities-and-keys)), and it is what makes the
 installed volume able to save: `[mounts.<name>.capabilities]` is no longer
 written empty.
 
+The wizard measures the **read** side only - it does not upload ten megabytes
+into the operator's bucket during setup. So a fresh install saves files up to
+the single-put threshold (8 MiB by default) immediately, and refuses a larger
+commit with a typed error until you run `s3drive probe --mount <name> --write`,
+which adds the multipart, conditional-complete and checksum probes and records
+what it saw. `s3drive doctor` reports an unproven multipart profile as a
+warning.
+
 There are three outcomes, and the screen always says which one happened:
 
 | Outcome | What setup does |

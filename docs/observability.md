@@ -393,9 +393,9 @@ surface is safe to leave on:
   is spawned on an ephemeral loopback port, a scrape comes back with this
   process's samples (an `s3drive_fs_*` family included), `shutdown()` joins the
   thread and the port stops answering, and a wildcard address is refused
-  without the flag. `mount --all` with `--metrics-listen` is refused before
-  anything starts when several volumes would be spawned; with exactly one
-  enabled mount the run mounts in this process and the flag is honoured.
+  without the flag. `mount --all` with `--metrics-listen` is refused
+  unconditionally, before anything starts: a supervised run spawns children and
+  none of them owns the endpoint.
 - Each counting crate has one test with the feature on that drives its real path
   (cache counters, an actual commit through the engine harness, a recovery pass,
   an apply cycle) and asserts the sample, so a hook that stops firing fails a

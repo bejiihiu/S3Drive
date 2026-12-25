@@ -104,11 +104,11 @@ supervisor is ruled out.
 | `s3drive mounts` | what is live in this session: name, letter, `up` / `not mounted` / `broken` |
 | `s3drive status` | gains a per-mount `up`/`not mounted`/`broken` marker |
 
-One quirk of the printed order worth knowing before scripting it: when
-`--metrics-listen` is given, the metrics endpoint is started before the
-settling passes run, so `serving metrics on …` appears above
-`settling the work an earlier run left behind …` — and above the
-`mounted … on S:` line that comes after them.
+One quirk of the printed order worth knowing before scripting it: the metrics
+endpoint is bound before the settling passes run, but the line that announces it
+is printed after `mounted … on S:`, so a run reads `settling …`, `mounted …`,
+`serving metrics on …`. The bind failing is still a mount error, which is why it
+happens first.
 
 Rules the implementation keeps:
 
