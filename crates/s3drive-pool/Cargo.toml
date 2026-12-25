@@ -17,7 +17,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-# property tests only, never in a shipped build. pinned here rather than through
-# the workspace table because this branch is based on a tree that has no proptest
-# entry yet; switch to `{ workspace = true }` once the workspace defines it.
-proptest = "1.12.0"
+proptest = { workspace = true }
