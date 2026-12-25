@@ -32,6 +32,10 @@ mod imp {
             FsError::Cache(_) => ErrorClass::Cache,
             FsError::Core(_) => ErrorClass::Core,
             FsError::Io(_) | FsError::Staging { .. } => ErrorClass::Io,
+            // the conflict area is a directory on the local disk: a commit that
+            // became a conflict and then could not park its bytes is a local
+            // file failure, not a store or index one
+            FsError::ConflictArea(_) => ErrorClass::Io,
             FsError::StagingCorrupt { .. } => ErrorClass::Corrupt,
             FsError::NotAFile { .. }
             | FsError::NotADirectory { .. }
@@ -213,11 +217,18 @@ mod tests {
                 Err(FsError::Conflict {
                     entry: EntryId::new(),
                     base: Revision::none(),
+                    copies: None,
                 }),
             )
             .unwrap_err();
             // a write that is not a commit: no latency sample
             write::<()>(Err(FsError::Unsupported("not here".to_owned()))).unwrap_err();
+            // a commit that became a conflict and then could not park its
+            // bytes: a local file failure, because the conflict area is a
+            // directory on this machine
+            error(&FsError::ConflictArea(Box::new(
+                s3drive_consistency::ConsistencyError::Cancelled,
+            )));
         });
 
         let snapshot = snapshotter.snapshot().into_vec();
@@ -254,5 +265,9 @@ mod tests {
         assert!(errors.contains(&("class=request".to_owned(), 1)));
         assert!(errors.contains(&("class=conflict".to_owned(), 1)));
         assert!(errors.contains(&("class=unsupported".to_owned(), 1)));
+        assert!(
+            errors.contains(&("class=io".to_owned(), 1)),
+            "a conflict area that refused the copy is a local file failure: {errors:?}"
+        );
     }
 }
