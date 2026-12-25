@@ -17,6 +17,7 @@
 
 mod commit;
 mod model;
+mod multipart;
 mod queries;
 mod state;
 mod transitions;
@@ -34,6 +35,7 @@ use crate::db::MetadataDb;
 use crate::error::Result;
 
 pub use model::JournalOperation;
+pub use multipart::{MultipartProgress, PartRecord};
 pub use state::{JournalOpType, JournalState};
 
 /// Journal persistence contract.
@@ -91,6 +93,42 @@ pub trait JournalStore {
         staging_path: Option<PathBuf>,
         now: SystemTime,
     ) -> Result<JournalOperation>;
+    /// Record the multipart upload this operation now writes into, and the
+    /// layout its parts were cut with. Any parts remembered from an earlier
+    /// upload are dropped — a different upload id has nothing in it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::MetadataError::JournalNotFound`], sqlite failures.
+    fn set_journal_multipart(
+        &mut self,
+        id: Uuid,
+        upload_id: &str,
+        object_size: u64,
+        part_size: u64,
+        now: SystemTime,
+    ) -> Result<JournalOperation>;
+    /// Remember one part the provider accepted, so a resumed attempt does not
+    /// send it again. A record for the same part number is replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::MetadataError::JournalNotFound`], sqlite failures,
+    /// [`crate::error::MetadataError::CorruptRow`] when the stored part list
+    /// cannot be read.
+    fn record_journal_part(
+        &mut self,
+        id: Uuid,
+        part: &PartRecord,
+        now: SystemTime,
+    ) -> Result<JournalOperation>;
+    /// Forget the multipart state — the upload is aborted, expired, or
+    /// superseded. Nothing about it can be resumed afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::MetadataError::JournalNotFound`], sqlite failures.
+    fn clear_journal_multipart(&mut self, id: Uuid, now: SystemTime) -> Result<JournalOperation>;
     /// The atomic put-commit: journal `uploading -> committed` (recording
     /// `revision` as the local revision) *and* the entry's size/revision
     /// update, in one transaction. either both land or neither does.
@@ -199,6 +237,30 @@ impl JournalStore for MetadataDb {
         now: SystemTime,
     ) -> Result<JournalOperation> {
         transitions::set_journal_staging_path(self, id, staging_path, now)
+    }
+
+    fn set_journal_multipart(
+        &mut self,
+        id: Uuid,
+        upload_id: &str,
+        object_size: u64,
+        part_size: u64,
+        now: SystemTime,
+    ) -> Result<JournalOperation> {
+        multipart::set_journal_multipart(self, id, upload_id, object_size, part_size, now)
+    }
+
+    fn record_journal_part(
+        &mut self,
+        id: Uuid,
+        part: &PartRecord,
+        now: SystemTime,
+    ) -> Result<JournalOperation> {
+        multipart::record_journal_part(self, id, part, now)
+    }
+
+    fn clear_journal_multipart(&mut self, id: Uuid, now: SystemTime) -> Result<JournalOperation> {
+        multipart::clear_journal_multipart(self, id, now)
     }
 
     fn commit_file(

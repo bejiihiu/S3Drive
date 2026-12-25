@@ -5,7 +5,7 @@
 //! step that is inserted in the middle moves every later version with it.
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 // v1: the whole schema. entries mirrors the namespace crate's EntryRecord
 // field for field (plus the case-fold key the unique index needs), journal
@@ -78,7 +78,21 @@ pub(crate) const MIGRATION_V2: &str = "
 CREATE INDEX idx_journal_created ON journal_operations(created_at);
 ";
 
-pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+// v3: a multipart upload becomes resumable state, not just a momentary call
+// sequence. the journal remembers which provider upload an operation is
+// writing into, how the file was cut, and which parts the provider already
+// accepted -- so the next attempt uploads the missing parts instead of the
+// whole object. all four columns are nullable/defaulted, which is what makes
+// a v2 database open as a v3 one with nothing to backfill: rows written by an
+// older build simply have no multipart state.
+pub(crate) const MIGRATION_V3: &str = "
+ALTER TABLE journal_operations ADD COLUMN upload_id TEXT;
+ALTER TABLE journal_operations ADD COLUMN parts_done TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE journal_operations ADD COLUMN object_size INTEGER;
+ALTER TABLE journal_operations ADD COLUMN part_size INTEGER;
+";
+
+pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
 
 // The runner walks `MIGRATIONS` by version, so the table has to hold exactly
 // one step per version. Bumping `SCHEMA_VERSION` without appending its step is

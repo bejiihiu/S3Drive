@@ -77,6 +77,8 @@ pub mod staging;
 
 pub use db::{MetadataDb, OpenOptions, SCHEMA_VERSION, Synchronous};
 pub use error::{MetadataError, Result};
-pub use journal::{JournalOpType, JournalOperation, JournalState, JournalStore};
+pub use journal::{
+    JournalOpType, JournalOperation, JournalState, JournalStore, MultipartProgress, PartRecord,
+};
 pub use namespace_store::NamespaceStore;
 pub use staging::{StagingFile, StagingStore};

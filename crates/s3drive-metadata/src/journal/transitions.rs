@@ -34,6 +34,7 @@ pub(super) fn begin_journal(
         local_revision: Revision::none(),
         staging_path,
         state: JournalState::Pending,
+        multipart: super::multipart::MultipartProgress::default(),
         retry_count: 0,
         created_at: now,
         updated_at: now,

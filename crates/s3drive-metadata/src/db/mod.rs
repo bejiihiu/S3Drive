@@ -359,7 +359,8 @@ fn set_wal_mode(conn: &Connection) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::db::schema::MIGRATION_V1;
+    use crate::db::schema::{MIGRATION_V1, MIGRATION_V2};
+    use crate::journal::JournalStore;
     use crate::namespace_store::NamespaceStore;
 
     fn unique_temp_db(tag: &str) -> PathBuf {
@@ -400,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_upgrades_from_v1_to_v2_preserving_rows() {
+    fn schema_upgrades_from_v1_preserving_rows() {
         let path = unique_temp_db("v1tov2");
         let now = ts_from_i64(2_000_000_000);
         {
@@ -419,15 +420,64 @@ mod tests {
         let mode = NamespaceMode::Managed(Default::default());
         {
             let db = MetadataDb::open(&path, mode.clone(), now).unwrap();
-            assert_eq!(db.user_version().unwrap(), 2);
+            assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(db.entry_count().unwrap(), 1, "v1 root row survived");
             let root = db.get_entry(db.root_id()).unwrap().unwrap();
             assert_eq!(root.object_key, "root-key");
         }
         {
             let db = MetadataDb::open(&path, mode, now).unwrap();
-            assert_eq!(db.user_version().unwrap(), 2, "second open is a no-op");
+            assert_eq!(
+                db.user_version().unwrap(),
+                SCHEMA_VERSION,
+                "second open is a no-op"
+            );
         }
+        cleanup(&path);
+    }
+
+    /// The multipart columns arrived in v3. A database written by the previous
+    /// build has an open journal row with no multipart state, and it has to
+    /// open as a row that is simply not resumable — not as a migration error
+    /// and not as a row pretending to remember an upload.
+    #[test]
+    fn schema_upgrades_from_v2_with_the_multipart_columns() {
+        let path = unique_temp_db("v2tov3");
+        let now = ts_from_i64(5_000_000_000);
+        let entry_id = EntryId::root();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            let stamp = ts_to_i64(now).unwrap();
+            conn.execute(
+                "INSERT INTO entries(id, parent_id, name, name_fold, kind, size, \
+                 created_at, accessed_at, modified_at, etag, version_id, object_key, state) \
+                 VALUES (?1, NULL, '', '', 'directory', 0, ?2, ?2, ?2, NULL, NULL, 'root-key', 'active')",
+                params![entry_id.to_string(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO journal_operations(id, entry_id, object_key, op_type, base_etag, \
+                 base_version_id, local_etag, local_version_id, staging_path, state, retry_count, \
+                 created_at, updated_at) \
+                 VALUES (?1, ?2, 'root-key', 'put', NULL, NULL, NULL, NULL, NULL, 'uploading', 3, ?3, ?3)",
+                params![uuid::Uuid::nil().to_string(), entry_id.to_string(), stamp],
+            )
+            .unwrap();
+        }
+
+        let db = MetadataDb::open(&path, NamespaceMode::Managed(Default::default()), now).unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        let ops = db.list_pending_journal().unwrap();
+        assert_eq!(ops.len(), 1, "the v2 operation is still open work");
+        assert_eq!(ops[0].retry_count, 3, "its own columns survived the step");
+        assert!(
+            !ops[0].multipart.is_resumable(),
+            "a row written before the columns existed has nothing to resume"
+        );
+        assert!(ops[0].multipart.parts.is_empty());
         cleanup(&path);
     }
 

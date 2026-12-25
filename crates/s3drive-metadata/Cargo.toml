@@ -13,6 +13,7 @@ workspace = true
 rusqlite = { workspace = true }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-namespace = { path = "../s3drive-namespace" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
