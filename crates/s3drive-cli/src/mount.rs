@@ -307,6 +307,9 @@ enum StopReason {
     Requested,
     /// The console asked the process to stop.
     Interrupted,
+    /// The dispatcher died on its own: the driver was unloaded, or the volume
+    /// failed. The mount ends and the process exits 1 instead of looking alive.
+    Failed,
 }
 
 #[cfg(feature = "winfsp-host")]
@@ -315,6 +318,7 @@ impl StopReason {
         match self {
             Self::Requested => "an unmount request",
             Self::Interrupted => "an interrupt",
+            Self::Failed => "the loss of the volume's dispatcher",
         }
     }
 }
@@ -396,17 +400,23 @@ mod live {
             "  waiting for `s3drive unmount {name}` or Ctrl+C\n",
         ));
 
-        let reason = wait_for_stop(&runtime, signal);
+        let reason = wait_for_stop(&runtime, signal, volume.dispatcher());
+        let letter = volume.letter().to_owned();
         let outcome = volume.unmount();
-        let mut text = format!(
-            "unmounted {name} ({}) after {}",
-            volume.letter(),
-            reason.describe()
-        );
+        let mut text = format!("unmounted {name} ({letter}) after {}", reason.describe());
         if !outcome.drained {
             text.push_str("; work was still inside the store and will finish on its own");
         }
         text.push('\n');
+        if reason == StopReason::Failed {
+            // the letter is released either way, but the run failed: a wrapper
+            // (the supervisor, the logon task) must see it
+            return Err(CliError::message(format!(
+                "{name} on {letter} stopped: the WinFsp dispatcher ended on its own (the driver \
+                 was unloaded or the volume failed); the letter is released. Run `s3drive doctor` \
+                 and mount it again"
+            )));
+        }
         Ok(text)
     }
 
@@ -445,13 +455,18 @@ fn print_line(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// Wait for a stop signal or an interrupt, whichever comes first.
+/// Wait for a stop signal, an interrupt or a dead dispatcher, whichever comes
+/// first.
 ///
 /// the event wait runs on its own thread: `WaitForSingleObject` is a blocking
 /// call and parking a runtime worker on it would be a worker this volume can
-/// never use. nothing polls; both sides are event-driven.
+/// never use. nothing polls; all three sides are event-driven.
 #[cfg(feature = "winfsp-host")]
-fn wait_for_stop(runtime: &tokio::runtime::Runtime, signal: stop::StopSignal) -> StopReason {
+fn wait_for_stop(
+    runtime: &tokio::runtime::Runtime,
+    signal: stop::StopSignal,
+    dispatcher: s3drive_winfsp::state::DispatcherGone,
+) -> StopReason {
     let (tell, told) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = signal.wait();
@@ -461,6 +476,7 @@ fn wait_for_stop(runtime: &tokio::runtime::Runtime, signal: stop::StopSignal) ->
         tokio::select! {
             reason = told => reason.unwrap_or(StopReason::Requested),
             _ = tokio::signal::ctrl_c() => StopReason::Interrupted,
+            _ = dispatcher.gone() => StopReason::Failed,
         }
     })
 }

@@ -263,6 +263,7 @@ mod tests {
             region: "auto".to_owned(),
             bucket: bucket.to_owned(),
             prefix: prefix.to_owned(),
+            enabled: true,
             drive_letter: "S:".to_owned(),
             volume_size: ByteSize::from_bytes(2 * 1024 * 1024 * 1024 * 1024),
             namespace: NamespaceMode::Managed,
