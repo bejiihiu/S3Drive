@@ -111,7 +111,7 @@ use s3drive_storage::{DeleteRequest, PutRequest, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    FederatedStore, MemberStore, StoreError, router,
+    FederatedStore, MemberStore, StoreError, commit, router,
     router::{ControlRoute, Route},
 };
 
@@ -207,19 +207,6 @@ fn catalog_failed(error: StoreError) -> StorageError {
     }
 }
 
-/// A journal refusal inside our own commit is an invariant we broke, not a runtime
-/// condition: it is reported against the row, with the transition's own words.
-fn journal_refused(seq: u64, error: journal::JournalError) -> StoreError {
-    match error {
-        journal::JournalError::Catalog(error) => StoreError::Catalog(error),
-        other => StoreError::Catalog(s3drive_catalog::federation::FederationError::CorruptRow {
-            table: "journal",
-            id: seq.to_string(),
-            reason: other.to_string(),
-        }),
-    }
-}
-
 /// Refusals of the admission question, with the numbers that decided them.
 fn admission_refused(key: &ObjectKey, size: u64, error: &CapacityError) -> StorageError {
     match error {
@@ -282,38 +269,10 @@ async fn finish_best_effort(store: &FederatedStore, intent: u64, outcome: Intent
         .catalog()
         .write(move |tx| {
             journal::finish_intent(tx, intent, outcome, now)
-                .map_err(|error| journal_refused(intent, error))
+                .map_err(|error| commit::journal_error(intent, error))
         })
         .await;
     if let Err(error) = answer {
         tracing::warn!(intent, %error, "an intent could not be closed");
     }
-}
-
-/// Move `pool_state.seq`, the snapshot watermark, to `seq`.
-///
-/// Nothing else in this tree writes it, and a watermark stuck at `0` makes restore's
-/// "control records past the snapshot contradict it" check compare against nothing. The
-/// statement is here rather than in the catalog because no door for it exists yet (T14
-/// froze that API): it is the one place the store writes a catalog table outside the
-/// catalog's own functions, and it says so out loud.
-fn bump_watermark(tx: &rusqlite::Transaction<'_>, seq: u64, now: u64) -> Result<(), StoreError> {
-    let seq = sql_int(seq, "journal seq")?;
-    let now = sql_int(now, "the clock")?;
-    tx.execute(
-        "UPDATE pool_state SET seq = MAX(seq, ?1), updated_at_ms = MAX(updated_at_ms, ?2) \
-         WHERE id = 1",
-        rusqlite::params![seq, now],
-    )?;
-    Ok(())
-}
-
-fn sql_int(value: u64, field: &str) -> Result<i64, StoreError> {
-    i64::try_from(value).map_err(|_| {
-        StoreError::Catalog(s3drive_catalog::federation::FederationError::CorruptRow {
-            table: "pool_state",
-            id: "1".to_owned(),
-            reason: format!("{field} {value} does not fit sqlite's integer"),
-        })
-    })
 }

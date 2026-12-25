@@ -9,18 +9,17 @@ use std::sync::Arc;
 
 use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::objects;
-use s3drive_catalog::federation::{JournalOp, LocationRow};
+use s3drive_catalog::federation::{JournalOp, JournalState, LocationRow};
 use s3drive_core::{Etag, ReadCondition, WriteCondition};
 use s3drive_pool::MemberId;
 use s3drive_storage::{DeleteRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
-use crate::{FederatedStore, MemberStore, revision, router::ObjectRoute, router::Route};
+use crate::{FederatedStore, MemberStore, commit, revision, router::ObjectRoute, router::Route};
 
 use super::control_delete;
 use super::{
-    bump_watermark, catalog_failed, commit_failed, finish_best_effort, journal_refused, now_ms,
-    physical_key, route_or_storage,
+    catalog_failed, commit_failed, finish_best_effort, now_ms, physical_key, route_or_storage,
 };
 
 /// Remove one object from every copy it has.
@@ -89,7 +88,8 @@ async fn object_delete(
         let seq = store
             .catalog()
             .write(move |tx| {
-                journal::begin_intent(tx, intent, now).map_err(|error| journal_refused(0, error))
+                journal::begin_intent(tx, intent, now)
+                    .map_err(|error| commit::journal_error(0, error))
             })
             .await
             .map_err(catalog_failed);
@@ -194,7 +194,7 @@ async fn object_delete(
     if highest_committed > 0 {
         store
             .catalog()
-            .write(move |tx| bump_watermark(tx, highest_committed, now))
+            .write(move |tx| commit::bump_watermark(tx, highest_committed, now))
             .await
             .map_err(catalog_failed)?;
     }
@@ -248,12 +248,9 @@ async fn commit_intent(store: &FederatedStore, intent: u64, now: u64) -> Result<
     store
         .catalog()
         .write(move |tx| {
-            // `applied` first: the row records that the member did its part, and the
-            // state machine has no shortcut from pending to committed
-            journal::finish_intent(tx, intent, IntentOutcome::Applied, now)
-                .map_err(|error| journal_refused(intent, error))?;
-            journal::finish_intent(tx, intent, IntentOutcome::Committed, now)
-                .map_err(|error| journal_refused(intent, error))?;
+            // the marks only: the caller bumps the watermark once, to the highest seq this
+            // delete settled, instead of writing the same number per member
+            commit::mark_committed(tx, intent, JournalState::Pending, now)?;
             Ok(())
         })
         .await

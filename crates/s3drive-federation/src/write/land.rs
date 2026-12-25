@@ -10,20 +10,20 @@ use s3drive_catalog::federation::ledger::{
 };
 use s3drive_catalog::federation::objects::{self, CommitOutcome, CommittedLocation, CommittedPut};
 use s3drive_catalog::federation::{
-    Checksum as StoredChecksum, JournalOp, LocationRole, LocationState,
+    Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState,
 };
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ObjectKey, PutOutcome, WriteCondition};
 use s3drive_pool::{MemberHealth, MemberId, OnReplicaFailure};
 use s3drive_storage::{DeleteRequest, PutRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
-use crate::{CapacityView, FederatedStore, revision, router::Route};
+use crate::{CapacityView, FederatedStore, commit, revision, router::Route};
 
 use super::control_put;
 use super::plan::{CopyTarget, Plan, create_plan, member_limit, overwrite_plan};
 use super::{
-    admission_refused, bump_watermark, catalog_failed, commit_failed, finish_best_effort,
-    journal_refused, member_or_unavailable, now_ms, physical_key, route_or_storage,
+    admission_refused, catalog_failed, commit_failed, finish_best_effort, member_or_unavailable,
+    now_ms, physical_key, route_or_storage,
 };
 
 /// What one put did, beyond the outcome the seam hands back.
@@ -409,7 +409,7 @@ async fn begin_intent(
     store
         .catalog()
         .write(move |tx| {
-            journal::begin_intent(tx, intent, now).map_err(|error| journal_refused(0, error))
+            journal::begin_intent(tx, intent, now).map_err(|error| commit::journal_error(0, error))
         })
         .await
         .map_err(catalog_failed)
@@ -434,11 +434,7 @@ async fn commit_one(
         .catalog()
         .write_immediate(move |tx| {
             let outcome = objects::commit_put(tx, put)?;
-            journal::finish_intent(tx, intent, IntentOutcome::Applied, now)
-                .map_err(|error| journal_refused(intent, error))?;
-            journal::finish_intent(tx, intent, IntentOutcome::Committed, now)
-                .map_err(|error| journal_refused(intent, error))?;
-            bump_watermark(tx, intent, now)?;
+            commit::settle_committed(tx, intent, JournalState::Pending, now)?;
             Ok(outcome)
         })
         .await

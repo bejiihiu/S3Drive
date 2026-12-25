@@ -17,7 +17,7 @@ use s3drive_core::{ObjectKey, UploadId, WriteCondition};
 use s3drive_storage::{AbortMultipartRequest, HeadRequest, StorageError};
 use tokio_util::sync::CancellationToken;
 
-use crate::{FederatedStore, MemberStore, StoreError};
+use crate::{FederatedStore, MemberStore, StoreError, commit};
 
 use super::{Decision, Settle, journal_to_federation, match_etag, member_store, same_checksum};
 
@@ -183,7 +183,6 @@ fn forward_write(
             ));
         }
         finish_forward(tx, row, now_ms)?;
-        bump_seq(tx, row.seq, now_ms)?;
         let decision = if row.op == JournalOp::Replicate {
             Decision::Adopted
         } else {
@@ -262,7 +261,6 @@ fn forward_write(
     match objects::commit_put(tx, put) {
         Ok(outcome) => {
             finish_forward(tx, row, now_ms)?;
-            bump_seq(tx, row.seq, now_ms)?;
             let decision = if row.op == JournalOp::Replicate || !outcome.bumped {
                 Decision::Adopted
             } else {
@@ -457,7 +455,6 @@ fn forward_move(
             ));
         }
         finish_forward(tx, row, now_ms)?;
-        bump_seq(tx, row.seq, now_ms)?;
         return Ok((
             Decision::Committed,
             "the destination copy is already recorded; the move only needed finishing".to_owned(),
@@ -501,7 +498,6 @@ fn forward_move(
     match objects::swap_location(tx, swap) {
         Ok(()) => {
             finish_forward(tx, row, now_ms)?;
-            bump_seq(tx, row.seq, now_ms)?;
             Ok((
                 Decision::Committed,
                 "swapped the catalog reference to the destination copy".to_owned(),
@@ -552,7 +548,6 @@ fn delete_in(
         // never written, or already a tombstone: the desired end state, only the journal
         // record is behind
         finish_forward(tx, row, now_ms)?;
-        bump_seq(tx, row.seq, now_ms)?;
         return Ok((
             Decision::Committed,
             "there was nothing live to delete; the record is the desired end state".to_owned(),
@@ -574,7 +569,6 @@ fn delete_in(
     match objects::commit_delete(tx, &row.object_key, &condition, now_ms) {
         Ok(_) => {
             finish_forward(tx, row, now_ms)?;
-            bump_seq(tx, row.seq, now_ms)?;
             Ok((
                 Decision::Committed,
                 "tombstoned; any bytes left on the members are reported as orphans, \
@@ -623,13 +617,10 @@ async fn head(
     }
 }
 
-/// Mark the forward path: `applied` if the row is still `pending` (the table has no
-/// `pending -> committed` edge on purpose), then `committed`, and give the claim back.
+/// Mark the forward path and give the claim back: one shared spelling of "the intent is
+/// committed and the watermark is past it", then the claim this pass took.
 fn finish_forward(tx: &Transaction<'_>, row: &JournalRow, now_ms: u64) -> Result<(), StoreError> {
-    if row.state == JournalState::Pending {
-        mark(tx, row.seq, IntentOutcome::Applied, now_ms)?;
-    }
-    mark(tx, row.seq, IntentOutcome::Committed, now_ms)?;
+    commit::settle_committed(tx, row.seq, row.state, now_ms)?;
     release_claims(tx, row.seq, &row.object_key)
 }
 
@@ -653,18 +644,6 @@ fn release_claims(tx: &Transaction<'_>, seq: u64, key: &str) -> Result<(), Store
     tx.execute(
         "DELETE FROM reservations WHERE seq = ?1 OR (seq IS NULL AND object_key = ?2)",
         params![seq, key],
-    )?;
-    Ok(())
-}
-
-fn bump_seq(tx: &Transaction<'_>, seq: u64, now_ms: u64) -> Result<(), StoreError> {
-    let seq = i64::try_from(seq)
-        .map_err(|_| StoreError::Catalog(FederationError::TimestampOutOfRange { value: seq }))?;
-    let now = i64::try_from(now_ms)
-        .map_err(|_| StoreError::Catalog(FederationError::TimestampOutOfRange { value: now_ms }))?;
-    tx.execute(
-        "UPDATE pool_state SET seq = max(seq, ?1), updated_at_ms = ?2 WHERE id = 1",
-        params![seq, now],
     )?;
     Ok(())
 }
