@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use s3drive_config::mount::{MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES};
 use s3drive_config::root::{CacheConfig, GlobalConfig};
 use s3drive_config::{
-    ByteSize, CacheMode, CapabilitiesConfig, Config, MountConfig, MultipartConfig, NamespaceMode,
-    RetryConfig,
+    ByteSize, CacheMode, CapabilitiesConfig, CapabilityState, Config, ConsistencyMode, MountConfig,
+    MultipartConfig, NamespaceMode, RetryConfig,
 };
 
 use crate::error::InstallerError;
@@ -143,6 +143,13 @@ pub struct InstallPlan {
     pub prefix: String,
     pub drive_letter: String,
     pub namespace: NamespaceMode,
+    /// What writers of the same bucket are allowed to do. Follows the
+    /// namespace: `managed` addresses objects by entry id from this mount's
+    /// own index, so a second writer maps the same path to another key and the
+    /// volumes diverge with nothing to report. One writer (`exclusive`) or none
+    /// (`readonly`) for managed; `native` keeps `optimistic`, where the path is
+    /// the key and a commit carries a write condition.
+    pub consistency: ConsistencyMode,
     pub cache_dir: PathBuf,
     pub cache_size: ByteSize,
     pub cache_mode: CacheMode,
@@ -175,6 +182,7 @@ impl InstallPlan {
             prefix: String::new(),
             drive_letter: "S:".to_owned(),
             namespace: NamespaceMode::Managed,
+            consistency: ConsistencyMode::Exclusive,
             cache_dir,
             cache_size: ByteSize::from_bytes(10 * 1024 * 1024 * 1024),
             cache_mode: CacheMode::Standard,
@@ -251,10 +259,72 @@ impl InstallPlan {
                 "must be at least 1",
             ));
         }
+        self.validate_writers()?;
         // the document is the real contract; the checks above only exist to
         // name the field in the user's own words.
         self.to_config()?.validate()?;
         Ok(())
+    }
+
+    /// Who may write the bucket. The four combinations a person can produce by
+    /// picking a namespace and a consistency are not four valid setups: managed
+    /// addresses objects by entry id from this mount's own index, so two writers
+    /// map one path onto two keys and no commit ever sees a conflict. The
+    /// mode that makes a shared namespace safe is the lock `exclusive` takes,
+    /// and the lock is a conditional create, so it needs a confirmed profile --
+    /// an endpoint that ignores the condition would hand the namespace to two
+    /// machines and never say so.
+    fn validate_writers(&self) -> Result<(), InstallerError> {
+        if self.namespace == NamespaceMode::Managed
+            && self.consistency == ConsistencyMode::Optimistic
+        {
+            return Err(InstallerError::invalid(
+                "consistency",
+                "a managed namespace is addressed by entry id from this mount's own index: a second \
+                 writer maps the same file to a different key, so the two volumes drift apart with \
+                 no conflict to report. Pick one writer (exclusive), no writers (readonly), or the \
+                 native namespace, whose paths are the keys",
+            ));
+        }
+        if self.consistency == ConsistencyMode::Exclusive
+            && self.capabilities.conditional_writes != CapabilityState::Confirmed
+            && !self.probe
+        {
+            return Err(InstallerError::invalid(
+                "provider profile",
+                "one writer needs a lock object, and the lock is a conditional create: this \
+                 endpoint has not confirmed conditional writes. Run the endpoint check \
+                 (probe = true) or state the profile, or pick readonly / the native namespace",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The writers mode the document will actually carry. A plan whose profile
+    /// is not confirmed cannot claim the lock -- the config layer refuses
+    /// `exclusive` without `conditional_writes = "confirmed"`, and rightly: a
+    /// lock the endpoint ignores is no lock. Such a plan is written `readonly`,
+    /// which is the same answer the endpoint check gives when it does not
+    /// confirm writes (`without_writer_lock`), so the document is valid whether
+    /// or not the check ran.
+    fn settled_consistency(&self) -> ConsistencyMode {
+        if self.consistency == ConsistencyMode::Exclusive
+            && self.capabilities.conditional_writes != CapabilityState::Confirmed
+        {
+            return ConsistencyMode::Readonly;
+        }
+        self.consistency
+    }
+
+    /// Whether the endpoint check left the plan able to honour its writers mode.
+    /// `exclusive` is a conditional create, so an endpoint that did not confirm
+    /// one cannot take the lock: the plan drops to `readonly` rather than
+    /// hand the namespace to two machines. The dedicated managed layout stays,
+    /// because changing it would re-address every object in the bucket.
+    pub fn without_writer_lock(&mut self) {
+        if self.consistency == ConsistencyMode::Exclusive {
+            self.consistency = ConsistencyMode::Readonly;
+        }
     }
 
     /// The TOML document, in the shape the service and the CLI already read.
@@ -270,7 +340,7 @@ impl InstallPlan {
             drive_letter: self.drive_letter.clone(),
             volume_size: s3drive_config::mount::default_volume_size(),
             namespace: self.namespace,
-            consistency: s3drive_config::ConsistencyMode::default(),
+            consistency: self.settled_consistency(),
             cache_mode: self.cache_mode,
             dispatcher_threads: s3drive_config::mount::DEFAULT_DISPATCHER_THREADS,
             deadlines: s3drive_config::DeadlineConfig::default(),
@@ -329,6 +399,7 @@ impl InstallPlan {
             prefix: mount.prefix.clone(),
             drive_letter: mount.normalized_drive_letter(),
             namespace: mount.namespace,
+            consistency: mount.consistency,
             cache_dir: config.cache.directory.clone(),
             cache_size: config.cache.max_size,
             cache_mode: mount.cache_mode,
@@ -367,6 +438,10 @@ impl InstallPlan {
             (
                 "Namespace".to_owned(),
                 namespace_name(self.namespace).to_owned(),
+            ),
+            (
+                "Writers".to_owned(),
+                consistency_name(self.consistency).to_owned(),
             ),
             (
                 "Cache".to_owned(),
@@ -648,6 +723,36 @@ pub fn parse_namespace(value: &str) -> Result<NamespaceMode, InstallerError> {
     }
 }
 
+/// The consistency word a person (or the unattended file) writes.
+pub const fn consistency_name(mode: ConsistencyMode) -> &'static str {
+    match mode {
+        ConsistencyMode::Exclusive => "exclusive",
+        ConsistencyMode::Optimistic => "optimistic",
+        ConsistencyMode::Readonly => "readonly",
+    }
+}
+
+pub fn parse_consistency(value: &str) -> Result<ConsistencyMode, InstallerError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "exclusive" => Ok(ConsistencyMode::Exclusive),
+        "optimistic" => Ok(ConsistencyMode::Optimistic),
+        "readonly" => Ok(ConsistencyMode::Readonly),
+        _ => Err(InstallerError::invalid(
+            "writers",
+            "pick exclusive (one writer), readonly (no writers) or optimistic (native only)",
+        )),
+    }
+}
+
+/// The consistency a namespace implies when nobody picked one: the dedicated,
+/// id-addressed layout gets one writer, the path-keyed one keeps optimistic.
+pub const fn consistency_for(namespace: NamespaceMode) -> ConsistencyMode {
+    match namespace {
+        NamespaceMode::Managed => ConsistencyMode::Exclusive,
+        NamespaceMode::Native => ConsistencyMode::Optimistic,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -663,6 +768,7 @@ mod tests {
             prefix: "workspace".to_owned(),
             drive_letter: "S:".to_owned(),
             namespace: NamespaceMode::Managed,
+            consistency: ConsistencyMode::Exclusive,
             cache_dir: PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
             cache_size: ByteSize::from_bytes(100 * 1024 * 1024 * 1024),
             cache_mode: CacheMode::Standard,
@@ -742,6 +848,130 @@ mod tests {
             }
             other => panic!("expected a field error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_document_the_wizard_writes_by_default_is_valid() {
+        // the plan a fresh install starts from, with the endpoint and bucket
+        // nobody else can know filled in and the profile the check records
+        let mut plan = InstallPlan::blank(
+            PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            AutostartMode::LogonTask,
+        );
+        plan.endpoint = "https://account.r2.cloudflarestorage.com".to_owned();
+        plan.bucket = "my-bucket".to_owned();
+        plan.capabilities = CapabilitiesConfig {
+            conditional_writes: s3drive_config::CapabilityState::Confirmed,
+            ..CapabilitiesConfig::default()
+        };
+        assert_eq!(plan.namespace, NamespaceMode::Managed);
+        assert_eq!(plan.consistency, ConsistencyMode::Exclusive);
+        plan.validate().unwrap();
+        let text = plan.to_config().unwrap().to_toml_string().unwrap();
+        let parsed = Config::from_toml_str(&text).expect("the written document loads");
+        assert_eq!(
+            parsed.mounts[DEFAULT_MOUNT_NAME].consistency,
+            ConsistencyMode::Exclusive
+        );
+    }
+
+    /// A shared bucket needs one writer or none: managed keys are entry ids from
+    /// this mount's own index, so two writers map one path onto two keys and the
+    /// volumes drift apart with no conflict to report. All four combinations
+    /// are checked here because the wizard can produce any of them.
+    #[test]
+    fn the_writers_mode_follows_the_namespace() {
+        // managed + optimistic: the pair the audit found in the document
+        let mut optimistic = plan();
+        optimistic.consistency = ConsistencyMode::Optimistic;
+        match optimistic.validate() {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "consistency");
+                assert!(message.contains("entry id"), "{message}");
+                assert!(message.contains("exclusive"), "{message}");
+                assert!(message.contains("readonly"), "{message}");
+                assert!(message.contains("native"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+
+        // managed + exclusive + a confirmed profile is what the wizard writes
+        let confirmed = plan();
+        assert!(confirmed.validate().is_ok());
+
+        // managed + readonly needs no lock, so no profile
+        let mut readonly = confirmed.clone();
+        readonly.consistency = ConsistencyMode::Readonly;
+        readonly.capabilities = CapabilitiesConfig::default();
+        assert!(readonly.validate().is_ok());
+
+        // native keeps the many-writer mode
+        let mut native = confirmed.clone();
+        native.namespace = NamespaceMode::Native;
+        native.consistency = ConsistencyMode::Optimistic;
+        native.capabilities = CapabilitiesConfig::default();
+        assert!(native.validate().is_ok());
+
+        // and exclusive without the lock, in a plan that will not measure the
+        // endpoint either, is refused in the wizard's own words
+        let mut unproven = confirmed;
+        unproven.capabilities = CapabilitiesConfig::default();
+        unproven.probe = false;
+        match unproven.validate() {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "provider profile");
+                assert!(message.contains("conditional"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+    }
+
+    /// The endpoint check decides whether the lock can be taken: an endpoint
+    /// that did not confirm conditional writes leaves a managed mount with no
+    /// writer, not with two.
+    #[test]
+    fn a_failed_check_leaves_a_managed_plan_read_only() {
+        let mut plan = plan();
+        plan.capabilities = CapabilitiesConfig::default();
+        plan.without_writer_lock();
+        assert_eq!(plan.consistency, ConsistencyMode::Readonly);
+        assert!(plan.validate().is_ok());
+
+        // a native plan keeps optimistic: its commits still carry a condition,
+        // they are just refused until the endpoint is probed
+        let mut native = plan;
+        native.namespace = NamespaceMode::Native;
+        native.consistency = ConsistencyMode::Optimistic;
+        native.without_writer_lock();
+        assert_eq!(native.consistency, ConsistencyMode::Optimistic);
+    }
+
+    /// Before the endpoint check runs, nobody knows whether the lock can be
+    /// taken. The plan still has to be a plan, so the document it would write
+    /// is the read-only one: valid either way, and never a lock the provider
+    /// would ignore.
+    #[test]
+    fn a_plan_written_before_the_check_is_read_only_not_invalid() {
+        let mut plan = plan();
+        plan.capabilities = CapabilitiesConfig::default();
+        assert!(plan.probe, "this plan will measure the endpoint");
+        plan.validate().unwrap();
+        let config = plan.to_config().unwrap();
+        assert_eq!(
+            config.mounts[DEFAULT_MOUNT_NAME].consistency,
+            ConsistencyMode::Readonly
+        );
+
+        // once the check records the profile, the same plan writes the lock
+        plan.capabilities = CapabilitiesConfig {
+            conditional_writes: s3drive_config::CapabilityState::Confirmed,
+            ..CapabilitiesConfig::default()
+        };
+        let config = plan.to_config().unwrap();
+        assert_eq!(
+            config.mounts[DEFAULT_MOUNT_NAME].consistency,
+            ConsistencyMode::Exclusive
+        );
     }
 
     #[test]

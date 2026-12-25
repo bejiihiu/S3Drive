@@ -12,9 +12,9 @@ use serde::Deserialize;
 
 use crate::error::InstallerError;
 use crate::plan::{
-    AutostartMode, Credentials, InstallPlan, namespace_name, parse_autostart, parse_bucket,
-    parse_cache_dir, parse_cache_mode, parse_drive_letter, parse_endpoint, parse_mount_name,
-    parse_namespace, parse_prefix, parse_region, parse_telemetry,
+    AutostartMode, Credentials, InstallPlan, consistency_for, namespace_name, parse_autostart,
+    parse_bucket, parse_cache_dir, parse_cache_mode, parse_consistency, parse_drive_letter,
+    parse_endpoint, parse_mount_name, parse_namespace, parse_prefix, parse_region, parse_telemetry,
 };
 
 fn default_mount_name() -> String {
@@ -78,6 +78,10 @@ struct UnattendedFile {
     drive_letter: String,
     #[serde(default = "default_namespace")]
     namespace: String,
+    /// One writer, no writers or many. Absent means "whatever the namespace
+    /// implies": managed -> exclusive, native -> optimistic.
+    #[serde(default)]
+    consistency: Option<String>,
     #[serde(default = "default_autostart")]
     autostart: String,
     #[serde(default = "default_telemetry")]
@@ -200,6 +204,12 @@ pub fn parse(
         });
     }
 
+    let namespace = parse_namespace(&file.namespace)?;
+    let consistency = match &file.consistency {
+        Some(word) => parse_consistency(word)?,
+        None => consistency_for(namespace),
+    };
+
     let plan = InstallPlan {
         mount_name: parse_mount_name(&file.mount)?,
         endpoint: parse_endpoint(&file.endpoint)?,
@@ -207,7 +217,8 @@ pub fn parse(
         bucket: parse_bucket(&file.bucket)?,
         prefix: parse_prefix(&file.prefix)?,
         drive_letter: parse_drive_letter(&file.drive_letter)?,
-        namespace: parse_namespace(&file.namespace)?,
+        namespace,
+        consistency,
         cache_dir: match &file.cache.directory {
             Some(dir) => parse_cache_dir(&dir.to_string_lossy())?,
             None => default_cache_dir.to_path_buf(),
@@ -323,6 +334,13 @@ secret_key = "shhh"
         assert_eq!(unattended.credentials.secret_key(), "shhh");
     }
 
+    /// Everything the file leaves out has a default -- and the defaults are a
+    /// plan, not yet a document: `namespace` defaults to managed, whose writers
+    /// mode is the lock, and the lock needs a confirmed profile. A file that
+    /// measures nothing and states nothing therefore cannot install a managed
+    /// mount, and is told which field is missing instead of quietly getting a
+    /// volume that diverges from the next one. `probe = true` (or a stated
+    /// `[capabilities]`, or `consistency = "readonly"`) is the way through.
     #[test]
     fn omitted_sections_fall_back_to_the_safe_defaults() {
         let minimal = r#"
@@ -333,11 +351,22 @@ bucket = "b"
 access_key = "k"
 secret_key = "s"
 "#;
-        let unattended = parse(minimal, Path::new("C:\\setup"), &default_cache()).unwrap();
+        match parse(minimal, Path::new("C:\\setup"), &default_cache()) {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "provider profile");
+                assert!(message.contains("probe"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+
+        let measuring = format!("probe = true\n{minimal}");
+        let unattended = parse(&measuring, Path::new("C:\\setup"), &default_cache()).unwrap();
         let plan = unattended.plan;
         assert_eq!(plan.mount_name, "default");
         assert_eq!(plan.region, "auto");
         assert_eq!(plan.drive_letter, "S:");
+        assert_eq!(plan.namespace, s3drive_config::NamespaceMode::Managed);
+        assert_eq!(plan.consistency, s3drive_config::ConsistencyMode::Exclusive);
         assert_eq!(plan.cache_dir, default_cache());
         assert_eq!(plan.cache_mode, s3drive_config::CacheMode::Standard);
         assert_eq!(plan.autostart, AutostartMode::LogonTask);
@@ -346,9 +375,78 @@ secret_key = "s"
             crate::plan::DEFAULT_PART_SIZE_BYTES
         );
         assert_eq!(plan.part_concurrency, crate::plan::DEFAULT_PART_CONCURRENCY);
-        // and the defaults are not just parseable: they are a document the
-        // mount accepts
+        // and the plan is a document the mount accepts: the check settles the
+        // writers mode before it is written
         plan.validate().unwrap();
+    }
+
+    /// The writers mode follows the namespace unless the file says otherwise,
+    /// and the pair that diverges silently is refused by name.
+    #[test]
+    fn the_writers_mode_is_the_namespace_one_unless_the_file_says_otherwise() {
+        let base = r#"
+endpoint = "https://s3.example.com"
+bucket = "b"
+probe = true
+
+[credentials]
+access_key = "k"
+secret_key = "s"
+"#;
+        let managed = parse(base, Path::new("C:\\setup"), &default_cache())
+            .unwrap()
+            .plan;
+        assert_eq!(managed.namespace, s3drive_config::NamespaceMode::Managed);
+        assert_eq!(
+            managed.consistency,
+            s3drive_config::ConsistencyMode::Exclusive
+        );
+
+        let native = parse(
+            &format!("namespace = \"native\"\n{base}"),
+            Path::new("C:\\setup"),
+            &default_cache(),
+        )
+        .unwrap()
+        .plan;
+        assert_eq!(
+            native.consistency,
+            s3drive_config::ConsistencyMode::Optimistic
+        );
+
+        let readonly = parse(
+            &format!("consistency = \"readonly\"\n{base}"),
+            Path::new("C:\\setup"),
+            &default_cache(),
+        )
+        .unwrap()
+        .plan;
+        assert_eq!(
+            readonly.consistency,
+            s3drive_config::ConsistencyMode::Readonly
+        );
+
+        match parse(
+            &format!("consistency = \"optimistic\"\n{base}"),
+            Path::new("C:\\setup"),
+            &default_cache(),
+        ) {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "consistency");
+                assert!(message.contains("entry id"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+
+        // a word nobody defined is a parse error, not a fallback
+        match parse(
+            &format!("consistency = \"sometimes\"\n{base}"),
+            Path::new("C:\\setup"),
+            &default_cache(),
+        ) {
+            Err(InstallerError::InvalidField { field, .. }) => assert_eq!(field, "writers"),
+            other => panic!("expected a field error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -359,8 +457,8 @@ secret_key = "s"
             ("none", AutostartMode::None),
         ] {
             let file = format!(
-                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"{text}\"\n\n\
-                 [credentials]\naccess_key = \"k\"\nsecret_key = \"s\"\n"
+                "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"{text}\"\n\
+                 probe = true\n\n[credentials]\naccess_key = \"k\"\nsecret_key = \"s\"\n"
             );
             let plan = parse(&file, Path::new("C:\\setup"), &default_cache())
                 .unwrap()
@@ -369,7 +467,7 @@ secret_key = "s"
         }
 
         let bad = "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
-                   autostart = \"sometimes\"\n\n\
+                   autostart = \"sometimes\"\nprobe = true\n\n\
                    [credentials]\naccess_key = \"k\"\nsecret_key = \"s\"\n";
         match parse(bad, Path::new("C:\\setup"), &default_cache()).unwrap_err() {
             InstallerError::InvalidField { field, .. } => assert_eq!(field, "autostart"),
@@ -476,6 +574,7 @@ secret_key = "s"
         let no_creds = r#"
 endpoint = "https://s3.example.com"
 bucket = "b"
+probe = true
 
 [credentials]
 "#;
@@ -496,6 +595,7 @@ bucket = "b"
         let text = r#"
 endpoint = "https://s3.example.com"
 bucket = "b"
+probe = true
 
 [credentials]
 file = "keys.toml"
