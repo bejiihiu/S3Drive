@@ -62,7 +62,8 @@ impl Harness {
         for (id, store) in fleet.stores() {
             builder = builder.member(spec(&id), store);
         }
-        let store = builder.build().unwrap();
+        // every fixture row in this file is stamped 2_000, so the store opens at the same instant
+        let store = builder.build(2_000).unwrap();
         Self {
             fleet,
             store,
