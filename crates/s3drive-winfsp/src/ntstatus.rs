@@ -190,6 +190,13 @@ fn storage_status(error: &StorageError) -> NTSTATUS {
         // transfer, not a corrupt file
         StorageError::ChecksumMismatch { .. } => STATUS_CRC_ERROR,
         StorageError::InvalidRequest(_) | StorageError::NoSuchUpload(_) => STATUS_INVALID_PARAMETER,
+        // the member is full: windows' own disk-full path, which an application
+        // can act on (trim, split, or skip the file)
+        StorageError::InsufficientCapacity { .. } => STATUS_DISK_FULL,
+        // a member is unreachable: the caller retries against another copy or a
+        // different member, so to the application the remote side is momentarily
+        // missing rather than the request being wrong
+        StorageError::Unavailable { .. } => STATUS_UNEXPECTED_NETWORK_ERROR,
         // `is_retryable` is exactly "the provider said back off": throttling,
         // slow down, service unavailable. the ones that are not are real
         // failures of the round trip.
@@ -608,6 +615,21 @@ mod tests {
                 "gone".to_owned()
             ))),
             STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            status_for(&FsError::Storage(StorageError::InsufficientCapacity {
+                member: "r2-eu".to_owned(),
+                needed: 10,
+                free: 4,
+            })),
+            STATUS_DISK_FULL
+        );
+        assert_eq!(
+            status_for(&FsError::Storage(StorageError::Unavailable {
+                member: "b2-us".to_owned(),
+                reason: "connect timeout".to_owned(),
+            })),
+            STATUS_UNEXPECTED_NETWORK_ERROR
         );
         assert_eq!(
             status_for(&FsError::Storage(StorageError::provider(

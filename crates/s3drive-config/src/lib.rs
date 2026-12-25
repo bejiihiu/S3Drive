@@ -13,6 +13,7 @@ pub mod edit;
 pub mod error;
 pub mod mount;
 pub mod root;
+pub mod shape;
 
 pub use byte_size::ByteSize;
 pub use capability::{Addressing, CapabilitiesConfig, CapabilityState, checksum_by_name};
@@ -23,3 +24,4 @@ pub use mount::{
     OnConflict, RetryConfig,
 };
 pub use root::Config;
+pub use shape::VolumeShape;

@@ -25,6 +25,34 @@ pub enum StorageError {
     InvalidRequest(String),
     #[error("multipart upload not found: {0}")]
     NoSuchUpload(String),
+    /// The member this write targets has no room for it: `needed` bytes asked
+    /// for, `free` reported by the capacity ledger.
+    ///
+    /// A full disk is not a transient condition, so this is **not** retryable by
+    /// re-issuing the same call: the caller has to place the bytes elsewhere or
+    /// refuse the write.
+    #[error("member {member} has no room: needed {needed} bytes, {free} free")]
+    InsufficientCapacity {
+        /// Member the write was placed on.
+        member: String,
+        /// Bytes the caller asked to write.
+        needed: u64,
+        /// Bytes the member (or pool ledger) reported free.
+        free: u64,
+    },
+    /// A member could not be reached at all.
+    ///
+    /// like a full member, this is **not** retryable in place: the caller
+    /// retries against a different copy or a different member, never by
+    /// re-issuing the same call, so `is_retryable()` is false and the retry
+    /// policy above does not loop on it.
+    #[error("member {member} unavailable: {reason}")]
+    Unavailable {
+        /// Member that could not be reached.
+        member: String,
+        /// Why it was unreachable, for the trace.
+        reason: String,
+    },
     #[error("provider error{code:?}: {message}")]
     Provider {
         /// Provider error code (e.g. `SlowDown`, `InvalidPart`) when known.
@@ -53,7 +81,9 @@ impl StorageError {
             | Self::PreconditionFailed
             | Self::ChecksumMismatch { .. }
             | Self::InvalidRequest(_)
-            | Self::NoSuchUpload(_) => false,
+            | Self::NoSuchUpload(_)
+            | Self::InsufficientCapacity { .. }
+            | Self::Unavailable { .. } => false,
             Self::ConditionalConflict => true,
             Self::Provider { code, .. } => code.as_deref().is_some_and(is_retryable_code),
         }
@@ -99,5 +129,26 @@ mod tests {
             .is_retryable()
         );
         assert!(!StorageError::InvalidRequest("x".into()).is_retryable());
+    }
+
+    /// A full member and an unreachable member are the two failures a pool
+    /// meets that a single bucket never did. Neither is fixed by trying the same
+    /// call again: the first needs the bytes placed elsewhere, the second needs
+    /// another copy or another member. So both are permanent for this call, and
+    /// the retry policy above must not loop on them.
+    #[test]
+    fn capacity_and_availability_failures_are_not_retryable_in_place() {
+        let full = StorageError::InsufficientCapacity {
+            member: "r2-eu".into(),
+            needed: 10,
+            free: 4,
+        };
+        assert!(!full.is_retryable());
+
+        let offline = StorageError::Unavailable {
+            member: "b2-us".into(),
+            reason: "connect timeout".into(),
+        };
+        assert!(!offline.is_retryable());
     }
 }
