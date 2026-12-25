@@ -39,10 +39,10 @@
 //! ## What is not here
 //!
 //! No placement decision, no rebalancing, no repair, no analytics: this crate
-//! executes what [`s3drive_placement`] decides and records what the catalog holds.
-//! (The placement engine arrives as an `Arc<dyn Placement>` so the store never
-//! depends on the crate that implements it.) No clock either: the store takes
-//! `now_ms` where it needs one, so a test can decide what time it is.
+//! executes what the placement engine decides and records what the catalog holds. (The
+//! engine arrives as an `Arc<dyn Placement>` so the store never depends on the crate
+//! that implements it.) No clock either: the store takes `now_ms` where it needs one, so
+//! a test can decide what time it is.
 
 #![warn(missing_docs)]
 
