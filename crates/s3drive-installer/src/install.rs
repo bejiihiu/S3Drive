@@ -335,6 +335,26 @@ mod tests {
     }
 
     #[test]
+    fn running_the_default_install_twice_creates_one_task_and_one_run() {
+        let (layout, source) = temp_layout("install-default-twice");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        install(&ctx, &request(AutostartMode::default())).unwrap();
+        let report = install(&ctx, &request(AutostartMode::default())).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("logon task"), Some(State::Skipped));
+        assert_eq!(
+            host.count("schtasks.exe", "/Create"),
+            1,
+            "{:?}",
+            host.verbs()
+        );
+        assert_eq!(host.count("schtasks.exe", "/Run"), 1, "{:?}", host.verbs());
+        assert_eq!(host.count("sc.exe", "create"), 0, "{:?}", host.verbs());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
     fn no_autostart_registers_nothing_and_needs_no_elevation() {
         let (layout, source) = temp_layout("install-no-autostart");
         let host = Arc::new(FakeHost::new());

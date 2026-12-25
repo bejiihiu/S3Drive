@@ -696,6 +696,62 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_that_mounts_a_drive_is_the_default() {
+        assert_eq!(AutostartMode::default(), AutostartMode::LogonTask);
+        let blank = InstallPlan::blank(
+            PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            AutostartMode::default(),
+        );
+        assert_eq!(blank.autostart, AutostartMode::LogonTask);
+        // a document read back from disk cannot name a mode it does not hold:
+        // the prefill must not fall back to the service
+        let config = plan().to_config().unwrap();
+        let prefilled = InstallPlan::from_config(&config, None).unwrap();
+        assert_eq!(prefilled.autostart, AutostartMode::LogonTask);
+    }
+
+    #[test]
+    fn each_mode_says_what_it_does_to_the_drive_and_only_two_warn() {
+        for (mode, text, warns) in [
+            (
+                AutostartMode::LogonTask,
+                "logon task: the drive mounts when you sign in",
+                false,
+            ),
+            (
+                AutostartMode::Service,
+                "service: starts at boot, mounts no drive yet",
+                true,
+            ),
+            (
+                AutostartMode::None,
+                "none: you start the mount yourself",
+                true,
+            ),
+        ] {
+            assert_eq!(mode.description(), text);
+            let mut plan = plan();
+            plan.autostart = mode;
+            assert!(plan.validate().is_ok(), "{mode}");
+            let warnings = plan.warnings();
+            assert_eq!(!warnings.is_empty(), warns, "{mode}");
+            for warning in &warnings {
+                assert!(warning.contains("drive"), "{warning}");
+            }
+            // the summary carries the same sentence, not the bare mode name
+            let summary = plan.summary(&Credentials::new("AKIAEXAMPLE", "shhh"));
+            let autostart = summary
+                .iter()
+                .find(|(name, _)| name == "Autostart")
+                .map(|(_, value)| value.clone())
+                .unwrap();
+            assert_eq!(autostart, text);
+        }
+        assert_eq!(parse_autostart("NONE").unwrap(), AutostartMode::None);
+        assert!(parse_autostart("sometimes").is_err());
+    }
+
+    #[test]
     fn summary_hides_the_secret() {
         let credentials = Credentials::new("AKIAEXAMPLEKEY", "shhh-do-not-print");
         let text = format!("{:?}", credentials);
