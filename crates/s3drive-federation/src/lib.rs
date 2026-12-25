@@ -57,6 +57,7 @@
 #![warn(missing_docs)]
 
 pub mod caps;
+pub mod import;
 pub mod listing;
 pub mod multipart;
 pub mod read;
