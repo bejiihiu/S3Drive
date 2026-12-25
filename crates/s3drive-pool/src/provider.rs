@@ -51,6 +51,18 @@ impl ProviderKind {
         }
     }
 
+    /// The label used in a failure domain key.
+    ///
+    /// AWS is `aws` here and `s3` in config: the domain key is what documents
+    /// and the catalog already store, and renaming it would quietly change
+    /// which copies count as distinct.
+    pub fn domain_label(self) -> &'static str {
+        match self {
+            ProviderKind::S3 => "aws",
+            other => other.label(),
+        }
+    }
+
     /// Parse a label, case-insensitively, accepting `aws` for [`ProviderKind::S3`].
     pub fn from_label(label: &str) -> Option<Self> {
         let label = label.trim().to_ascii_lowercase();

@@ -18,19 +18,28 @@
 //! redirect and egress rules have to carry the rest.
 
 pub mod endpoint;
+pub mod failure_domain;
 pub mod health;
 pub mod ids;
 pub mod lifecycle;
+pub mod member;
+pub mod member_set;
 pub mod path;
 pub mod provider;
 pub mod runtime;
 
 pub use endpoint::{Endpoint, EndpointError, HostPolicy};
+pub use failure_domain::{DomainError, DomainScope, FailureDomain};
 pub use health::{
     ErrorKind, HealthConfig, HealthConfigError, HealthOutcome, HealthTracker, MemberHealth,
 };
 pub use ids::{IdError, MAX_MEMBER_ID_LEN, MAX_POOL_ID_LEN, MemberId, PoolId};
 pub use lifecycle::{LifecycleError, MemberLifecycle};
+pub use member::{
+    BucketError, ConditionalWriteSupport, Cost, Currency, HostFingerprint, MemberError, MemberMode,
+    MemberSpec, PROVIDER_MAX_PARTS, validate_bucket,
+};
+pub use member_set::{MemberSet, MemberSetError};
 pub use path::{
     DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
     normalize_prefix, path_is_under, validate_rule_paths,
