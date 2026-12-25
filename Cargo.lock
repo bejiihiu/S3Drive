@@ -2475,10 +2475,12 @@ name = "s3drive-catalog"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "rusqlite",
  "s3drive-core",
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-storage",
+ "s3drive-testkit",
  "serde",
  "serde_json",
  "thiserror",
