@@ -12,9 +12,10 @@
 //! cached for a second, volume info and the security descriptor are static for
 //! the life of the mount.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use s3drive_config::{ConsistencyMode, MountConfig, NamespaceMode};
+use s3drive_config::{MountConfig, VolumeShape};
 
 use crate::state::filetime_from_system_time;
 
@@ -57,35 +58,129 @@ pub const DIR_INFO_TIMEOUT_MS: u32 = 0;
 /// Volume info and the security descriptor are static per mount, so they are
 /// cached for as long as the mount lives.
 pub const STATIC_TIMEOUT_MS: u32 = u32::MAX;
+/// How long Windows may reuse volume info when the numbers can change under the
+/// mount (a pool over several members).
+///
+/// Short enough that Explorer's "x free of y" refreshes on its own, long enough
+/// that a burst of queries is not a burst of ledger reads. A single mount keeps
+/// [`STATIC_TIMEOUT_MS`] instead, because its numbers never move.
+pub const POOL_VOLUME_INFO_TIMEOUT_MS: u32 = 2_000;
 
-/// The handful of values the adapter derives from a mount configuration and
-/// then only reads back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a volume's total and free numbers come from.
+///
+/// A single mount wraps its configured size in [`FixedCapacity`], so the numbers
+/// never move. A pool answers from its capacity ledger, so the same two values
+/// change under a mounted volume and Windows has to be able to ask again.
+///
+/// Implementations are called on every `GetVolumeInfo`, so they must be a pure
+/// memory read: no lock that can park a dispatcher thread, no bucket call.
+pub trait VolumeCapacity: Send + Sync {
+    /// Total capacity in bytes.
+    fn total(&self) -> u64;
+    /// Free capacity in bytes.
+    fn free(&self) -> u64;
+    /// Whether these numbers are constant for the life of the mount.
+    ///
+    /// When this is false the volume advertises a finite
+    /// [`POOL_VOLUME_INFO_TIMEOUT_MS`] so Windows re-asks; when true it caches
+    /// the info for the whole mount, which is what a single mount has always
+    /// done.
+    fn is_fixed(&self) -> bool {
+        false
+    }
+}
+
+/// A capacity source whose numbers never change: total equals free, both the
+/// configured volume size. This is what a single mount reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedCapacity {
+    total: u64,
+}
+
+impl FixedCapacity {
+    /// A fixed capacity of `total` bytes, reported as both total and free.
+    #[must_use]
+    pub fn new(total: u64) -> Self {
+        Self { total }
+    }
+}
+
+impl VolumeCapacity for FixedCapacity {
+    fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn free(&self) -> u64 {
+        self.total
+    }
+
+    fn is_fixed(&self) -> bool {
+        true
+    }
+}
+
+/// The handful of values the adapter derives from a volume shape and then reads
+/// back -- except the capacity, which it asks the source for every time so a
+/// pool can report a live number.
+#[derive(Clone)]
 pub struct VolumeSettings {
     label: String,
-    total_size: u64,
-    free_size: u64,
+    capacity: Arc<dyn VolumeCapacity>,
     serial_number: u32,
     creation_time: u64,
     read_only: bool,
     case_sensitive: bool,
 }
 
+impl std::fmt::Debug for VolumeSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // the capacity source is a trait object with no Debug bound, so print
+        // the numbers it answers with now rather than the source itself
+        f.debug_struct("VolumeSettings")
+            .field("label", &self.label)
+            .field("total_size", &self.total_size())
+            .field("free_size", &self.free_size())
+            .field("serial_number", &self.serial_number)
+            .field("creation_time", &self.creation_time)
+            .field("read_only", &self.read_only)
+            .field("case_sensitive", &self.case_sensitive)
+            .finish()
+    }
+}
+
 impl VolumeSettings {
     /// Derive every volume value from one mount's configuration.
+    ///
+    /// The numbers a single mount reports are fixed: total equals free and both
+    /// are the configured volume size, exactly what this reported before a
+    /// capacity source existed. The signature and the values are unchanged.
     #[must_use]
     pub fn from_mount(config: &MountConfig, mount_name: &str, root_created: SystemTime) -> Self {
-        let total_size = config.volume_size.as_bytes();
+        let shape = config.shape();
+        let capacity = Arc::new(FixedCapacity::new(shape.volume_size));
+        Self::from_parts(&shape, capacity, mount_name, root_created)
+    }
+
+    /// Build from a volume shape and a live capacity source.
+    ///
+    /// This is what a pool volume uses: the [`VolumeShape`] carries the
+    /// adapter-facing values a pool can supply without inventing an endpoint,
+    /// and `capacity` answers total/free on every query, so the number Windows
+    /// shows follows the ledger instead of a config constant.
+    #[must_use]
+    pub fn from_parts(
+        shape: &VolumeShape,
+        capacity: Arc<dyn VolumeCapacity>,
+        mount_name: &str,
+        root_created: SystemTime,
+    ) -> Self {
         Self {
             label: truncate_label(mount_name),
-            total_size,
-            // the index could subtract what it accounts for; the plan allows
-            // the simpler claim, and a wrong-but-stable number beats a scan
-            free_size: total_size,
-            serial_number: volume_serial(&config.bucket, &config.prefix),
+            capacity,
+            serial_number: volume_serial(&shape.serial_scope, &shape.serial_prefix),
             creation_time: filetime_from_system_time(root_created),
-            read_only: matches!(config.consistency, ConsistencyMode::Readonly),
-            case_sensitive: matches!(config.namespace, NamespaceMode::Native),
+            read_only: shape.read_only,
+            case_sensitive: shape.case_sensitive,
         }
     }
 
@@ -95,16 +190,16 @@ impl VolumeSettings {
         &self.label
     }
 
-    /// Claimed capacity in bytes.
+    /// Claimed total capacity in bytes, asked of the source each call.
     #[must_use]
     pub fn total_size(&self) -> u64 {
-        self.total_size
+        self.capacity.total()
     }
 
-    /// Claimed free space in bytes.
+    /// Claimed free space in bytes, asked of the source each call.
     #[must_use]
     pub fn free_size(&self) -> u64 {
-        self.free_size
+        self.capacity.free()
     }
 
     /// Stable across mounts, distinct across volumes.
@@ -129,6 +224,21 @@ impl VolumeSettings {
     #[must_use]
     pub fn case_sensitive(&self) -> bool {
         self.case_sensitive
+    }
+
+    /// How long Windows may reuse the volume info before asking again.
+    ///
+    /// A fixed source keeps [`STATIC_TIMEOUT_MS`] -- the info never changes, so
+    /// there is nothing to re-ask. A live source returns the finite
+    /// [`POOL_VOLUME_INFO_TIMEOUT_MS`] so a pool volume's free number is not
+    /// frozen at the value it had when the mount started.
+    #[must_use]
+    pub fn volume_info_timeout(&self) -> u32 {
+        if self.capacity.is_fixed() {
+            STATIC_TIMEOUT_MS
+        } else {
+            POOL_VOLUME_INFO_TIMEOUT_MS
+        }
     }
 }
 
@@ -198,7 +308,7 @@ mod host {
                 .irp_timeout(IRP_TIMEOUT_MS)
                 .file_info_timeout(FILE_INFO_TIMEOUT_MS)
                 .dir_info_timeout(DIR_INFO_TIMEOUT_MS)
-                .volume_info_timeout(STATIC_TIMEOUT_MS)
+                .volume_info_timeout(self.volume_info_timeout())
                 .security_timeout(STATIC_TIMEOUT_MS)
                 .post_cleanup_when_modified_only(true)
                 .flush_and_purge_on_cleanup(true)
@@ -264,7 +374,9 @@ mod host {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use s3drive_config::{ByteSize, MountConfig, MultipartConfig, RetryConfig};
+    use s3drive_config::{
+        ByteSize, ConsistencyMode, MountConfig, MultipartConfig, NamespaceMode, RetryConfig,
+    };
 
     use super::*;
 
@@ -314,6 +426,109 @@ mod tests {
         let settings = VolumeSettings::from_mount(&config, "n", UNIX_EPOCH);
         assert!(settings.read_only());
         assert!(settings.case_sensitive());
+    }
+
+    /// A capacity source whose free number drops by one on every read, the way
+    /// a pool's free space moves between two Explorer refreshes. `total` stays
+    /// put so the test reads which number changed.
+    struct DrainingCapacity {
+        total: u64,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl DrainingCapacity {
+        fn new(total: u64) -> Arc<Self> {
+            Arc::new(Self {
+                total,
+                reads: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+    }
+
+    impl VolumeCapacity for DrainingCapacity {
+        fn total(&self) -> u64 {
+            self.total
+        }
+
+        fn free(&self) -> u64 {
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.total.saturating_sub(read)
+        }
+
+        // not fixed: this is exactly the live-source case
+    }
+
+    fn pool_shape(volume_size: u64, serial_scope: &str) -> VolumeShape {
+        VolumeShape {
+            volume_size,
+            read_only: false,
+            case_sensitive: false,
+            serial_scope: serial_scope.to_owned(),
+            serial_prefix: String::new(),
+        }
+    }
+
+    /// A live source is asked on every call, which is what `fill`/
+    /// `get_volume_info` do: the number a pool reports moves under the mount
+    /// instead of being frozen at construction. (The `get_volume_info` shim
+    /// itself is behind `winfsp-host`, so this pins the mechanism it copies.)
+    #[test]
+    fn a_live_capacity_source_is_asked_every_time() {
+        let capacity = DrainingCapacity::new(100);
+        let settings =
+            VolumeSettings::from_parts(&pool_shape(100, "pool"), capacity, "pool", UNIX_EPOCH);
+        assert_eq!(settings.total_size(), 100);
+        assert_eq!(settings.free_size(), 100, "first read");
+        assert_eq!(settings.free_size(), 99, "the source was asked again");
+        assert_eq!(settings.free_size(), 98, "and again");
+    }
+
+    /// The timeout follows the source kind: a fixed source keeps the static
+    /// timeout (nothing to re-ask), a live one gets the finite pool timeout so
+    /// Windows refreshes.
+    #[test]
+    fn volume_info_timeout_depends_on_the_source_kind() {
+        let fixed = VolumeSettings::from_mount(&mount("b", "p"), "work", UNIX_EPOCH);
+        assert_eq!(fixed.volume_info_timeout(), STATIC_TIMEOUT_MS);
+
+        let live = VolumeSettings::from_parts(
+            &pool_shape(10, "pool"),
+            DrainingCapacity::new(10),
+            "pool",
+            UNIX_EPOCH,
+        );
+        assert_eq!(live.volume_info_timeout(), POOL_VOLUME_INFO_TIMEOUT_MS);
+        assert_eq!(POOL_VOLUME_INFO_TIMEOUT_MS, 2_000);
+    }
+
+    /// The shape is a carrier that refuses nothing (a zero-byte volume with
+    /// empty serial inputs still builds), the serial comes from its inputs, and
+    /// the label is the name the caller passed -- not a shape field.
+    #[test]
+    fn the_shape_carries_the_serial_and_the_name_carries_the_label() {
+        let base = pool_shape(0, "bucket-a");
+        let one =
+            VolumeSettings::from_parts(&base, Arc::new(FixedCapacity::new(0)), "one", UNIX_EPOCH);
+        assert_eq!(one.label(), "one");
+        assert_eq!(one.total_size(), 0);
+        assert_eq!(one.free_size(), 0);
+        assert_eq!(one.serial_number(), volume_serial("bucket-a", ""));
+
+        // a different bucket in the shape is a different serial
+        let other = VolumeSettings::from_parts(
+            &pool_shape(0, "bucket-b"),
+            Arc::new(FixedCapacity::new(0)),
+            "one",
+            UNIX_EPOCH,
+        );
+        assert_ne!(one.serial_number(), other.serial_number());
+
+        // a different name is the same serial, a different label: the serial
+        // is the volume's identity, the label is its name
+        let two =
+            VolumeSettings::from_parts(&base, Arc::new(FixedCapacity::new(0)), "two", UNIX_EPOCH);
+        assert_eq!(two.serial_number(), one.serial_number());
+        assert_eq!(two.label(), "two");
     }
 
     #[test]
