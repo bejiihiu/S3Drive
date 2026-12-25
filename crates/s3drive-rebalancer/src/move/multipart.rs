@@ -474,11 +474,10 @@ async fn abort(ends: &Ends, upload_id: &UploadId, costs: &mut Costs) {
 }
 
 fn part_number(number: u64) -> Result<PartNumber, MoveError> {
-    let number = u32::try_from(number).map_err(|_| MoveError::TooManyParts {
-        bytes: 0,
-        part_size: 0,
-        max: s3drive_core::MAX_PART_NUMBER,
-        needed: number.div_ceil(u64::from(s3drive_core::MAX_PART_NUMBER)),
+    // preflight refused a cut past the last part number, so this conversion is a
+    // value the run already promised; a failure here is a bug, not a member's answer
+    let number = u32::try_from(number).map_err(|_| MoveError::InvalidKey {
+        reason: format!("part {number} does not fit a part number"),
     })?;
     PartNumber::new(number).map_err(|error| MoveError::InvalidKey {
         reason: format!("part {number} is not a part number: {error}"),
