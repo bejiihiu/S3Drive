@@ -105,6 +105,7 @@ pub fn write(dir: &Path, inputs: &Inputs<'_>) -> Result<Bundle, CliError> {
         ("logs.txt".to_owned(), LOGS_NOTE.to_owned()),
         ("metrics.txt".to_owned(), metrics::snapshot()?),
         install_manifest(inputs.data_dir),
+        pool_report(inputs),
     ];
 
     let written = files
@@ -333,6 +334,240 @@ struct BundleManifest<'a> {
     tool: &'a str,
     version: &'a str,
     files: Vec<FileEntry>,
+}
+
+/// `pool.json`: the pool's diagnosis, on an allowlist of fields.
+///
+/// Every field below was chosen by name. Nothing is copied out of the catalog by
+/// dumping a row, and nothing is filtered out afterwards -- a denylist of words
+/// would have to guess what a person wrote in an object key, and this file must
+/// not carry one at all.
+#[derive(Serialize)]
+struct PoolFile {
+    schema: u32,
+    notes: PoolNotes,
+    pool: Option<SelectedPool>,
+    catalog: Option<SelectedCatalog>,
+    members: Vec<SelectedMember>,
+    journal: Option<SelectedJournal>,
+    capacity: Vec<SelectedCapacity>,
+}
+
+/// Why the fields above are the fields above. A reader who wonders where the
+/// endpoints went gets the answer instead of a guess.
+#[derive(Serialize)]
+struct PoolNotes {
+    fields: String,
+    endpoints: String,
+    object_keys: String,
+    credentials: String,
+}
+
+const POOL_FILE_SCHEMA: u32 = 1;
+
+#[derive(Serialize)]
+struct SelectedPool {
+    name: String,
+    drive_letter: String,
+    mode: String,
+    consistency: String,
+    enabled: bool,
+    control_member: String,
+    copies: u8,
+    state: String,
+    reasons: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SelectedCatalog {
+    path: String,
+    present: bool,
+    measured: bool,
+    schema: Option<u32>,
+    schema_expected: u32,
+    pool: Option<String>,
+    seq: Option<u64>,
+    live_objects: Option<u64>,
+    problem: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SelectedMember {
+    id: String,
+    documented: bool,
+    health: Option<String>,
+    lifecycle: Option<String>,
+    limit: Option<u64>,
+    indexed_used: Option<u64>,
+    reserved: Option<u64>,
+    used: Option<u64>,
+    write_eligible: bool,
+    conditional_writes: String,
+}
+
+#[derive(Serialize)]
+struct SelectedJournal {
+    open: u64,
+    rows: u64,
+    seq: u64,
+    stale: u64,
+    oldest_open_age_secs: Option<u64>,
+}
+
+/// The ledger's own stored numbers, straight from `capacity`: no derived figure
+/// is offered here, because the derived one is already in `status.json`.
+#[derive(Serialize)]
+struct SelectedCapacity {
+    member: String,
+    indexed_used: u64,
+    reserve_floor: u64,
+    reported_used: Option<u64>,
+    reported_at_ms: Option<u64>,
+    reported_source: String,
+}
+
+/// `pool.json`, or the sentence saying the document has no pool.
+fn pool_report(inputs: &Inputs<'_>) -> (String, String) {
+    let text = match Config::load(inputs.config_path) {
+        // a document that does not load is already a finding in
+        // `config.error.txt`; this file says where to look instead of repeating it
+        Err(_) => serde_json::to_string_pretty(&PoolFile::absent(
+            "the document does not load, so no pool was read: `config.error.txt` says why",
+        )),
+        Ok(config) => match &config.pool {
+            None => serde_json::to_string_pretty(&PoolFile::absent(
+                "the document holds no [pool] table: this machine federates nothing",
+            )),
+            Some(pool) => {
+                let now_ms = crate::pool::now_ms();
+                let facts = status::pool::facts::read(pool, inputs.data_dir, now_ms);
+                let block = status::pool::block(pool, &facts, now_ms);
+                serde_json::to_string_pretty(&PoolFile::of(&block, &facts))
+            }
+        },
+    };
+    match text {
+        Ok(mut text) => {
+            text.push('\n');
+            ("pool.json".to_owned(), text)
+        }
+        Err(error) => (
+            "pool.json".to_owned(),
+            format!("{{\"error\":\"the pool report does not serialize: {error}\"}}\n"),
+        ),
+    }
+}
+
+impl PoolFile {
+    /// The document holds no pool (or does not load at all): the file still
+    /// exists, with the reason, so a reader can tell "nothing to report" from
+    /// "this bundle forgot the pool".
+    fn absent(reason: &str) -> Self {
+        Self {
+            schema: POOL_FILE_SCHEMA,
+            notes: PoolNotes::with_reason(reason),
+            pool: None,
+            catalog: None,
+            members: Vec::new(),
+            journal: None,
+            capacity: Vec::new(),
+        }
+    }
+
+    fn of(block: &status::pool::PoolBlock, facts: &status::pool::facts::Facts) -> Self {
+        Self {
+            schema: POOL_FILE_SCHEMA,
+            notes: PoolNotes::new(),
+            pool: Some(SelectedPool {
+                name: block.name.clone(),
+                drive_letter: block.drive_letter.clone(),
+                mode: block.mode.clone(),
+                consistency: block.consistency.clone(),
+                enabled: block.enabled,
+                control_member: block.control_member.clone(),
+                copies: block.copies,
+                state: block.state.clone(),
+                reasons: block.reasons.clone(),
+            }),
+            catalog: Some(SelectedCatalog {
+                path: block.catalog.path.clone(),
+                present: block.catalog.present,
+                measured: block.catalog.measured,
+                schema: block.catalog.schema,
+                schema_expected: block.catalog.schema_expected,
+                pool: block.catalog.pool.clone(),
+                seq: block.catalog.seq,
+                live_objects: block.catalog.live_objects,
+                problem: block.catalog.problem.clone(),
+            }),
+            members: block
+                .members
+                .iter()
+                .map(|member| SelectedMember {
+                    id: member.id.clone(),
+                    documented: member.documented,
+                    health: member.health.clone(),
+                    lifecycle: member.lifecycle.clone(),
+                    limit: member.limit,
+                    indexed_used: member.indexed_used,
+                    reserved: member.reserved.as_ref().map(|figure| figure.bytes),
+                    used: member.used.as_ref().map(|figure| figure.bytes),
+                    write_eligible: member.write_eligible,
+                    conditional_writes: member.conditional_writes.clone(),
+                })
+                .collect(),
+            journal: Some(SelectedJournal {
+                open: block.journal.open,
+                rows: block.journal.rows,
+                seq: block.journal.seq,
+                stale: block.journal.stale,
+                oldest_open_age_secs: block
+                    .journal
+                    .oldest_open_age_ms
+                    .map(|ms| ms.div_ceil(1_000)),
+            }),
+            capacity: facts
+                .capacity
+                .values()
+                .map(|row| SelectedCapacity {
+                    member: row.member_id.clone(),
+                    indexed_used: row.indexed_used,
+                    reserve_floor: row.reserve_floor,
+                    reported_used: row.reported_used,
+                    reported_at_ms: row.reported_at_ms,
+                    reported_source: row.reported_source.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl PoolNotes {
+    fn new() -> Self {
+        Self {
+            fields: "this file is an allowlist: every field below was chosen by name, so nothing \
+                     else is copied out of the catalog or the document"
+                .to_owned(),
+            endpoints: "a member's endpoint, region and bucket are not here, and neither is its \
+                        credentials_file: a member row is identified by its id, and where requests \
+                        go is the document's business, not a support ticket's"
+                .to_owned(),
+            object_keys:
+                "no object key appears in this file, not even as an example: a key is the \
+                          name of somebody's file, and counts and sizes are enough to read a pool"
+                    .to_owned(),
+            credentials:
+                "the per-member DPAPI blobs under credentials/ are never opened and never \
+                          copied; this file holds no keys and no sealed values"
+                    .to_owned(),
+        }
+    }
+
+    fn with_reason(reason: &str) -> Self {
+        let mut notes = Self::new();
+        notes.fields = format!("{} -- pool: {reason}", notes.fields);
+        notes
+    }
 }
 
 #[derive(Serialize)]
