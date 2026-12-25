@@ -26,12 +26,15 @@ fn default_snapshot_every() -> u32 {
     DEFAULT_SNAPSHOT_EVERY_OPS
 }
 
-/// `[pool.capacity]`: where the total comes from.
+/// `[pool.capacity]`: where the total comes from, and how much of every member is
+/// kept back.
 ///
 /// `limit` is a byte size as written (`"500GB"`) and is refused outside
 /// `mode = "virtual"` -- in quota mode the total is the sum of the members'
 /// `capacity_limit`, and a knob nothing reads is the one thing this layer must
-/// never ship.
+/// never ship. `reserve` is a floor on every member's free figure: a member that
+/// keeps more of its own keeps the larger of the two, so the pool-wide number can
+/// only ever add to it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapacitySection {
@@ -44,6 +47,18 @@ pub struct CapacitySection {
     /// allow a virtual limit above what the members declare; `virtual` only.
     #[serde(default)]
     pub allow_overcommit: bool,
+    /// bytes kept out of every member's free figure, so a pool never fills one to
+    /// the last byte and then fails a multipart complete. Absent means no floor
+    /// beyond each member's own `reserve_floor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<ByteSize>,
+}
+
+impl CapacitySection {
+    /// The pool-wide reserve floor in bytes; `0` when the document states none.
+    pub fn reserve_bytes(&self) -> u64 {
+        self.reserve.map_or(0, ByteSize::as_bytes)
+    }
 }
 
 /// `[pool.placement]`: the default strategy and what `least-used`/`round-robin`

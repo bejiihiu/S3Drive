@@ -73,8 +73,10 @@ fn default_pool_consistency() -> ConsistencyMode {
 /// a leftover -- and pretending to honour it is the one thing a config must not
 /// do. The keys the design documents but no merged type consumes yet
 /// (`[pool.rebalancer]`, `[pool.retry]`, `[pool.multipart]`, `[pool.deadlines]`,
-/// `[pool.capacity] reserve`/`refresh`, `[pool.metadata] prefix`) are therefore
-/// refused by name until the wiring that reads them exists.
+/// `[pool.capacity] refresh`, `[pool.metadata] prefix`) are therefore refused by
+/// name until the wiring that reads them exists. The rebalancer's knobs are
+/// deliberately flags on `pool rebalance` and `pool member drain` (documented
+/// there); they have no document section and are not going to get one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolConfig {
