@@ -144,20 +144,24 @@ impl RebuildReport {
     #[must_use]
     pub fn render(&self) -> String {
         let mut line = format!(
-            "indexed {} object(s) over {} page(s): {} file(s) and {} director(ies) added, \
-             {} already known",
-            self.objects, self.pages, self.files, self.dirs, self.already_known
+            "indexed {} on {}: {} and {} added, {} already known",
+            crate::count(self.objects, "object", "objects"),
+            crate::count(self.pages, "page", "pages"),
+            crate::count(self.files, "file", "files"),
+            crate::count(self.dirs, "directory", "directories"),
+            self.already_known
         );
         if self.service > 0 || self.foreign > 0 {
             line.push_str(&format!(
-                "; {} service object(s) skipped, {} foreign object(s) left alone",
-                self.service, self.foreign
+                "; {} skipped, {} left alone",
+                crate::count(self.service, "service object", "service objects"),
+                crate::count(self.foreign, "foreign object", "foreign objects")
             ));
         }
         if self.unsafe_names > 0 {
             line.push_str(&format!(
-                "; {} key(s) skipped as unrepresentable on Windows",
-                self.unsafe_names
+                "; {} skipped as unrepresentable on Windows",
+                crate::count(self.unsafe_names, "key", "keys")
             ));
             if !self.unsafe_examples.is_empty() {
                 line.push_str(&format!(" (e.g. {})", self.unsafe_examples.join(", ")));
@@ -493,8 +497,9 @@ mod tests {
             cancelled: false,
         };
         let line = report.render();
-        assert!(line.contains("7 object(s) over 2 page(s)"), "{line}");
-        assert!(line.contains("1 service object(s) skipped"), "{line}");
+        assert!(line.contains("7 objects on 2 pages"), "{line}");
+        assert!(line.contains("1 service object skipped"), "{line}");
+        assert!(line.contains("1 foreign object left alone"), "{line}");
         assert!(line.contains("unrepresentable on Windows"), "{line}");
         assert!(line.contains("a/CON.txt"), "{line}");
         let cut = RebuildReport {

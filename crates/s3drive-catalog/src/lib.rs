@@ -46,3 +46,10 @@ pub use entry::{CATALOG_FORMAT_VERSION, CatalogEntry, CatalogSnapshot, SNAPSHOT_
 pub use error::{CatalogError, Result};
 pub use mirror::CatalogMirror;
 pub use restore::{RestoreReport, RestoreSource, restore};
+
+/// `1 file` / `3 files`: the counts these reports print, spelled the way a
+/// person reads them.
+#[must_use]
+pub fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
