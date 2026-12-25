@@ -38,8 +38,8 @@ mod view;
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
 pub use r#move::{
-    DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions, MoveOutcome,
-    Verification, VerifyMode, execute_move,
+    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
+    MoveOutcome, Verification, VerifyMode, execute_move,
 };
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,

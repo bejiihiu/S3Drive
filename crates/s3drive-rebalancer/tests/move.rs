@@ -9,7 +9,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,8 +20,8 @@ use s3drive_catalog::federation::objects::{self, CommittedLocation, CommittedPut
 use s3drive_catalog::federation::{
     LocationRole, LocationState, ObjectOrigin, PoolCatalog, PoolMeta,
 };
-use s3drive_core::ChecksumAlgorithm;
-use s3drive_fault_tests::fleet::{Fault, Fleet, MemberProfile};
+use s3drive_core::{ChecksumAlgorithm, Etag, WriteCondition};
+use s3drive_fault_tests::fleet::{Fault, Fleet, MemberProfile, Method};
 use s3drive_federation::{
     CapacitySource, CatalogHandle, FederatedStore, FederatedStoreBuilder, recovery,
 };
@@ -46,6 +46,9 @@ use tokio_util::sync::CancellationToken;
 
 const AWS: &str = "aws";
 const R2: &str = "r2";
+/// A member that is a plain object bucket: it takes conditional writes and refuses
+/// the multipart lifecycle, which is what a big object cannot be moved onto.
+const ARCHIVE: &str = "archive";
 const GIB: u64 = 1024 * 1024 * 1024;
 /// The instant every fixture opens its catalog at, and stamps its member rows with.
 const OPENED: u64 = 1_000;
@@ -80,6 +83,12 @@ impl World {
 
     fn path(&self) -> std::path::PathBuf {
         self.dir.path().join("catalog.db")
+    }
+
+    /// A second connection to the same catalog file: another writer of the pool, the
+    /// way a mount and a CLI process are two.
+    fn rival(&self) -> PoolCatalog {
+        PoolCatalog::open(&self.path(), PoolMeta::new("test-pool"), OPENED).unwrap()
     }
 
     /// A session over the catalog file: the store the pool describes, and the
@@ -235,6 +244,16 @@ impl Session {
             .sum()
     }
 
+    /// How many calls of one kind one member has answered so far.
+    fn calls(&self, id: &str, method: Method) -> usize {
+        self.fleet
+            .member(id)
+            .calls()
+            .iter()
+            .filter(|call| call.method == method)
+            .count()
+    }
+
     /// Settle the journal the way the product does before a mount gets a letter.
     ///
     /// The intent was written a moment ago, and recovery only touches rows that are
@@ -261,6 +280,12 @@ fn profiles() -> Vec<MemberProfile> {
             .domain("cloudflare-account")
             .conditional_writes(true)
             .multipart(true),
+        // and one that is an ordinary object bucket: no multipart lifecycle at all
+        MemberProfile::new(ARCHIVE)
+            .domain("cold-storage")
+            .conditional_writes(true)
+            .multipart(false)
+            .checksums(vec![ChecksumAlgorithm::Sha256]),
     ]
 }
 
@@ -346,6 +371,9 @@ enum Stop {
     AfterSourceDelete,
     /// The source delete is refused by the member (not a kill: the run continues).
     SourceDeleteFails,
+    /// Cancel once the destination has accepted this many parts: an object that is
+    /// half-uploaded, exactly what a process that died mid-upload leaves.
+    AfterPart(u32),
 }
 
 /// One member, wrapped so a test can stop the process between two steps without a
@@ -355,6 +383,10 @@ struct Stopper {
     stop: Stop,
     cancel: CancellationToken,
     fired: AtomicBool,
+    parts: AtomicU32,
+    /// A one-shot side effect on the first part the member is asked to store: how a
+    /// test puts another writer in the middle of a streamed copy.
+    side: Option<(Arc<dyn Fn() + Send + Sync>, AtomicBool)>,
 }
 
 impl Stopper {
@@ -364,13 +396,31 @@ impl Stopper {
             stop,
             cancel,
             fired: AtomicBool::new(false),
+            parts: AtomicU32::new(0),
+            side: None,
         }
+    }
+
+    /// The same member, with `side` run once, on the first part it is asked to
+    /// store.
+    #[must_use]
+    fn with_side(mut self, side: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.side = Some((side, AtomicBool::new(false)));
+        self
     }
 
     /// Fire once: the first matching call stops the run, later calls (a recovery
     /// pass, a resume) behave normally.
     fn fires(&self, wanted: Stop) -> bool {
         self.stop == wanted && !self.fired.swap(true, Ordering::SeqCst)
+    }
+
+    fn run_side(&self) {
+        if let Some((side, once)) = &self.side
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            side();
+        }
     }
 }
 
@@ -474,7 +524,21 @@ impl ObjectStore for Stopper {
         request: UploadPartRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<UploadPartOutcome, StorageError>> {
-        self.inner.upload_part(request, cancel)
+        self.run_side();
+        let inner = Arc::clone(&self.inner);
+        let stop = self.stop;
+        let token = self.cancel.clone();
+        let seen = &self.parts;
+        Box::pin(async move {
+            let outcome = inner.upload_part(request, cancel).await?;
+            if let Stop::AfterPart(after) = stop {
+                let count = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == after {
+                    token.cancel();
+                }
+            }
+            Ok(outcome)
+        })
     }
 
     fn complete_multipart<'a>(
@@ -908,11 +972,13 @@ async fn a_plan_against_a_stale_revision_is_refused_before_any_io() {
 }
 
 #[tokio::test]
-async fn a_move_over_the_single_put_ceiling_is_refused() {
+async fn an_object_over_the_single_put_ceiling_goes_through_multipart() {
     let world = World::new();
+    // 16 bytes, a put ceiling of 8: two parts and not one put
     let session = world.session_with(
         MoveOptions {
             single_put_max: 8,
+            part_size: 8,
             ..reread()
         },
         plain,
@@ -920,7 +986,7 @@ async fn a_move_over_the_single_put_ceiling_is_refused() {
     let etag = session.seed(KEY, PAYLOAD);
     let file = request(KEY, PAYLOAD, &etag);
 
-    let error = execute_move(
+    let outcome = execute_move(
         &session.ctx,
         &file,
         MoveKind::Move,
@@ -928,19 +994,21 @@ async fn a_move_over_the_single_put_ceiling_is_refused() {
         &CancellationToken::new(),
     )
     .await
-    .unwrap_err();
+    .unwrap();
 
-    assert!(
-        matches!(
-            error,
-            MoveError::TooLarge {
-                bytes: 16,
-                ceiling: 8
-            }
-        ),
-        "got {error:?}"
+    assert_eq!(
+        session.calls(R2, Method::Put),
+        0,
+        "an object over the ceiling is never one put"
     );
-    assert_eq!(session.locations(KEY)[0].0, AWS);
+    assert_eq!(session.calls(R2, Method::UploadPart), 2, "two parts of 8");
+    assert_eq!(
+        session.member(R2).object(KEY).as_deref(),
+        Some(PAYLOAD),
+        "the destination holds the object"
+    );
+    assert_eq!(outcome.bytes_written, 16);
+    assert_eq!(session.journal(KEY), vec!["committed".to_owned()]);
 }
 
 #[tokio::test]
@@ -1239,4 +1307,425 @@ async fn a_crash_after_the_source_delete_still_ends_moved() {
     assert!(again.source_removed);
     assert_eq!(second.writes(), writes);
     assert_moved(&second);
+}
+
+// ---------------------------------------------------------------------------
+// the streamed move: an object too big for one put
+// ---------------------------------------------------------------------------
+
+/// One part per 4 MiB, and a put ceiling of 1 MiB, so a 20 MiB object is five
+/// parts of a lifecycle the run has to walk.
+fn streaming() -> MoveOptions {
+    MoveOptions {
+        single_put_max: 1024 * 1024,
+        part_size: 4 * 1024 * 1024,
+        ..reread()
+    }
+}
+
+/// 20 MiB of deterministic bytes: not repetitive, so a missing or reordered part
+/// changes the digest.
+fn big_object() -> Vec<u8> {
+    let size = 20 * 1024 * 1024;
+    (0..size).map(|index| (index % 251) as u8).collect()
+}
+
+const BIG: &str = "media/big.bin";
+
+#[tokio::test]
+async fn a_twenty_mebibyte_move_streams_through_the_multipart_lifecycle() {
+    let world = World::new();
+    let session = world.session_with(streaming(), plain);
+    let payload = big_object();
+    let etag = session.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+
+    let outcome = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        session.calls(R2, Method::Put),
+        0,
+        "a 20 MiB object cannot be one put at a 1 MiB ceiling"
+    );
+    assert_eq!(
+        session.calls(R2, Method::CreateMultipart),
+        1,
+        "one upload for one move"
+    );
+    assert_eq!(
+        session.calls(R2, Method::UploadPart),
+        5,
+        "20 MiB cut at 4 MiB is five parts"
+    );
+    assert_eq!(session.calls(R2, Method::CompleteMultipart), 1);
+    assert_eq!(session.calls(R2, Method::ListParts), 0, "nothing to adopt");
+    assert_eq!(
+        session.member(R2).upload_count(),
+        0,
+        "the upload is spent, not left behind"
+    );
+    assert_eq!(
+        session.member(R2).object(BIG).as_deref(),
+        Some(&payload[..]),
+        "the destination holds exactly the object"
+    );
+    assert!(
+        session.member(AWS).object(BIG).is_none(),
+        "the source copy is gone"
+    );
+    assert_eq!(
+        session.locations(BIG),
+        vec![(R2.to_owned(), "present".to_owned(), BIG.to_owned())]
+    );
+    assert_eq!(session.version(BIG), 1, "a move never moves the revision");
+    assert_eq!(session.ledger(AWS), 0);
+    assert_eq!(session.ledger(R2), payload.len() as i64);
+    assert!(session.is_reconciled(), "the ledger followed the copy");
+    assert_eq!(session.journal(BIG), vec!["committed".to_owned()]);
+
+    // what the run cost: every source byte once, every part once, plus the read-back
+    // that `verify = reread` pays for
+    assert_eq!(outcome.bytes, payload.len() as u64);
+    assert_eq!(outcome.bytes_written, payload.len() as u64);
+    assert_eq!(outcome.bytes_read, payload.len() as u64 * 2);
+    assert_eq!(
+        outcome.verified,
+        Verification::Reread {
+            bytes: payload.len() as u64
+        }
+    );
+    assert!(outcome.source_removed);
+}
+
+#[tokio::test]
+async fn a_crash_mid_upload_resumes_from_the_parts_the_member_has() {
+    let world = World::new();
+    let payload = big_object();
+    let cancel = CancellationToken::new();
+    let mine = cancel.clone();
+    let first = world.session_with(streaming(), move |id, store| {
+        if id == R2 {
+            // the run dies with three of five parts at the destination
+            Arc::new(Stopper::new(store, Stop::AfterPart(3), mine.clone()))
+        } else {
+            store
+        }
+    });
+    let etag = first.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+
+    let error = execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap_err();
+    assert!(error.is_cancelled(), "got {error:?}");
+    assert_eq!(
+        first.calls(R2, Method::UploadPart),
+        3,
+        "three parts made it before the run died"
+    );
+    assert_eq!(
+        first.member(R2).upload_count(),
+        1,
+        "a cancelled run leaves its upload: it is what a resume adopts"
+    );
+    assert_eq!(
+        first.journal(BIG),
+        vec!["pending".to_owned()],
+        "the row is open and names the upload"
+    );
+    assert_eq!(
+        first.locations(BIG)[0].0,
+        AWS,
+        "the catalog still points at the source"
+    );
+    drop(first);
+
+    let second = world.session_with(streaming(), plain);
+    let outcome = execute_move(
+        &second.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.resumed);
+    assert_eq!(
+        second.calls(R2, Method::CreateMultipart),
+        1,
+        "the resumed run adopts the upload instead of starting a second one"
+    );
+    assert_eq!(
+        second.calls(R2, Method::ListParts),
+        1,
+        "the member is asked what it really holds"
+    );
+    assert_eq!(
+        second.calls(R2, Method::UploadPart),
+        5,
+        "only the two missing parts were sent"
+    );
+    assert_eq!(
+        outcome.bytes_written,
+        2 * 4 * 1024 * 1024,
+        "two parts, not five"
+    );
+    assert_eq!(
+        second.member(R2).object(BIG).as_deref(),
+        Some(&payload[..]),
+        "the object is assembled from both runs"
+    );
+    assert!(second.member(AWS).object(BIG).is_none());
+    assert_eq!(second.locations(BIG)[0].0, R2);
+    assert!(second.is_reconciled());
+    assert_eq!(second.journal(BIG), vec!["committed".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_resume_whose_upload_the_member_forgot_starts_a_fresh_one() {
+    let world = World::new();
+    let payload = big_object();
+    let cancel = CancellationToken::new();
+    let mine = cancel.clone();
+    let first = world.session_with(streaming(), move |id, store| {
+        if id == R2 {
+            Arc::new(Stopper::new(store, Stop::AfterPart(2), mine.clone()))
+        } else {
+            store
+        }
+    });
+    let etag = first.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+    execute_move(&first.ctx, &file, MoveKind::Move, &throttle(), &cancel)
+        .await
+        .unwrap_err();
+    // the provider expired the upload, the way a lifecycle rule does
+    first.member(R2).expire_uploads();
+    drop(first);
+
+    let second = world.session_with(streaming(), plain);
+    let before = second.calls(R2, Method::UploadPart);
+    let outcome = execute_move(
+        &second.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.resumed, "the same request, the same intent");
+    assert_eq!(
+        second.calls(R2, Method::CreateMultipart),
+        2,
+        "a forgotten upload is started again, not guessed at"
+    );
+    assert_eq!(
+        second.calls(R2, Method::UploadPart) - before,
+        5,
+        "nothing was adopted, so every part is sent"
+    );
+    assert_eq!(second.member(R2).object(BIG).as_deref(), Some(&payload[..]));
+    assert_eq!(second.journal(BIG), vec!["committed".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_refused_part_aborts_the_upload_and_leaves_the_source_alone() {
+    let world = World::new();
+    let session = world.session_with(streaming(), plain);
+    let payload = big_object();
+    let etag = session.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+    // destination call 1 is create_multipart, 2..=6 are parts 1..=5: the third part
+    // is refused after two of them landed
+    session.member(R2).expect_at_call(
+        4,
+        Fault::ServerError {
+            code: "InternalError",
+        },
+    );
+
+    let error = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, MoveError::Storage(_)), "got {error:?}");
+    assert_eq!(
+        session.calls(R2, Method::AbortMultipart),
+        1,
+        "the parts this run created are aborted"
+    );
+    assert_eq!(
+        session.member(R2).upload_count(),
+        0,
+        "nothing is left for a sweep to find"
+    );
+    assert!(
+        session.member(R2).object(BIG).is_none(),
+        "a multipart object does not exist before its complete"
+    );
+    assert_eq!(
+        session.member(AWS).object(BIG).as_deref(),
+        Some(&payload[..]),
+        "the source is untouched at every stage"
+    );
+    assert_eq!(session.locations(BIG)[0].0, AWS);
+    assert_eq!(session.ledger(R2), 0);
+    assert!(session.is_reconciled());
+    assert_eq!(
+        session.journal(BIG),
+        vec!["abandoned".to_owned()],
+        "a move that gave up has nothing left to wait for"
+    );
+}
+
+#[tokio::test]
+async fn a_destination_without_multipart_is_refused_by_name() {
+    let world = World::new();
+    let session = world.session_with(streaming(), plain);
+    let payload = big_object();
+    let etag = session.seed(BIG, &payload);
+    let mut file = request(BIG, &payload, &etag);
+    // the same object onto the bucket that has no multipart lifecycle
+    file.to = MemberId::new(ARCHIVE).unwrap();
+    let writes = session.writes();
+
+    let error = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    match error {
+        MoveError::DestinationLacksMultipart {
+            member,
+            bytes,
+            ceiling,
+        } => {
+            assert_eq!(member, ARCHIVE, "the refusal names the member");
+            assert_eq!(bytes, payload.len() as u64);
+            assert_eq!(ceiling, 1024 * 1024, "and the ceiling it is stuck with");
+        }
+        other => panic!("expected a typed multipart refusal, got {other:?}"),
+    }
+    assert_eq!(session.writes(), writes, "nothing was written anywhere");
+    assert!(session.journal(BIG).is_empty(), "and no intent was written");
+    assert_eq!(
+        session.member(AWS).object(BIG).as_deref(),
+        Some(&payload[..])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the revision check is one lock window with the write
+// ---------------------------------------------------------------------------
+
+/// A writer that commits a new revision of the object while the move is streaming
+/// it. The move's commit must answer `VersionMoved` and take its own copy back: the
+/// version the plan saw is no longer the object's.
+///
+/// The interleaving is exact, not a race the test hopes for: the rival's commit runs
+/// from inside the destination's first `upload_part`, which is after the move read
+/// the catalog and before it commits.
+#[tokio::test]
+async fn a_writer_that_moves_the_revision_mid_copy_ends_the_move() {
+    let world = World::new();
+    let payload = big_object();
+    let bytes = payload.len() as u64;
+    let rival = Arc::new(Mutex::new(Some(world.rival())));
+    let bump: Arc<dyn Fn() + Send + Sync> = {
+        let rival = Arc::clone(&rival);
+        Arc::new(move || {
+            let Some(mut catalog) = rival.lock().unwrap().take() else {
+                return;
+            };
+            // the object as the move found it, now at p2: somebody else wrote it
+            let mut put = CommittedPut::new(BIG, bytes, ObjectOrigin::Created, 5_000);
+            let mut location = CommittedLocation::new(AWS, BIG, LocationRole::Primary);
+            location.member_size = Some(bytes);
+            location.state = LocationState::Present;
+            put.locations.push(location);
+            put.condition = WriteCondition::MatchEtag(Etag::new("\"p1\"".to_owned()).unwrap());
+            catalog.write(|tx| objects::commit_put(tx, put)).unwrap();
+        })
+    };
+
+    let session = world.session_with(streaming(), {
+        let bump = Arc::clone(&bump);
+        move |id, store| {
+            if id == R2 {
+                Arc::new(
+                    Stopper::new(store, Stop::AfterWrite, CancellationToken::new())
+                        .with_side(Arc::clone(&bump)),
+                )
+            } else {
+                store
+            }
+        }
+    });
+    let etag = session.seed(BIG, &payload);
+    let file = request(BIG, &payload, &etag);
+
+    let error = execute_move(
+        &session.ctx,
+        &file,
+        MoveKind::Move,
+        &throttle(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            MoveError::VersionMoved {
+                expected: 1,
+                found: 2,
+                ..
+            }
+        ),
+        "the commit answers with the revision it found, got {error:?}"
+    );
+    assert_eq!(
+        session.version(BIG),
+        2,
+        "the rival's revision is the object's"
+    );
+    assert_eq!(
+        session.locations(BIG),
+        vec![(AWS.to_owned(), "present".to_owned(), BIG.to_owned())],
+        "the catalog still points at the source copy"
+    );
+    assert!(
+        session.member(R2).object(BIG).is_none(),
+        "the copy this move wrote is taken back"
+    );
+    assert_eq!(
+        session.member(AWS).object(BIG).as_deref(),
+        Some(&payload[..])
+    );
+    assert_eq!(session.journal(BIG), vec!["abandoned".to_owned()]);
+    assert!(session.is_reconciled());
 }

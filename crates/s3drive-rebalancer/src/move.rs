@@ -13,9 +13,11 @@
 //!    instead of a lost copy (design §3.4, §3.5).
 //! 2. **Read the source in windows**, hashing as we go, with the source's own etag
 //!    as `If-Match`: a source that changed under us fails the read loudly instead
-//!    of being copied half-old. The bytes are held in one buffer and written once,
-//!    so a short, corrupt or refused window stops the move *before* anything
-//!    reaches the destination.
+//!    of being copied half-old. Up to one put's worth of bytes is held in one
+//!    buffer and written once, so a short, corrupt or refused window stops the move
+//!    *before* anything reaches the destination; a bigger object is streamed part
+//!    by part through the destination's multipart lifecycle instead, and the digest
+//!    is checked before the complete (`move::multipart`).
 //! 3. **Write the destination with `CreateNew`** and our checksum attached. A move
 //!    never overwrites an object that appeared at the destination — that is a
 //!    different decision, and it is not this function's.
@@ -49,24 +51,27 @@
 //! nothing is re-derived from memory. A repeated request on a finished move looks
 //! and does not write.
 //!
-//! ## What this build does not do
+//! ## What this build does and does not do
 //!
-//! An object larger than the single-put ceiling is refused ([`MoveError::TooLarge`])
-//! rather than copied through a multipart upload: a streamed move would have to
-//! journal its upload id so a rollback could abort the leftover parts, and the
-//! journal has no door for that yet. A refusal that names the ceiling is honest; a
-//! half-implemented multipart path would not be.
+//! An object above the single-put ceiling goes to the destination through its
+//! multipart lifecycle, part by part, under the same intent row: the upload id is
+//! journaled, a resume adopts it, a rollback aborts it (`move::multipart`). A
+//! destination that has no multipart support is a typed refusal naming the member,
+//! not a half-done copy.
 
 mod bytes;
 mod catalog;
+mod multipart;
 mod types;
 
 pub use types::{
-    DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions, MoveOutcome,
-    Verification, VerifyMode,
+    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
+    MoveOutcome, Verification, VerifyMode,
 };
 
-use s3drive_core::{ChecksumAlgorithm, Etag, ObjectKey, ReadCondition, WriteCondition};
+use s3drive_core::{
+    ChecksumAlgorithm, Etag, MAX_PART_NUMBER, ObjectKey, ReadCondition, WriteCondition,
+};
 use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
@@ -154,21 +159,49 @@ pub async fn execute_move(
             finish_after_commit(ctx, request, seq, &landed, &ends, costs, cancel).await
         }
         Next::Copy { open } => {
-            let (seq, resumed) = match open {
+            let (seq, resumed, journaled_upload) = match open {
                 Some(row) if row.state == s3drive_catalog::federation::JournalState::Pending => {
-                    (row.seq, true)
+                    (row.seq, true, journaled_upload(&row))
                 }
                 Some(row) => {
                     // a row an earlier attempt left `failed`: it cannot be moved to
                     // `applied`, so it is closed and this run writes its own
                     abandon_intent(ctx, row.seq).await;
-                    (begin_intent(ctx, request, kind).await?, false)
+                    (begin_intent(ctx, request, kind).await?, false, None)
                 }
-                None => (begin_intent(ctx, request, kind).await?, false),
+                None => (begin_intent(ctx, request, kind).await?, false, None),
             };
 
             // the copy, then the proof, then one transaction, then the source delete
-            let landed =
+            let landed = if request.bytes > ctx.options().single_put_max {
+                let answer = multipart::land(
+                    ctx,
+                    request,
+                    &ends,
+                    throttle,
+                    resumed,
+                    journaled_upload,
+                    seq,
+                    &mut costs,
+                    cancel,
+                )
+                .await;
+                match answer {
+                    Ok(landed) => landed,
+                    Err(failed) => {
+                        // the object only exists once its complete landed, so a
+                        // failure before that leaves the destination clean and the
+                        // intent with nothing to wait for. At or after the complete
+                        // the row stays open for recovery, which settles it by
+                        // asking the member (§3.5); a cancelled run keeps the row
+                        // and its upload for the next run to resume
+                        if failed.ended == multipart::Ended::GaveUp {
+                            abandon_intent(ctx, seq).await;
+                        }
+                        return Err(failed.error);
+                    }
+                }
+            } else {
                 match bytes::land(ctx, request, &ends, throttle, resumed, &mut costs, cancel).await
                 {
                     Ok(landed) => landed,
@@ -179,7 +212,8 @@ pub async fn execute_move(
                         return Err(error);
                     }
                     Err(error) => return Err(error),
-                };
+                }
+            };
             let verified = if landed.adopted {
                 // an adopted copy is read back by `land` itself: the digest the
                 // crashed attempt computed is not in the journal, so nothing else
@@ -240,6 +274,28 @@ pub async fn execute_move(
 // preflight: no catalog, no bytes
 // ---------------------------------------------------------------------------
 
+/// The upload id an open intent recorded, if it has one this build can read.
+///
+/// A detail that does not parse is not a reason to refuse the move: the id is an
+/// optimisation (it lets the run adopt the member's parts), and a fresh upload is
+/// always a correct answer. It is loud, because a row this build cannot read is a
+/// row somebody should look at.
+fn journaled_upload(row: &s3drive_catalog::federation::JournalRow) -> Option<String> {
+    let text = row.detail.as_deref()?;
+    match s3drive_catalog::federation::journal::IntentDetail::parse(row.seq, text) {
+        Ok(detail) => detail.upload_id,
+        Err(error) => {
+            tracing::warn!(
+                seq = row.seq,
+                %error,
+                "an open move intent carries a detail this build cannot read; its upload \
+                 will not be adopted"
+            );
+            None
+        }
+    }
+}
+
 fn resolve(request: &MoveRequest, ctx: &MoveCtx) -> Result<Ends, MoveError> {
     let source_condition = match request.src_etag.as_deref() {
         Some(raw) => ReadCondition::new(
@@ -282,17 +338,44 @@ fn preflight(
             member: request.to.as_str().to_owned(),
         });
     }
-    if request.bytes > options.single_put_max {
-        return Err(MoveError::TooLarge {
-            bytes: request.bytes,
-            ceiling: options.single_put_max,
-        });
+    for (knob, bytes) in [
+        ("read_buffer", options.read_buffer),
+        ("part_size", options.part_size),
+    ] {
+        if bytes == 0 || bytes > throttle.burst_bytes() {
+            return Err(MoveError::WindowNotAdmissible {
+                knob,
+                bytes,
+                burst: throttle.burst_bytes(),
+            });
+        }
     }
-    if options.read_buffer == 0 || options.read_buffer > throttle.burst_bytes() {
-        return Err(MoveError::BufferNotAdmissible {
-            buffer: options.read_buffer,
-            burst: throttle.burst_bytes(),
-        });
+    if request.bytes > options.single_put_max {
+        // a streamed copy needs the destination's multipart lifecycle, and a
+        // complete it can guard; either answer is a refusal that names the member
+        // before a byte leaves the source
+        let capabilities = ends.destination.capabilities();
+        if !capabilities.multipart {
+            return Err(MoveError::DestinationLacksMultipart {
+                member: request.to.as_str().to_owned(),
+                bytes: request.bytes,
+                ceiling: options.single_put_max,
+            });
+        }
+        if !capabilities.supports_complete_condition(&WriteCondition::CreateNew) {
+            return Err(MoveError::CompleteNotGuarded {
+                member: request.to.as_str().to_owned(),
+            });
+        }
+        let parts = request.bytes.div_ceil(options.part_size);
+        if parts > u64::from(MAX_PART_NUMBER) {
+            return Err(MoveError::TooManyParts {
+                bytes: request.bytes,
+                part_size: options.part_size,
+                max: MAX_PART_NUMBER,
+                needed: request.bytes.div_ceil(u64::from(MAX_PART_NUMBER)),
+            });
+        }
     }
     if options.verify == VerifyMode::ProviderChecksum {
         let wanted = ChecksumAlgorithm::Sha256;

@@ -1,7 +1,7 @@
 //! What the catalog and the journal say, and the one transaction that makes the
 //! destination the truth.
 
-use s3drive_catalog::federation::journal::{self, IntentOutcome, JournalError};
+use s3drive_catalog::federation::journal::{self, IntentDetail, IntentOutcome, JournalError};
 use s3drive_catalog::federation::objects::{
     self, CommittedLocation, CommittedPut, LocationSwap, ObjectError,
 };
@@ -208,6 +208,24 @@ pub(super) fn plan_next(
     }
 }
 
+/// Write the multipart upload id into the intent's `detail`.
+///
+/// This is the one thing a streamed move has to say *after* `begin_intent`: the id
+/// is the destination's answer, and the intent was written before the destination
+/// was asked. From here on a rollback can abort the parts this attempt created and a
+/// resume adopts this upload instead of starting a second one.
+pub(super) async fn note_upload(ctx: &MoveCtx, seq: u64, upload_id: &str) -> Result<(), MoveError> {
+    let detail = IntentDetail {
+        upload_id: Some(upload_id.to_owned()),
+        ..IntentDetail::default()
+    };
+    let now = now_ms();
+    ctx.catalog_call(move |catalog| {
+        catalog.write(move |tx| journal::set_intent_detail(tx, seq, &detail, now))
+    })
+    .await
+}
+
 pub(super) async fn begin_intent(
     ctx: &MoveCtx,
     request: &MoveRequest,
@@ -276,7 +294,10 @@ pub(super) async fn commit(
 
     let answer: Result<(), MoveError> = ctx
         .catalog_call(move |catalog| {
-            catalog.write(|tx| -> Result<(), MoveError> {
+            // IMMEDIATE, not the deferred default: this transaction checks the
+            // object's revision and then writes, and a deferred transaction would
+            // read a snapshot another writer can already have moved past (§6.5)
+            catalog.write_immediate(|tx| -> Result<(), MoveError> {
                 match kind {
                     MoveKind::Move => objects::swap_location(
                         tx,
