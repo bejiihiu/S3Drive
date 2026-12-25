@@ -514,3 +514,99 @@ impl FederatedStore {
             .collect()
     }
 }
+
+/// Builds a [`FederatedStore`], refusing a pool it cannot honour.
+///
+/// The refusals are the point: a pool document that names a member the composition
+/// root could not build an adapter for, or an adapter for a member the document does
+/// not describe, would produce a store that routes some keys nowhere or that holds a
+/// bucket nobody meant to write to. Both are construction errors, not the first
+/// request's problem.
+pub struct FederatedStoreBuilder {
+    pool: Pool,
+    members: BTreeMap<MemberId, Arc<MemberStore>>,
+    catalog: CatalogHandle,
+    capacity: Arc<dyn CapacitySource>,
+    placement: Arc<dyn Placement>,
+    paths: Option<Arc<dyn ObjectPathResolver>>,
+}
+
+impl FederatedStoreBuilder {
+    /// Start building the store for `pool`.
+    #[must_use]
+    pub fn new(
+        pool: Pool,
+        catalog: CatalogHandle,
+        capacity: Arc<dyn CapacitySource>,
+        placement: Arc<dyn Placement>,
+    ) -> Self {
+        Self {
+            pool,
+            members: BTreeMap::new(),
+            catalog,
+            capacity,
+            placement,
+            paths: None,
+        }
+    }
+
+    /// Give the store the adapter for one member.
+    ///
+    /// The spec has to be the pool's own entry for that member; [`Self::build`]
+    /// checks it, because a builder that silently took a second description of a
+    /// member would be a second place where a bucket is decided.
+    #[must_use]
+    pub fn member(mut self, spec: MemberSpec, store: Arc<dyn ObjectStore>) -> Self {
+        self.members
+            .insert(spec.id.clone(), Arc::new(MemberStore::new(spec, store)));
+        self
+    }
+
+    /// Let the store resolve logical paths, for the placement and replication rules.
+    #[must_use]
+    pub fn paths(mut self, resolver: Arc<dyn ObjectPathResolver>) -> Self {
+        self.paths = Some(resolver);
+        self
+    }
+
+    /// Finish the store, computing the capabilities once from the member facts.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::MissingStore`] when the pool names a member with no adapter,
+    /// [`StoreError::UnknownMember`] when an adapter was handed for a member the pool
+    /// does not describe.
+    pub fn build(self) -> Result<FederatedStore, StoreError> {
+        for spec in self.pool.members.iter() {
+            if !self.members.contains_key(&spec.id) {
+                return Err(StoreError::MissingStore {
+                    member: spec.id.as_str().to_owned(),
+                });
+            }
+        }
+        for id in self.members.keys() {
+            if self.pool.member(id).is_none() {
+                return Err(StoreError::UnknownMember {
+                    member: id.as_str().to_owned(),
+                });
+            }
+        }
+
+        let facts: Vec<caps::MemberFacts<'_>> = self
+            .members
+            .values()
+            .map(|member| caps::MemberFacts::of(member))
+            .collect();
+        let caps = caps::synthesise(&facts);
+
+        Ok(FederatedStore {
+            pool: Arc::new(self.pool),
+            members: self.members,
+            catalog: self.catalog,
+            capacity: self.capacity,
+            placement: self.placement,
+            paths: self.paths,
+            caps,
+        })
+    }
+}
