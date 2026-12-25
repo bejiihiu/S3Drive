@@ -30,6 +30,7 @@ ureq = { workspace = true }
 [dev-dependencies]
 metrics = { workspace = true }
 metrics-util = { version = "0.21.0", features = ["debugging"] }
+s3drive-testkit = { path = "../s3drive-testkit" }
 
 [features]
 default = []

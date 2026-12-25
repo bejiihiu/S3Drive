@@ -360,12 +360,10 @@ mod tests {
         }
     }
 
-    fn offline_updater(name: &str) -> Updater {
+    fn offline_updater(name: &str) -> (s3drive_testkit::TestDir, Updater) {
         // an installed machine: the state file is absent, so the version comes
         // from the manifest, and only then is the network asked
-        let dir = std::env::temp_dir().join(format!("s3drive-updater-cli-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = s3drive_testkit::TestDir::new(&format!("updater-cli-{name}"));
         let manifest = dir.join("install-manifest.toml");
         std::fs::write(&manifest, "version = \"0.1.0\"\nautostart = \"service\"\n").unwrap();
         let config = UpdaterConfig {
@@ -374,21 +372,22 @@ mod tests {
             state: dir.join("update-state.json"),
             ..UpdaterConfig::default()
         };
-        Updater::new(
+        let updater = Updater::new(
             config,
             Box::new(Offline),
             Box::new(NeverAsked),
             Box::new(NeverAsked),
             Box::new(NeverAsked),
             Box::new(NeverAsked),
-        )
+        );
+        (dir, updater)
     }
 
     /// A machine with no network is "could not tell", never "up to date": the
     /// typed error is what the CLI turns into a non-zero exit.
     #[test]
     fn a_check_without_a_network_fails_with_the_transport_error() {
-        let updater = offline_updater("check");
+        let (_dir, updater) = offline_updater("check");
         let error = execute_with(&updater, &Options::check()).unwrap_err();
         assert!(
             matches!(error, UpdateError::Transport { .. }),
@@ -398,7 +397,7 @@ mod tests {
 
     #[test]
     fn apply_without_a_network_fails_before_downloading() {
-        let updater = offline_updater("apply");
+        let (_dir, updater) = offline_updater("apply");
         let error = execute_with(&updater, &Options::apply(true)).unwrap_err();
         assert!(
             matches!(error, UpdateError::Transport { .. }),
