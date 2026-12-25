@@ -290,7 +290,9 @@ mod live {
 
         let request = MountRequest {
             mount_name: name.to_owned(),
-            config: mount.clone(),
+            letter: letter.clone(),
+            namespace: mount.namespace,
+            numbers: s3drive_winfsp::volume::VolumeNumbers::Fixed(mount.shape()),
             engine: opened.live.engine,
             limits: AdapterLimits::from_config(&config.global, mount),
             root_created: opened.live.root_created,

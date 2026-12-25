@@ -1,19 +1,22 @@
 //! The state every callback of one mounted volume shares, plus the FILETIME
 //! conversion both directions.
 //!
-//! there is one [`AdapterState`] per mount. it owns the validated mount
-//! configuration, the values derived from it once (volume settings, the label,
-//! the serial number) and the engine. callbacks never recompute what the
-//! configuration already decided, and they never ask the bucket how big it is.
+//! there is one [`AdapterState`] per mount. it owns what the adapter needs and
+//! nothing more: the namespace mode (the one document fact a callback reads),
+//! the values derived once from a volume shape (the label, the serial number,
+//! total and free), and the engine. a pool is a volume with no `[mounts.<name>]`
+//! table at all, so the adapter is handed those facts rather than the document
+//! they came from. callbacks never recompute what the mount layer decided, and
+//! they never ask the bucket how big it is.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use s3drive_config::MountConfig;
+use s3drive_config::{MountConfig, NamespaceMode};
 use s3drive_fs::FileEngine;
 
 use crate::limits::{DEFAULT_MAX_CONCURRENT_REQUESTS, Deadlines};
-use crate::volume::VolumeSettings;
+use crate::volume::{VolumeNumbers, VolumeSettings};
 
 #[cfg(feature = "winfsp-host")]
 use crate::admission::BridgeConfig;
@@ -201,7 +204,7 @@ fn duration_to_ticks(span: Duration) -> u64 {
 /// Everything one mount shares with its callbacks.
 pub struct AdapterState {
     mount_name: String,
-    config: MountConfig,
+    namespace: NamespaceMode,
     volume: VolumeSettings,
     engine: Arc<FileEngine>,
     limits: AdapterLimits,
@@ -248,11 +251,33 @@ impl AdapterState {
         root_created: SystemTime,
         limits: AdapterLimits,
     ) -> Self {
+        Self::with_numbers(
+            config.namespace,
+            VolumeNumbers::Fixed(config.shape()),
+            mount_name,
+            engine,
+            root_created,
+            limits,
+        )
+    }
+
+    /// The same, for a volume whose document is not a `[mounts.<name>]` table
+    /// (a pool): the namespace and the total/free source are handed over
+    /// already decided, so no endpoint or bucket is invented for the adapter.
+    #[must_use]
+    pub fn with_numbers(
+        namespace: NamespaceMode,
+        numbers: VolumeNumbers,
+        mount_name: impl Into<String>,
+        engine: Arc<FileEngine>,
+        root_created: SystemTime,
+        limits: AdapterLimits,
+    ) -> Self {
         let mount_name = mount_name.into();
-        let volume = VolumeSettings::from_mount(&config, &mount_name, root_created);
+        let volume = numbers.settings(&mount_name, root_created);
         Self {
             mount_name,
-            config,
+            namespace,
             volume,
             engine,
             limits,
@@ -280,10 +305,13 @@ impl AdapterState {
         &self.mount_name
     }
 
-    /// The mount configuration this state was built from.
+    /// The namespace mode this volume was mounted with.
+    ///
+    /// The one document fact a callback reads: managed keys are id-like, native
+    /// keys are path-shaped, and rename is only possible in the first.
     #[must_use]
-    pub fn config(&self) -> &MountConfig {
-        &self.config
+    pub fn namespace(&self) -> NamespaceMode {
+        self.namespace
     }
 
     /// Values derived from the configuration, as WinFsp asks for them.
