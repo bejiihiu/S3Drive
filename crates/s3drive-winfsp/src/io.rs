@@ -353,6 +353,7 @@ mod tests {
                 Err::<(), FsError>(FsError::Conflict {
                     entry: EntryId::root(),
                     base: Revision::none(),
+                    copies: None,
                 })
             });
             outcome.unwrap_err()
