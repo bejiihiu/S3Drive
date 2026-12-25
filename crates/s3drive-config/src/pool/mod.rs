@@ -11,8 +11,8 @@
 //! reading the error has to edit a file.
 //!
 //! Layout: this file is the table itself and its two conversions (to a [`Pool`],
-//! to a [`VolumeShape`]); [`sections`] holds the sub-tables, [`member`] the
-//! members and their money, [`error_path`] the map from a pool-crate refusal
+//! to a [`VolumeShape`]); `sections` holds the sub-tables, `member` the
+//! members and their money, `error_path` the map from a pool-crate refusal
 //! back to the key that caused it.
 //!
 //! Section 8.2 of the federation design lists the keys that are refused. Most of

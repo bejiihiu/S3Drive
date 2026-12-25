@@ -29,7 +29,7 @@
 //!
 //! ## determinism
 //!
-//! one [`SplitMix64`](super::SplitMix64) seeded per run drives every choice.
+//! one [`SplitMix64`] seeded per run drives every choice.
 //! no task scheduling, no clocks, no sleeps: the same seed replays the same
 //! operations. `S3DRIVE_SOAK_STEPS` and `S3DRIVE_SOAK_SEEDS` lengthen a run
 //! without changing what it does for the steps it shares with a short one.

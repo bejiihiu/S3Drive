@@ -12,14 +12,14 @@
 //! - [`volume`]: volume parameters and volume info derived from configuration;
 //! - [`state`]: the per-mount state every callback reads, and the FILETIME
 //!   conversion both ways;
-//! - with the `winfsp-host` feature: [`context`] with the single implementation
-//!   of `FileSystemContext`/`AsyncFileSystemContext`, and the modules the
-//!   semantics and I/O work fills in.
+//! - with the `winfsp-host` feature: the `context` module with the single
+//!   implementation of `FileSystemContext`/`AsyncFileSystemContext`, and the
+//!   modules the semantics and I/O work fills in.
 //!
 //! ## the seam rule
 //!
 //! `FileSystemContext` can only be implemented once, so it is implemented once,
-//! in [`context`], and every method body there is a one-line forward to an
+//! in `context`, and every method body there is a one-line forward to an
 //! inherent method of the same name on `semantics`, `io` or `mount_state`. the
 //! forwards are fixed here; the bodies live in the module that owns the
 //! behaviour. that is what lets the name, directory, security, disposition,

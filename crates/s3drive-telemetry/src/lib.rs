@@ -15,7 +15,7 @@
 //! recorder installed means no-op, which is why library crates can emit
 //! unconditionally behind their own `metrics` feature. Rendering a Prometheus
 //! scrape needs the `prometheus` feature and is still pull-only: see
-//! [`metrics::prometheus`].
+//! `metrics::prometheus`.
 
 use thiserror::Error;
 use tracing_subscriber::filter::EnvFilter;

@@ -130,8 +130,7 @@ impl FileHandle {
     ///
     /// staged bytes are the writer's copy of the file, so they are served only
     /// to a handle that may write, or while a writer of this engine still
-    /// holds the entry (see [`crate::engine::OpenEntry`]). everybody else gets
-    /// the committed revision.
+    /// holds the entry. everybody else gets the committed revision.
     ///
     /// # Errors
     ///

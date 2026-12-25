@@ -55,8 +55,8 @@ pub enum StagedPolicy {
     /// for an `uploading` operation whose object may have landed (the base
     /// revision no longer matches the bucket) — there the local copy is the
     /// last thing that knows about the write, and
-    /// [`ConsistencyError::DiscardForbidden`](crate::ConsistencyError::DiscardForbidden)
-    /// sends the caller back with [`StagedPolicy::Resume`].
+    /// [`ConsistencyError::DiscardForbidden`] sends the caller back with
+    /// [`StagedPolicy::Resume`].
     Discard,
 }
 

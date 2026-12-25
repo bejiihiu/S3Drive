@@ -1,6 +1,6 @@
 //! The pool catalog schema: every table, index and the versions that gate them.
 //!
-//! One step per schema version, in order; the runner in `db` walks [`MIGRATIONS`]
+//! One step per schema version, in order; the runner in `db` walks `MIGRATIONS`
 //! from whatever `PRAGMA user_version` says up to [`SCHEMA_VERSION`], one
 //! transaction per step. v1 is the whole schema; v2 is additive — two columns the
 //! analytics rollup had nowhere to put — and every v1 file has to stay openable.

@@ -1,7 +1,7 @@
 //! The rows the pool catalog stores and the vocabulary they are written in.
 //!
-//! Two halves, one responsibility: [`rows`] holds one row struct per table with a
-//! `from_row` beside the fields it must not drift from, [`vocabulary`] holds the
+//! Two halves, one responsibility: `rows` holds one row struct per table with a
+//! `from_row` beside the fields it must not drift from, `vocabulary` holds the
 //! strings the catalog refuses and the enums the schema's `TEXT` columns are
 //! spelled in. Both are re-exported here, so a caller never has to know which half
 //! something lives in.

@@ -69,7 +69,7 @@
 //!
 //! ## Nothing here runs by itself
 //!
-//! [`rollup`], [`view`] and [`prune`] are calls. There is no daemon, no interval and
+//! [`rollup()`], [`view()`] and [`prune()`] are calls. There is no daemon, no interval and
 //! no background thread: a `pool analytics` invocation or an explicit maintenance
 //! pass decides when a day is sampled and when old rows go.
 

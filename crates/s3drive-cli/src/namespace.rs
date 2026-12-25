@@ -7,7 +7,7 @@
 //!   becomes a volume, and `mount --rebuild-index` runs the same pass before
 //!   the drive letter exists.
 //! - `namespace restore` rebuilds a managed tree from the catalog in the
-//!   bucket ([`s3drive_catalog::restore`]) — the recovery path when the local
+//!   bucket ([`s3drive_catalog::restore()`]) — the recovery path when the local
 //!   index is gone (a reinstall, a wiped `%ProgramData%`).
 //!
 //! Both work offline of the volume: they open the index file directly, so a

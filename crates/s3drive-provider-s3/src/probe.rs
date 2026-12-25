@@ -5,7 +5,7 @@
 //! refuses every write a commit needs -- a volume that mounts and cannot save.
 //! This module is how that answer gets measured instead of guessed: it talks to
 //! the endpoint with the same client the adapter uses, asks the questions
-//! [`docs/research/provider-matrix.md`] §10 lists, and reports what the endpoint
+//! `docs/research/provider-matrix.md` §10 lists, and reports what the endpoint
 //! actually answered.
 //!
 //! What it writes into the bucket is one scratch object under

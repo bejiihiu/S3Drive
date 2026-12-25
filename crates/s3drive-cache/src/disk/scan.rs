@@ -50,9 +50,9 @@ impl DiskCache {
 
 /// Snapshot of a cache directory read straight off disk, without opening an
 /// engine (an engine needs a fetcher and block config just to answer "what
-/// is in here"). This scan is read-only -- unlike [`DiskCache::scan`] it
-/// never deletes orphans, it only counts them, so an operator can look
-/// before anything is cleaned up.
+/// is in here"). This scan is read-only -- unlike the engine's own scan
+/// (`DiskCache::scan`) it never deletes orphans, it only counts them, so an
+/// operator can look before anything is cleaned up.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheDirReport {
     /// Whether the cache root existed at all.
@@ -187,7 +187,7 @@ fn collect_cache_dir(root: &Path) -> Result<(CacheDirReport, Vec<CollectedEntry>
 }
 
 /// Read-only statistics for the cache rooted at `root` -- the same directory
-/// [`DiskCache::open`] takes, whose block files live one level down under
+/// `DiskCache::open` takes, whose block files live one level down under
 /// `<root>/<INSTANCE_ID>/blocks/`. Missing roots report `exists: false` with
 /// zeroes instead of an error -- an empty cache is a normal state.
 pub fn inspect_cache_dir(root: impl AsRef<Path>) -> Result<CacheDirReport, CacheError> {

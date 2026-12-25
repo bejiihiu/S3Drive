@@ -2,7 +2,7 @@
 //!
 //! One responsibility: turn the catalog's tables into the handful of facts the
 //! report needs. No policy lives here — whether a number may be shown, added or
-//! priced is decided in [`crate::rollup`], [`crate::view`] and [`crate::cost`].
+//! priced is decided in [`crate::rollup()`], [`crate::view()`] and [`crate::cost`].
 //!
 //! Two rules the SQL keeps:
 //!

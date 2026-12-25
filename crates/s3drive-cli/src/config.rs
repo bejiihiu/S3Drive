@@ -7,7 +7,7 @@ use s3drive_config::Config;
 use crate::error::CliError;
 
 /// Load a document, turning "no such file" into the one error a user can act
-/// on and everything else into "invalid configuration in <path>".
+/// on and everything else into `invalid configuration in <path>`.
 pub fn load(path: &Path) -> Result<Config, CliError> {
     if !path.is_file() {
         return Err(CliError::ConfigMissing {

@@ -16,7 +16,8 @@
 //! the durability story is about what survives a process that is not there
 //! any more. an in-memory metadata store cannot demonstrate that. a [`World`]
 //! owns a real sqlite file in WAL mode, a staging directory and a cache
-//! directory; [`Session`] is one mounted engine over it; [`Session::crash_image`]
+//! directory; [`Session`] is one mounted engine over it; [`Session::crash`]
+//! drops the engine the way a process death would and [`World::copy_state`]
 //! copies the on-disk state (database, its WAL, staging, cache) so the next
 //! mount sees exactly what a hard kill would have left behind, including a
 //! journal that is not at a state boundary.

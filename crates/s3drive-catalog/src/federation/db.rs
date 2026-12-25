@@ -13,8 +13,9 @@
 //! claims no schema is refused with [`FederationError::SchemaTooOld`]: a zero-byte
 //! file, or some other sqlite database that happens to sit at our path, is not a
 //! pool catalog, and adopting it would mean writing our tables into somebody
-//! else's file. A newer schema is refused with [`SchemaTooNew`]; this build never
-//! downgrades, guesses at unknown columns, or migrates a file it did not create.
+//! else's file. A newer schema is refused with
+//! [`FederationError::SchemaTooNew`]; this build never downgrades, guesses at
+//! unknown columns, or migrates a file it did not create.
 //!
 //! Mutations live in the sibling modules (`objects`, `journal`, `ledger`, ...),
 //! which reach the connection through the crate-internal `conn`/`conn_mut`

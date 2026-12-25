@@ -10,7 +10,7 @@
 //! at most one copy of an object (`PRIMARY KEY (object_key, member_id)`), and every
 //! insert or delete of a location row adjusts `capacity.indexed_used` in the same
 //! transaction — the ledger is derived, never authored. There is exactly one hook
-//! that moves that number, [`super::ledger::adjust_indexed`], and these paths call
+//! that moves that number, [`super::PoolCatalog::adjust_indexed`], and these paths call
 //! it: a location row has no second way to change it.
 //!
 //! The delta every write hands that hook is the difference between the rows the

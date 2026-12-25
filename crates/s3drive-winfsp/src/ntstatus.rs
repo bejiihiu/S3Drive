@@ -10,7 +10,7 @@
 //! - status constants are taken from the `windows` crate, never typed as hex.
 //!   a hand-typed code once surfaced as `os error -2147483645` instead of
 //!   end-of-file.
-//! - nothing here goes through [`winfsp::FspError::IO`]. that conversion panics
+//! - nothing here goes through `winfsp::FspError::IO`. that conversion panics
 //!   on an `io::ErrorKind` the crate does not know, and a panic in a callback
 //!   reaches the application as `STATUS_NONCONTINUABLE_EXCEPTION`.
 

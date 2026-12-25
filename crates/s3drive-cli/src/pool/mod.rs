@@ -7,7 +7,7 @@
 //! is re-rendered from the parsed table, everything around it keeps its bytes,
 //! the file is copied to `.bak` first and the new text lands by rename. Nothing
 //! is written before the result reads back as a valid document with only the
-//! pool changed -- see [`document`].
+//! pool changed -- see the `document` module.
 //!
 //! The **read** half (`status`, `members`, `capacity`, `analytics`,
 //! `catalog snapshot|restore`) opens the pool catalog the way a mount does and
