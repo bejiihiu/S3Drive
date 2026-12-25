@@ -664,7 +664,10 @@ impl PoolConfig {
         if self.capacity.mode == CapacityMode::Provider {
             // `provider` is a MinIO-shaped mode: it is the only provider that
             // states a per-bucket total, and the design refuses to let the mode
-            // degrade silently into quota for everyone else.
+            // degrade silently into quota for everyone else. The runtime twin of
+            // this rule is `s3drive_capacity::CapacityError::ModeNeedsProviderTotal`
+            // (no member's `provider_total` is known), so a member that reaches
+            // mount with no total still refuses there.
             if let Some(member) = self
                 .members
                 .iter()
