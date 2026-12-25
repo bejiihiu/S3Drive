@@ -133,7 +133,7 @@ pub fn repair_tasks(
         taken.insert(target.member.clone());
         tasks.push(RepairTask {
             key: obj.key.clone(),
-            missing_member: lost.get(slot).map(|member| (*member).clone()),
+            missing_member: restore,
             target: target.member,
             bytes: obj.size,
             source: source.clone(),
@@ -175,6 +175,10 @@ fn readable_source(present: &[&Copy], health: &MemberHealthMap) -> Option<Member
 }
 
 /// The best member for one new copy.
+///
+/// A member that already holds bytes of this object is never a target — that is
+/// what `taken` carries — but a member whose copy is `missing` holds none, so the
+/// copy it lost may be written back there.
 ///
 /// A copy that was lost is regrown on the member that lost it when that member can
 /// take one — the object was placed there for a reason, and regrowing it in place
