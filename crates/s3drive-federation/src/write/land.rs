@@ -183,6 +183,7 @@ async fn land(
     let content_type = request.content_type.clone();
     let mut version = 0_u64;
     let mut committed = 0_usize;
+    let mut committed_seqs: Vec<u64> = Vec::with_capacity(landed.len());
     for copy in &landed {
         // the primary commits under the caller's own condition; every later copy rides on
         // the revision that commit produced, because a replica of a revision somebody
@@ -213,6 +214,7 @@ async fn land(
             Ok(outcome) => {
                 version = outcome.version;
                 committed += 1;
+                committed_seqs.push(copy.intent);
             }
             Err(error) if committed == 0 => {
                 // nothing is committed, so the whole put can still be walked back
@@ -257,6 +259,13 @@ async fn land(
             .collect();
         mark_stale(store, key.as_str(), &left, now).await;
     }
+
+    // the off-machine copy of what just committed: one record for the operation, not
+    // one per copy, so a put pays one extra PUT whatever its copy count. Awaited, so
+    // the record is in the bucket before this call returns; a refused record is a log
+    // line, never a failed write -- the bytes are committed and the local journal is
+    // still the record of that.
+    store.record_control(&committed_seqs, now).await;
 
     Ok(PutReport {
         outcome: PutOutcome {

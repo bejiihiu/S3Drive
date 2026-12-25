@@ -151,6 +151,7 @@ async fn object_delete(
     }
 
     let mut highest_committed = 0_u64;
+    let mut committed_seqs: Vec<u64> = Vec::new();
     for (copy, seq) in &intents {
         if untouched.contains(&copy.member_id) {
             // the row was kept, so there is nothing to delete there and nothing to settle:
@@ -182,12 +183,14 @@ async fn object_delete(
             Ok(()) => {
                 confirm_deleted(store, &key, &copy.member_id, *seq, now).await?;
                 highest_committed = highest_committed.max(*seq);
+                committed_seqs.push(*seq);
             }
             // a reachable member that answers "no such object" has confirmed the bytes are
             // not there, which is the delete's whole aim: the row goes
             Err(StorageError::NotFound { .. }) => {
                 confirm_deleted(store, &key, &copy.member_id, *seq, now).await?;
                 highest_committed = highest_committed.max(*seq);
+                committed_seqs.push(*seq);
             }
             Err(error) => {
                 // the member answered, and its answer was not "deleted": the bytes are still
@@ -224,6 +227,9 @@ async fn object_delete(
             .await
             .map_err(catalog_failed)?;
     }
+    // one record for the whole delete, whatever the member count: the record carries a
+    // row per member and costs one extra PUT, the same as a put's
+    store.record_control(&committed_seqs, now).await;
     Ok(())
 }
 

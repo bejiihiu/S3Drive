@@ -166,6 +166,23 @@ impl MacKey {
     pub const fn new(key: [u8; 32]) -> Self {
         Self(key)
     }
+
+    /// Derive the chain key from the control member's own secret.
+    ///
+    /// The one piece of key material an operator keeps after a machine is gone is the
+    /// provider key pair, so the chain is keyed from its secret: a party that can list
+    /// and put in the bucket but does not hold the secret cannot add, drop, reorder or
+    /// re-sign a record. This is the derivation the mount uses; `new` stays for a
+    /// caller that already has 32 bytes.
+    ///
+    /// Rotating the control member's secret starts a new chain: records signed with the
+    /// old one fail verification, and a restore says so instead of guessing. The
+    /// snapshot watermark bounds what has to be replayed, which is the cost of the
+    /// rotation, not a hole.
+    #[must_use]
+    pub fn derive(secret: &[u8]) -> Self {
+        Self(blake3::derive_key("s3drive pool control chain v1", secret))
+    }
 }
 
 impl fmt::Debug for MacKey {
@@ -410,6 +427,34 @@ impl ControlArea {
     /// failures of the member.
     pub async fn write_snapshot(&self, doc: &SnapshotDoc, cancel: CancellationToken) -> Result<()> {
         ensure_not_cancelled(&cancel)?;
+        let body = serde_json::to_vec(doc).map_err(|error| ControlError::Inconsistent {
+            reason: format!("the snapshot could not be encoded: {error}"),
+        })?;
+        self.put_snapshot(Bytes::from(body), cancel).await
+    }
+
+    /// Store a snapshot the catalog wrote as bytes, without encoding it twice.
+    ///
+    /// The bytes are parsed and checked exactly like [`Self::write_snapshot`]'s
+    /// document — a snapshot this build would not restore is never stored — so a caller
+    /// that produced them with [`super::snapshot::snapshot_bytes`] (the mount's clean
+    /// close, the snapshot threshold) pays one parse instead of an encode and a parse.
+    ///
+    /// # Errors
+    ///
+    /// as [`Self::write_snapshot`].
+    pub async fn write_snapshot_body(
+        &self,
+        body: impl Into<Bytes>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        ensure_not_cancelled(&cancel)?;
+        self.put_snapshot(body.into(), cancel).await
+    }
+
+    /// The one validation-then-put every snapshot write goes through.
+    async fn put_snapshot(&self, body: Bytes, cancel: CancellationToken) -> Result<()> {
+        let doc = snapshot_read(&body[..])?;
         doc.check_format()?;
         if doc.epoch != self.epoch {
             return Err(ControlError::StaleEpoch {
@@ -418,10 +463,7 @@ impl ControlArea {
                 found: doc.epoch.clone(),
             });
         }
-        let body = serde_json::to_vec(doc).map_err(|error| ControlError::Inconsistent {
-            reason: format!("the snapshot could not be encoded: {error}"),
-        })?;
-        let request = PutRequest::new(ObjectKey::new(self.snapshot_key())?, Bytes::from(body));
+        let request = PutRequest::new(ObjectKey::new(self.snapshot_key())?, body);
         self.store.put(request, cancel).await?;
         Ok(())
     }

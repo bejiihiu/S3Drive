@@ -418,6 +418,7 @@ mod live {
         #[cfg(feature = "metrics")]
         stop_endpoint(endpoint);
         let catalog = close_catalog(&runtime, name, &engine);
+        let control = close_pool(&runtime, name, opened.pool.as_ref());
         let mut text = format!(
             "unmounted {name} ({letter}) after {}{note}",
             reason.describe()
@@ -426,6 +427,7 @@ mod live {
             text.push_str("; work was still inside the store and will finish on its own");
         }
         text.push_str(&catalog);
+        text.push_str(&control);
         text.push('\n');
         if reason == StopReason::Failed {
             // the letter is released either way, but the run failed: a wrapper
@@ -481,6 +483,32 @@ mod live {
             Err(error) => format!(
                 "{misses}\n  warning: {name}'s namespace snapshot did not land ({error}); the \
                  per-entry records still describe the last mutation of each entry"
+            ),
+        }
+    }
+
+    /// Write the pool's off-machine copy of the catalog, now that the volume is down.
+    ///
+    /// This is the other clean-close half: one snapshot a machine that loses this one
+    /// reads before replaying the control records. A pool whose control member has no
+    /// chain key wrote no records and has nothing to snapshot, and the mount already
+    /// said so at start-up.
+    fn close_pool(
+        runtime: &tokio::runtime::Runtime,
+        name: &str,
+        pool: Option<&crate::engine::PoolOpening>,
+    ) -> String {
+        let Some(pool) = pool else {
+            return String::new();
+        };
+        if pool.store.control_area().is_none() {
+            return String::new();
+        }
+        match runtime.block_on(pool.store.close()) {
+            Ok(()) => "\n  control area: snapshot of the pool catalog written".to_owned(),
+            Err(note) => format!(
+                "\n  warning: {name}'s control snapshot did not land ({note}); the records still \
+                 describe the last mutation that committed"
             ),
         }
     }

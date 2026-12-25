@@ -409,10 +409,24 @@ pub fn snapshot_write(conn: &Connection, out: &mut impl Write) -> Result<Snapsho
     })
 }
 
+/// The whole catalog as snapshot bytes, for a caller whose sink is one object (the
+/// control area) instead of a local file.
+///
+/// Same writer as [`snapshot_write`], same document; this only owns the buffer, so the
+/// two cannot drift into two formats.
+///
+/// # Errors
+///
+/// as [`snapshot_write`].
+pub fn snapshot_bytes(conn: &Connection) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    snapshot_write(conn, &mut out)?;
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // reading and restoring
 // ---------------------------------------------------------------------------
-
 /// Parse a snapshot document. Does not check the format: that is
 /// [`SnapshotDoc::check_format`], because a caller comparing epochs wants the
 /// document in hand before it refuses it.

@@ -70,13 +70,15 @@ pub mod router;
 pub mod write;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
+use s3drive_catalog::federation::control::{ControlArea, ControlRecord};
 use s3drive_catalog::federation::{
-    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport,
-    objects::ObjectError,
+    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport, journal,
+    objects::ObjectError, snapshot,
 };
 use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_pool::{
@@ -580,6 +582,12 @@ pub struct FederatedStore {
     placement: Arc<dyn Placement>,
     paths: Option<Arc<dyn ObjectPathResolver>>,
     caps: Capabilities,
+    /// The off-machine copy of the journal: records per commit and the snapshots
+    /// between them. `None` when the caller could not hand over a chain key — the
+    /// control area is then not written at all, rather than written unsigned.
+    control: Option<Arc<ControlArea>>,
+    /// Committed operations since the last snapshot the control area took.
+    since_snapshot: AtomicU64,
 }
 
 impl FederatedStore {
@@ -657,6 +665,130 @@ impl FederatedStore {
             .values()
             .map(|member| (member.id().clone(), member.health()))
             .collect()
+    }
+
+    /// The off-machine control area, when this store was given a chain key.
+    ///
+    /// `None` is not an error: a member whose keys cannot be read leaves the store
+    /// without a control area, and the mount says so instead of writing records no
+    /// key could ever verify.
+    #[must_use]
+    pub fn control_area(&self) -> Option<&Arc<ControlArea>> {
+        self.control.as_ref()
+    }
+
+    /// Copy the journal rows of one committed operation into the control area.
+    ///
+    /// One record per call, not per copy: a three-copy put appends three journal rows
+    /// and pays one extra `PutObject`, which is the same price the managed namespace
+    /// mirror already pays per change. Best effort by design: the bytes are committed
+    /// and the caller must not see an error for a copy that did not land — a failure
+    /// is a log line and the next snapshot re-bases the chain.
+    ///
+    /// A record carries rows the replay would accept; a row this build cannot replay
+    /// (a `move` that claims `committed` without a digest) makes the record refused,
+    /// which is also a log line.
+    pub async fn record_control(&self, seqs: &[u64], _now_ms: u64) {
+        let Some(area) = &self.control else {
+            return;
+        };
+        if seqs.is_empty() {
+            return;
+        }
+        let wanted = seqs.to_vec();
+        let rows = match self
+            .catalog
+            .read(move |catalog| {
+                catalog.read(|conn| {
+                    journal::rows_by_seq(conn, &wanted).map_err(|error| match error {
+                        journal::JournalError::Catalog(error) => error,
+                        other => FederationError::CorruptRow {
+                            table: "journal",
+                            id: "control record".to_owned(),
+                            reason: other.to_string(),
+                        },
+                    })
+                })
+            })
+            .await
+        {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "the control record's journal rows could not be read back");
+                return;
+            }
+        };
+        let seq = rows.iter().map(|row| row.seq).max().unwrap_or_default();
+        let record = ControlRecord::new(seq, rows);
+        if let Err(error) = area
+            .write_record(seq, &record, CancellationToken::new())
+            .await
+        {
+            tracing::warn!(
+                seq,
+                %error,
+                "the control record did not land; the local journal is still the record of \
+                 what committed"
+            );
+            return;
+        }
+        let done = self.since_snapshot.fetch_add(1, Ordering::Relaxed) + 1;
+        if done >= u64::from(self.pool.metadata.snapshot_every_ops) {
+            self.since_snapshot.store(0, Ordering::Relaxed);
+            if let Err(note) = self.write_control_snapshot().await {
+                tracing::warn!(%note, "the control snapshot did not land");
+            }
+        }
+    }
+
+    /// Put the whole catalog where a machine that lost this one can find it.
+    ///
+    /// One `PutObject`, last writer wins, chained to the records around it by its
+    /// watermark: a restore reads this first and replays the records past `seq`. A
+    /// store without a control area answers `Err` with the reason, so a close can say
+    /// it instead of claiming a snapshot it never wrote.
+    ///
+    /// # Errors
+    ///
+    /// the sentence a caller can print: no control area, a catalog that will not
+    /// produce a snapshot, or a member that refused the put.
+    pub async fn write_control_snapshot(&self) -> Result<(), String> {
+        let Some(area) = &self.control else {
+            return Err("this store has no control area (no chain key was available)".to_owned());
+        };
+        let body = self
+            .catalog
+            .read(|catalog| {
+                catalog.read(|conn| {
+                    snapshot::snapshot_bytes(conn).map_err(|error| FederationError::CorruptRow {
+                        table: "pool_state",
+                        id: "snapshot".to_owned(),
+                        reason: error.to_string(),
+                    })
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        area.write_snapshot_body(body, CancellationToken::new())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The clean-close half: one snapshot of the catalog, once, when the mount goes
+    /// down without a crash.
+    ///
+    /// `Ok(())` when there is no control area to write to (nothing owed), `Err` with
+    /// the sentence to print when there was one and it refused.
+    ///
+    /// # Errors
+    ///
+    /// as [`Self::write_control_snapshot`].
+    pub async fn close(&self) -> Result<(), String> {
+        if self.control.is_none() {
+            return Ok(());
+        }
+        self.write_control_snapshot().await
     }
 
     /// Record what one call to a member observed, and write the catalogue row when the
@@ -893,6 +1025,7 @@ pub struct FederatedStoreBuilder {
     capacity: Arc<dyn CapacitySource>,
     placement: Arc<dyn Placement>,
     paths: Option<Arc<dyn ObjectPathResolver>>,
+    control: Option<Arc<ControlArea>>,
 }
 
 impl FederatedStoreBuilder {
@@ -911,6 +1044,7 @@ impl FederatedStoreBuilder {
             capacity,
             placement,
             paths: None,
+            control: None,
         }
     }
 
@@ -930,6 +1064,19 @@ impl FederatedStoreBuilder {
     #[must_use]
     pub fn paths(mut self, resolver: Arc<dyn ObjectPathResolver>) -> Self {
         self.paths = Some(resolver);
+        self
+    }
+
+    /// Give the store its off-machine control area: the journal records and the
+    /// snapshots a machine that loses this one replays.
+    ///
+    /// Optional on purpose. The area needs a chain key, and a caller without one (a
+    /// member signed by the SDK chain, a test that does not care about the bucket
+    /// copy) builds a store that writes no control records rather than a store that
+    /// writes records nothing can verify.
+    #[must_use]
+    pub fn control(mut self, area: Arc<ControlArea>) -> Self {
+        self.control = Some(area);
         self
     }
 
@@ -999,6 +1146,8 @@ impl FederatedStoreBuilder {
             placement: self.placement,
             paths: self.paths,
             caps,
+            control: self.control,
+            since_snapshot: AtomicU64::new(0),
         })
     }
 }

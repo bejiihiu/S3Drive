@@ -24,8 +24,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use s3drive_capacity::{CapacityError, CapacityPolicy, MemberCapacity, PoolLimits, PoolMember};
+use s3drive_catalog::federation::control::{ControlArea, MacKey};
 use s3drive_catalog::federation::objects;
-use s3drive_catalog::federation::{LocationRole, LocationState, ObjectRow, PoolCatalog, PoolMeta};
+use s3drive_catalog::federation::{
+    JournalState, LocationRole, LocationState, ObjectRow, PoolCatalog, PoolMeta,
+};
 use s3drive_core::{
     ByteRange, ChecksumAlgorithm, CompletedPart, Etag, ObjectKey, PartNumber, UploadId,
     WriteCondition,
@@ -67,6 +70,8 @@ struct Shape {
     /// Make the non-preferred member's adapter ignore conditional writes while its pool
     /// document claims they are confirmed — the liar a second lock has to catch.
     second_ignores_conditions: bool,
+    /// `[pool.metadata] snapshot_every_mutations`.
+    snapshot_every: u32,
 }
 
 impl Default for Shape {
@@ -75,12 +80,22 @@ impl Default for Shape {
             copies: 1,
             prefer: CONTROL,
             second_ignores_conditions: false,
+            snapshot_every: 5_000,
         }
     }
 }
 
 impl Harness {
     async fn new(seed: u64, shape: Shape) -> Self {
+        Self::open(seed, shape, false).await
+    }
+
+    /// The same store, with the off-machine control area the composition root gives it.
+    async fn with_control(seed: u64, shape: Shape) -> Self {
+        Self::open(seed, shape, true).await
+    }
+
+    async fn open(seed: u64, shape: Shape, control: bool) -> Self {
         let mut second = MemberProfile::new(SECOND)
             .domain("backblaze-account")
             .conditional_writes(!shape.second_ignores_conditions)
@@ -108,17 +123,29 @@ impl Harness {
             .iter()
             .map(|id| spec(id.as_str()))
             .collect();
-        let catalog = CatalogHandle::new(
-            PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), NOW - 1_000).unwrap(),
-        );
+        let catalog = PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), NOW - 1_000).unwrap();
+        let epoch = catalog.epoch().to_owned();
         let mut builder = FederatedStoreBuilder::new(
             pool(&shape, specs.clone()),
-            catalog,
+            CatalogHandle::new(catalog),
             Arc::new(Ledger::of(&specs)),
             Arc::new(Chooser {
                 prefer: shape.prefer,
             }),
         );
+        if control {
+            // the control member's own adapter, exactly as `engine::pool::open` hands it:
+            // the federated store lists from the catalog, and these records are not
+            // catalog objects
+            let store = fleet
+                .stores()
+                .into_iter()
+                .find(|(id, _)| id == CONTROL)
+                .map(|(_, store)| store)
+                .unwrap();
+            let area = ControlArea::new(store, ".s3drive", epoch, MacKey::new([7_u8; 32])).unwrap();
+            builder = builder.control(Arc::new(area));
+        }
         for (id, handle) in fleet.stores() {
             builder = builder.member(spec(&id), handle);
         }
@@ -251,7 +278,8 @@ fn spec(id: &str) -> MemberSpec {
 }
 
 fn pool(shape: &Shape, specs: Vec<MemberSpec>) -> Pool {
-    let metadata = MetadataPolicy::new(MemberId::new(CONTROL).unwrap());
+    let mut metadata = MetadataPolicy::new(MemberId::new(CONTROL).unwrap());
+    metadata.snapshot_every_ops = shape.snapshot_every;
     let mut pool = Pool::new(
         PoolId::new("test-pool").unwrap(),
         MemberSet::new(specs).unwrap(),
@@ -659,6 +687,7 @@ async fn a_conditional_write_never_reaches_a_member_that_ignores_conditions() {
             // the liar has more room, so placement reaches for it first
             prefer: SECOND,
             second_ignores_conditions: true,
+            ..Shape::default()
         },
     )
     .await;
@@ -992,4 +1021,91 @@ async fn a_pool_missing_an_adapter_is_refused_at_construction() {
         Err(StoreError::MissingStore { member }) => assert_eq!(member, "ghost"),
         Err(other) => panic!("expected MissingStore, got {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// the control area
+// ---------------------------------------------------------------------------
+
+/// A committed operation leaves one signed record in the bucket.
+///
+/// Before this wiring existed, `ControlArea::write_record` had no production caller:
+/// the off-machine copy of the journal was a library with tests and nothing else. The
+/// store now records what it commits, one record per operation.
+#[tokio::test]
+async fn a_committed_put_leaves_a_control_record() {
+    let harness = Harness::with_control(11, Shape::default()).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    assert!(
+        area.records_since(0, cancel()).await.unwrap().is_empty(),
+        "a fresh area holds no record"
+    );
+
+    harness
+        .store
+        .put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+
+    let records = area.records_since(0, cancel()).await.unwrap();
+    assert_eq!(records.len(), 1, "one record for the operation");
+    assert_eq!(
+        records[0].rows.len(),
+        1,
+        "carrying the commit's journal row"
+    );
+    assert_eq!(records[0].rows[0].object_key, "docs/a.txt");
+    assert_eq!(records[0].rows[0].state, JournalState::Committed);
+
+    // a delete is an operation too, and its record carries its own row
+    harness
+        .store
+        .delete(DeleteRequest::new(key("docs/a.txt")), cancel())
+        .await
+        .unwrap();
+    let records = area.records_since(0, cancel()).await.unwrap();
+    assert_eq!(records.len(), 2, "one record per committed operation");
+    assert!(records[1].seq > records[0].seq, "the chain moves forward");
+}
+
+/// The snapshot fires where the document says it does, and again on a clean close.
+#[tokio::test]
+async fn the_snapshot_interval_and_the_clean_close_both_land_a_snapshot() {
+    // the interval is one operation, so the first commit reaches it
+    let interval = Shape {
+        snapshot_every: 1,
+        ..Shape::default()
+    };
+    let harness = Harness::with_control(12, interval).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    assert!(area.latest_snapshot(cancel()).await.unwrap().is_none());
+    harness
+        .store
+        .put(creating("docs/a.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    let snapshot = area
+        .latest_snapshot(cancel())
+        .await
+        .unwrap()
+        .expect("the interval fired");
+    assert!(snapshot.seq >= 1, "the snapshot is past the first commit");
+
+    // below the threshold nothing fires, and the clean close is what writes it
+    let harness = Harness::with_control(13, Shape::default()).await;
+    let area = Arc::clone(harness.store.control_area().expect("a control area"));
+    harness
+        .store
+        .put(creating("docs/b.txt", b"hello"), cancel())
+        .await
+        .unwrap();
+    assert!(
+        area.latest_snapshot(cancel()).await.unwrap().is_none(),
+        "one commit is far below the default interval"
+    );
+    harness.store.close().await.unwrap();
+    assert!(
+        area.latest_snapshot(cancel()).await.unwrap().is_some(),
+        "a clean close writes the snapshot"
+    );
 }
