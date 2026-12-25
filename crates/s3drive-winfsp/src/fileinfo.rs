@@ -662,9 +662,15 @@ pub(crate) mod tests {
             self.engine.create_file("", name).await.unwrap()
         }
 
-        /// Stage `bytes` at offset 0 through a real handle, so a size assertion
-        /// checks the pending-staged overlay and not just the committed size.
-        pub(crate) async fn stage(&self, id: EntryId, bytes: &[u8]) {
+        /// Stage `bytes` at offset 0 through a real handle.
+        ///
+        /// the handle comes back open on purpose: a staged size is only what the
+        /// entry reports while a writer holds it (a dropped handle leaves bytes
+        /// nobody confirmed, which the index reports at their committed size).
+        /// the caller drops it when it is done, and dropping without close keeps
+        /// the staged bytes and commits nothing -- exactly what the size overlay
+        /// is supposed to see when the caller keeps it.
+        pub(crate) async fn stage(&self, id: EntryId, bytes: &[u8]) -> s3drive_fs::FileHandle {
             let entry = self.engine.getattr_by_id(id).await.unwrap();
             let handle = self
                 .engine
@@ -672,9 +678,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             handle.write_at(0, bytes).await.unwrap();
-            // dropping without close keeps the staged bytes and commits nothing:
-            // exactly what the size overlay is supposed to see
-            drop(handle);
+            // the caller drops it: dropping without close keeps the staged bytes
+            // and commits nothing
+            handle
         }
     }
 
@@ -700,6 +706,8 @@ pub(crate) mod tests {
             retry: RetryConfig::default(),
             capabilities: s3drive_config::CapabilitiesConfig::default(),
             unconditional_commits: false,
+            revalidate_on_open: true,
+            revalidate_ttl_ms: 5_000,
             use_installer_credentials: true,
             credentials_file: None,
             pins: Vec::new(),

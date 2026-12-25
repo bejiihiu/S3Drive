@@ -344,7 +344,9 @@ mod tests {
     async fn set_file_size_truncates_and_extends_what_was_staged() {
         let volume = Volume::new().await;
         let file = volume.create_file("a.txt").await;
-        volume.stage(file.id, b"0123456789").await;
+        // the handle is dropped on purpose: this test is about truncating bytes
+        // nobody is writing any more
+        drop(volume.stage(file.id, b"0123456789").await);
         let context = volume
             .semantics
             .context_for(&file, &volume.path("\\a.txt"), 0, Access::ReadWrite)
