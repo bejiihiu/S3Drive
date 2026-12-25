@@ -349,6 +349,16 @@ pub struct MountConfig {
     /// because this layer has no business inventing a platform path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials_file: Option<PathBuf>,
+    /// Paths (files or directories) whose blocks stay in the cache. A pinned
+    /// block is never evicted, and a mount warms the path it was pointed at so
+    /// the first read is a local one. A directory means every file under it,
+    /// for as long as the cache budget covers them.
+    ///
+    /// Paths are relative to the mount root and use `/`: `"photos/2024"`. The
+    /// cost is disk held by design, so an entry that does not fit the cache
+    /// budget is reported at mount, not silently half-applied.
+    #[serde(default)]
+    pub pins: Vec<String>,
 }
 
 impl MountConfig {
@@ -419,6 +429,41 @@ impl MountConfig {
         }
         self.validate_credentials(&field)?;
         self.validate_consistency(&field)?;
+        self.validate_pins(&field)?;
+        Ok(())
+    }
+
+    /// A pin is a logical path inside the mount, so it is checked like one: no
+    /// absolute or drive-letter path (the mount root is the root), no `..`, no
+    /// backslashes. A document that names a Windows path here would pin
+    /// nothing at all and say nothing about it, which is the failure mode this
+    /// whole configuration layer exists to refuse.
+    fn validate_pins(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        for (index, pin) in self.pins.iter().enumerate() {
+            let problem = if pin.trim().is_empty() {
+                Some("path is empty".to_owned())
+            } else if pin.contains('\0') {
+                Some("path contains a NUL byte".to_owned())
+            } else if pin.starts_with('/') || pin.starts_with('\\') {
+                Some(format!("{pin:?} must be relative to the mount root"))
+            } else if pin.contains('\\') {
+                Some(format!("{pin:?} uses a backslash; logical paths use '/'"))
+            } else if pin.contains(':') {
+                Some(format!(
+                    "{pin:?} looks like a drive-letter path; pins are relative to the mount root"
+                ))
+            } else if pin.split('/').any(|segment| segment == "..") {
+                Some(format!("{pin:?} must not contain '..' segments"))
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(ConfigError::invalid(
+                    field(&format!("pins.{index}")),
+                    problem,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -523,6 +568,7 @@ mod tests {
             unconditional_commits: false,
             use_installer_credentials: true,
             credentials_file: None,
+            pins: Vec::new(),
         }
     }
 

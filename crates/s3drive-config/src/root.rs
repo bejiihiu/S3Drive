@@ -428,6 +428,39 @@ max_backoff_ms = 30000
         assert_eq!(mount.retry.max_attempts, 5);
     }
 
+    /// Pins are a plain list of logical paths: no table, no per-entry knobs. A
+    /// path is validated like a path (relative, forward slashes), because a
+    /// pin that matches nothing is a promise the volume silently breaks.
+    #[test]
+    fn pins_parse_and_are_validated_as_paths() {
+        let text = r#"
+[mounts.work]
+endpoint = "https://s3.example.com"
+bucket = "b"
+pins = ["photos/2024", "docs/report.pdf"]
+"#;
+        let config = Config::from_toml_str(text).unwrap();
+        assert_eq!(
+            config.mounts["work"].pins,
+            vec!["photos/2024".to_owned(), "docs/report.pdf".to_owned()]
+        );
+
+        for bad in [
+            r#"pins = [""]"#,
+            r#"pins = ["/absolute"]"#,
+            r#"pins = ["S:/photos"]"#,
+            r#"pins = ["photos\\2024"]"#,
+            r#"pins = ["../outside"]"#,
+        ] {
+            let document = format!(
+                "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n{bad}\n"
+            );
+            let error = Config::from_toml_str(&document)
+                .expect_err("a pin that is not a logical path has to be refused");
+            assert!(error.to_string().contains("pins"), "{bad} produced {error}");
+        }
+    }
+
     #[test]
     fn empty_document_yields_defaults() {
         let config = Config::from_toml_str("").unwrap();

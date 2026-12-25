@@ -276,6 +276,7 @@ mod tests {
             unconditional_commits: false,
             use_installer_credentials: true,
             credentials_file: None,
+            pins: Vec::new(),
         }
     }
 

@@ -68,6 +68,7 @@ mod tests {
             unconditional_commits: false,
             use_installer_credentials: use_installer,
             credentials_file,
+            pins: Vec::new(),
         }
     }
 
