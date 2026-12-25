@@ -277,6 +277,8 @@ mod live {
             limits.dispatcher_threads(),
             limits.max_concurrent_requests()
         ));
+        #[cfg(feature = "metrics")]
+        announce_endpoint(endpoint.as_ref());
         print_line(&format!(
             "  waiting for `s3drive unmount {name}` or Ctrl+C\n",
         ));
@@ -332,7 +334,11 @@ mod live {
             + std::time::Duration::from_secs(60)
     }
 
-    /// The endpoint a `metrics` build was asked for, printing where it landed.
+    /// The endpoint a `metrics` build was asked for. It is bound here -- before
+    /// the engine and before the letter, so a port somebody else holds is
+    /// refused while nothing is mounted yet -- but it is not announced: the
+    /// docs promise `mounted` first, then `serving metrics`, and a line that
+    /// comes before the volume exists claims something that can still fail.
     /// A build without the feature never gets here: `mount_in` refuses the
     /// flag, because mounting without the endpoint it asked for is a quiet
     /// lie.
@@ -343,12 +349,22 @@ mod live {
         let Some(listen) = listen else {
             return Ok(None);
         };
-        let endpoint = crate::metrics::serve_in_background(listen.addr, listen.allow_remote)?;
+        Ok(Some(crate::metrics::serve_in_background(
+            listen.addr,
+            listen.allow_remote,
+        )?))
+    }
+
+    /// Say where the endpoint landed, once the volume it counts is up.
+    #[cfg(feature = "metrics")]
+    fn announce_endpoint(endpoint: Option<&crate::metrics::Endpoint>) {
+        let Some(endpoint) = endpoint else {
+            return;
+        };
         print_line(&format!(
             "serving metrics on http://{}/metrics\n",
             endpoint.local_addr()
         ));
-        Ok(Some(endpoint))
     }
 
     #[cfg(not(feature = "metrics"))]
