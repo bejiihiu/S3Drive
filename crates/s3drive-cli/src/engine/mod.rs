@@ -728,6 +728,12 @@ fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -
             report.uploads_ended, report.uploads_reported
         ));
     }
+    if report.reservations_expired > 0 {
+        line.push_str(&format!(
+            "; {} stale reservation(s) released (room the ledger was holding for nobody)",
+            report.reservations_expired
+        ));
+    }
     line.push('\n');
     line
 }
