@@ -175,6 +175,12 @@ impl FakeMember {
         self.live.lock().unwrap().stale_head_after_delete = heads;
     }
 
+    /// Make every `head` answer a size the bytes do not have (`size + delta`),
+    /// which is the lie a size check cannot see through.
+    pub fn set_head_size_delta(&self, delta: i64) {
+        self.live.lock().unwrap().head_size_delta = delta;
+    }
+
     pub fn set_clock_skew_ms(&self, millis: i64) {
         self.live.lock().unwrap().clock_skew_ms = millis;
     }
