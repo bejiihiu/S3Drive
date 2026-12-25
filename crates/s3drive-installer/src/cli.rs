@@ -119,7 +119,8 @@ fn dry_run(layout: &Layout, args: &SetupArgs) -> Result<usize, InstallerError> {
 }
 
 /// What a dry run prints: the summary the confirmation screen would show, plus
-/// the paths the install would touch. No secret is ever in it.
+/// the paths the install would touch and any warning the chosen autostart
+/// carries. No secret is ever in it.
 fn preview(layout: &Layout, parsed: &Unattended) -> String {
     let mut out = format!(
         "Dry run: nothing will be changed.\n\n  {:<14} {}\n",
@@ -128,6 +129,9 @@ fn preview(layout: &Layout, parsed: &Unattended) -> String {
     );
     for (name, value) in parsed.plan.summary(&parsed.credentials) {
         out.push_str(&format!("  {name:<14} {value}\n"));
+    }
+    for warning in parsed.plan.warnings() {
+        out.push_str(&format!("\nWarning: {warning}\n"));
     }
     out
 }
@@ -305,6 +309,40 @@ mod tests {
         assert!(!layout.credentials().exists());
         assert!(!layout.manifest().exists());
         assert!(!layout.binary().exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_dry_run_shows_the_autostart_warning_a_service_install_carries() {
+        let root = temp_root("dry-run-service");
+        let layout = Layout::rooted(&root);
+        let file = root.join("unattended.toml");
+        std::fs::write(
+            &file,
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nautostart = \"service\"\n\n\
+             [credentials]\naccess_key = \"k\"\nsecret_key = \"shhh\"\n",
+        )
+        .unwrap();
+        let parsed = unattended::load(&file, &layout.default_cache_dir()).unwrap();
+        let text = preview(&layout, &parsed);
+        assert!(text.contains("mounts no drive"), "{text}");
+        assert!(!text.contains("shhh"), "the secret reached the preview");
+
+        // the default the file says nothing about carries no warning
+        let default_file = root.join("default.toml");
+        std::fs::write(
+            &default_file,
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\n\
+             [credentials]\naccess_key = \"k\"\nsecret_key = \"shhh\"\n",
+        )
+        .unwrap();
+        let parsed = unattended::load(&default_file, &layout.default_cache_dir()).unwrap();
+        let text = preview(&layout, &parsed);
+        assert!(!text.contains("Warning"), "{text}");
+        assert!(
+            text.contains("logon task: the drive mounts when you sign in"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
