@@ -27,6 +27,7 @@ use s3drive_namespace::{EntryId, EntryState, IndexError};
 use windows::Win32::Foundation::STATUS_ACCESS_DENIED;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    INVALID_FILE_ATTRIBUTES,
 };
 use winfsp::U16CStr;
 use winfsp::constants::FspCleanupFlags;
@@ -274,8 +275,15 @@ impl Semantics {
     /// mount mode), so anything beyond that word is a refusal rather than a
     /// silent no-op. the `ARCHIVE` bit every "save as" passes matches what we
     /// derive anyway, which is why it is accepted.
+    ///
+    /// two words mean "the caller did not ask to change the attributes" and are
+    /// accepted as such: `0` (`FileAttributes` unset) and
+    /// [`INVALID_FILE_ATTRIBUTES`], the `0xFFFFFFFF` the driver puts there when
+    /// the request is a `SetFileInformation(FileBasicInformation)` that only
+    /// names a time. reading the second one as a request for every unmodelled
+    /// bit refused the whole call, so no application could change a timestamp.
     pub(crate) fn attribute_change(&self, attributes: u32) -> winfsp::Result<()> {
-        if attributes == 0 {
+        if attributes == 0 || attributes == INVALID_FILE_ATTRIBUTES {
             return Ok(());
         }
         let modelled =
@@ -429,6 +437,42 @@ mod tests {
             .set_basic_info(&context, FILE_ATTRIBUTE_READONLY.0, 0, 0, 0, 0, &mut info)
             .expect_err("read-only is the mount's business");
         assert_eq!(error.to_ntstatus(), STATUS_ACCESS_DENIED.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_driver_sentinel_for_no_attribute_change_still_sets_the_time() {
+        let volume = Volume::new().await;
+        let file = volume.create_file("a.txt").await;
+        let context = volume
+            .semantics
+            .context_for(&file, &volume.path("\\a.txt"), 0, Access::ReadWrite)
+            .unwrap();
+        let mut info = winfsp::filesystem::FileInfo::default();
+
+        // a `SetFileInformation(FileBasicInformation)` that only names a time
+        // arrives with `INVALID_FILE_ATTRIBUTES` in the attribute word -- that
+        // is the driver saying "leave the attributes alone", not a request for
+        // every bit this volume does not model
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+        let ticks = crate::state::filetime_from_system_time(when);
+        volume
+            .semantics
+            .set_basic_info(
+                &context,
+                windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES,
+                0,
+                0,
+                ticks,
+                0,
+                &mut info,
+            )
+            .expect("the sentinel means 'no attribute change'");
+
+        let stored = volume.semantics.entry(file.id).unwrap();
+        assert_eq!(stored.modified_at, when, "the write time did not move");
+        assert_eq!(stored.created_at, file.created_at, "the creation time moved");
+        // and the attributes stay the ones the mount derives
+        assert_eq!(info.file_attributes, FILE_ATTRIBUTE_ARCHIVE.0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
