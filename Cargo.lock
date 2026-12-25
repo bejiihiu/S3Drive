@@ -2614,6 +2614,7 @@ dependencies = [
 name = "s3drive-catalog"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
  "rusqlite",
  "s3drive-core",

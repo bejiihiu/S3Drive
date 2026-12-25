@@ -10,6 +10,8 @@ description = "Namespace discovery (bucket listing into the index) and the contr
 workspace = true
 
 [dependencies]
+# the control area's record chain: blake3::keyed_hash over prev_mac || seq || payload
+blake3 = { workspace = true }
 bytes = { workspace = true }
 # the pool catalog is its own sqlite file, migrated by the same hand-rolled
 # runner the metadata store uses (a migration crate would pin another rusqlite)
