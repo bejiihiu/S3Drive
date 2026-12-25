@@ -13,6 +13,62 @@ version bump and the tag ship together — see
 
 ## [Unreleased]
 
+### Added
+
+- Pools: several buckets as one drive letter. A document may now hold one
+  `[pool]` table — a set of S3-compatible buckets with a shared catalog —
+  and `s3drive mount <pool-name>` mounts it like any other volume;
+  `mount --all` includes it, `s3drive unmount` takes it down, and `s3drive
+  status` reports it next to the mounts. A pool keeps the copies of its
+  objects on more than one member when its replication policy says so,
+  reads from a copy that can be trusted (a member that is offline is
+  unreachable, not missing), and never serves bytes the catalog cannot
+  vouch for. One pool is one writer: it takes one exclusive lock on its
+  control member, and its revisions are the pool's own, so moving a copy
+  between members does not turn the next save into a conflict. See
+  [docs/architecture/federation.md](docs/architecture/federation.md) and
+  [docs/cli.md](docs/cli.md#s3drive-pool).
+- `s3drive pool create` and `s3drive pool member add|update|remove|probe`
+  manage the pool document. Every edit validates first and writes last —
+  the previous file kept as `<config>.bak`, the change confined to the
+  pool region, the new text renamed into place. `member add` is a dry run
+  until `--write-config`, and keys are never on the command line: they are
+  sealed into a per-member key file. `member probe` measures what each
+  endpoint actually honours and records it, the way `s3drive probe --write`
+  does for a mount.
+- `s3drive pool status|members|capacity|analytics` show what the pool
+  holds, with the source each number comes from. A figure that does not
+  exist prints as words — "not stated", "no provider figure" — never as a
+  zero; a provider usage figure is a report with an age; and the modelled
+  cost comes from the prices the document states, so a member with no
+  stated price contributes no number.
+- `s3drive pool rebalance` evens the pool out: `--dry-run` prints the plan
+  with a reason for every object it leaves alone, and the real run moves
+  the copies under a byte throttle, within byte and operation budgets.
+  `--resume` finishes the moves an earlier run left open instead of
+  planning again.
+- `s3drive pool repair` puts the copies a write promised back where they
+  are missing: each one replicated from a verified copy in a different
+  failure domain.
+- `s3drive pool verify` asks the members what they really hold and
+  compares it with the catalog — copies that are gone, copies that changed,
+  calls that got no answer, keys the member holds that the catalog does
+  not know. It writes nothing, and only a full pass may be the basis of a
+  detach decision.
+- `s3drive pool member drain|detach` retire a member: `drain` moves
+  everything off it and verifies, `detach` lets an emptied, verified
+  member go and is refused while any copy remains.
+- `s3drive pool import` takes a bucket that already has files into the
+  pool, with a policy for the paths two members both hold: keep the later
+  member's tree visible under its own prefix, rename the later copy, or
+  hand the loser to the conflict area.
+- `s3drive pool catalog snapshot|restore` write the pool catalog as a
+  snapshot document and rebuild a catalog file from one — a fresh file
+  only, refused when the snapshot and the journal disagree.
+- Pool commands have their own exit codes (`20`-`24`), so a script can
+  tell a wrong document from an unreachable member from an out-of-room
+  refusal without parsing prose; see [docs/cli.md](docs/cli.md).
+
 ### Fixed
 
 - A pool no longer loses track of bytes it wrote (`s3drive-catalog`,

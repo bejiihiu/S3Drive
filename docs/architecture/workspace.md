@@ -1,10 +1,12 @@
 # Workspace architecture
 
-Cargo workspace for the core system: one bucket of file objects mounted as
-a Windows drive, written through local staging, read back with ranged
-requests. Chunk-based and multi-bucket federation layers are out of scope
-for this architecture and get their own design if they are ever revived;
-nothing here is shaped for them.
+Cargo workspace for a Windows drive over S3-compatible storage, written
+through local staging, read back with ranged requests. A single bucket
+mounts as one volume; a pool of buckets can also mount as one volume, and
+that subsystem has its own page ([the storage
+pool](federation.md)). Chunk-based storage (immutable chunks, manifest
+generations, garbage collection) is out of scope for this architecture and
+gets its own design if it is ever revived; nothing here is shaped for it.
 
 ## Crates in this wave
 
@@ -52,7 +54,8 @@ Conventions enforced across the workspace:
 ## Later crates (built, described elsewhere)
 
 The tables above cover the first waves. The remaining crates exist in
-this workspace now; each has its own design document or a `README`
+this workspace now; each has its own design document (the pool crates in
+[the storage pool](federation.md)) or a `README`
 level description in the code:
 
 | Crate | Responsibility |
@@ -66,9 +69,45 @@ level description in the code:
 | `s3drive-fs` | The file engine: Windows file semantics over namespace, cache and store; staging, conditional commits, delete-pending, rename |
 | `s3drive-winfsp` | WinFsp adapter bridging dispatcher callbacks to `s3drive-fs`; the only crate depending on the `winfsp` bindings, and the home of the live-mount compatibility tests |
 | `s3drive-service` | Windows service lifecycle, the logon autostart task and the interactive-session guard for mount commands |
-| `s3drive-cli` | The `s3drive` binary: config, cache, status, doctor, service and mount/unmount commands |
+| `s3drive-cli` | The `s3drive` binary: config, cache, status, doctor, service, mount/unmount, and the `pool` command tree that edits the pool document and drives the pool catalog |
 | `s3drive-installer` | The installer: wizard, unattended install, repair, uninstall; its own `installer` binary |
 | `s3drive-updater` | Self-update from GitHub Releases: check, verify, download, swap, rollback; its own `updater` binary |
+
+## The storage pool crates
+
+The pool — several S3 buckets mounted as one volume — is eight crates wide
+and layered strictly. Each one has one job, and the jobs below never skip
+a layer:
+
+| Crate | Responsibility |
+| --- | --- |
+| `s3drive-pool` | What a pool *is*, as data: the members, the capacity policy, the placement policy, the replication policy, the control member, and every rule that decides whether such a description is honest. No I/O, no clock |
+| `s3drive-capacity` | The arithmetic of "how much can we still take": the four numbers (total, used, reserved, free) and the admission answer. It refuses rather than guesses |
+| `s3drive-placement` | The one implementation of the pool's own `Placement` trait: hard filters, an integer score, seven strategies, directory rules — the same inputs give the same member on any host |
+| `s3drive-catalog` | The pool catalog: a shared SQLite file that maps a pool object to the copies of its bytes, plus the write journal, the capacity ledger and the snapshot/control area. It also holds the single-bucket discovery and managed-tree catalog described above, which the pool side does not touch |
+| `s3drive-replication` | Copy accounting: what the catalog's copy rows add up to, in which order a read should try them, and which copy has to be made where. Accounting and ordering, never bytes |
+| `s3drive-federation` | The federated `ObjectStore` the file engine talks to: reads and writes routed through the catalog, the pool's own revision, the multipart lifecycle over a pool, and the recovery pass over the pool's journal |
+| `s3drive-rebalancer` | Even the pool out: the plan (with a reason for every object it leaves alone), the byte throttle, one move executed with verification, and the drain step that empties a member before it may leave |
+| `s3drive-analytics` | Usage history and modelled cost, read-only over what the catalog already recorded; it writes only its own daily samples |
+
+The dependency direction is one-way, innermost first:
+`pool` <- `capacity` <- `catalog` <- `replication`, `federation`,
+`rebalancer`, `analytics`. `placement` is an exception in shape, not in
+direction: it hangs off `pool` alone, because it implements the pool's own
+trait and needs nothing the catalog holds. One edge runs against the
+layering, and it is deliberate: `catalog` depends on `capacity`, because
+the ledger's free-space arithmetic *is* `s3drive_capacity::free_of` — one
+formula for "how much room is left" shared by the ledger, the admission
+path, `pool status` and the mount's capacity source. A second copy of that
+formula inside the catalog is exactly the drift the pool refuses to carry.
+
+How the pool reaches the rest of the workspace: `s3drive-federation`
+implements the `s3drive-storage::ObjectStore` trait, so the file engine,
+the cache and the WinFsp adapter cannot tell a pooled volume from a
+single-bucket one; `s3drive-cli` assembles the pool (catalog, member
+adapters, capacity, store) for both `mount <pool>` and every `pool` verb
+through one door, and edits the `[pool]` table of the configuration
+document.
 
 ## Binary layout: one multi-call executable
 
@@ -210,7 +249,19 @@ One honest limit on the parsing itself: both `[cache]` and every
 `enable = true`, `driveletter = "S:"` - stops the load with the key named
 instead of being read past. Before 0.1.0 the mount tables accepted anything;
 that is no longer true, and `s3drive config validate` reports the same error the
-mount would.
+mount would. The `[pool]` table refuses unknown keys at every level for the
+same reason.
+
+A document may also hold **at most one `[pool]`** — a federated volume over
+several buckets, which mounts as a drive letter exactly like a mount does
+(`s3drive mount <pool-name>`; `mount --all` includes it, governed by its own
+`enabled` flag). A pool is always a managed, catalog-addressed namespace,
+so it states no `namespace` and no `volume_size`: its total comes from its
+capacity mode, and the shape it cannot state (part size, deadlines, the
+conflict policy) falls back to the defaults this build ships. The
+[storage pool page](federation.md) is the architecture;
+[the CLI reference](../cli.md#s3drive-pool) has the commands that write and
+read that table.
 
 A deadline that expires fails the adapter operation with
 `STATUS_IO_TIMEOUT`, so the classes mean something: `metadata_ms`

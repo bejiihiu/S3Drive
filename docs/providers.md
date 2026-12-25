@@ -121,6 +121,42 @@ object is empty (AWS tolerates it, SeaweedFS 4.59 does not). A 416 on a
 non-empty span remains an error: only a whole-object read may claim zero
 bytes.
 
+## Inside a pool
+
+A pool mounts several buckets as one volume
+([architecture](architecture/federation.md),
+[commands](cli.md#s3drive-pool)), and each bucket is a **member** with its
+own entry in the pool document. Three facts about members come straight
+from the single-bucket rules above:
+
+- **A member's capabilities gate writes.** A pool write carries a
+  condition, and the member must confirm it honours conditions before it
+  is offered one: the placement engine filters a member whose profile says
+  otherwise out of every conditional write, and the write path refuses one
+  that somehow arrived. Taking a *new* object into the pool is a
+  conditional create, so a member without confirmed conditional writes
+  holds copies but takes no new ones. `s3drive pool member probe` measures
+  each member the way `s3drive probe --write` measures a mount.
+- **A member's usage figure is a report with an age, not a measurement.**
+  Where a provider publishes one (AWS's `BucketSizeBytes`, R2's
+  `payloadSize`, B2's `byteCount`, Wasabi's `RawStorageSizeBytes`, a MinIO
+  quota reading), the pool stores it with its source and the time it was
+  read; it is delivered late — daily for AWS, R2 and Wasabi — and
+  best-effort, so it may not arrive at all. Where a provider publishes
+  none, the member simply has no reported figure: nothing is invented, and
+  the pool's `Free` still exists from its own ledger. Either way the
+  figure is kept strictly separate from the pool's arithmetic — `Used` is
+  the *larger* of the ledger and the report, never the sum, and a figure
+  older than a day is marked stale.
+- **One checksum, one wire form.** The pool's checksum convention is the
+  adapter's: a digest is an algorithm plus a value in that algorithm's
+  wire form — base64, which is what `x-amz-checksum-sha256` carries on the
+  wire. The same spelling is stored in the catalog, compared on a move and
+  sent to members; hex exists only for display. A row or a plan that holds
+  another spelling is a typed refusal naming both shapes, never a silent
+  re-encode — re-encoding is how a value that looked right fails
+  `BadDigest` on a real endpoint.
+
 ## Provider profiles
 
 ### AWS S3

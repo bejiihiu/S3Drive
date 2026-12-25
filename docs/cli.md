@@ -14,6 +14,7 @@ same file serves the interactive commands.
 | Interactive installer wizard | `s3drive setup` runs the wizard from the `s3drive-installer` crate (install, reconfigure, repair, uninstall, unattended install). It is hidden from `s3drive --help` because setup is the thing a new user runs, and a copy of the exe named `installer.exe` reaches the same code |
 | Updating | `s3drive update check` / `s3drive update apply` from the `s3drive-updater` crate: exit 10 when a newer release exists |
 | Metrics | `s3drive metrics` prints this process's Prometheus scrape text; `--serve ADDR` exposes it as `/metrics`; `s3drive mount --metrics-listen ADDR` serves a live volume's counters from inside the mounting process. All need a build with the `metrics` feature - see [Reading metrics](#reading-metrics) |
+| Pool commands | `s3drive pool …` implemented and tested: the pool document, the pool catalog, and the verbs that move bytes between members - see [`s3drive pool`](#s3drive-pool) |
 
 Exit codes are part of the contract, because scripts and scheduled tasks
 branch on them:
@@ -27,6 +28,11 @@ branch on them:
 | `4` | the command ran to the end, but part of what it was asked for did not reach its target: `setup` steps that failed, a `mount --all` run where some mount did not come up, an `unmount --all` where a letter held on, `cache pin` that matched no cached block, `cache prefetch` with failed or cancelled blocks |
 | `5` | `s3drive probe` ran and the endpoint is not proven to write (`conditional_writes` did not come back confirmed) |
 | `10` | `s3drive update check` found a newer release |
+| `20` | a `pool` verb refused the pool document itself: it would not load, or a key in it is wrong — the message names the key |
+| `21` | a `pool` verb needed a member and the member did not answer |
+| `22` | a `pool` verb was refused for capacity: the pool would over-account, or cannot state a total at all |
+| `23` | `pool member remove` / `drain` / `detach` refused: the member still holds copies, so dropping it would drop the only record of where those bytes are |
+| `24` | `pool catalog restore` refused: the snapshot document and the journal this machine holds disagree |
 
 `2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
 from "it ran and something failed". `setup` uses `0` for "everything done" and
@@ -37,6 +43,13 @@ when `--serve` was refused or the port would not bind. `5` is its own code
 for the same reason `3` is: "the probe ran and this endpoint cannot guard a
 write" is neither a successful run nor a broken one, and a script that sets up
 a read-only archive bucket branches on exactly that number.
+
+The pool block (`20`-`24`) extends the same idea one level down. A script
+driving a pool has to tell "the document is wrong" from "an endpoint is down"
+from "the pool is out of room" without parsing prose, and `1` cannot say all
+three. The numbers start at `20` so they cannot be confused with the
+single-digit codes above, nothing else in the CLI reuses them, and a pool
+refusal that is not one of the five is still a plain `1`.
 
 ## Commands
 
@@ -73,6 +86,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive namespace rebuild [NAME] [--json]` | Walk the bucket and import what the index does not know yet | works without a mounted volume (it opens the index file directly); progress every 25 pages, Ctrl+C stops the walk and keeps what was imported (exit `4`); `--json` prints one document for a script — see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
 | `s3drive namespace restore [NAME]` | Rebuild a managed tree from the catalog in the bucket | the recovery path when the local index is gone; writes into an empty index only and refuses a snapshot that disagrees with the per-entry records — see [Recovery after a reinstall](architecture/consistency-and-recovery.md#recovery-after-a-reinstall) |
 | `s3drive mounts` | What is mounted in this session: name, letter, `up` / `not mounted` / `broken`, and one line per configured mount | read-only, asks the per-mount stop event and the drive letter; no thread, no timer |
+| `s3drive pool <verb>` | The pool document and the pool catalog: one federated volume over several buckets | document edits, read-only reports and byte-moving verbs — see [`s3drive pool`](#s3drive-pool) |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
 
 ## Status and the engine state
@@ -632,6 +646,162 @@ The honest limits: the events are session-local (`Local\`), so a second
 user's mounts are invisible here — exactly as their drive letters are; and
 `--all` covers at most 63 mounts, the number of handles one wait call
 takes.
+
+## s3drive pool
+
+One document holds at most one **pool**: a drive letter over several
+S3-compatible buckets, with a shared catalog that says which member holds
+the copy of each object's bytes. How that works inside is
+[the storage pool page](architecture/federation.md); this section is the
+command surface. Nothing here needs a mounted volume — the catalog is
+opened the way a mount opens it, and the member set comes from the
+document.
+
+```
+s3drive pool create <name> <id> --provider <kind> --endpoint <url> --bucket <b> [flags]
+s3drive pool status [NAME] [--json] [--verbose]
+s3drive pool members [NAME] [--json]
+s3drive pool capacity [NAME] [--refresh] [--json]
+s3drive pool analytics [NAME] [--days N] [--json]
+s3drive pool member add <pool> <id> --provider ... --endpoint ... --bucket ... [--write-config]
+s3drive pool member update <pool> <id> [flags]
+s3drive pool member remove <pool> <id>
+s3drive pool member probe <pool> [ID]
+s3drive pool member drain <pool> <id> [--max-bytes B] [--max-moves N] [--dry-run]
+s3drive pool member detach <pool> <id>
+s3drive pool catalog snapshot <name> [--out PATH]
+s3drive pool catalog restore <name> --from PATH [--into PATH]
+s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N]
+s3drive pool repair <name> [--dry-run] [--object KEY] [--max-bytes B] [--max-moves N]
+s3drive pool verify <name> [--member ID] [--sample N | --full] [--json]
+s3drive pool import <pool> <member> [--adopt] [--copy] [--policy P] [--dry-run] [--write-config]
+```
+
+The verbs fall into three kinds, and the difference is the one that
+matters for a script or a careful operator:
+
+- **editing the document** — `create`, `member add|update|remove` and
+  `member probe`. These change the `[pool]` table of the configuration
+  file and nothing else.
+- **reading** — `status`, `members`, `capacity`, `analytics`,
+  `catalog snapshot`. These open the catalog read-side and print what it
+  holds. They write no catalog row and touch no bucket.
+- **moving bytes** — `rebalance`, `repair`, `member drain`, `import
+  --copy`, and `catalog restore` (a local file, see below). These are the
+  verbs that spend network and time.
+
+### Editing the document
+
+Every document verb validates first and writes last: the flags are parsed
+into the document's own types, the whole table is validated (a refusal
+names the key), the file is copied to `<config>.bak`, and the new text
+lands by rename — so a crash cannot leave half a document. The edit is
+confined to the `[pool]` region; comments and ordering around it survive.
+
+`pool create <name> <id>` writes the whole table with its first member;
+the remaining members arrive with `pool member add`, which is a dry run
+until `--write-config` is given: it validates, prints what it would write,
+and touches nothing. Keys are never command-line arguments — set
+`S3DRIVE_MEMBER_ACCESS_KEY` and `S3DRIVE_MEMBER_SECRET_KEY` and `member
+add` seals them into the member's own DPAPI file at `--write-config` time.
+
+| Verb | What it writes |
+| --- | --- |
+| `pool create` | the `[pool]` table with its first member |
+| `pool member add --write-config` | one `[[pool.members]]` table, plus the member's sealed key file when keys were given |
+| `pool member update` | only the member fields whose flags were given |
+| `pool member remove <pool> <id>` | the member's table — refused with exit `23` while the catalog says the member still holds copies, because the document row is the only record of where those bytes are |
+| `pool member probe [ID]` | measures the member's endpoint (or every member's) and records `[pool.members.capabilities]`; a member that does not answer exits `21` and keeps the capabilities it had |
+
+### Reading the pool
+
+`s3drive pool status` is the pool's screen: member health and lifecycle,
+used and reserved per member (`--verbose`), the pool's four capacity
+numbers with the formula that produced them, journal rows still open, and
+how many objects hold fewer copies than their write promised. `s3drive
+status` prints the same pool block next to the mounts. Three rules hold on
+both screens, and they are the reason the output looks the way it does:
+
+- a number that does not exist prints as words, never as a zero — "not
+  stated", "not measured", "no provider figure" are answers, and `0 B` is
+  a measurement nobody took;
+- the used side is the larger of the pool's ledger and the provider's
+  figure, and the line says which of the two it was;
+- `status` reports, it does not decide: a pool whose capacity arithmetic
+  refuses is printed with the refusal on the capacity line and the command
+  exits `0`. `pool capacity` is the command that exits `22`.
+
+| Verb | Reads | Writes |
+| --- | --- | --- |
+| `pool status` | the document and the catalog | nothing |
+| `pool members` | the member set as the document and the catalog each have it | nothing |
+| `pool capacity` | the four numbers per member and for the pool; `--refresh` re-reads the *stored* provider figures — this build has no provider usage API wired in, so nothing is fetched, and the age of each figure says how old it is | nothing |
+| `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | nothing |
+| `pool catalog snapshot` | the whole catalog | one local snapshot document (default `snapshot-<seq>.json` next to the catalog) |
+
+`s3drive pool catalog restore <name> --from PATH` rebuilds a catalog file
+from a snapshot document. It writes a fresh file only — an existing catalog
+is never overwritten — and refuses with exit `24` when the snapshot and the
+journal the file would adopt disagree.
+
+### Moving bytes
+
+Four verbs spend network. All four take a byte budget (`--max-bytes`,
+human sizes: `50GiB`) and an operation budget (`--max-moves`), and a run
+stops when either is spent — the next run continues.
+
+| Verb | What it does | Writes |
+| --- | --- | --- |
+| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the moves under a byte throttle | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
+| `pool repair` | finds the objects holding fewer copies than promised and replicates a missing copy from a verified one in a different failure domain, through the same mover a rebalance uses | the missing copy, and its catalog row; `--object KEY` narrows the run to one object |
+| `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
+| `pool member detach` | lets an emptied, verified member go — refused with exit `23` while any location remains | the member's lifecycle state in the catalog |
+| `pool import` | takes an existing bucket into the pool's layout: scans the member, creates the catalog rows, and reports every path two members both hold. Without `--copy` the bytes stay where they lie and are adopted in place; with `--copy` they move once | catalog rows, and the member's mode in the document — but only with `--write-config` |
+
+`--dry-run` means the same thing on every verb that has it: the plan is
+computed and printed, and nothing is written — no catalog row, no member
+object, no journal row, no document edit. `pool import --dry-run` also
+names the conflicting paths (count and the first ten) before anything
+would be written, and asks no member for anything beyond a listing.
+
+`pool verify <name>` sits between the readers and the movers: it asks the
+members what they really hold and compares the answers with the catalog,
+reporting copies that are gone, copies that changed, calls that got no
+answer and keys the member holds that the catalog does not know. It writes
+nothing. A sampled pass (`--sample N`) is a spot check; the default
+(`--full`) walks the member's whole bucket, and **only a full pass may be
+the basis of a detach decision** — a clean sample does not make a member
+empty.
+
+### Mounting the pool
+
+The pool is a volume like a mount table is: `s3drive mount <pool-name>`
+mounts it as a drive letter (the letter comes from `[pool].drive_letter`),
+`s3drive unmount <pool-name>` takes it down, and `mount --all` starts the
+pool alongside the mounts when its `enabled` flag is true. Resolution is
+mounts first, then the pool: a name that is a mount table is a mount, and
+a name that is the pool is the pool.
+
+What is different from a mount table:
+
+- the volume is always managed (catalog-addressed) and its consistency is
+  `exclusive` by default; `--readonly` asks for a read-only pool volume
+  and is refused when the document says `exclusive` — set `consistency =
+  "readonly"` under `[pool]` instead of overruling it on the command line;
+  `--sweep` is refused together with `--readonly` (removing leftovers is a
+  write), and so is `--rebuild-index` (a pool's object plane is its
+  catalog, not a key walk over one bucket);
+- a read-only pool mount is refused while the catalog holds unfinished
+  journal operations, because settling them is a write and a read-only
+  volume would show sizes no bytes back up;
+- the numbers Windows sees come from the pool's capacity view — the total
+  is the claim the document's capacity mode states, free is the pool's
+  admission budget — not from a `volume_size` key, which a pool does not
+  have;
+- anything the pool refuses on the way up — an unreadable catalog, a
+  member whose sealed keys will not decrypt, a capacity mode that cannot
+  state a total — ends the mount with exit `4`, the same "ran and did not
+  reach its target" code the rest of the CLI uses.
 
 ## Reading metrics
 
