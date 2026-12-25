@@ -135,6 +135,10 @@ region = "auto"
 bucket = "my-projects"
 prefix = "workspace"
 drive_letter = "S:"
+# Whether `s3drive mount --all` -- and the logon task that runs it -- starts
+# this one. Default true; a disabled mount keeps its letter, its index and
+# its cache, and `s3drive mount <name>` still mounts it.
+enabled = true
 volume_size = "1TiB"
 namespace = "managed"
 # optimistic (default), exclusive or readonly. `exclusive` takes a lock

@@ -13,7 +13,8 @@
 //! bucket errors are deliberately *not* mount errors: a volume mounts even when
 //! the endpoint is unreachable, and the first read fails with a Windows error
 //! the application understands. Only a letter that is already taken, a missing
-//! runtime and a dispatcher that will not start stop the mount.
+//! runtime, a dispatcher that will not start and a namespace another exclusive
+//! mount holds stop the mount.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,9 +23,10 @@ use s3drive_service::{RunMode, require_interactive};
 
 use crate::config;
 use crate::doctor;
-use crate::error::CliError;
+use crate::error::{CliError, Outcome};
 use crate::recovery::Recovery;
 use crate::stop;
+use crate::supervise;
 
 /// How long unmount waits for the mounting process to release the letter.
 pub const UNMOUNT_WAIT: Duration = Duration::from_secs(30);
@@ -40,13 +42,56 @@ pub fn mount(
     name: Option<&str>,
     all: bool,
     recovery: Recovery,
-) -> Result<String, CliError> {
+) -> Result<MountReport, CliError> {
     mount_in(config_path, name, all, recovery, RunMode::detect())
 }
 
-/// Unmount one configured mount.
-pub fn unmount(config_path: &Path, name: Option<&str>, all: bool) -> Result<String, CliError> {
+/// What `s3drive mount` did: the text to print and the exit code.
+///
+/// One mount either mounts or fails with an error; `mount --all` runs a
+/// supervisor, and a supervisor finishes even when a volume it started did not
+/// come up — that is what the outcome is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountReport {
+    /// Ready to print.
+    pub text: String,
+    /// The exit code this run deserves.
+    pub outcome: Outcome,
+}
+
+/// Unmount one configured mount, or every one of them with `--all`.
+pub fn unmount(
+    config_path: &Path,
+    name: Option<&str>,
+    all: bool,
+) -> Result<UnmountReport, CliError> {
     unmount_in(config_path, name, all, RunMode::detect())
+}
+
+/// What an unmount did, one line per mount.
+///
+/// `idle` is a mount nobody was listening on: nothing to take down, and not a
+/// failure — the run asked and the answer was "not mounted". `failed` is a
+/// mount that was asked and did not let go of its letter, which is what makes
+/// the whole run incomplete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnmountReport {
+    /// Ready to print.
+    pub text: String,
+    /// Mounts that were up and came down.
+    pub unmounted: usize,
+    /// Mounts that had no listener in this session.
+    pub idle: usize,
+    /// Mounts that were asked and did not release the letter.
+    pub failed: usize,
+}
+
+impl UnmountReport {
+    /// True when at least one mount that was up refused to come down.
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        self.failed > 0
+    }
 }
 
 fn mount_in(
@@ -55,11 +100,71 @@ fn mount_in(
     all: bool,
     recovery: Recovery,
     mode: RunMode,
-) -> Result<String, CliError> {
+) -> Result<MountReport, CliError> {
     let config = config::load(config_path)?;
-    let name = resolve_name(&config, config_path, name, all)?;
     require_interactive(mode)?;
-    live::mount(&config, &name, recovery)
+    if all {
+        return mount_all(&config, config_path, recovery);
+    }
+    let name = resolve_name(&config, config_path, name)?;
+    let text = live::mount(&config, &name, recovery)?;
+    Ok(MountReport {
+        text,
+        outcome: Outcome::DONE,
+    })
+}
+
+/// `mount --all`: one child per mount, or this process when there is only one.
+/// The supervisor owns the exit code; a single mount fails as an error, exactly
+/// like `mount <name>`.
+fn mount_all(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+    recovery: Recovery,
+) -> Result<MountReport, CliError> {
+    let targets = supervisor_targets(config, config_path)?;
+    if targets.len() == 1 {
+        let text = live::mount(config, &targets[0].name, recovery)?;
+        return Ok(MountReport {
+            text,
+            outcome: Outcome::DONE,
+        });
+    }
+    let spawner = supervise::SystemSpawner::new(config_path, recovery)?;
+    let probe = supervise::EventProbe;
+    let summary = supervise::Supervisor::system(&spawner, &probe).run(&targets)?;
+    Ok(MountReport {
+        text: summary.text,
+        outcome: Outcome::new(summary.code),
+    })
+}
+
+/// The mounts `--all` covers: every enabled one, with the letter it will take.
+///
+/// A disabled mount is skipped here and nowhere else: `s3drive mount <name>`
+/// still mounts it, which is how one volume is brought up for a session without
+/// editing the document.
+fn supervisor_targets(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+) -> Result<Vec<supervise::Target>, CliError> {
+    let names = resolve_targets(config, config_path, None, true)?;
+    let targets: Vec<supervise::Target> = names
+        .into_iter()
+        .filter(|name| config.mounts[name].enabled)
+        .map(|name| {
+            let letter = config.mounts[&name].normalized_drive_letter();
+            supervise::Target { name, letter }
+        })
+        .collect();
+    if targets.is_empty() {
+        return Err(CliError::message(format!(
+            "{} mount(s) are configured but all are disabled; set `enabled = true` under \
+             [mounts.<name>] or mount one by name",
+            config.mounts.len()
+        )));
+    }
+    Ok(targets)
 }
 
 fn unmount_in(
@@ -67,20 +172,62 @@ fn unmount_in(
     name: Option<&str>,
     all: bool,
     mode: RunMode,
-) -> Result<String, CliError> {
+) -> Result<UnmountReport, CliError> {
     let config = config::load(config_path)?;
-    let name = resolve_name(&config, config_path, name, all)?;
+    let targets = resolve_targets(&config, config_path, name, all)?;
     require_interactive(mode)?;
 
-    let letter = config.mounts[&name].normalized_drive_letter();
-    if !stop::trip(&name)? {
-        return Err(CliError::message(format!(
-            "nothing is mounted as {name:?} in this session; a volume is mounted by a running \
-             `s3drive mount {name}` process or by the logon task, and neither is here"
-        )));
+    let mut report = UnmountReport::default();
+    for target in &targets {
+        let letter = config.mounts[target].normalized_drive_letter();
+        if !stop::trip(target)? {
+            report
+                .text
+                .push_str(&format!("{target}: nothing is mounted in this session\n"));
+            report.idle += 1;
+            continue;
+        }
+        // one trip and one wait per mount, in order: a fan-out that waited on
+        // all of them at once would report a single number for N drives and
+        // leave the user guessing which one is stuck
+        match wait_until_released(target, &letter) {
+            Ok(()) => {
+                report
+                    .text
+                    .push_str(&format!("unmounted {target} ({letter})\n"));
+                report.unmounted += 1;
+            }
+            Err(error) => {
+                report.text.push_str(&format!("{target}: {error}\n"));
+                report.failed += 1;
+            }
+        }
     }
-    wait_until_released(&name, &letter)?;
-    Ok(format!("unmounted {name} ({letter})\n"))
+
+    if report.unmounted == 0 && report.failed == 0 {
+        return Err(nothing_mounted(
+            &targets,
+            all,
+            targets.first().map(String::as_str),
+        ));
+    }
+    Ok(report)
+}
+
+/// The sentence for "the run had nothing to take down".
+fn nothing_mounted(targets: &[String], all: bool, first: Option<&str>) -> CliError {
+    if all {
+        return CliError::message(format!(
+            "nothing is mounted in this session; a volume is mounted by a running \
+             `s3drive mount` process or by the logon task, and neither is here ({})",
+            targets.join(", ")
+        ));
+    }
+    let name = first.unwrap_or_default();
+    CliError::message(format!(
+        "nothing is mounted as {name:?} in this session; a volume is mounted by a running \
+         `s3drive mount {name}` process or by the logon task, and neither is here"
+    ))
 }
 
 /// Wait for the mounting process to give the letter back.
@@ -99,18 +246,33 @@ fn wait_until_released(name: &str, letter: &str) -> Result<(), CliError> {
     )))
 }
 
-/// Which mount the command is about: the named one, or the only one there is.
-fn resolve_name(
+/// Which mounts the command is about: the named one, or every configured one
+/// with `--all`.
+fn resolve_targets(
     config: &s3drive_config::Config,
     config_path: &Path,
     name: Option<&str>,
     all: bool,
-) -> Result<String, CliError> {
-    if all {
-        return Err(CliError::message(
-            "mount one volume at a time: pass the mount name instead of --all",
-        ));
+) -> Result<Vec<String>, CliError> {
+    if !all {
+        return Ok(vec![resolve_name(config, config_path, name)?]);
     }
+    if config.mounts.is_empty() {
+        return Err(CliError::message(format!(
+            "{} has no mounts configured",
+            config_path.display()
+        )));
+    }
+    Ok(config.mounts.keys().cloned().collect())
+}
+
+/// Which mount a single-mount command is about: the named one, or the only one
+/// there is.
+fn resolve_name(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+    name: Option<&str>,
+) -> Result<String, CliError> {
     if let Some(name) = name {
         if !config.mounts.contains_key(name) {
             return Err(CliError::message(format!(
@@ -146,6 +308,9 @@ enum StopReason {
     Requested,
     /// The console asked the process to stop.
     Interrupted,
+    /// The dispatcher died on its own: the driver was unloaded, or the volume
+    /// failed. The mount ends and the process exits 1 instead of looking alive.
+    Failed,
 }
 
 #[cfg(feature = "winfsp-host")]
@@ -154,6 +319,7 @@ impl StopReason {
         match self {
             Self::Requested => "an unmount request",
             Self::Interrupted => "an interrupt",
+            Self::Failed => "the loss of the volume's dispatcher",
         }
     }
 }
@@ -164,7 +330,7 @@ mod live {
     use s3drive_winfsp::mount::{MountRequest, MountedVolume};
     use s3drive_winfsp::state::AdapterLimits;
 
-    use super::{doctor, print_line, stop, wait_for_stop};
+    use super::{StopReason, doctor, print_line, stop, wait_for_stop};
     use crate::engine::{self, Layout};
     use crate::error::CliError;
     use crate::recovery::Recovery;
@@ -245,18 +411,27 @@ mod live {
             "  waiting for `s3drive unmount {name}` or Ctrl+C\n",
         ));
 
-        let reason = wait_for_stop(&runtime, signal);
+        let reason = wait_for_stop(&runtime, signal, volume.dispatcher());
+        let letter = volume.letter().to_owned();
         let outcome = volume.unmount();
         let note = release_lock(&runtime, lock);
         let mut text = format!(
-            "unmounted {name} ({}) after {}{note}",
-            volume.letter(),
+            "unmounted {name} ({letter}) after {}{note}",
             reason.describe()
         );
         if !outcome.drained {
             text.push_str("; work was still inside the store and will finish on its own");
         }
         text.push('\n');
+        if reason == StopReason::Failed {
+            // the letter is released either way, but the run failed: a wrapper
+            // (the supervisor, the logon task) must see it
+            return Err(CliError::message(format!(
+                "{name} on {letter} stopped: the WinFsp dispatcher ended on its own (the driver \
+                 was unloaded or the volume failed); the letter is released. Run `s3drive doctor` \
+                 and mount it again"
+            )));
+        }
         Ok(text)
     }
 
@@ -312,13 +487,18 @@ fn print_line(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// Wait for a stop signal or an interrupt, whichever comes first.
+/// Wait for a stop signal, an interrupt or a dead dispatcher, whichever comes
+/// first.
 ///
 /// the event wait runs on its own thread: `WaitForSingleObject` is a blocking
 /// call and parking a runtime worker on it would be a worker this volume can
-/// never use. nothing polls; both sides are event-driven.
+/// never use. nothing polls; all three sides are event-driven.
 #[cfg(feature = "winfsp-host")]
-fn wait_for_stop(runtime: &tokio::runtime::Runtime, signal: stop::StopSignal) -> StopReason {
+fn wait_for_stop(
+    runtime: &tokio::runtime::Runtime,
+    signal: stop::StopSignal,
+    dispatcher: s3drive_winfsp::state::DispatcherGone,
+) -> StopReason {
     let (tell, told) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = signal.wait();
@@ -328,115 +508,10 @@ fn wait_for_stop(runtime: &tokio::runtime::Runtime, signal: stop::StopSignal) ->
         tokio::select! {
             reason = told => reason.unwrap_or(StopReason::Requested),
             _ = tokio::signal::ctrl_c() => StopReason::Interrupted,
+            _ = dispatcher.gone() => StopReason::Failed,
         }
     })
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::*;
-    use std::path::PathBuf;
-
-    const TWO_MOUNTS: &str = r#"
-[mounts.production]
-endpoint = "https://s3.example.com"
-bucket = "b1"
-drive_letter = "S:"
-
-[mounts.archive]
-endpoint = "https://s3.example.com"
-bucket = "b2"
-drive_letter = "T:"
-"#;
-
-    const ONE_MOUNT: &str = r#"
-[mounts.production]
-endpoint = "https://s3.example.com"
-bucket = "b1"
-drive_letter = "S:"
-"#;
-
-    fn temp_config(name: &str, text: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("s3drive-cli-mount-{name}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
-    #[test]
-    fn the_only_mount_is_the_default_target() {
-        let path = temp_config("only", ONE_MOUNT);
-        let config = config::load(&path).unwrap();
-        assert_eq!(
-            resolve_name(&config, &path, None, false).unwrap(),
-            "production"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn several_mounts_need_a_name_and_all_is_not_one() {
-        let path = temp_config("several", TWO_MOUNTS);
-        let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, None, false).unwrap_err();
-        assert!(error.to_string().contains("name one"), "{error}");
-        let error = resolve_name(&config, &path, None, true).unwrap_err();
-        assert!(
-            error.to_string().contains("one volume at a time"),
-            "{error}"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn an_unknown_name_lists_what_there_is() {
-        let path = temp_config("unknown", TWO_MOUNTS);
-        let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, Some("nope"), false).unwrap_err();
-        assert!(error.to_string().contains("archive"), "{error}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn no_mounts_at_all_is_a_plain_failure() {
-        let path = temp_config("empty", "[cache]\nmax_size = \"1GiB\"\n");
-        let config = config::load(&path).unwrap();
-        let error = resolve_name(&config, &path, None, false).unwrap_err();
-        assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
-        assert!(error.to_string().contains("no mounts"), "{error}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn unmounting_a_name_nobody_mounted_says_so() {
-        let path = temp_config("unmount", ONE_MOUNT);
-        let error = unmount(&path, Some("production"), false).unwrap_err();
-        assert!(error.to_string().contains("nothing is mounted"), "{error}");
-        assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    /// A drive letter belongs to a user's session, and the SCM starts services
-    /// in session 0. Both verbs have to say so instead of pretending.
-    #[test]
-    fn both_verbs_refuse_a_service_session() {
-        let path = temp_config("session", ONE_MOUNT);
-        let mounting =
-            mount_in(&path, None, false, Recovery::default(), RunMode::Service).unwrap_err();
-        let unmounting = unmount_in(&path, None, false, RunMode::Service).unwrap_err();
-        for error in [mounting, unmounting] {
-            assert!(
-                matches!(error, CliError::Service(_)),
-                "expected the session guard, got {error:?}"
-            );
-            assert!(
-                error.to_string().contains("interactive"),
-                "the message says what is wrong: {error}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-}
+mod tests;

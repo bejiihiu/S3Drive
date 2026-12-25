@@ -274,6 +274,16 @@ impl MountedVolume {
         &self.state
     }
 
+    /// The signal that fires when this volume's dispatcher dies abnormally.
+    ///
+    /// The process that owns the volume waits on it next to the unmount event:
+    /// a mount whose driver was unloaded takes its letter down and exits 1
+    /// instead of sitting there looking alive.
+    #[must_use]
+    pub fn dispatcher(&self) -> crate::state::DispatcherGone {
+        self.state.dispatcher().clone()
+    }
+
     /// True while the volume is up. false after [`MountedVolume::unmount`],
     /// including after a second one.
     #[must_use]
@@ -337,6 +347,12 @@ impl Drop for MountedVolume {
 impl MountState {
     /// The dispatcher has stopped. trip shutdown; the engine's token is
     /// permanent, so a remount builds a new engine rather than reusing this one.
+    ///
+    /// An *abnormal* stop also trips the volume's [`DispatcherGone`]: this
+    /// callback is the only notice the process gets, and a mount whose driver
+    /// vanished must end instead of parking on an unmount event that nobody
+    /// will trip. A normal stop is a volume going down on purpose — an unmount
+    /// or an interrupt already said so.
     pub(crate) fn dispatcher_stopped(&self, normally: bool) {
         if normally {
             tracing::info!(mount = %self.state().mount_name(), "dispatcher stopped");
@@ -345,6 +361,7 @@ impl MountState {
                 mount = %self.state().mount_name(),
                 "dispatcher stopped abnormally: the driver was unloaded or the volume failed"
             );
+            self.state().dispatcher().trip();
         }
         // whatever the reason, the volume is going away: release everyone
         // parked on a reply and refuse what comes after

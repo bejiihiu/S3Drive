@@ -30,6 +30,10 @@ Why this shape and not the others:
 
 ## What the code does today
 
+> **Status:** this table is the state the design was written against and is
+> kept as a record. The design has landed — see the CHANGELOG entries for
+> multi-volume mounts. `docs/cli.md` describes the surface as it is now.
+
 | Fact | Where |
 | --- | --- |
 | `mount --all` exists in the clap tree and is refused at runtime | `s3drive-cli/src/cli.rs`, `src/mount.rs` |
@@ -214,6 +218,7 @@ zero CPU delta for children and supervisor.
 | R4 | Disk and RAM budgets multiply silently | Documented per-volume semantics; aggregate line in `status` |
 | R5 | An update with another session's mount live fails after the service stopped | `unmount --all` first, typed error, rollback; documented limitation |
 | R6 | The start-up report is invisible for a scheduled task | `mounts` and `status` are the durable surface; file logging is a separate wave |
+| R7 | A supervisor killed hard takes its children with it, so an `exclusive` mount never reaches its release and leaves the lock object behind | The lock's TTL and the stale takeover in [consistency and recovery](consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object): the next mount takes it over and names the dead holder |
 
 **What not to do**
 

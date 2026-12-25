@@ -48,6 +48,15 @@ pub(crate) fn run(
         &updater.config.staging(),
         updater.config.download_budget(plan.asset.size),
     )?;
+
+    // the mounts go down before the service does, because a running volume is
+    // a process running the very image the swap replaces. A refusal is
+    // reported, never retried: the user has a drive open
+    if let Err(error) = updater.mounts.unmount_all() {
+        remove_quietly(&staged.path, "the staged file");
+        return Err(error);
+    }
+
     if let Err(error) = updater.service.stop() {
         remove_quietly(&staged.path, "the staged file");
         return Err(error);
@@ -105,6 +114,16 @@ pub(crate) fn run(
     // the old binary is only needed until the new one passes its check;
     // leaving a copy of it next to the install is litter
     remove_quietly(&report.backup, "the previous binary");
+
+    // and the drives come back at logon the way they always did. Best effort:
+    // the swap already happened, and a machine without the logon task (a
+    // service-only install) has nothing to restart
+    match updater.mounts.restart_logon_task() {
+        Ok(()) => tracing::info!("asked the logon task to mount again"),
+        Err(error) => {
+            tracing::warn!(%error, "the logon task did not restart; sign in again to mount")
+        }
+    }
 
     Ok(report)
 }

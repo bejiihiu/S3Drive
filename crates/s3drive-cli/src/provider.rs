@@ -78,6 +78,7 @@ mod tests {
             region: "auto".to_owned(),
             bucket: "b".to_owned(),
             prefix: String::new(),
+            enabled: true,
             drive_letter: "S:".to_owned(),
             volume_size: s3drive_config::mount::default_volume_size(),
             namespace: s3drive_config::NamespaceMode::Managed,

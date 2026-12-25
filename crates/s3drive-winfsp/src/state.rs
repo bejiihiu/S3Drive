@@ -91,6 +91,76 @@ impl Default for AdapterLimits {
     }
 }
 
+/// The signal that tells a mount's process its dispatcher is gone.
+///
+/// One per volume, cloned into whoever waits. The framework calls
+/// `dispatcher_stopped(normally = false)` from its own thread when the driver
+/// was unloaded or the volume failed; without a signal like this the process
+/// sits on the unmount event forever and a dead volume looks alive.
+///
+/// Only an *abnormal* stop trips it. A normal stop is what an unmount or a
+/// Ctrl+C produces, and those already have their own channel.
+#[derive(Clone, Debug, Default)]
+pub struct DispatcherGone(tokio_util::sync::CancellationToken);
+
+impl DispatcherGone {
+    /// A signal nobody has tripped yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trip it. Every clone observes the same event, and it stays tripped.
+    pub fn trip(&self) {
+        self.0.cancel();
+    }
+
+    /// Whether it has been tripped.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Resolves once the dispatcher is gone, for a `select!` that also waits on
+    /// a stop event.
+    pub async fn gone(&self) {
+        self.0.cancelled().await;
+    }
+}
+
+#[cfg(test)]
+mod gone_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::DispatcherGone;
+
+    #[test]
+    fn a_signal_starts_untripped_and_stays_tripped_once_tripped() {
+        let signal = DispatcherGone::new();
+        assert!(!signal.is_gone());
+        let clone = signal.clone();
+        assert!(!clone.is_gone(), "a clone starts where the original was");
+        signal.trip();
+        assert!(signal.is_gone());
+        assert!(clone.is_gone(), "one volume, one event: clones share it");
+    }
+
+    #[test]
+    fn a_wait_returns_once_the_signal_is_tripped() {
+        let signal = DispatcherGone::new();
+        let waiter = signal.clone();
+        let handle = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(waiter.gone());
+        });
+        signal.trip();
+        handle.join().unwrap();
+    }
+}
+
 /// 100 ns ticks between the FILETIME epoch (1601-01-01) and the unix epoch.
 pub const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -135,6 +205,9 @@ pub struct AdapterState {
     volume: VolumeSettings,
     engine: Arc<FileEngine>,
     limits: AdapterLimits,
+    /// Tripped when the dispatcher dies abnormally, which ends the process that
+    /// owns this volume.
+    dispatcher: DispatcherGone,
     /// The hop to the adapter's runtime. built on first use, because the state
     /// is handed out before the host exists and callbacks are the first thing
     /// that need somewhere to run.
@@ -183,9 +256,16 @@ impl AdapterState {
             volume,
             engine,
             limits,
+            dispatcher: DispatcherGone::new(),
             #[cfg(feature = "winfsp-host")]
             bridge: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The signal that ends the process when this volume's dispatcher dies.
+    #[must_use]
+    pub fn dispatcher(&self) -> &DispatcherGone {
+        &self.dispatcher
     }
 
     /// The limits this mount was built with.

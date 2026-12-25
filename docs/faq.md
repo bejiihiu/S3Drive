@@ -20,6 +20,24 @@ Building without the `winfsp-host` feature gives you a binary that
 does everything except mount; its `mount` command exits with code 3
 and a hint to rebuild.
 
+## Can I have more than one drive?
+
+Yes. Give each bucket its own `[mounts.<name>]` table with its own drive
+letter, and `s3drive mount --all` brings all of them up in one session:
+one process per volume, held together by a small supervisor that starts
+them, reports one line per mount, and takes them all down when it ends.
+`s3drive mounts` says what is live (`up`, `not mounted`, `broken`), and
+`mount --all` is safe to run twice — a volume that is already up is
+reported as `already up`, not started again.
+
+Each volume keeps its own index, its own staging and its own cache
+budget, so the numbers in `[cache] max_size` and
+`[global] max_concurrent_requests` are **per mount**, not per machine:
+three mounts can hold three times the disk cache and send three times
+the requests. A mount can be left out of `--all` with `enabled = false`
+and still started by name. The full design is in
+[multi-volume mounts](architecture/multi-mount.md).
+
 ## Which S3 providers are supported?
 
 The provider adapter is written against `aws-sdk-s3` and targets any

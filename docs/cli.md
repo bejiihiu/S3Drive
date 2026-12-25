@@ -58,8 +58,9 @@ overrides apply on top of the document, never instead of it).
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |
 | `s3drive service autostart enable\|disable\|status` | Control the per-user logon task | the logon task is the only mode that can mount a drive letter; session 0 has none |
-| `s3drive mount [NAME] [--sweep] [--no-recover]` | Bring a configured mount online | a foreground process that owns the volume until it stops; settles what an earlier crash left behind before the volume appears, see [Mounting a drive](#mounting-a-drive); needs the `winfsp-host` feature |
-| `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; same feature requirement as `mount` |
+| `s3drive mount [NAME] [--all] [--sweep] [--no-recover]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); needs the `winfsp-host` feature |
+| `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; `--all` does that for every configured mount, one line each; same feature requirement as `mount` |
+| `s3drive mounts` | What is mounted in this session: name, letter, `up` / `not mounted` / `broken`, and one line per configured mount | read-only, asks the per-mount stop event and the drive letter; no thread, no timer |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
 
 ## Status and the engine state
@@ -79,7 +80,7 @@ s3drive status
 
 ```text
 config:   C:\ProgramData\S3Drive\config.toml (1 mounts)
-          production: https://s3.example.com -> S:
+          production: https://s3.example.com -> S: (up)
 service:  running
 cache:    C:\ProgramData\S3Drive\cache (12 blocks, 48.0 KiB)
 engine:   production
@@ -295,12 +296,13 @@ settles the journal, counts what is on this disk, and comes up. When the
 bucket does not answer, the orphan line says the upload half was not
 checked rather than failing the mount.
 
-One volume at a time: `--all` is refused — pass the mount name instead.
-With a single configured mount the name may be omitted. An endpoint that
-cannot be reached is deliberately not a mount failure: the volume comes
-up, and the first read surfaces the connection problem as a Windows
-error the application understands. What does stop the mount: a drive
-letter somebody else already holds, the missing WinFsp runtime, a
+One volume at a time per process: `mount <name>` never mounts a second
+volume, because the volume owns its letter, its dispatcher and its grant
+to the driver. With a single configured mount the name may be omitted. An
+endpoint that cannot be reached is deliberately not a mount failure: the
+volume comes up, and the first read surfaces the connection problem as a
+Windows error the application understands. What does stop the mount: a
+drive letter somebody else already holds, the missing WinFsp runtime, a
 dispatcher that will not start, or — for `consistency = "exclusive"` — a
 namespace another exclusive mount holds (see
 [consistency and recovery](architecture/consistency-and-recovery.md#exclusive-mode-one-writer-by-a-lock-object)).
@@ -316,6 +318,83 @@ mounted" rather than pretending the drive came down. On the way down the
 mount drains admitted work (bounded by the commit deadline plus a
 minute); if work was still inside the store, it finishes on its own and
 the unmount output says so. Ctrl+C takes the same clean path down.
+
+A mount whose WinFsp dispatcher dies on its own — the driver was unloaded,
+or the volume failed — releases its letter and exits `1` instead of
+sitting there looking alive. That is what `mounts` reports as `broken` in
+the seconds before the process is gone.
+
+## Several volumes at once
+
+`s3drive mount --all` is a launcher, not a second kind of mount. It starts
+one `s3drive mount <name>` process per **enabled** configured mount, holds
+them all in one job object, and blocks in a single wait call until they are
+gone. Nothing about a single volume changes: same process per volume, same
+stop event, same drain order.
+
+```console
+> s3drive mount --all
+alpha on S: starting (pid 8124)
+beta on T: starting (pid 8308)
+alpha: up
+beta: up
+supervising 2 mounts; `s3drive unmount --all` or Ctrl+C takes them down
+```
+
+Rules it keeps:
+
+- **one process per volume.** A killed, hung or crashed volume is one
+  process, exactly as with `mount <name>`;
+- **one job object.** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: if the
+  supervisor dies — a crash, Task Manager, a logoff that never delivers
+  Ctrl+C — its mounts go with it and no drive letter is left behind;
+- **a bounded start check.** For at most 30 seconds, every 100 ms, it asks
+  whether each mount's stop event exists and whether its child is still
+  alive. That is the only poll in the design; after it, the supervisor is
+  one thread in one `WaitForMultipleObjects`, costing nothing while the
+  volumes are up;
+- **idempotent.** A mount that is already listening is reported as
+  `already up` and no second process is started for it — two processes
+  would share one stop event and fight over one letter;
+- **with exactly one enabled mount** it mounts in this process, so a
+  single-volume install behaves exactly as before.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | every enabled mount came up and every child ended with `0` |
+| `4` | the run finished, but some mount did not reach its target |
+| `1` | nothing could be started, or no mount is enabled |
+| `3` | this build has no `winfsp-host` feature, so a child cannot mount |
+
+`unmount --all` sets every configured mount's event — enabled or not, since
+a disabled mount may have been started by name — and prints one line per
+mount. `4` means at least one drive did not let go of its letter; `1` means
+nothing was mounted anywhere in this session.
+
+`enabled` in `[mounts.<name>]` decides what `--all` starts and nothing
+else: `s3drive mount <name>` mounts a disabled mount, and `unmount --all`
+still takes it down.
+
+### What `mounts` tells you
+
+```console
+> s3drive mounts
+alpha   S:  up
+beta    T:  not mounted
+gamma   U:  broken
+```
+
+`up` is the stop event and the drive letter both being there. `not mounted`
+is nobody listening in this session. `broken` is a listening process whose
+letter is gone — a volume whose dispatcher died, or one still coming down.
+The same marker is on the `status` screen, next to each configured mount.
+
+The honest limits: the events are session-local (`Local\`), so a second
+user's mounts are invisible here — exactly as their drive letters are; and
+`--all` covers at most 63 mounts, the number of handles one wait call
+takes.
 
 ## Reading metrics
 

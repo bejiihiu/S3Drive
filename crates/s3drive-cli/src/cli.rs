@@ -55,6 +55,8 @@ pub enum Command {
     },
     /// Pre-flight: config, drive letters, endpoints, on-disk engine state.
     Doctor,
+    /// What is mounted in this session: one line per configured mount.
+    Mounts,
     /// Print this process's metric surface, or serve it for a scraper.
     Metrics(MetricsArgs),
     /// Install, remove and drive the Windows service.
@@ -422,6 +424,12 @@ mod tests {
             }
             other => panic!("expected status, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mounts_is_a_verb_of_its_own() {
+        let cli = Cli::try_parse_from(["s3drive", "mounts"]).unwrap();
+        assert!(matches!(cli.command, Command::Mounts));
     }
 
     #[test]

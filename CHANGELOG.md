@@ -15,6 +15,26 @@ version bump and the tag ship together — see
 
 ### Added
 
+- Multi-volume mounts (`s3drive-cli`): `s3drive mount --all` is a launcher
+  that starts one `s3drive mount <name>` process per enabled mount, holds
+  them in a Job Object that kills them with it, checks their start-up for a
+  bounded 30 seconds and then blocks in one `WaitForMultipleObjects`;
+  `s3drive unmount --all` fans out over the per-mount stop events;
+  `s3drive mounts` answers `up` / `not mounted` / `broken` for each
+  configured mount and `status` carries the same marker. The logon task,
+  the installer and repair keep launching `mount --all`, which now mounts
+  the whole document instead of being refused — see
+  [docs/architecture/multi-mount.md](docs/architecture/multi-mount.md).
+- A mount can be left out of `--all` with `enabled = false`
+  (`s3drive-config`); it stays configured, keeps its drive letter, and is
+  still mountable by name.
+- A dead dispatcher ends the mount (`s3drive-winfsp`): when WinFsp reports
+  an abnormal dispatcher stop, the process releases the letter and exits
+  `1` instead of waiting forever on an event nobody will set.
+- Updates take the mounts down first (`s3drive-updater`): `apply` runs
+  `s3drive unmount --all` before stopping the service, reports a drive
+  that will not let go as a typed `MountInUse` error, and asks the logon
+  task to mount again after a healthy swap.
 - Core value types and contracts (`s3drive-core`): object keys, file
   ids, revisions and etags, byte ranges, conditional read/write
   requests, checksums, multipart part types and listing outcomes.

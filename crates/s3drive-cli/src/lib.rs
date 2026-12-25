@@ -19,11 +19,13 @@ pub mod exclusive;
 pub mod metrics;
 pub mod mount;
 pub mod paths;
+pub mod presence;
 pub mod provider;
 pub mod recovery;
 pub mod service;
 pub mod status;
 pub mod stop;
+pub mod supervise;
 
 pub use cli::{
     AutostartCommand, CacheCommand, Cli, Command, ConfigCommand, MetricsArgs, ServiceCommand,
@@ -65,6 +67,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Cmd::Cache(command) => run_cache(command, &config_path),
         Cmd::Status { name, json } => run_status(&config_path, name.as_deref(), json),
         Cmd::Doctor => run_doctor(&config_path),
+        Cmd::Mounts => run_mounts(&config_path),
         Cmd::Metrics(args) => metrics::run(&args),
         Cmd::Service(command) => run_service(command),
         Cmd::Mount {
@@ -145,6 +148,11 @@ fn run_status(config_path: &Path, name: Option<&str>, json: bool) -> Result<Outc
     Ok(Outcome::DONE)
 }
 
+fn run_mounts(config_path: &Path) -> Result<Outcome, CliError> {
+    print!("{}", presence::mounts_report(config_path)?);
+    Ok(Outcome::DONE)
+}
+
 fn run_doctor(config_path: &Path) -> Result<Outcome, CliError> {
     let layout = engine::Layout::machine();
     let report = doctor::run(
@@ -219,13 +227,22 @@ fn run_mount(
     // first samples have nowhere to go
     #[cfg(feature = "metrics")]
     metrics::start_best_effort();
-    print!("{}", mount::mount(config_path, name, all, recovery)?);
-    Ok(Outcome::DONE)
+    let report = mount::mount(config_path, name, all, recovery)?;
+    print!("{}", report.text);
+    Ok(report.outcome)
 }
 
 fn run_unmount(name: Option<&str>, all: bool, config_path: &Path) -> Result<Outcome, CliError> {
-    print!("{}", mount::unmount(config_path, name, all)?);
-    Ok(Outcome::DONE)
+    let report = mount::unmount(config_path, name, all)?;
+    print!("{}", report.text);
+    // a mount that did not let go is "ran, did not reach the target": the same
+    // code the rest of the CLI uses for a partial run, so a wrapper script can
+    // tell it apart from a refusal before any work started
+    Ok(if report.incomplete() {
+        Outcome::new(EXIT_INCOMPLETE_STEPS)
+    } else {
+        Outcome::DONE
+    })
 }
 
 fn to_service_start(mode: StartMode) -> ServiceStart {

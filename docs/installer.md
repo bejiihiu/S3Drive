@@ -133,7 +133,10 @@ one, setup says so and offers the logon task instead.
 
 **Logon task** (`S3Drive-Mount`) is a Task Scheduler entry with an on-logon
 trigger that runs `s3drive.exe mount --all` in the user's own session, which is
-the only session where a drive letter exists. It needs no elevation on most
+the only session where a drive letter exists. `--all` mounts every enabled
+`[mounts.<name>]` in that one session: one process per volume, a supervisor
+holding them together, and one task to keep in sync with the document — add or
+rename a mount and the next logon picks it up. It needs no elevation on most
 machines — but some machines restrict on-logon tasks, and an elevated task
 always needs an administrator to create it. When the scheduler refuses, setup
 says so and names the fix.

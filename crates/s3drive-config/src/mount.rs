@@ -280,6 +280,10 @@ fn default_use_installer_credentials() -> bool {
     true
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 /// Size a mount reports to the OS when the document does not say otherwise.
 ///
 /// Public because the installer writes whole documents and must fill the field
@@ -302,6 +306,14 @@ pub struct MountConfig {
     /// matching listing-prefix usage.
     #[serde(default)]
     pub prefix: String,
+    /// Whether `s3drive mount --all` mounts this one.
+    ///
+    /// Off keeps the mount configured — its letter is still reserved, its index
+    /// and cache are still there — without starting it at logon. `s3drive mount
+    /// <name>` mounts it either way, so a volume can be flipped on for one
+    /// session without editing the document twice.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_drive_letter")]
     pub drive_letter: String,
     /// Size the mounted volume reports to the OS. The bucket is never asked,
@@ -510,6 +522,7 @@ mod tests {
             region: "auto".to_owned(),
             bucket: "my-projects".to_owned(),
             prefix: "workspace".to_owned(),
+            enabled: true,
             drive_letter: "S:".to_owned(),
             volume_size: default_volume_size(),
             namespace: NamespaceMode::Managed,
@@ -590,6 +603,25 @@ mod tests {
         mount = valid_mount();
         mount.retry.max_backoff_ms = 1;
         assert!(mount.validate("m").is_err());
+    }
+
+    #[test]
+    fn a_mount_is_enabled_unless_the_document_says_otherwise() {
+        let bare: MountConfig =
+            toml::from_str("endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n").unwrap();
+        assert!(
+            bare.enabled,
+            "a mount nobody mentioned still mounts at logon"
+        );
+
+        let off: MountConfig = toml::from_str(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nenabled = false\n",
+        )
+        .unwrap();
+        assert!(!off.enabled);
+        // a disabled mount is still a valid mount: the flag decides what
+        // `--all` starts, never whether the document parses
+        assert!(off.validate("archive").is_ok());
     }
 
     #[test]

@@ -23,6 +23,7 @@ use crate::config;
 use crate::engine::Layout;
 use crate::engine_state::{self, STATUS_SCHEMA};
 use crate::error::CliError;
+use crate::presence::Presence;
 
 /// The whole document `status --json` prints.
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +64,11 @@ pub struct MountLine {
     pub endpoint: String,
     pub bucket: String,
     pub drive_letter: String,
+    /// Whether the mount is live in this session: `up`, `not mounted` or
+    /// `broken`. The same three answers `s3drive mounts` prints.
+    pub presence: String,
+    /// Whether `mount --all` starts it.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,11 +209,16 @@ fn config_line(config_path: &Path, config: &Config) -> ConfigLine {
         mounts: config
             .mounts
             .iter()
-            .map(|(name, mount)| MountLine {
-                name: name.clone(),
-                endpoint: mount.endpoint.clone(),
-                bucket: mount.bucket.clone(),
-                drive_letter: mount.normalized_drive_letter(),
+            .map(|(name, mount)| {
+                let drive_letter = mount.normalized_drive_letter();
+                MountLine {
+                    name: name.clone(),
+                    endpoint: mount.endpoint.clone(),
+                    bucket: mount.bucket.clone(),
+                    presence: Presence::of(name, &drive_letter).as_str().to_owned(),
+                    enabled: mount.enabled,
+                    drive_letter,
+                }
             })
             .collect(),
     }
@@ -274,10 +285,16 @@ pub fn render(report: &StatusReport) -> String {
             ));
             for mount in &report.config.mounts {
                 out.push_str(&format!(
-                    "          {name}: {endpoint} -> {letter}\n",
+                    "          {name}: {endpoint} -> {letter} ({presence}{disabled})\n",
                     name = mount.name,
                     endpoint = mount.endpoint,
-                    letter = mount.drive_letter
+                    letter = mount.drive_letter,
+                    presence = mount.presence,
+                    disabled = if mount.enabled {
+                        String::new()
+                    } else {
+                        ", disabled".to_owned()
+                    }
                 ));
             }
         }

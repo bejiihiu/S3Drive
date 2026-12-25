@@ -25,9 +25,10 @@ The features below describe where the project is going. Items marked
 *landed* have working, tested crates in this repository; the rest are
 design goals from the architecture docs.
 
-- One bucket mounted as a Windows drive via WinFsp 2.2, one mount per
-  foreground `s3drive mount` process *(landed; needs the `winfsp-host`
-  build feature and WinFsp 2.2 installed)*
+- One bucket per drive letter via WinFsp 2.2, one process per mount:
+  `s3drive mount <name>` in the foreground, or `s3drive mount --all` to bring
+  every enabled mount up at once under one supervisor *(landed; needs the
+  `winfsp-host` build feature and WinFsp 2.2 installed)*
 - Write path through local staging: files at or below 8 MiB (the
   configurable threshold) commit as one conditional `PutObject` with a
   SHA-256 when the provider confirms checksums; larger files go up as a
@@ -150,12 +151,15 @@ s3drive service install   # register the Windows service
 These commands exist and are tested. The mount commands work too, in a
 build compiled with `--features winfsp-host` (and WinFsp 2.2
 installed): `s3drive mount` runs a volume in the foreground until
-`s3drive unmount` or Ctrl+C takes it down. Without the feature both
+`s3drive unmount` or Ctrl+C takes it down, `s3drive mount --all` starts
+one such process per enabled mount and supervises them, and
+`s3drive mounts` says what is live. Without the feature the mount
 commands exit with a distinct "engine not linked" code. The installer
 wizard exists as a separate `installer` binary, not yet as an
 `s3drive install` subcommand. The exact flags are documented in
-[docs/cli.md](docs/cli.md), and the configuration file format with an
-annotated example lives in
+[docs/cli.md](docs/cli.md), the multi-volume design in
+[docs/architecture/multi-mount.md](docs/architecture/multi-mount.md), and
+the configuration file format with an annotated example lives in
 [docs/architecture/workspace.md](docs/architecture/workspace.md#configuration-shape).
 
 ## Roadmap

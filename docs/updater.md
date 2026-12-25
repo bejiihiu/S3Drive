@@ -70,10 +70,20 @@ becomes a message that says to run it as administrator.
    wall-clock budget — this size at a modest throughput plus slack, capped
    by `download_timeout_secs` — because a byte-per-second server would
    stay under any byte limit forever.
-4. **Stop the service**, wait until the SCM reports `SERVICE_STOPPED`
+4. **Take the mounts down.** A mounted volume is a process running the very
+   image the swap replaces, so `<binary> unmount --all` runs before the
+   service is touched, bounded by `stop_timeout_secs`. Two answers count as
+   success: `0` (every mount that was up came down) and `1` (nothing was
+   mounted in this session, which is the normal answer on a machine where
+   nobody is signed in). Anything else — `4`, the "a mount did not let go"
+   code, or a binary that will not start — is reported as a `MountInUse`
+   error and nothing is swapped: a drive the user has open is a decision
+   only the user can make. The staged file is thrown away and the message
+   says to close the S3Drive drives and re-run.
+5. **Stop the service**, wait until the SCM reports `SERVICE_STOPPED`
    (a stop that does not settle within the timeout is a failure, and the
    update does not proceed).
-5. **Replace atomically.** `ReplaceFileW(target, staged, target.prev,
+6. **Replace atomically.** `ReplaceFileW(target, staged, target.prev,
    REPLACEFILE_WRITE_THROUGH)`: one call swaps the file, leaves the old
    binary as `s3drive.exe.prev`, and carries the target's ACLs over. The
    staged file is re-hashed immediately before the call — anything that
@@ -81,27 +91,39 @@ becomes a message that says to run it as administrator.
    the service started again. The call is retried a few times on
    `ERROR_UNABLE_TO_REMOVE_REPLACED` and `ERROR_SHARING_VIOLATION`, which
    is what a virus scanner holding the file looks like.
-6. **Start, then prove it.** After `SERVICE_RUNNING`, the new binary must
+7. **Start, then prove it.** After `SERVICE_RUNNING`, the new binary must
    pass `s3drive doctor` (exit `0`) and print the expected version on
    `--version`. Both are checked, because a doctor pass alone would not
    catch the wrong file landing. Each child runs under
    `health_timeout_secs` and is killed when it overruns, so a hung
    `doctor` is a failed check rather than a stuck apply.
-7. **Record, then clean up.** Only after both checks pass does the
+8. **Record, then clean up.** Only after both checks pass does the
    updater write `update-state.json`: the version now on disk, the time,
    the release tag and the digest. Then it removes `s3drive.exe.prev` —
    the old binary is only needed until the new one is proven.
-8. **Roll back on any failure after the swap.** Stop, put
-   `s3drive.exe.prev` back with the same atomic call, start again. The
-   caller gets a `RolledBack` error naming the failed check; if the
-   rollback itself fails, the error says the installation needs
-   attention: run `s3drive setup repair`, then start the service again.
+9. **Ask the logon task to mount again.** `schtasks /Run /TN
+   S3Drive-Mount`, only when `/Query` says the task exists. Best effort:
+   the swap already happened, and a scheduler that refuses turns into a
+   warning in the log, never into a failed update. Signing out and back in
+   reproduces the same result.
+10. **Roll back on any failure after the swap.** Stop, put
+    `s3drive.exe.prev` back with the same atomic call, start again. The
+    caller gets a `RolledBack` error naming the failed check; if the
+    rollback itself fails, the error says the installation needs
+    attention: run `s3drive setup repair`, then start the service again.
 
 A digest mismatch, a missing asset, a rate limit or a failed health
 check never leaves a half-updated machine: the swap is atomic and the
 backup is what the rollback uses. Applying a plan that is not newer than
 what is installed is refused before anything is downloaded, so running
 `apply` twice costs nothing the second time.
+
+**One limit, stated rather than papered over:** the unmount events are
+session-local (`Local\s3drive-unmount-<name>`), so an apply running in
+session 1 cannot take down a mount in session 2. `ReplaceFileW` then fails
+on the running image, the update rolls back, and the error says why. The
+fix is to sign that other session out, close its drives, or run the update
+from there.
 
 ## Configuration
 
