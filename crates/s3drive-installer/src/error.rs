@@ -51,6 +51,25 @@ pub enum InstallerError {
     #[error("stored credentials: {message}")]
     Credentials { message: String },
 
+    #[error(
+        "could not restrict {path} to SYSTEM and Administrators: {detail}. Setup will not store \
+         keys anywhere else -- a second location is a second boundary nobody remembers -- so it \
+         stops here. Run it elevated (\"Run as administrator\"); if that account still cannot \
+         change the directory, take it first with `icacls \"{path}\" /setowner \
+         \"BUILTIN\\Administrators\" /T` and run `s3drive setup` again"
+    )]
+    DataDirectory { path: PathBuf, detail: String },
+
+    #[error(
+        "{path} already exists and is owned by {owner}, which is neither SYSTEM nor \
+         Administrators nor this account. An account that creates the directory before S3Drive \
+         is installed keeps the right to rewrite what is inside it, so setup will not adopt it. \
+         From an elevated console, take it with `icacls \"{path}\" /setowner \
+         \"BUILTIN\\Administrators\" /T` (or delete the directory), then run `s3drive setup` \
+         again"
+    )]
+    DataDirectorySquatted { path: PathBuf, owner: String },
+
     #[error(transparent)]
     KeyFile(#[from] s3drive_credentials::CredentialsError),
 

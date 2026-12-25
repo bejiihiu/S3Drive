@@ -285,7 +285,47 @@ pub fn context(
         // the default for a test: a program that cannot reach an endpoint, so a
         // scenario that does not care about the probe sees the honest message
         probe: Arc::new(crate::install::Unavailable),
+        // and a directory owned by the account that is installing, which is
+        // what a second run over an install of ours looks like
+        ownership: Arc::new(TestOwnership::default()),
     }
+}
+
+/// The account every test process runs as, as a SID string.
+pub const TEST_ACCOUNT: &str = "S-1-5-21-0-0-0-1001";
+
+/// An ownership answer a test controls: `me` is always this test process, and
+/// `owner` is whatever the directory is supposed to belong to.
+pub struct TestOwnership {
+    pub owner: String,
+    pub me: String,
+}
+
+impl Default for TestOwnership {
+    fn default() -> Self {
+        Self {
+            owner: TEST_ACCOUNT.to_owned(),
+            me: TEST_ACCOUNT.to_owned(),
+        }
+    }
+}
+
+impl crate::datadir::Ownership for TestOwnership {
+    fn owner(&self, _path: &std::path::Path) -> Result<String, String> {
+        Ok(self.owner.clone())
+    }
+
+    fn current_account(&self) -> String {
+        self.me.clone()
+    }
+}
+
+/// A data directory that some other account created before setup ran.
+pub fn squatting_ownership(owner: &str) -> Arc<dyn crate::datadir::Ownership> {
+    Arc::new(TestOwnership {
+        owner: owner.to_owned(),
+        me: TEST_ACCOUNT.to_owned(),
+    })
 }
 
 /// The same context, with a probe the test controls.
