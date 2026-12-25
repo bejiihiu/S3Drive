@@ -13,6 +13,7 @@
 //! somewhere it must not go.
 
 use std::fmt;
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
@@ -292,13 +293,12 @@ fn split_authority(authority: &str) -> Result<(String, bool, Option<u16>), Endpo
                 path: authority.to_owned(),
             });
         }
-        let ok = host
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-        if !ok {
-            return Err(EndpointError::InvalidHost {
-                host: host.to_owned(),
-            });
+        // a bracketed host is an IPv6 literal or it is a typo. matching the
+        // character set is not enough: `:::`, `a:b` and `..` are all hex/colon/
+        // dot, load here, and only die on the first bucket call. parse it.
+        let host = host.to_ascii_lowercase();
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(EndpointError::InvalidHost { host });
         }
         let port = match after {
             "" => None,
@@ -308,7 +308,7 @@ fn split_authority(authority: &str) -> Result<(String, bool, Option<u16>), Endpo
                 }
             })?)?),
         };
-        return Ok((host.to_ascii_lowercase(), true, port));
+        return Ok((host, true, port));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(parse_port(port)?)),
@@ -700,6 +700,32 @@ mod tests {
                 "{raw} should be link-local"
             );
         }
+    }
+
+    #[test]
+    fn a_bracketed_address_keeps_its_metadata_and_lan_verdict() {
+        // the shape check is `Ipv6Addr` now, and these still classify by address
+        assert_eq!(
+            strict("https://[::ffff:169.254.169.254]"),
+            Err(EndpointError::MetadataHost {
+                host: "::ffff:169.254.169.254".into()
+            })
+        );
+        assert_eq!(
+            strict("https://[fd00:ec2::254]"),
+            Err(EndpointError::MetadataHost {
+                host: "fd00:ec2::254".into()
+            })
+        );
+        let everything = HostPolicy::strict()
+            .with_insecure()
+            .with_private_addresses();
+        assert!(matches!(
+            Endpoint::parse("https://[fe80::1]", &everything),
+            Err(EndpointError::LinkLocal { .. })
+        ));
+        // and a real public address still loads
+        assert!(Endpoint::parse("https://[2606:4700::1111]", &HostPolicy::strict()).is_ok());
     }
 
     #[test]
