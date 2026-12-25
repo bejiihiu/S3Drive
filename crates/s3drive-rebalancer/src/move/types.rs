@@ -1,0 +1,398 @@
+//! The boundary types of one move: the context it runs in, the knobs, the outcome
+//! and every refusal.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use s3drive_catalog::federation::journal::JournalError;
+use s3drive_catalog::federation::{FederationError, PoolCatalog};
+use s3drive_storage::ObjectStore;
+
+use super::super::throttle::ThrottleError;
+
+/// The default read window, which is also the largest object this build moves
+/// through one put.
+pub const DEFAULT_READ_BUFFER: u64 = 8 * 1024 * 1024;
+
+/// How a move proves the destination holds the right bytes (§6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifyMode {
+    /// Trust the member's own checksum for the stored object, and refuse to start
+    /// when either end has not confirmed the algorithm. This is the design's
+    /// default (§6.3).
+    #[default]
+    ProviderChecksum,
+    /// Read the destination back and hash it. Always possible, and it costs the
+    /// egress of a second read.
+    Reread,
+}
+
+impl std::fmt::Display for VerifyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ProviderChecksum => "verify = checksum",
+            Self::Reread => "verify = reread",
+        })
+    }
+}
+
+/// The knobs one executor run reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveOptions {
+    /// How the destination is proven to hold the bytes.
+    pub verify: VerifyMode,
+    /// Bytes per ranged read inside a move, and per read-back window when
+    /// verifying by re-read.
+    pub read_buffer: u64,
+    /// The largest object this build moves through a single put. Above it the move
+    /// is refused rather than half-done — see the module doc.
+    pub single_put_max: u64,
+}
+
+impl Default for MoveOptions {
+    fn default() -> Self {
+        Self {
+            verify: VerifyMode::default(),
+            read_buffer: DEFAULT_READ_BUFFER,
+            single_put_max: DEFAULT_READ_BUFFER,
+        }
+    }
+}
+
+/// Whether the executed request was a move or a replica write.
+///
+/// The two share this whole code path on purpose: a repair that adds a copy has the
+/// same crash windows as a rebalance that moves one, so they must not be two
+/// implementations that can drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    /// Copy to the destination and delete the source: the catalog keeps one copy.
+    Move,
+    /// Copy to the destination and keep the source: the catalog keeps both.
+    Replicate,
+}
+
+impl MoveKind {
+    /// The journal op this kind records.
+    #[must_use]
+    pub(super) fn journal_op(self) -> s3drive_catalog::federation::JournalOp {
+        use s3drive_catalog::federation::JournalOp;
+        match self {
+            Self::Move => JournalOp::Move,
+            Self::Replicate => JournalOp::Replicate,
+        }
+    }
+}
+
+impl std::fmt::Display for MoveKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Move => "move",
+            Self::Replicate => "replicate",
+        })
+    }
+}
+
+/// How a landed copy was confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    /// The destination member reported our checksum for the object it stored.
+    ProviderChecksum,
+    /// The destination was read back in windows and hashed here.
+    Reread {
+        /// bytes read back for the check.
+        bytes: u64,
+    },
+    /// The catalog already recorded this copy as verified and this run copied
+    /// nothing (a repeated request for a move that is already done).
+    Recorded,
+}
+
+/// Where the bytes ended up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedCopy {
+    /// the member holding the new copy.
+    pub member: String,
+    /// the key that member stores, which is the pool key.
+    pub physical_key: String,
+    /// the member's own etag for the copy, when it answered one.
+    pub etag: Option<String>,
+    /// the size the copy holds.
+    pub size: u64,
+}
+
+/// What one executed request cost and left behind.
+///
+/// The three counters are what a CLI needs to report egress honestly: the pool pays
+/// for every byte it pulls off a member, and the source delete is a request even
+/// though it moves none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveOutcome {
+    /// the object.
+    pub key: String,
+    /// move or replica write.
+    pub kind: MoveKind,
+    /// the journal row this run used; `0` when it inherited none (nothing to do).
+    pub seq: u64,
+    /// the object's size, which is what the copy is checked against.
+    pub bytes: u64,
+    /// bytes this run pulled off a member: the source reads plus any read-back.
+    pub bytes_read: u64,
+    /// bytes this run handed to the destination member (`0` when it adopted a copy
+    /// an earlier attempt had already written).
+    pub bytes_written: u64,
+    /// member calls this run made, the source delete included.
+    pub requests: u64,
+    /// how the destination was confirmed.
+    pub verified: Verification,
+    /// the new copy.
+    pub destination: LandedCopy,
+    /// is the source copy gone? Always `true` for a replica write, which never
+    /// deletes one.
+    pub source_removed: bool,
+    /// why the source copy is still there, when it is.
+    pub leftover: Option<String>,
+    /// did this run finish a move an earlier run (or a crash) had started?
+    pub resumed: bool,
+}
+
+/// Everything a move can refuse, and why.
+#[derive(Debug, thiserror::Error)]
+pub enum MoveError {
+    /// The request names a member this context has no store for.
+    #[error("the pool has no store for member {member}")]
+    UnknownMember {
+        /// the member id the request named.
+        member: String,
+    },
+    /// A move from a member to itself is not a move.
+    #[error("a move from {member} to itself is not a move")]
+    DestinationIsSource {
+        /// the member both ends name.
+        member: String,
+    },
+    /// The destination would take a write it cannot guard, which the pool never
+    /// does (§11).
+    #[error(
+        "{member} has not confirmed conditional writes, so a copy onto it cannot be \
+         created-new and a move there would not be safe"
+    )]
+    DestinationNotGuarded {
+        /// the destination member.
+        member: String,
+    },
+    /// Verification is not possible the way this run was configured, so the move
+    /// does not start (§6.4).
+    #[error("cannot verify with {mode}: {reason}")]
+    VerifyUnavailable {
+        /// the mode that could not be honoured.
+        mode: VerifyMode,
+        /// what is missing, in one sentence a caller can print.
+        reason: String,
+    },
+    /// The object does not fit this build's single-put path.
+    #[error(
+        "the object is {bytes} bytes, over this build's single-put ceiling of {ceiling}; \
+         a multipart move would have to journal its upload id and does not yet"
+    )]
+    TooLarge {
+        /// the object's size.
+        bytes: u64,
+        /// the ceiling this build moves through one put.
+        ceiling: u64,
+    },
+    /// The configured read window is not something the throttle can admit.
+    #[error(
+        "a read buffer of {buffer} bytes is not admissible: it must be between 1 and the \
+         throttle's burst of {burst} bytes"
+    )]
+    BufferNotAdmissible {
+        /// the configured window.
+        buffer: u64,
+        /// the throttle's burst.
+        burst: u64,
+    },
+    /// The object the plan named is not in the catalog any more.
+    #[error("the object {key:?} is not live in the pool: {reason}")]
+    SourceMissing {
+        /// the object.
+        key: String,
+        /// why the catalog answered "no", in one sentence.
+        reason: String,
+    },
+    /// The copy the plan saw on the source member is no longer recorded.
+    #[error("the source member {member} no longer holds a copy the catalog names")]
+    SourceCopyMissing {
+        /// the member the plan read the copy from.
+        member: String,
+    },
+    /// The bytes are not what the catalog, or the source member, said they were.
+    #[error("the source of {key:?} changed under the move: {reason}")]
+    SourceChanged {
+        /// the object.
+        key: String,
+        /// what changed.
+        reason: String,
+    },
+    /// The destination already holds an object this move did not put there.
+    #[error("{member} already holds an object at {key:?}; the move is refused, not rebased")]
+    DestinationExists {
+        /// the object.
+        key: String,
+        /// the destination member.
+        member: String,
+    },
+    /// The destination holds something other than the bytes the move wrote.
+    #[error("the destination of {key:?} holds {found} bytes where the move wrote {expected}")]
+    DestinationDiffers {
+        /// the object.
+        key: String,
+        /// what the move wrote.
+        expected: u64,
+        /// what the destination answered.
+        found: u64,
+    },
+    /// The object's revision moved between planning and committing.
+    #[error("the pool moved {key:?} to revision {found} since the plan saw {expected}")]
+    VersionMoved {
+        /// the object.
+        key: String,
+        /// the revision the plan expected.
+        expected: u64,
+        /// the revision the catalog holds.
+        found: u64,
+    },
+    /// The journal and the catalog disagree about how far this move got.
+    #[error(
+        "journal row {seq} is {state} and the catalog does not match it; a recovery pass \
+         settles this"
+    )]
+    IntentOutOfStep {
+        /// the row.
+        seq: u64,
+        /// what the row says.
+        state: &'static str,
+    },
+    /// A key this build cannot address: a pool key or a member's physical key.
+    #[error("a key this build cannot use: {reason}")]
+    InvalidKey {
+        /// what was wrong with it.
+        reason: String,
+    },
+    /// The caller cancelled.
+    #[error("the move was cancelled")]
+    Cancelled,
+    /// The throttle refused: a spent op budget, an unfillable window, or a
+    /// cancellation that raced the permit.
+    #[error(transparent)]
+    Throttle(#[from] ThrottleError),
+    /// The catalog refused.
+    #[error(transparent)]
+    Catalog(#[from] FederationError),
+    /// The journal refused a write.
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// The catalog's object and location rows refused.
+    #[error(transparent)]
+    Objects(#[from] s3drive_catalog::federation::objects::ObjectError),
+    /// A member refused or did not answer.
+    #[error(transparent)]
+    Storage(#[from] s3drive_storage::StorageError),
+    /// sqlite refused a statement the commit ran directly.
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    /// The catalog's blocking task did not finish.
+    #[error("the catalog task did not finish: {0}")]
+    Task(String),
+}
+
+/// What `execute_move` works against: the pool's catalog, the members' stores, and
+/// the knobs one run reads.
+///
+/// The catalog is shared with whoever else has the pool open (a mount, the CLI),
+/// exactly like `CatalogHandle` does in the federation crate — one connection, one
+/// transaction at a time, no second view of the pool that can disagree with this
+/// one.
+#[derive(Clone)]
+pub struct MoveCtx {
+    pub(super) catalog: Arc<Mutex<PoolCatalog>>,
+    pub(super) members: BTreeMap<String, Arc<dyn ObjectStore>>,
+    pub(super) options: MoveOptions,
+}
+
+impl std::fmt::Debug for MoveCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveCtx")
+            .field("members", &self.members.keys().collect::<Vec<_>>())
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MoveCtx {
+    /// A context over one pool catalog, with no members yet.
+    pub fn new(catalog: Arc<Mutex<PoolCatalog>>, options: MoveOptions) -> Self {
+        Self {
+            catalog,
+            members: BTreeMap::new(),
+            options,
+        }
+    }
+
+    /// Add one member's store. A later call with the same id replaces it.
+    #[must_use]
+    pub fn with_member(mut self, id: impl Into<String>, store: Arc<dyn ObjectStore>) -> Self {
+        self.members.insert(id.into(), store);
+        self
+    }
+
+    /// The knobs this context was built with.
+    #[must_use]
+    pub fn options(&self) -> MoveOptions {
+        self.options
+    }
+
+    /// One member's store, if the context has it.
+    #[must_use]
+    pub fn member(&self, id: &str) -> Option<&Arc<dyn ObjectStore>> {
+        self.members.get(id)
+    }
+
+    pub(super) fn member_or_err(&self, id: &str) -> Result<Arc<dyn ObjectStore>, MoveError> {
+        self.members
+            .get(id)
+            .cloned()
+            .ok_or_else(|| MoveError::UnknownMember {
+                member: id.to_owned(),
+            })
+    }
+
+    /// Run one closure against the catalog on a blocking thread.
+    ///
+    /// The catalog is sqlite: every call is blocking, so it never runs on the
+    /// reactor. One transaction per closure, opened by [`PoolCatalog::write`]; a
+    /// refusal rolls it back.
+    pub(super) async fn catalog_call<T, E, F>(&self, f: F) -> Result<T, MoveError>
+    where
+        T: Send + 'static,
+        E: Into<MoveError> + From<rusqlite::Error> + Send + 'static,
+        F: FnOnce(&mut PoolCatalog) -> Result<T, E> + Send + 'static,
+    {
+        let catalog = Arc::clone(&self.catalog);
+        tokio::task::spawn_blocking(move || f(&mut lock(&catalog)))
+            .await
+            .map_err(|error| MoveError::Task(error.to_string()))?
+            .map_err(Into::into)
+    }
+
+    /// The size of one read window: never more than what is left.
+    pub(super) fn window(&self, remaining: u64) -> u64 {
+        remaining.min(self.options.read_buffer)
+    }
+}
+
+/// The catalog's own connection behind its mutex, with a poisoned lock treated as
+/// usable: a panic elsewhere must not make the pool unreadable.
+fn lock(catalog: &Arc<Mutex<PoolCatalog>>) -> MutexGuard<'_, PoolCatalog> {
+    catalog.lock().unwrap_or_else(PoisonError::into_inner)
+}

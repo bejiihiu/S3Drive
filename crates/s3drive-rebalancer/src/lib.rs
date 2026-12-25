@@ -1,7 +1,7 @@
-//! The pool rebalancer's plan, throttle and drain step.
+//! The pool rebalancer: the plan, the throttle, the drain step, and one move.
 //!
-//! This crate decides *what* to move and *how fast*, but never moves a byte. It
-//! has three jobs, each a pure function of data the caller already holds:
+//! This crate decides *what* to move, *how fast*, and then does it without ever
+//! risking the bytes. It has four jobs:
 //!
 //! - [`plan_balance`] turns a capacity view and a scan of where copies live into a
 //!   deterministic list of moves (and cheap drops of redundant copies), even-ing out
@@ -12,28 +12,35 @@
 //!   waits — no background task and no ticker;
 //! - [`drain_step`] reads what the catalog knows about a member being removed and
 //!   returns the one legal next lifecycle state, refusing to detach a member that
-//!   still holds bytes.
-//!
-//! The byte-moving itself (copy, verify, swap, delete, resume after a crash) is a
-//! separate concern and lives outside this crate.
+//!   still holds bytes;
+//! - [`execute_move`] carries one object from one member to another: read under the
+//!   source's etag, write created-new, verify, swap the catalog's reference in one
+//!   transaction, and only then delete the source — with every crash window settled
+//!   by looking at what a member actually holds.
 //!
 //! ## What this crate does not do
 //!
-//! - no I/O of its own beyond the throttle's timer: no database, no network, no
-//!   clock read by the planner;
-//! - no SQL: the caller reads the catalog and hands over plain data;
-//! - no execution: it never copies, deletes or transitions a member.
+//! - no timer of its own beyond the throttle's wait, and no daemon: every entry
+//!   point is one explicit call;
+//! - no placement: it executes moves a plan (or a repair task) already decided;
+//! - no routing and no read path: it touches two members of a pool and the pool's
+//!   catalog, and nothing above the store sees it.
 
 #![warn(missing_docs)]
 
 mod drain;
 mod error;
+mod r#move;
 mod plan;
 mod throttle;
 mod view;
 
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
+pub use r#move::{
+    DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions, MoveOutcome,
+    Verification, VerifyMode, execute_move,
+};
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,
     MoveRequest, RunLimit, SkipReason, plan_balance,

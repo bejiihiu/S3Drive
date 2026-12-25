@@ -13,11 +13,29 @@ workspace = true
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-storage = { path = "../s3drive-storage" }
 governor = { workspace = true }
+# the read windows a move hashes, and the one buffer a single put carries
+bytes = { workspace = true }
+# the digest a move computes while copying, and checks the destination against
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+# the catalog's own transaction type: a refused commit names sqlite too
+rusqlite = { workspace = true }
 
 [dev-dependencies]
-# the byte-budget test drives governor off tokio's paused clock
-tokio = { workspace = true, features = ["test-util"] }
+# the byte-budget test drives governor off tokio's paused clock, and the crash
+# tests need a scheduler to hand the catalog's blocking work to
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
+# a fake provider fleet: two members that honour conditions, check etags, and can be
+# told to lie — the executor's job is to survive exactly that
+s3drive-fault-tests = { path = "../s3drive-fault-tests" }
+# the crash tests settle the journal with the real recovery pass, not a copy of it
+s3drive-federation = { path = "../s3drive-federation" }
+# the store opens through the same builder the product uses, which needs a chooser
+s3drive-placement = { path = "../s3drive-placement" }
+s3drive-testkit = { path = "../s3drive-testkit" }
