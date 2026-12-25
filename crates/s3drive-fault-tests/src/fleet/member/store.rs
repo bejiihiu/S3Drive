@@ -225,13 +225,18 @@ impl FakeMember {
             data,
             revision: revision_of(&object.etag),
             total_size: Some(len),
-            checksum: None,
+            // a member answers the digest it holds, the way a provider answers
+            // `x-amz-checksum-sha256` on a GET: the verification path needs it
+            checksum: object.checksum.clone(),
         })
     }
 
     fn write_put(&self, ticket: &Ticket, request: PutRequest) -> StoreResult<PutOutcome> {
         let size = request.data.len() as u64;
         self.check_object_ceiling(size)?;
+        // before anything is stored: a checksum that does not describe this body is
+        // the provider's `BadDigest`, and a real endpoint stores nothing
+        let checksum = self.landed_checksum(request.checksum.as_ref(), &request.data)?;
         let live = self.live();
         let mut state = self.state.lock().unwrap();
         if self.honours_conditional_writes()
@@ -248,6 +253,7 @@ impl FakeMember {
                 data: request.data,
                 etag: etag.clone(),
                 modified_ms,
+                checksum: checksum.clone(),
             },
         );
         if live.lose_put_response || ticket.fault == Some(Fault::PutLandsThenLosesResponse) {
@@ -257,7 +263,7 @@ impl FakeMember {
             key: request.key,
             revision: revision_of(&etag),
             size,
-            checksum: None,
+            checksum,
         })
     }
 
@@ -288,6 +294,7 @@ impl FakeMember {
                 object.data.len() as u64,
                 &object.etag,
                 shift(object.modified_ms, skew),
+                object.checksum.clone(),
             ));
         }
         // a delete this member has not finished propagating: the next
@@ -303,6 +310,7 @@ impl FakeMember {
                     ghost.size,
                     &ghost.etag,
                     shift(ghost.modified_ms, skew),
+                    None,
                 ));
             } else {
                 drop_ghost = true;
@@ -361,6 +369,8 @@ impl FakeMember {
                 object.data.len() as u64,
                 &object.etag,
                 shift(object.modified_ms, equivalence),
+                // a listing is not a read: no digest rides along
+                None,
             ));
             emitted += 1;
             last_processed = Some(key);
@@ -442,6 +452,8 @@ impl FakeMember {
                 data: source.data,
                 etag: etag.clone(),
                 modified_ms,
+                // a server-side copy keeps the bytes, so it keeps their digest
+                checksum: source.checksum,
             },
         );
         Ok(CopyOutcome {
