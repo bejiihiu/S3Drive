@@ -363,26 +363,16 @@ mod tests {
     use crate::journal::JournalStore;
     use crate::namespace_store::NamespaceStore;
 
-    fn unique_temp_db(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "s3drive-metadata-test-{tag}-{}-{nanos}.db",
-            std::process::id()
-        ))
-    }
-
-    fn cleanup(path: &Path) {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    /// A database in a tree of its own; the guard removes database, WAL and all
+    /// once the test's own connections are closed.
+    fn unique_temp_db(tag: &str) -> s3drive_testkit::TestDir {
+        s3drive_testkit::TestDir::new(&format!("metadata-{tag}"))
     }
 
     #[test]
     fn migrations_are_idempotent_on_reopen() {
-        let path = unique_temp_db("idem");
+        let dir = unique_temp_db("idem");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(1_000_000_000);
         let mode = NamespaceMode::Managed(Default::default());
         {
@@ -397,12 +387,12 @@ mod tests {
             assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
             assert_eq!(db.entry_count().unwrap(), 1, "just the root");
         }
-        cleanup(&path);
     }
 
     #[test]
     fn schema_upgrades_from_v1_preserving_rows() {
-        let path = unique_temp_db("v1tov2");
+        let dir = unique_temp_db("v1tov2");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(2_000_000_000);
         {
             // hand-build a v1 database the way an older binary would have
@@ -433,7 +423,6 @@ mod tests {
                 "second open is a no-op"
             );
         }
-        cleanup(&path);
     }
 
     /// The multipart columns arrived in v3. A database written by the previous
@@ -442,7 +431,8 @@ mod tests {
     /// and not as a row pretending to remember an upload.
     #[test]
     fn schema_upgrades_from_v2_with_the_multipart_columns() {
-        let path = unique_temp_db("v2tov3");
+        let dir = unique_temp_db("v2tov3");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(5_000_000_000);
         let entry_id = EntryId::root();
         {
@@ -478,7 +468,6 @@ mod tests {
             "a row written before the columns existed has nothing to resume"
         );
         assert!(ops[0].multipart.parts.is_empty());
-        cleanup(&path);
     }
 
     /// The parts moved from a JSON column on the operation row (v3) to a row
@@ -488,7 +477,8 @@ mod tests {
     /// whole object.
     #[test]
     fn schema_upgrades_from_v3_and_moves_the_parts() {
-        let path = unique_temp_db("v3tov4");
+        let dir = unique_temp_db("v3tov4");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(6_000_000_000);
         let entry_id = EntryId::root();
         let op_id = uuid::Uuid::nil();
@@ -555,7 +545,6 @@ mod tests {
             legacy, "[]",
             "the legacy list is emptied, so nothing can read it against the new table"
         );
-        cleanup(&path);
     }
 
     /// A `parts_done` blob that is not JSON used to make the whole row a typed
@@ -565,7 +554,8 @@ mod tests {
     /// and re-sends whatever does not match.
     #[test]
     fn a_corrupt_legacy_part_list_does_not_block_the_upgrade() {
-        let path = unique_temp_db("v3garbage");
+        let dir = unique_temp_db("v3garbage");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(7_000_000_000);
         let entry_id = EntryId::root();
         let op_id = uuid::Uuid::nil();
@@ -602,7 +592,6 @@ mod tests {
             op.multipart.parts.is_empty(),
             "the unreadable list contributes no parts"
         );
-        cleanup(&path);
     }
 
     /// Bumping `SCHEMA_VERSION` without appending its step is a compile error
@@ -645,7 +634,8 @@ mod tests {
 
     #[test]
     fn too_new_schema_is_refused() {
-        let path = unique_temp_db("toonew");
+        let dir = unique_temp_db("toonew");
+        let path = dir.join("meta.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
@@ -661,12 +651,12 @@ mod tests {
             matches!(err, MetadataError::SchemaTooNew { .. }),
             "got {err:?}"
         );
-        cleanup(&path);
     }
 
     #[test]
     fn read_only_open_refuses_an_old_schema() {
-        let path = unique_temp_db("readonly-old");
+        let dir = unique_temp_db("readonly-old");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(4_000_000_000);
         let mode = NamespaceMode::Managed(Default::default());
         {
@@ -689,12 +679,12 @@ mod tests {
             "a reader cannot migrate, so it says so instead of tripping over a \
              table it does not know: got {err:?}"
         );
-        cleanup(&path);
     }
 
     #[test]
     fn created_entries_survive_reopen() {
-        let path = unique_temp_db("reopen");
+        let dir = unique_temp_db("reopen");
+        let path = dir.join("meta.db");
         let now = ts_from_i64(3_000_000_000);
         let mode = NamespaceMode::Managed(Default::default());
         {
@@ -716,7 +706,6 @@ mod tests {
             assert_eq!(child.name, "hello.txt");
             assert_eq!(child.size, 123);
         }
-        cleanup(&path);
     }
 
     #[test]

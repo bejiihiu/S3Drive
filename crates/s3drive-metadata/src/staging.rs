@@ -327,44 +327,30 @@ mod tests {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
     }
 
-    fn test_db(tag: &str) -> (MetadataDb, std::path::PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "s3drive-metadata-test-staging-{tag}-{}-{nanos}.db",
-            std::process::id()
-        ));
+    fn test_db(tag: &str) -> (s3drive_testkit::TestDir, MetadataDb) {
+        let dir = s3drive_testkit::TestDir::new(&format!("metadata-staging-{tag}"));
         let db = MetadataDb::open(
-            &path,
+            &dir.join("meta.db"),
             NamespaceMode::Managed(Default::default()),
             ts(1_000_000_000),
         )
         .unwrap();
-        (db, path)
-    }
-
-    fn cleanup(path: &std::path::Path) {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        (dir, db)
     }
 
     #[test]
     fn fresh_staging_is_dirty_and_unpinned() {
-        let (mut db, path) = test_db("fresh");
+        let (_dir, mut db) = test_db("fresh");
         let staging = std::path::Path::new("/staging/part1.tmp");
         let file = db.register_staging(staging, None, 1024, ts(1)).unwrap();
         assert!(file.dirty, "a fresh registration starts dirty");
         assert!(!file.pinned, "and unpinned");
         assert!(!file.can_evict(), "dirty files are not evictable");
-        cleanup(&path);
     }
 
     #[test]
     fn clean_and_unpinned_is_evictable() {
-        let (mut db, path) = test_db("evict");
+        let (_dir, mut db) = test_db("evict");
         let staging = std::path::Path::new("/staging/part2.tmp");
         db.register_staging(staging, None, 1024, ts(1)).unwrap();
         db.mark_staging_clean(staging, ts(2)).unwrap();
@@ -372,12 +358,11 @@ mod tests {
             db.staging_can_evict(staging).unwrap(),
             "clean + unpinned = evictable"
         );
-        cleanup(&path);
     }
 
     #[test]
     fn clean_but_still_pinned_is_not_evictable() {
-        let (mut db, path) = test_db("pinned");
+        let (_dir, mut db) = test_db("pinned");
         let staging = std::path::Path::new("/staging/part3.tmp");
         db.register_staging(staging, None, 1024, ts(1)).unwrap();
         db.mark_staging_clean(staging, ts(2)).unwrap();
@@ -391,12 +376,11 @@ mod tests {
             db.staging_can_evict(staging).unwrap(),
             "unpinned + clean = evictable"
         );
-        cleanup(&path);
     }
 
     #[test]
     fn dirty_stays_protected_after_clean_then_dirty_again() {
-        let (mut db, path) = test_db("redirty");
+        let (_dir, mut db) = test_db("redirty");
         let staging = std::path::Path::new("/staging/part4.tmp");
         db.register_staging(staging, None, 1024, ts(1)).unwrap();
         db.mark_staging_clean(staging, ts(2)).unwrap();
@@ -405,12 +389,11 @@ mod tests {
             !db.staging_can_evict(staging).unwrap(),
             "dirty again is protected"
         );
-        cleanup(&path);
     }
 
     #[test]
     fn re_registering_preserves_dirty_and_pinned() {
-        let (mut db, path) = test_db("reregister");
+        let (_dir, mut db) = test_db("reregister");
         let staging = std::path::Path::new("/staging/part5.tmp");
         db.register_staging(staging, None, 1024, ts(1)).unwrap();
         db.pin_staging(staging, ts(2)).unwrap();
@@ -420,18 +403,16 @@ mod tests {
         assert!(file.dirty, "dirty survives re-registration");
         assert_eq!(file.size, 2048, "size is updated");
         assert!(!file.can_evict());
-        cleanup(&path);
     }
 
     #[test]
     fn unknown_path_cannot_be_evicted() {
-        let (db, path) = test_db("unknown");
+        let (_dir, db) = test_db("unknown");
         let staging = std::path::Path::new("/staging/does-not-exist.tmp");
         let err = db.staging_can_evict(staging).unwrap_err();
         assert!(
             matches!(err, crate::error::MetadataError::StagingNotFound { .. }),
             "got {err:?}"
         );
-        cleanup(&path);
     }
 }
