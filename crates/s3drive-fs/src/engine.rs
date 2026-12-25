@@ -618,7 +618,8 @@ impl FileEngine {
     /// # Errors
     ///
     /// [`FsError::Index`] for a missing entry, a non-empty directory, or a
-    /// second delete; conflict errors as [`crate::error::classify_commit`].
+    /// second delete; conflict errors as the commit classifier
+    /// (`error::classify_commit`) maps them.
     pub async fn remove(&self, path: &str) -> Result<()> {
         let entry = self.inner.resolve(path).await?;
         crate::observe::write(self.inner.delete_entry(entry).await)

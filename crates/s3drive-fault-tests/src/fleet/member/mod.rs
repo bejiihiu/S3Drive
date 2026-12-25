@@ -12,8 +12,8 @@
 //! member, so a repeated run draws the same jitter and stamps the same
 //! `last_modified` values.
 //!
-//! Split by role: [`profile`] is what the member advertises, [`state`] is what
-//! it holds, [`store`] is the single-object trait surface and [`multipart`] the
+//! Split by role: `profile` is what the member advertises, `state` is what
+//! it holds, `store` is the single-object trait surface and `multipart` the
 //! lifecycle.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

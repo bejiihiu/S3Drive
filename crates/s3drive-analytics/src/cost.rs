@@ -37,7 +37,7 @@ const GIB: u128 = 1 << 30;
 /// What each member costs, as the operator stated it.
 ///
 /// Built from the configuration document (`[pool.members.cost]` per member) and
-/// handed to [`crate::rollup`] and [`crate::view`]. It holds only what the
+/// handed to [`crate::rollup()`] and [`crate::view()`]. It holds only what the
 /// operator said: no price list ships with this crate, and a member missing from it
 /// is a member with an unknown price.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -17,7 +17,7 @@
 //!   it was issued for, so it cannot be moved onto another member or replayed
 //!   against a rewritten `endpoint =`.
 //!
-//! The wire format and its parse rules are in [`payload`]; this module is the
+//! The wire format and its parse rules are in `payload`; this module is the
 //! seal itself plus the calls a reader makes.
 //!
 //! Two programs touch these files today: `s3drive setup` writes them, `s3drive

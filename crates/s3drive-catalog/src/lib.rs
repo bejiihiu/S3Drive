@@ -13,14 +13,14 @@
 //! Windows volume cannot represent are counted, never renamed or dropped
 //! silently.
 //!
-//! ## The catalog: index -> bucket ([`mirror`], [`restore`])
+//! ## The catalog: index -> bucket ([`mirror`], [`restore()`])
 //!
 //! In managed mode file data objects are opaque blobs named by entry id, so
 //! the tree exists only where the index says it does — and the index is local.
 //! The catalog closes that hole: every namespace mutation writes a small JSON
 //! record to `<service prefix>/catalog/entries/<id>.json`, and a clean unmount
 //! writes the whole tree to `<service prefix>/catalog/snapshot.json`.
-//! [`restore`] rebuilds an empty index from those records, keeping the entry
+//! [`restore()`] rebuilds an empty index from those records, keeping the entry
 //! ids (the data objects are keyed by them) and refusing to guess when the
 //! snapshot and the per-entry records disagree.
 //!

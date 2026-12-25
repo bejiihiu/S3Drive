@@ -459,7 +459,8 @@ fn read_members(conn: &Connection) -> Result<Vec<MemberRow>> {
 }
 
 /// One batch of live objects, starting after `after` (the empty string sorts before
-/// every legal key, and [`validate_key`] refuses an empty one, so the first batch can
+/// every legal key, and [`validate_key`](super::validate_key) refuses an empty one,
+/// so the first batch can
 /// use the same statement as the rest).
 fn read_live_objects(
     conn: &Connection,

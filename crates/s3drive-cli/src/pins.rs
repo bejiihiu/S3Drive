@@ -60,7 +60,7 @@ fn revision_of(entry: &EntryRecord) -> Result<Option<Revision>, CliError> {
 /// # Errors
 ///
 /// [`CliError::Message`] for a path the index does not know or cannot resolve,
-/// and for a directory with more files than [`MAX_PIN_FILES`].
+/// and for a directory with more files than `MAX_PIN_FILES`.
 pub fn resolve_files(
     index: &(impl NamespaceStore + ?Sized),
     path: &str,

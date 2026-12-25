@@ -1,7 +1,8 @@
 //! What a pool can honestly say about itself right now, and what it did per day.
 //!
 //! Every field of [`PoolAnalytics`] is either measured from the catalog or marked as
-//! somebody else's number ([`FigureSource::Local`] for the cache). Three of them are
+//! somebody else's number ([`FigureSource::Local`](crate::FigureSource::Local) for the
+//! cache). Three of them are
 //! allowed to be absent, and the absence is the answer:
 //!
 //! - `configured` is `None` when no member states a capacity limit. A pool that
@@ -44,7 +45,7 @@ pub struct ViewRequest<'a> {
     ///
     /// The cache crate accounts per mount, so this figure belongs to one volume and
     /// is never added to a pool number: it arrives already labelled
-    /// [`FigureSource::Local`].
+    /// [`FigureSource::Local`](crate::FigureSource::Local).
     pub cached_locally: Option<Figure>,
 }
 

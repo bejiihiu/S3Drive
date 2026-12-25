@@ -14,7 +14,7 @@ use crate::filter::apply_filters;
 use crate::score::{Norms, Ranked, ranked_order, score};
 use crate::spread::{pick, spread_hash};
 
-/// The one implementation of [`Placement`](s3drive_pool::Placement).
+/// The one implementation of [`Placement`].
 ///
 /// ```no_run
 /// # use s3drive_placement::PlacementEngine;

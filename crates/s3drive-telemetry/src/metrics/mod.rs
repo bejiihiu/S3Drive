@@ -20,7 +20,7 @@
 //! - Recorder installed: every call is a push into it. No thread is started, no
 //!   timer is armed, an idle process spends nothing.
 //! - Rendering the scrape payload needs the `prometheus` feature (off by
-//!   default); see [`prometheus`].
+//!   default); see the `prometheus` module.
 //!
 //! Counters that a crate already keeps in atomics stay authoritative there --
 //! this surface mirrors them, it is not the source of truth.

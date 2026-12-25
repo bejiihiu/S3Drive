@@ -11,7 +11,7 @@
 //!   the namespace layer follows.
 //! - **managed mounts** get a report and no entries: keys there do not encode
 //!   paths, so the walk only says how much of the bucket is the service's own
-//!   (`.s3drive/…`) and how much is foreign. [`crate::restore`] is how a
+//!   (`.s3drive/…`) and how much is foreign. [`crate::restore()`] is how a
 //!   managed tree comes back.
 //!
 //! Re-running is safe and cheap-ish: every name is looked up before it is
@@ -133,7 +133,7 @@ pub struct RebuildReport {
     pub foreign: u64,
     /// Keys Windows cannot represent, skipped by name.
     pub unsafe_names: u64,
-    /// Up to [`UNSAFE_EXAMPLES`] of those keys, for the report.
+    /// Up to `UNSAFE_EXAMPLES` of those keys, for the report.
     pub unsafe_examples: Vec<String>,
     /// True when the pass stopped early because the token tripped.
     pub cancelled: bool,

@@ -32,7 +32,7 @@
 //!   resolution is reported as decided.
 //! - every journal operation a pass touches ends in a state the next pass
 //!   will not resurrect: `cleaned`, or an operation handed back to the
-//!   caller as [`RecoveryAction::ResumeUpload`].
+//!   caller as [`RecoveryAction::ResumedUpload`].
 //!
 //! ## no timers, no threads
 //!

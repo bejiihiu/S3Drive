@@ -38,7 +38,7 @@ use crate::objects;
 /// [`ObjectStore`] over a single S3-compatible bucket.
 ///
 /// Holds exactly one [`aws_sdk_s3::Client`] (built once in
-/// [`S3StoreConfig::build`]), one semaphore, one retry policy. `Clone` is
+/// [`S3StoreConfig::build`](crate::S3StoreConfig::build)), one semaphore, one retry policy. `Clone` is
 /// cheap — all handles are `Arc` or `Clone`-cheap, and clones share the same
 /// connection pool and semaphore.
 pub struct S3Store {
@@ -64,7 +64,7 @@ impl Clone for S3Store {
 }
 
 impl S3Store {
-    /// Assemble from parts constructed by [`S3StoreConfig::build`].
+    /// Assemble from parts constructed by [`S3StoreConfig::build`](crate::S3StoreConfig::build).
     pub(crate) fn from_parts(
         client: aws_sdk_s3::Client,
         bucket: String,
