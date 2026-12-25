@@ -126,7 +126,7 @@ fn all_means_every_configured_volume() {
 fn all_includes_the_pool() {
     let (_dir, path) = temp_config("all-pool", MOUNT_AND_POOL);
     let config = config::load(&path).unwrap();
-    let targets = supervisor_targets(&config, &path).unwrap();
+    let targets = supervisor_targets(&config).unwrap();
     let seen: Vec<(&str, &str)> = targets
         .iter()
         .map(|target| (target.name.as_str(), target.letter.as_str()))
@@ -164,7 +164,7 @@ fn a_disabled_mount_is_skipped_by_all_and_still_mountable_by_name() {
     let (_dir, path) = temp_config("enabled-flag", TWO_MOUNTS_WITH_ONE_DISABLED);
     let config = config::load(&path).unwrap();
 
-    let targets = supervisor_targets(&config, &path).unwrap();
+    let targets = supervisor_targets(&config).unwrap();
     assert_eq!(targets.len(), 1, "{targets:?}");
     assert_eq!(targets[0].name, "production");
     assert_eq!(targets[0].letter, "S:");
@@ -198,7 +198,7 @@ namespace = "native"
 "#,
     );
     let config_off = config::load(&all_off).unwrap();
-    let error = supervisor_targets(&config_off, &all_off).unwrap_err();
+    let error = supervisor_targets(&config_off).unwrap_err();
     assert!(error.to_string().contains("all are disabled"), "{error}");
     assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
 }

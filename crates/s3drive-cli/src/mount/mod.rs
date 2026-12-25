@@ -182,7 +182,7 @@ fn mount_all(
              mount a volume by name with its own address instead",
         ));
     }
-    let targets = supervisor_targets(config, config_path)?;
+    let targets = supervisor_targets(config)?;
     if targets.len() == 1 {
         let only = &targets[0];
         let resolved = volumes::resolve(config, config_path, Some(&only.name))?;
@@ -207,10 +207,7 @@ fn mount_all(
 /// A disabled volume is skipped here and nowhere else: `s3drive mount <name>`
 /// still mounts it, which is how one volume is brought up for a session without
 /// editing the document.
-fn supervisor_targets(
-    config: &s3drive_config::Config,
-    config_path: &Path,
-) -> Result<Vec<supervise::Target>, CliError> {
+fn supervisor_targets(config: &s3drive_config::Config) -> Result<Vec<supervise::Target>, CliError> {
     let enabled: Vec<volumes::VolumeRef> = volumes::volumes(config)
         .into_iter()
         .filter(|volume| volume.enabled)
@@ -222,8 +219,6 @@ fn supervisor_targets(
             volumes::volumes(config).len()
         )));
     }
-    // a document that only names a pool never asked about `[mounts.<name>]`
-    let _ = config_path;
     Ok(enabled
         .into_iter()
         .map(|volume| supervise::Target {
