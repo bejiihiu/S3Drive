@@ -329,6 +329,10 @@ fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConf
         // documented escape hatch, off by default: writing without a condition
         // on an endpoint that never confirmed one is last-writer-wins
         .with_unconditional_commits(mount.unconditional_commits)
+        // a stale index hands out a stale size and an etag nobody holds;
+        // the ttl is what keeps this from being one head per file open
+        .with_revalidate_on_open(mount.revalidate_on_open)
+        .with_revalidate_ttl(std::time::Duration::from_millis(mount.revalidate_ttl_ms))
 }
 
 /// The RAM tier: a tenth of the disk budget, kept between the floor and the
