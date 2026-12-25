@@ -40,6 +40,25 @@ limit this profile really has. Commits at or below the single-put threshold
 so a provider without multipart is usable for small files and honest about
 the rest.
 
+A volume also has a size limit that is ours, not the endpoint's. Providers
+number parts 1..=10 000 and reject 10 001, so no commit can be larger than
+`multipart.part_size × 10 000`: 1.22 TiB with the 128 MiB default, 312.5 GiB
+with 32 MiB. Two guards keep a document from promising more than that:
+
+- the mount refuses a `volume_size` past the product with both numbers and the
+  part size that would cover it, so a 1 TiB volume with a 32 MiB cut is a load
+  error rather than a surprise on the first big file;
+- the engine refuses a commit whose size would need part 10 001
+  (`FsError::TooManyParts`, `STATUS_FILE_TOO_LARGE` on the volume) before
+  `CreateMultipartUpload`, naming the `part_size` that would fit — nothing is
+  uploaded, instead of 10 000 parts and a failure on the next one.
+
+Raising the endpoint's own limits does not move that line: AWS's ~48.8 TiB
+object ceiling already assumes parts of hundreds of megabytes, and its part
+count stops at the same 10 000. What a volume can hold is `part_size` times
+that count; the volume's `volume_size` is a claim shown to Windows and must fit
+inside it.
+
 ## The mount's capability profile
 
 The engine's defaults describe an endpoint nobody checked. Saying what the

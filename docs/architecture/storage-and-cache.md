@@ -31,6 +31,25 @@ default is a loud `InvalidRequest`, not an empty page. A caller doing
 abandoned-upload cleanup must be told "unsupported" explicitly;
 silence would look like "nothing to clean up" and hide the mess.
 
+### Part numbering is finite, and it bounds an object
+
+The multipart lifecycle numbers parts 1..=10 000; there is no part 10 001.
+Two consequences the layers below have to live with:
+
+- **the largest object a volume can commit is `part_size × 10 000`.** That is
+  why `multipart.part_size` defaults to 128 MiB (1.22 TiB) and not 32 MiB
+  (312.5 GiB), and why `MountConfig::validate` refuses a `volume_size` past the
+  product instead of accepting a promise the commit path cannot keep;
+- **the commit's RAM bill is `part_concurrency × part_size`**, because a part is
+  read out of staging into memory before it is a request. The default pair
+  (2 × 128 MiB) is the same 256 MiB that 8 × 32 MiB used to be: the part got
+  bigger, the buffer bill did not.
+
+The engine refuses a commit that would need part 10 001 with
+`FsError::TooManyParts` before it creates the upload, and the refusal names a
+`part_size` that would fit. A resumed upload is subject to the same check: a cut
+that cannot finish is not continued, it is refused.
+
 ### One retry budget, and it is not the layers below
 
 Retry semantics are the caller's business, driven by
