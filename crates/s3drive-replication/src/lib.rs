@@ -5,7 +5,8 @@
 //! not put, copy or delete anything. It reads rows the catalog already holds plus
 //! the health the caller already observed, and answers what they mean: what the
 //! copies add up to ([`status_of`]), in which order a read should try them
-//! ([`read_order`]), and which copy has to be made where ([`repair_tasks`]).
+//! ([`read_order`]), which copy has to be made where ([`repair_tasks`]), and how
+//! much of the pool is under its promise ([`UnderReplicationReport`]).
 //!
 //! The reading it settles on is the point of the crate. A copy whose member is
 //! **offline** is *unreachable*, not *missing*: the bytes very probably still
@@ -31,10 +32,12 @@ mod error;
 mod health_map;
 mod read;
 mod repair;
+mod report;
 mod status;
 
 pub use error::ReplicationError;
 pub use health_map::MemberHealthMap;
 pub use read::read_order;
 pub use repair::{RepairTask, repair_tasks};
+pub use report::UnderReplicationReport;
 pub use status::{CopyStatus, status_of};

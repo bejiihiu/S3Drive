@@ -1,8 +1,9 @@
 //! Copy accounting through the crate's public surface: rows in, decision out.
 //!
-//! The fixtures are deliberately explicit — three members over two provider
-//! domains — because half of what this crate decides is which member sits in
-//! which domain, and a fixture that hides that hides the bug.
+//! The fixtures are deliberately explicit — four members over three provider
+//! domains, two of them buckets of one provider — because half of what this crate
+//! decides is which member sits in which domain, and a fixture that hides that
+//! hides the bug.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -14,7 +15,9 @@ use s3drive_pool::{
     MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, PlacementCandidate, Pool, PoolId,
     ProviderKind, ReplicationPolicy, ReplicationRule,
 };
-use s3drive_replication::{MemberHealthMap, ReplicationError, read_order, repair_tasks, status_of};
+use s3drive_replication::{
+    MemberHealthMap, ReplicationError, UnderReplicationReport, read_order, repair_tasks, status_of,
+};
 
 const KIB: u64 = 1024;
 
@@ -811,4 +814,120 @@ fn a_tombstone_is_not_repaired() {
     );
 
     assert!(planned.is_empty(), "a delete is not an under-replication");
+}
+
+// ---------------------------------------------------------------------------
+// report: how much of the pool is below its promise
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_report_counts_objects_bytes_and_the_members_that_must_grow() {
+    let mut report = UnderReplicationReport::new();
+
+    // short by one copy, and the member that lost it is known
+    report
+        .record(
+            &object("objects/z1", 4 * KIB, 2),
+            &[
+                primary("objects/z1", "aws-a"),
+                location(
+                    "objects/z1",
+                    "r2",
+                    LocationRole::Replica,
+                    LocationState::Missing,
+                ),
+            ],
+        )
+        .unwrap();
+    // healthy, and not counted
+    report
+        .record(
+            &object("objects/z2", KIB, 1),
+            &[primary("objects/z2", "aws-a")],
+        )
+        .unwrap();
+    // short by one copy that was never written: no member to blame
+    report
+        .record(
+            &object("objects/z3", 2 * KIB, 2),
+            &[primary("objects/z3", "aws-a")],
+        )
+        .unwrap();
+    // every copy out of sight but the count is right: not a shortfall of copies
+    report
+        .record(
+            &object("objects/z4", 8 * KIB, 2),
+            &[primary("objects/z4", "aws-a"), present("objects/z4", "r2")],
+        )
+        .unwrap();
+
+    assert_eq!(report.objects, 2);
+    assert_eq!(report.bytes, 6 * KIB, "4 KiB + 2 KiB of logical bytes");
+    assert_eq!(
+        report.members_missing,
+        [(id("r2"), 4 * KIB)].into_iter().collect(),
+        "only the member that answered 404 has to grow back"
+    );
+}
+
+#[test]
+fn a_member_that_lost_copies_of_two_objects_sees_both() {
+    let mut report = UnderReplicationReport::new();
+    for (index, size) in [(1, 2 * KIB), (2, 3 * KIB)] {
+        let key = format!("objects/z5-{index}");
+        report
+            .record(
+                &object(&key, size, 2),
+                &[
+                    primary(&key, "aws-a"),
+                    location(&key, "r2", LocationRole::Replica, LocationState::Missing),
+                ],
+            )
+            .unwrap();
+    }
+
+    assert_eq!(report.objects, 2);
+    assert_eq!(report.bytes, 5 * KIB);
+    assert_eq!(
+        report.members_missing,
+        [(id("r2"), 5 * KIB)].into_iter().collect()
+    );
+}
+
+#[test]
+fn a_tombstone_is_not_under_replicated() {
+    let mut obj = object("objects/z6", 8 * KIB, 2);
+    obj.state = ObjectState::Deleted;
+    let mut report = UnderReplicationReport::new();
+
+    report
+        .record(&obj, &[primary("objects/z6", "aws-a")])
+        .unwrap();
+
+    assert!(report.is_empty());
+    assert_eq!(report, UnderReplicationReport::default());
+}
+
+#[test]
+fn a_lost_copy_on_an_unnameable_member_is_refused() {
+    let mut report = UnderReplicationReport::new();
+    let obj = object("objects/z7", KIB, 2);
+
+    let refused = report.record(
+        &obj,
+        &[
+            primary("objects/z7", "aws-a"),
+            location(
+                "objects/z7",
+                "R2 bucket",
+                LocationRole::Replica,
+                LocationState::Missing,
+            ),
+        ],
+    );
+
+    assert!(
+        matches!(refused, Err(ReplicationError::UnreadableMember { .. })),
+        "{refused:?}"
+    );
 }

@@ -46,7 +46,7 @@ impl Copy {
 }
 
 /// How much a row state is worth when the same member turns up twice.
-fn authority(state: LocationState) -> u8 {
+pub(crate) fn authority(state: LocationState) -> u8 {
     match state {
         LocationState::Present => 3,
         LocationState::Unverified => 2,
