@@ -437,7 +437,7 @@ fn a_snapshot_is_a_document_and_a_restore_rebuilds_the_catalog() {
 }
 
 /// The target exists, and the journal it holds says something the snapshot does
-/// not: that is the one disagreement the design gives its own code.
+/// not: that is the one disagreement that gets its own code.
 #[test]
 fn a_restore_onto_a_diverged_journal_is_exit_24() {
     let fixture = Fixture::new("restore-disagree");

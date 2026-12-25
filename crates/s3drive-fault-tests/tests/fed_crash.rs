@@ -61,7 +61,7 @@ fn holder(session: &fed_support::Session, raw: &str) -> String {
 /// the recovery pass or removed from the member — and either way the bytes the
 /// pool left behind are counted by the ledger.
 ///
-/// §3.5 says exactly this: "after the member write, before the catalog commit →
+/// The matrix says exactly this: "after the member write, before the catalog commit →
 /// roll forward". The shape a lost answer leaves is not that: the write path
 /// treats the answer as a failure, releases the claim and marks the intent
 /// `failed`, and recovery refuses to commit a failed attempt ("recovery does not
@@ -202,7 +202,7 @@ async fn a_failed_intent_whose_bytes_are_there_is_settled_one_way_or_the_other()
 // the state a hard kill leaves: an open intent with the bytes already there
 // ---------------------------------------------------------------------------
 
-/// **The §3.5 row "after the member write, before the catalog commit".**
+/// **The matrix row "after the member write, before the catalog commit".**
 ///
 /// Hand-built, because a kill cannot run the error path: the intent is `pending`
 /// and the member holds the bytes the intent names. One pass must roll forward —
@@ -249,7 +249,7 @@ async fn bytes_that_landed_before_a_kill_are_committed_by_recovery() {
     );
 }
 
-/// **The §3.5 row "after intent, before the member write"**: nothing landed, so
+/// **The matrix row "after intent, before the member write"**: nothing landed, so
 /// the pass releases the claim and leaves the key uncreated.
 #[tokio::test]
 async fn an_intent_whose_bytes_never_left_is_abandoned_and_its_claim_released() {
@@ -302,7 +302,7 @@ async fn an_intent_whose_bytes_never_left_is_abandoned_and_its_claim_released() 
 /// object nobody can name.
 ///
 /// The federated multipart path keeps no journal row (its claim is the
-/// `multipart` row, by design), so §3.5 has nothing to roll forward: the bytes
+/// `multipart` row, by design), so the matrix has nothing to roll forward: the bytes
 /// exist on the member, the catalog has no object, and the only trace is an
 /// upload row for an upload the member has already forgotten.
 #[tokio::test]

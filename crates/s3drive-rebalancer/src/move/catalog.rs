@@ -296,7 +296,7 @@ pub(super) async fn commit(
         .catalog_call(move |catalog| {
             // IMMEDIATE, not the deferred default: this transaction checks the
             // object's revision and then writes, and a deferred transaction would
-            // read a snapshot another writer can already have moved past (§6.5)
+            // read a snapshot another writer can already have moved past
             catalog.write_immediate(|tx| -> Result<(), MoveError> {
                 match kind {
                     MoveKind::Move => objects::swap_location(
@@ -478,7 +478,7 @@ pub(super) async fn complete_outcome(
         {
             Ok(found) => {
                 costs.requests += 1;
-                // §3.5's fifth row: the move is committed and the source delete is
+                // the matrix' fifth row: the move is committed and the source delete is
                 // outstanding. One guarded attempt finishes it now; a source whose
                 // etag the plan did not record is left alone and reported, because an
                 // unconditional delete of whatever sits at that key is not this

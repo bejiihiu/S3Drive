@@ -7,7 +7,7 @@
 //!
 //! # One sign convention, not the document's two
 //!
-//! §5.3 writes `150 * latency_norm` in `balanced` and `800 * (1 - latency_norm)`
+//! The weights are `150 * latency_norm` in `balanced` and `800 * (1 - latency_norm)`
 //! in `latency-aware`, which cannot both hold for one `latency_norm`. The names
 //! are fixed here instead:
 //!

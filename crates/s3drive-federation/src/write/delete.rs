@@ -49,7 +49,9 @@ pub async fn delete(
             let name = key.as_str().to_owned();
             store
                 .catalog()
-                .write(move |tx| {
+                // IMMEDIATE, not deferred: commit_delete checks the pool revision and then
+                // writes, so the check has to be the state the write lands on
+                .write_immediate(move |tx| {
                     objects::commit_delete(tx, &name, &expectation, now)?;
                     Ok(())
                 })
@@ -127,7 +129,9 @@ async fn object_delete(
         .collect();
     let outcome = store
         .catalog()
-        .write(move |tx| {
+        // the tombstone validates the condition and then writes; deferred would let a second
+        // writer commit inside the window and turn the condition answer into a lock answer
+        .write_immediate(move |tx| {
             let keep: Vec<&str> = all.iter().map(String::as_str).collect();
             Ok(objects::commit_delete_keeping(
                 tx, &name, &tombstone, &keep, now,

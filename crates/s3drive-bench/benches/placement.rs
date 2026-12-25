@@ -19,7 +19,7 @@
 //!   and `balanced`/`round-robin` draw the same spread.
 //!
 //! Two groups per size: with no rules (the policy default answers) and with one
-//! `projects/` rule per strategy (`§5.5`: a matching rule's strategy wins). The
+//! `projects/` rule per strategy (the longest matching rule's strategy wins). The
 //! one case that cannot be a decision is `affinity` with no rule — a rule is the
 //! only thing that names a member — so it is benched as the refusal it is: a
 //! "fast" number there would mean the engine started inventing a primary.
@@ -42,10 +42,10 @@ use s3drive_pool::{
 };
 
 /// The three pool sizes. 10 is a home pool, 100 a team one, 1000 the number the
-/// design's "1000 members" claims are about.
+/// "1000 members" sizing claims are about.
 const SIZES: [usize; 3] = [10, 100, 1000];
 
-/// All seven, in the order `§5.4` lists them.
+/// All seven strategies, in the order they are listed above.
 const STRATEGIES: [Strategy; 7] = [
     Strategy::Balanced,
     Strategy::Weighted,
@@ -157,7 +157,7 @@ fn decisions(c: &mut Criterion) {
 
         // the default strategy is what answers a path no rule claims. `affinity`
         // cannot be a default at all: a document that names it with no member is
-        // refused when the policy loads (§5.5), so the "no rules" member of that
+        // refused when the policy loads, so the "no rules" member of that
         // pair is the load-time refusal, not a decision
         group.bench_with_input(
             BenchmarkId::new("affinity/no_rule_is_refused", n),

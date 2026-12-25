@@ -2,7 +2,7 @@
 //!
 //! One `aws_sdk_s3::Client` per `S3Store`, built once here: client
 //! construction spins up the connection pool, so building one per request
-//! would be a defect (research §8.4). Credentials come in through a
+//! would be a defect (see the S3 client research in `docs/research/`). Credentials come in through a
 //! provider interface -- static keys from the OS credential store / env at
 //! startup, or the SDK default chain -- and are never read from files by
 //! this crate and never logged.
@@ -210,14 +210,14 @@ impl S3StoreConfig {
 
         let mut builder = aws_sdk_s3::config::Builder::new()
             // pinned explicitly: `latest()` would let an SDK minor silently
-            // change retry/timeout semantics under us (research §1).
+            // change retry/timeout semantics under us.
             .behavior_version(BehaviorVersion::v2026_12_14())
             // SDK-inner retries OFF: the adapter owns the single budget via
             // s3drive-utils::retry. Standard mode would triple-count every
-            // logical operation (research §8.1).
+            // logical operation.
             .retry_config(RetryConfig::disabled())
             // explicit checksums only: the SDK must not auto-send a default
-            // CRC64NVME the provider may reject (research §6).
+            // CRC64NVME the provider may reject.
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .force_path_style(self.force_path_style);
         if let Some(region) = &self.region {

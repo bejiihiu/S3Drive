@@ -10,8 +10,8 @@
 //! ## The document edit
 //!
 //! An import changes what the member *is*: a `managed` member whose prefix turns out
-//! to hold somebody else's keys becomes an `import` member once those keys are adopted
-//! (the design's §10.1 table). That is a document edit like any other, so it is
+//! to hold somebody else's keys becomes an `import` member once those keys are adopted.
+//! That is a document edit like any other, so it is
 //! printed as a one-line diff and only written with `--write-config` — a command that
 //! silently rewrote the operator's document because a bucket was not empty would be
 //! the worst kind of helpful.

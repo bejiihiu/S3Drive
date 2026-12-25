@@ -2,7 +2,7 @@
 //!
 //! One question, asked in two places and answered the same way both times: the write path
 //! asks it when a member's `put` answered with an error (or not at all), and the recovery
-//! pass asks it when it settles an intent a crash left behind (§3.5). Getting two answers
+//! pass asks it when it settles an intent a crash left behind. Getting two answers
 //! for one destination would be a bug of its own — "the write said no, the pass said yes"
 //! is exactly the shape that leaves bytes nobody owns.
 //!

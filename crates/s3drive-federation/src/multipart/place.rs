@@ -2,7 +2,7 @@
 //!
 //! Placement is one decision, made once, for a key the pool does not hold. A key it does
 //! hold is not a placement question at all: an overwrite goes back to the member that
-//! already has the object, under the key it already has (§5.6), because moving a live
+//! already has the object, under the key it already has, because moving a live
 //! object is the rebalancer's decision and never a write's.
 
 use s3drive_pool::{

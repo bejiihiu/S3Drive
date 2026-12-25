@@ -12,7 +12,7 @@
 //!
 //! - treat an offline member as a lost copy: the copy exists, we cannot see it,
 //!   and repairing it would leave a stray third copy behind when the member
-//!   returns (design §7.4);
+//!   returns;
 //! - put a second copy on a member that already holds one, or in a domain the
 //!   object already occupies: that is a repair that repairs nothing;
 //! - read from a member that is not answering, or from a copy nobody verified;

@@ -1,4 +1,4 @@
-//! §5.2 through the trait: every hard filter is named in the refusal, the counts
+//! The hard filters through the trait: every one is named in the refusal, the counts
 //! come out of the same pass, and the sizes that break arithmetic do not break it.
 //!
 //! A refusal has to be actionable, so the interesting assertion is not "it

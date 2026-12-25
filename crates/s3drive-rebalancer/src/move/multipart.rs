@@ -33,7 +33,7 @@
 //! Every source byte is read once (a resumed run reads the parts it adopts again:
 //! the digest is of the *object*, and a part the crashed attempt sent left no digest
 //! behind), every part of the object is written once, and the bytes are proven by
-//! §6.4's verification of the completed object. Parts go up without per-part digests
+//! the verification of the completed object. Parts go up without per-part digests
 //! and the complete carries no composite checksum: the composite value providers
 //! define is not the object's sha256, so writing it anywhere as "the checksum of this
 //! object" would be a lie, and a streamed run cannot know the whole-object digest
@@ -72,7 +72,7 @@ use super::{Costs, Ends, Landed, LandedCopy, MoveCtx, MoveError};
 /// object (a refused part, a source that changed under the run, a definite refusal at
 /// complete) is the end of this move: the upload is aborted and the row may be
 /// abandoned. A failure at or after the complete means the object might be there, and
-/// the row must stay open for recovery, which settles it by asking the member (§3.5).
+/// the row must stay open for recovery, which settles it by asking the member.
 /// A cancelled run is neither: its parts and its upload id are exactly what the next
 /// run resumes, so nothing is aborted and the row stays open.
 pub(super) struct StreamedFailure {

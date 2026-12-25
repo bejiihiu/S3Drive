@@ -5,7 +5,7 @@
 //! refuses a condition the document never confirmed. That is the right default
 //! and a miserable first run: the volume appears, Explorer lists the bucket, and
 //! the first save fails. This verb is the way out -- it runs the checks from
-//! `docs/research/provider-matrix.md` §10 against the endpoint, prints what it
+//! the probe suite listed in `docs/research/provider-matrix.md` against the endpoint, prints what it
 //! found, and (with `--write`) puts the measured profile into the document.
 //!
 //! The document edit is surgical (see [`s3drive_config::upsert_capabilities`]):

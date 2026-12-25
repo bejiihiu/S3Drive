@@ -25,7 +25,7 @@ const FIRST_CLAIM_BYTES: u64 = 1;
 /// Start a multipart upload: one member, one physical key, one map row.
 ///
 /// The member comes from placement for a key the pool does not hold, and is the current
-/// primary for an overwrite — a rewrite is not a placement decision (§5.6). The id
+/// primary for an overwrite — a rewrite is not a placement decision. The id
 /// returned upward is the encoded one; the engine treats it as opaque.
 ///
 /// # Errors

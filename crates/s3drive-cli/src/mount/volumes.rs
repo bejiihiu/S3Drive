@@ -7,7 +7,7 @@
 //! the presence probe all mean "every configured volume", whichever table it
 //! lives in.
 //!
-//! Resolution is mounts first, then the pool, exactly as the design says: a name
+//! Resolution is mounts first, then the pool: a name
 //! that is a mount table is a mount, and a name that is the pool is the pool.
 //! Anything else is refused with both lists, because "no such volume" is not
 //! something a person can act on.

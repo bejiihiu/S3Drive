@@ -1,7 +1,7 @@
 //! A 4 MiB read through the federated store: one copy, a broken primary, and
 //! three replicas.
 //!
-//! `§7.5` says a read walks the copies in order, moves on when a copy fails, and
+//! A read walks the copies in order, moves on when a copy fails, and
 //! never hands up bytes the catalog's digest does not describe. All three shapes
 //! below go through the same public call (`get_range` on the seam), so the cost
 //! difference *is* the difference between "the primary answered" and "the primary

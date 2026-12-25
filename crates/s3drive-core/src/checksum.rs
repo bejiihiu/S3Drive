@@ -17,7 +17,7 @@
 //!
 //! Hex is a *display* form. It is never stored, never compared with a wire value,
 //! and never handed to a provider: two spellings of one digest compared as strings
-//! is how a pool refuses to move its own bytes (see `pool rebalance` §6.4).
+//! is how a pool refuses to move its own bytes (see `pool rebalance`).
 
 use std::fmt;
 

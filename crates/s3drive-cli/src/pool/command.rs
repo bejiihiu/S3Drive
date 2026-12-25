@@ -99,7 +99,7 @@ pub struct RebalanceArgs {
     /// planning from the catalog.
     #[arg(long)]
     pub resume: bool,
-    /// Byte budget for this run; the design's default is 50 GiB of egress.
+    /// Byte budget for this run; the default is 50 GiB of egress.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
     /// Operation budget for this run (moves plus drops); the default is 1000.
@@ -578,7 +578,7 @@ mod tests {
                 assert!(args.dry_run);
                 assert!(!args.resume);
                 assert_eq!(args.max_moves, Some(5));
-                assert_eq!(args.max_bytes, None, "the design's default applies");
+                assert_eq!(args.max_bytes, None, "the default applies");
             }
             other => panic!("expected rebalance, got {other:?}"),
         }

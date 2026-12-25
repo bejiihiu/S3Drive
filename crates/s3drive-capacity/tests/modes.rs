@@ -1,4 +1,4 @@
-//! Every row of the design's §4.2 table: what each capacity mode may claim and
+//! Every row of the capacity-mode table: what each capacity mode may claim and
 //! what it refuses.
 //!
 //! The three refusals are the interesting half of the table. `provider` mode is

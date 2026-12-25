@@ -723,7 +723,7 @@ fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -
 ///
 /// Three answers, and each is a refusal or a warning rather than a number:
 /// a capacity mode that cannot state a total is a mount error naming the
-/// members (the design refuses to degrade a provider pool into a quota one);
+/// members (a provider pool is never degraded into a quota one);
 /// a pool that states no total mounts with 0 free and says so once; and a
 /// read-only mount says that nothing was settled.
 fn pool_notices(

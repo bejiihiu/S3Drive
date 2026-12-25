@@ -6,7 +6,6 @@
 //! promise the members cannot keep, the longest matching rule wins, control keys
 //! never follow policy, the lifecycle only moves one step and never comes back,
 //! the epoch only grows, and sustained faults never leave a member healthy.
-//! `design.md` §4.2/§5/§15 is where that list comes from.
 //!
 //! Determinism: nothing here reads a clock for a decision and nothing sleeps. The
 //! strategies are fixed corpora plus `any`, the runner is seeded, and the case
@@ -683,9 +682,9 @@ impl AdmissionCase {
         }
     }
 
-    /// The answer §4.2/§5.2 require, written out independently of the
-    /// implementation: every ceiling has to be met and the member has to be
-    /// willing to take a new object at all.
+    /// The answer the capacity modes and the placement filters require, written out
+    /// independently of the implementation: every ceiling has to be met and the member
+    /// has to be willing to take a new object at all.
     fn oracle(self) -> bool {
         if self.writes != CONFIRMED {
             return false;

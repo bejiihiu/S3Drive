@@ -26,7 +26,7 @@ pub(super) async fn land(
     cancel: &CancellationToken,
 ) -> Result<Landed, MoveError> {
     if resumed {
-        // §3.5's question, asked before writing again: what does the destination
+        // the crash matrix' question, asked before writing again: what does the destination
         // already hold under this physical key?
         match ends
             .destination
@@ -222,7 +222,7 @@ pub(super) async fn read_window(
     Ok(read.data)
 }
 
-/// Prove the destination holds the bytes we wrote (§6.4).
+/// Prove the destination holds the bytes we wrote.
 pub(super) async fn verify(
     ctx: &MoveCtx,
     request: &MoveRequest,

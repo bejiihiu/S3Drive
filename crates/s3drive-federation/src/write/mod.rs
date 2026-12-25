@@ -14,15 +14,15 @@
 //! 6. member write  with the *member's* condition, the checksum attached
 //! 7. commit        commit_put (object row + locations + ledger + release), the intent
 //!                  applied then committed, and the pool_state watermark bumped
-//! 8. replicas      written per on_replica_failure (§7.3), each in its own journal row
+//! 8. replicas      written per on_replica_failure, each in its own journal row
 //! ```
 //!
 //! The intent exists because a crash between the member's `200` and the catalog commit
 //! would otherwise leave bytes nobody can route to; the recovery pass
-//! ([`crate::recovery`]) settles them (§3.5). The reservation exists because a 40 GiB
+//! ([`crate::recovery`]) settles them. The reservation exists because a 40 GiB
 //! object in flight must not be invisible to the next admission decision.
 //!
-//! ## Overwrite is not a placement decision (§5.6)
+//! ## Overwrite is not a placement decision
 //!
 //! A live object goes back to its **current primary**, under the physical key the
 //! catalog recorded, and every copy it already has is rewritten — writing only the
@@ -47,10 +47,10 @@
 //!    ([`s3drive_storage::Capabilities::supports_condition`]) or the write is refused.
 //!    A member that accepts `If-None-Match` and ignores it is exactly the silent
 //!    rewrite this subsystem exists to prevent, so placement never routes a
-//!    conditional write to one (§5.2 filter 4, `require_condition`) and this module
+//!    conditional write to one (the `require_condition` hard filter) and this module
 //!    refuses one that somehow arrived.
 //!
-//! ## The ack rules for extra copies (§7.3)
+//! ## The ack rules for extra copies
 //!
 //! Copies are written before anything is committed, so a policy of
 //! `on_replica_failure = "fail"` can refuse the whole write without un-writing a

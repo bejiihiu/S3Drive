@@ -1,4 +1,4 @@
-//! The design's §4.3 table: what a mixed member set may claim.
+//! A mixed member set: what it may claim.
 //!
 //! Six member configurations — healthy, degraded, draining, offline, full, and
 //! one that declares no limit — read the same way in all three modes. The

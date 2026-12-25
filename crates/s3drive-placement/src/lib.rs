@@ -10,15 +10,15 @@
 //!
 //! # The order of operations
 //!
-//! 1. **Resolve the rule** (§5.5). A path under the pool's reserved prefix
+//! 1. **Resolve the rule.** A path under the pool's reserved prefix
 //!    answers [`RuleRef::Reserved`](s3drive_pool::RuleRef::Reserved) and goes to
 //!    the pinned control member; otherwise the longest matching rule wins, the
 //!    policy default applies when no rule matches, and a request with no path
 //!    answers `RuleRef::Default` with the strategy the caller resolved.
-//! 2. **Hard filters** (§5.2). Never scored: a member that fails one is not a
+//! 2. **Hard filters.** Never scored: a member that fails one is not a
 //!    worse choice, it is not a choice. Every filter that fired is reported, so
 //!    "nothing fits" says which thing was wrong with how many members.
-//! 3. **Score the survivors** (§5.3) in integers and take the highest; ties go
+//! 3. **Score the survivors** in integers and take the highest; ties go
 //!    to more free space, then to the lower measured latency, then to the lower
 //!    member id.
 //!
@@ -47,7 +47,7 @@
 //!
 //! # The seven strategies
 //!
-//! | strategy | promise (§5.4) |
+//! | strategy | promise |
 //! |---|---|
 //! | [`Balanced`](s3drive_pool::Strategy::Balanced) (default) | spread by free space, avoid slow members, prefer less loaded |
 //! | [`Weighted`](s3drive_pool::Strategy::Weighted) | a member with weight 2 gets roughly twice the bytes |
@@ -59,7 +59,7 @@
 //!
 //! # What this crate deliberately does not do
 //!
-//! - **An overwrite is not a placement decision** (§5.6). The store answers one
+//! - **An overwrite is not a placement decision.** The store answers one
 //!   with `PlacementDecision::in_place`. If an overwrite request is handed here
 //!   anyway, the answer is the one member that already holds a copy of the
 //!   object; two such members are refused (an empty mask, which the pool crate
@@ -67,7 +67,7 @@
 //!   because the wrong guess forks the file.
 //! - **The member ceilings are the caller's arithmetic.** `max_object_bytes`
 //!   arrives already folded from multipart support, the part ceiling and the
-//!   member's declared maximum (§5.1), so "the object is over the ceiling",
+//!   member's declared maximum, so "the object is over the ceiling",
 //!   "multipart is required but unsupported" and "the part limit is exceeded"
 //!   are one number and one filter name here rather than three vocabularies for
 //!   the same fact.

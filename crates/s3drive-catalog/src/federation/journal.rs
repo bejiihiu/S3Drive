@@ -279,7 +279,7 @@ impl NewIntent {
 
     /// Check that this intent is one recovery could act on.
     ///
-    /// Required per op, exactly as the design's shape table reads:
+    /// Required per op, exactly as the shape table below reads:
     ///
     /// | op | needs |
     /// |---|---|

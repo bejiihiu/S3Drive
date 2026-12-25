@@ -362,14 +362,14 @@ async fn write_copy(
         }
         Err(error) => {
             if matches!(error, StorageError::InsufficientCapacity { .. }) {
-                // §4.5: a member that refuses for space is full until somebody clears the
+                // a member that refuses for space is full until somebody clears the
                 // flag, and placement must stop choosing it
                 member.set_health(MemberHealth::Full);
             }
             // an error is not a verdict about the bytes. The member may have stored them
             // and lost the answer (a reset connection, a killed process, a timeout that
             // fired after the write landed), and the pool's own rule for that window is
-            // §3.5's: look, and roll forward when the bytes are ours. Treating the missing
+            // what the crash matrix asks: look, and roll forward when the bytes are ours. Treating the missing
             // answer as "nothing landed" is what leaves a user's bytes on a member with no
             // catalog row and no ledger entry — invisible in `Free`, unnamed for ever.
             //
@@ -503,7 +503,7 @@ fn member_condition(
 }
 
 /// Write the intent: `place` for a primary, `replicate` for an extra copy — the shape the
-/// recovery table (§3.5) has for each.
+/// recovery table has for each.
 async fn begin_intent(
     store: &FederatedStore,
     plan: &Plan,
@@ -548,7 +548,7 @@ async fn begin_intent(
 /// transaction would read a snapshot and only then ask for the write lock, so a
 /// writer that committed in between would make the upgrade fail
 /// (`SQLITE_BUSY_SNAPSHOT`) instead of the version check seeing the new revision
-/// and answering with a condition refusal (§11: one writer per pool is a promise,
+/// and answering with a condition refusal (one writer per pool is a promise,
 /// not a mechanism).
 async fn commit_one(
     store: &FederatedStore,
@@ -623,7 +623,7 @@ async fn release(store: &FederatedStore, reservation: &ReservationId) {
 /// The claims go back and the intents are closed. The bytes are deleted **only** when
 /// this put created the key: deleting the bytes of an object that already existed would
 /// destroy the copy the catalog still points at, so an overwrite leaves them and its
-/// intents stay `failed` for recovery to settle by asking the member (§3.5).
+/// intents stay `failed` for recovery to settle by asking the member.
 async fn unwind(
     store: &FederatedStore,
     copies: &[Landed],

@@ -21,7 +21,7 @@ use crate::error::AnalyticsError;
 
 /// Where a number came from, and therefore what it may be added to.
 ///
-/// The first four are the design's honesty table; [`FigureSource::Local`] is the
+/// The first four are the honesty table; [`FigureSource::Local`] is the
 /// one number from outside the catalog (the cache's own accounting, which is per
 /// mount and never added to pool numbers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

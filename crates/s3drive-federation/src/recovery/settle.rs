@@ -4,6 +4,16 @@
 //! catalog reference, `delete` writes the tombstone and never touches the bytes. Every
 //! branch ends in one catalog transaction, which is what makes a cancellation between two
 //! intents leave nothing half-decided. The table itself is the parent module's doc.
+//!
+//! ## Why these commits are on the deferred door
+//!
+//! The commits here go through [`crate::CatalogHandle::write`], not `write_immediate`, and
+//! this file is the *only* sanctioned exception to the rule that a commit which validates a
+//! revision takes the `IMMEDIATE` lock first. A recovery pass is single-writer by
+//! construction: it runs inside the process that already holds the pool's exclusive writer
+//! lock — a mount before it serves a byte, or the CLI verb that took the lock — so there is
+//! no second writer to commit inside its read-then-write window. The `IMMEDIATE` door here
+//! would cost a lock acquisition and buy nothing.
 
 use rusqlite::{Transaction, params};
 use s3drive_catalog::federation::journal::{self, IntentOutcome, JournalError};
@@ -138,7 +148,7 @@ async fn settle_write(
         }
         // somebody else's object, or bytes nothing here can identify: not ours, not
         // deletable, and not decidable by this pass. The row stays open and `doctor` shows
-        // it — that is the flag §3.5 asks for.
+        // it — that is the flag this pass leaves behind.
         Verdict::Foreign(detail) | Verdict::Unknown(detail) => {
             touch(store, row.seq, now_ms).await?;
             return Ok((
@@ -385,7 +395,7 @@ async fn settle_move(
     let head = match head(member, &physical, cancel).await? {
         Head::Found(head) => head,
         Head::NotFound => {
-            // §3.5's mid-write row: the parts a crashed streamed move left are ours
+            // the mid-write row of the crash matrix: the parts a crashed streamed move left are ours
             // and nothing will complete them, so they are ended before the intent
             // gives up on the move. Best effort — a member that cannot be asked
             // leaves them for the upload sweep, and losing the id would be worse

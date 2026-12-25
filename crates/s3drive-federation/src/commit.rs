@@ -11,8 +11,8 @@
 //! sequence lives here once, and both call it. It sits at the crate root rather than in
 //! either verb because neither owns it: it is the catalog's own bookkeeping.
 //!
-//! The strangled statements are written here rather than in the catalog because no door
-//! for them exists there (T14 froze that API): this is the one place the store writes a
+//! The strangled statements are written here rather than in the catalog because the
+//! catalog publishes no door for them: this is the one place the store writes a
 //! catalog table outside the catalog's own functions, and it says so out loud.
 
 use rusqlite::Transaction;

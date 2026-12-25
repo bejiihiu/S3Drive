@@ -339,7 +339,7 @@ async fn a_degraded_rewrite_leaves_no_open_intent() {
 /// **Invariant.** A recovery pass may commit bytes it did not write only when it
 /// can prove they are the object's content — a size is not a proof.
 ///
-/// §3.5's rule is: "found, checksum unknown → if op is place/replicate and size
+/// The matrix' rule is: "found, checksum unknown → if op is place/replicate and size
 /// matches, **and `member_etag` is absent in the catalog**: roll forward, mark
 /// unverified". The catalog *does* hold a member etag for this copy — the one the
 /// previous revision left there — and that is precisely the fact that says "these

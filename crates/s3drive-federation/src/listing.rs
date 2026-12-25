@@ -354,7 +354,7 @@ fn decode_token(raw: Option<&str>) -> Result<Option<String>, StorageError> {
 /// exactly the treatment a write gets: admission, placement (for a new key), the intent,
 /// the reservation, the member write, the catalog commit, and the replication policy. A
 /// copy of a live key is an overwrite, so it lands on the destination's own primary and
-/// placement is not asked (§5.6); a copy to a new key is placed like any other write.
+/// placement is not asked; a copy to a new key is placed like any other write.
 ///
 /// Three things are refused from the catalog before a byte moves: a control key on either
 /// side, a source the catalog does not hold, and a destination condition that cannot hold

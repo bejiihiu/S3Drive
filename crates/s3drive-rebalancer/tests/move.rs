@@ -308,7 +308,7 @@ fn profiles() -> Vec<MemberProfile> {
             .multipart(true)
             .checksums(vec![ChecksumAlgorithm::Sha256]),
         // r2 honours conditions but reports no checksums, so `verify = "checksum"`
-        // has nothing to compare against there — exactly §6.4's refusal
+        // has nothing to compare against there — exactly the verify refusal
         MemberProfile::new(R2)
             .domain("cloudflare-account")
             .conditional_writes(true)
@@ -837,7 +837,7 @@ async fn a_catalog_digest_in_another_spelling_is_refused_by_name() {
 
 #[tokio::test]
 async fn a_move_proven_by_the_members_own_checksum_needs_no_read_back() {
-    // the design's default (`verify = "checksum"`) over members that can answer one: the
+    // the default (`verify = "checksum"`) over members that can answer one: the
     // value the put carried is verified by the member against the body it received, and
     // the head that follows reports the same string back
     let world = World::with_profiles(
@@ -931,7 +931,7 @@ async fn a_destination_that_already_holds_the_key_is_refused() {
 #[tokio::test]
 async fn a_target_that_cannot_report_a_checksum_refuses_to_start() {
     let world = World::new();
-    // the design's default: verify = checksum
+    // the default: verify = checksum
     let session = world.session();
     let etag = session.seed(KEY, PAYLOAD);
     let file = request(KEY, PAYLOAD, &etag);
@@ -1895,7 +1895,7 @@ async fn a_writer_that_moves_the_revision_mid_copy_ends_the_move() {
 // what the recovery pass does with the upload a crash left
 // ---------------------------------------------------------------------------
 
-/// §3.5's mid-write row: a crash with parts at the destination and no object. The
+/// The matrix' mid-write row: a crash with parts at the destination and no object. The
 /// pass asks the member, finds nothing completed, and ends the upload before it lets
 /// the intent go — the parts are ours and nothing will ever complete them.
 #[tokio::test]

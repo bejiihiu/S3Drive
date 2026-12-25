@@ -1,5 +1,5 @@
 //! The intent journal through its public surface: an intent is written before the
-//! bytes move, settled by exactly the edges the design's table has, and read back
+//! bytes move, settled by exactly the edges the journal's transition table has, and read back
 //! by a scan that must hand recovery everything that is still open — including a
 //! row whose stamp is in the future.
 //!
@@ -93,7 +93,7 @@ fn seqs(rows: &[JournalRow]) -> Vec<u64> {
 // the transition table
 // ---------------------------------------------------------------------------
 
-/// Every edge of the design's table, and every edge it does not have, asked
+/// Every edge the transition table has, and every edge it does not have, asked
 /// through `finish_intent` — the table *is* the behaviour, not a private helper.
 #[test]
 fn the_transition_table_is_exactly_the_table() {

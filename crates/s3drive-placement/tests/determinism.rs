@@ -181,7 +181,7 @@ fn the_spread_hash_is_a_pinned_function_of_its_bytes() {
 
 #[test]
 fn an_overwrite_goes_back_to_the_member_that_holds_the_object() {
-    // §5.6: placement chooses for a new key and for a replica. An overwrite whose
+    // placement chooses for a new key and for a replica. An overwrite whose
     // member list names one holder is answered with that holder and no scoring.
     let mut primary = candidate("ccc", 10);
     primary.current_copies = 1;

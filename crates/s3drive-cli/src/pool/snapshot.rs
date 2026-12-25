@@ -182,7 +182,7 @@ fn restored(target: &Path, from: &Path, report: &RestoreReport, pool: &str) -> S
     )
 }
 
-/// A snapshot refusal, with the code the design gives the disagreement case.
+/// A snapshot refusal, with the code the disagreement case gets.
 ///
 /// `SnapshotDisagrees` is the one refusal with its own code (24): the bucket (or,
 /// here, the local journal) knows a row the document does not. Everything else a

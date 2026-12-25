@@ -1,6 +1,6 @@
 //! `s3drive pool member drain` and `detach`: taking a member out without losing a byte.
 //!
-//! Two axes, deliberately separate (design §6.1). **Health** moves any time from
+//! Two axes, deliberately separate. **Health** moves any time from
 //! evidence. **Lifecycle** moves only by an explicit command, and every step is a
 //! promise about where the bytes are:
 //!
@@ -169,7 +169,7 @@ async fn finish(
         });
     }
 
-    // empty: verification runs *before* the member is called verifying (§6.4:
+    // empty: verification runs *before* the member is called verifying (a destination
     // a destination nobody can check is not a destination)
     let verified = verify(store, member).await?;
     text.push_str(&verified.text);
@@ -258,7 +258,7 @@ pub(crate) async fn detach(
     }
 
     // and a *full* pass: a sample cannot answer "the whole bucket is ours and it is
-    // clean" (§10.3)
+    // clean"
     let verified = verify(&store, &args.id).await?;
     text.push_str(&verified.text);
     let state = DrainState::new(super::rebalance::member_id(&args.id)?, life)

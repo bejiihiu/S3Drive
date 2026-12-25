@@ -655,7 +655,7 @@ async fn a_move_between_members_keeps_the_pool_revision() {
         scan = scan.with_object(
             ScannedObject::new(key.as_str(), row.size, row.version, row.copies_expected)
                 // the scan a `pool rebalance` builds carries the object's digest, because
-                // §6.4 uses it to prove the destination holds the right bytes
+                // the move uses it to prove the destination holds the right bytes
                 .with_checksum(row.checksum.clone())
                 .with_location(
                     ScannedLocation::new(

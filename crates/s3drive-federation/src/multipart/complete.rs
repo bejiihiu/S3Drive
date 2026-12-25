@@ -166,7 +166,9 @@ enum Settled {
 async fn settle(store: &FederatedStore, settlement: Settlement) -> Result<Settled, StorageError> {
     store
         .catalog()
-        .write(move |tx| {
+        // IMMEDIATE: the upload's expected version and the object's condition are read here
+        // and then written, and both have to come from one state
+        .write_immediate(move |tx| {
             let Settlement {
                 key,
                 upload_key,

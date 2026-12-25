@@ -1,4 +1,4 @@
-//! Behavioural tests for the balance plan: the required cases from the design,
+//! Behavioural tests for the balance plan: the required cases,
 //! driven only through the public API.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

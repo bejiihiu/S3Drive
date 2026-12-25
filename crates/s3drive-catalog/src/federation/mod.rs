@@ -39,15 +39,21 @@
 //!
 //! Row structs are row *mappers* and nothing else: `from_row` takes a
 //! `&rusqlite::Row`, so the same mapping serves a statement on a `&Connection` and
-//! one on a `&Transaction`. The store crate (T14) will grow a
-//! `PoolCatalog::with_write<F>(&mut self, f: F)` that hands a `&mut Transaction` to
-//! a closure; that is deliberate and not implemented here, and no helper in this
-//! tree needs to know about it.
+//! one on a `&Transaction`. The catalog opens transactions for its callers through
+//! two doors: [`PoolCatalog::write`], which is deferred and is for bookkeeping that
+//! checks nothing it read, and [`PoolCatalog::write_immediate`], which takes the
+//! write lock at `BEGIN` and is the door for a commit that validates a revision and
+//! then writes. The store crate adds a third on top of them,
+//! `CatalogHandle::with_pool`, for calls that need the catalog *mutably*: the
+//! ledger's `reserve` and `release` open their own `IMMEDIATE` transaction, so a
+//! reservation cannot share a unit of work with a `&mut Transaction` closure.
 //!
-//! The `objects`/`journal`/`ledger`/`multipart`/`snapshot`/`control` modules are
-//! empty on purpose and compile that way: an empty module with a doc comment is a
-//! boundary, not a stub. The rows they will read and write are already in
-//! [`model`], so the schema and the types do not move under them.
+//! The `objects`/`journal`/`ledger`/`multipart`/`snapshot`/`control` modules each
+//! carry their own share of the work — object and location rows, the intent journal
+//! and its legal transitions, the capacity numbers and reservations, the upload map,
+//! snapshot write and restore, the control area — and each is where a new statement
+//! about its table belongs. [`model`] holds the rows they all read and write, so a
+//! schema change moves the types and the statements with it.
 //!
 //! ## What this is not
 //!
