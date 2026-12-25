@@ -28,10 +28,10 @@ use s3drive_metadata::{JournalStore, MetadataDb, StagingStore};
 use s3drive_storage::{
     AbortMultipartRequest, ListUploadsRequest, ListedUpload, ObjectStore, StorageError,
 };
+use s3drive_utils::time::parse_rfc3339;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ConsistencyError, Result};
-use crate::time::parse_rfc3339;
 
 /// Something a sweep found that nothing claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
