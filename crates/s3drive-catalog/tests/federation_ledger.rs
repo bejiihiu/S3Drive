@@ -21,6 +21,7 @@ use s3drive_catalog::federation::ledger::{
     RESERVATION_TTL_MS, ReservationId,
 };
 use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_pool as pool;
 use s3drive_testkit::TestDir;
 
 /// A fixed, late timestamp: big enough that `now - 24 h` is still positive, so the
@@ -46,15 +47,26 @@ fn claim<'a>(member: &'a str, key: &'a str, bytes: u64) -> NewReservation<'a> {
 }
 
 fn add_member(path: &Path, id: &str) {
-    let conn = Connection::open(path).unwrap();
-    conn.execute(
-        "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode,
-             failure_domain, health, lifecycle, added_at_ms)
-         VALUES (?1, 's3', 'https://s3.example', 'us-east-1', ?1, '', 'managed',
-             'provider:aws', 'healthy', 'attached', 0)",
-        params![id],
+    // the product's door: a member reaches `members` through `sync_members`, never a
+    // hand-written insert. One member here, because that is all a ledger test declares.
+    let mut catalog = PoolCatalog::open(path, PoolMeta::new("pool"), NOW).unwrap();
+    catalog
+        .sync_members(&pool::MemberSet::new([member_spec(id)]).unwrap(), NOW)
+        .unwrap();
+}
+
+/// The pool's own description of one of these members: its own bucket, the bucket root.
+fn member_spec(id: &str) -> pool::MemberSpec {
+    pool::MemberSpec::builder(
+        pool::MemberId::new(id).unwrap(),
+        pool::ProviderKind::S3,
+        pool::Endpoint::parse_strict("https://s3.example").unwrap(),
+        pool::HostPolicy::strict(),
+        "us-east-1",
+        format!("pool-{id}"),
     )
-    .unwrap();
+    .build()
+    .unwrap()
 }
 
 fn set_capacity(path: &Path, id: &str, indexed: u64, reported: Option<u64>, floor: u64) {

@@ -44,6 +44,12 @@ impl Fixture {
         }
     }
 
+    /// A member row, written raw on purpose.
+    ///
+    /// This file is about the row mappers — `MemberRow::from_row` and its siblings read
+    /// exactly the shape the schema stores, including `health_at_ms` and the timestamps a
+    /// sync would fill in differently. Every other fixture registers members through
+    /// `sync_members`, the way the product does.
     fn member(&self) {
         self.reader
             .execute(
