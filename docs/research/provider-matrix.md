@@ -1,14 +1,14 @@
 # S3 provider capability matrix
 
 Checked on 2026-12-20 against each provider's own documentation. Every claim
-carries a source id resolved in §11. Where a provider's docs are silent, the
+carries a source id resolved in section 11. Where a provider's docs are silent, the
 cell says "not documented" — that is a finding, not a gap: S3Drive must fail
 closed on anything unproven.
 
 Reading the tables:
 
 - **documented** — stated in the provider's current official docs (source id, page date).
-- **not documented** — no official statement found; treat as unsupported until the probe in §10 passes.
+- **not documented** — no official statement found; treat as unsupported until the probe in section 10 passes.
 - **measured (secondary)** — an independent, dated measurement exists, but the provider has not published the behaviour itself.
 
 Scope matches the prior provider research: one bucket holds file objects,
@@ -85,7 +85,7 @@ headers either [b2-cmp]; the S3-compatible API overview's "Differences from AWS
 S3" section does not mention conditional writes [b2-intro]. One independent
 measurement dated 2026-12-04 reports B2 answering `501 NotImplemented` to
 `If-None-Match: *` on `PUT` [adv]. Treat B2 as having no optimistic concurrency
-until §10 disproves it.
+until section 10 disproves it.
 
 ### MinIO AIStor
 
@@ -129,7 +129,7 @@ Concurrent-upload limits: none of the five publishes a cap on parallel
 uploads. R2 caps concurrent writes **per key** at 1/second (429 above
 that) [r2-lim]; MinIO caps total concurrent API requests per cluster via
 `MINIO_API_REQUESTS_MAX`, auto-derived from host RAM [mi-core]. AWS publishes
-per-prefix request rates instead (§7).
+per-prefix request rates instead (section 7).
 
 ## 4. Range GET
 
@@ -278,7 +278,7 @@ The provider profile behind the adapter's `Capabilities` needs, at minimum:
 - `write_rate_per_key`: 1/s on R2, unpublished elsewhere
 - `delete_is_tombstone`: true on B2 by default (versioned buckets)
 
-Advertising a flag the endpoint has not passed §10 is the failure mode this
+Advertising a flag the endpoint has not passed section 10 is the failure mode this
 matrix exists to prevent.
 
 ## 10. Live probe suite for CI
@@ -381,7 +381,7 @@ Independent measurement
 ## 12. Still unconfirmed
 
 1. **B2 conditional writes.** No first-party statement either way. One dated
-   measurement says 501. Must pass §10.2–10.4 before the flag flips.
+   measurement says 501. Must pass sections 10.2–10.4 before the flag flips.
 2. **Wasabi conditional writes, ranged GET, and the full checksum algorithm
    list.** The API reference documents variations from AWS in other areas and
    is silent here, which reads as "not implemented", but that is inference.

@@ -39,7 +39,7 @@ Notes:
   crates.io classification but raises the effective MSRV of the whole graph
   to 1.96.0, above `aws-sdk-s3`'s 1.94.1. The local toolchain used for this
   research is rustc 1.100.0, so both build locally; a pinned older toolchain
-  in CI would break with `aws-s3-transfer`. Treat that as a cost, see §7.
+  in CI would break with `aws-s3-transfer`. Treat that as a cost, see section 7.
 - `aws-sdk-s3` 1.166.0 is an edition-2021 crate with MSRV 1.94.1. An
   edition-2024 consumer crate can depend on edition-2021 crates; the binding
   constraint is the MSRV, not the dependency's edition.
@@ -59,7 +59,7 @@ Notes:
 
 | Crate | Downloads (crates.io, approx.) | Relation to the task |
 | --- | --- | --- |
-| `aws-sdk-s3` 1.166.0 | 128,278,449 | AWS-generated client; typed builders, paginator, conditional-write headers and checksum headers verified in §3–§4 below. Primary candidate. |
+| `aws-sdk-s3` 1.166.0 | 128,278,449 | AWS-generated client; typed builders, paginator, conditional-write headers and checksum headers verified in sections 3–4 below. Primary candidate. |
 | `opendal` 0.60.0 | 23,283,482 | General storage abstraction ("One Layer, All Storage"). Whether its S3 service exposes `If-Match` on put and conditional complete was **not** verified in this research; using it would add an abstraction layer whose conditional-write support still has to be probed. **Unconfirmed** for this use case. |
 | `rust-s3` 0.39.0 | 12,337,794 | Hand-written S3 client. Its conditional-write headers, error taxonomy and paginator were **not** verified in this research. **Unconfirmed** for this use case. |
 
@@ -252,7 +252,7 @@ pub fn checksum_algorithm(self, input: ChecksumAlgorithm) -> Self
 // NOTE: the 1.166.0 CreateMultipartUploadFluentBuilder has NO
 // if_match / if_none_match methods (verified by enumerating every
 // pub fn in the builder page). Conditional creation for multipart files
-// must therefore be set on CompleteMultipartUpload, see §5.
+// must therefore be set on CompleteMultipartUpload, see section 5.
 
 // UploadPart
 pub fn part_number(self, input: i32) -> Self   // 1..=10,000
@@ -291,7 +291,7 @@ single operation." The single-operation ceiling documented in the AWS
 checksum guide is: "You can send a `PUT` request to upload an object of up
 to 5 GB in a single operation." Staging files below the multipart
 threshold go through one conditional `PutObject`; larger files go through
-create → upload parts (bounded concurrency, §8) → conditional complete.
+create → upload parts (bounded concurrency, section 8) → conditional complete.
 
 ## 4. Errors: typed variants vs `Unhandled` + code
 
@@ -391,7 +391,7 @@ Adapter semantics that follow (single file object, no other layers):
   client changed the file: keep the local staging intact and surface a
   conflict; do not retry the same write blindly.
 - 409 `ConditionalRequestConflict`: retryable for `PutObject` (bounded,
-  §8); for multipart it requires a fresh `CreateMultipartUpload` and
+  section 8); for multipart it requires a fresh `CreateMultipartUpload` and
   re-upload of all parts — the adapter must treat this as a new upload
   attempt with its own attempt budget, not as a part retry.
 - Permissions (AWS docs): `If-None-Match` requires `s3:PutObject`;
@@ -400,7 +400,7 @@ Adapter semantics that follow (single file object, no other layers):
 `CopyObject`'s `if_match`/`if_none_match` condition on the *destination*
 key per the same AWS page (listed APIs), with source conditions under
 separate headers on the builder; destination-condition semantics for
-providers differ, see §9.
+providers differ, see section 9.
 
 ## 6. Checksums and ETag facts
 
@@ -438,7 +438,7 @@ none is supplied (AWS docs: "the SDK automatically calculates a checksum
 value for you"), the adapter must explicitly choose
 `request_checksum_calculation` / per-request `checksum_*` inputs rather
 than inheriting defaults that may differ per provider; provider checksum
-support is not uniform (§9).
+support is not uniform (section 9).
 
 ## 7. Transfer Manager
 
@@ -480,16 +480,16 @@ Applicability to the core file path (documented vs not):
   discovered ETag".
 - **Unconfirmed:** whether `aws-s3-transfer` 1.0.0 exposes conditional
   `If-Match`/`If-None-Match` on its upload completion (the equivalent of
-  `CompleteMultipartUpload` conditionals in §5) was not found in the
+  `CompleteMultipartUpload` conditionals in section 5) was not found in the
   pages fetched. Until that is confirmed from its operation builders, the
   file-commit path must use `aws-sdk-s3` directly: only the base client
   is confirmed to offer conditional put and conditional complete.
 - The managed runtime spawns transfer-manager-owned threads and its own
-  HTTP transport by default. Under the resource budget (§8) that mode is
+  HTTP transport by default. Under the resource budget (section 8) that mode is
   rejected for the daemon: if the transfer manager is used at all (e.g.
   bulk staging import/export, not the per-file commit path), it must be
   pinned to `RuntimeConfig::multi_thread_tokio` with an explicit memory
-  budget, and treated as an additional retry layer (§8.1).
+  budget, and treated as an additional retry layer (section 8.1).
 - MSRV 1.96.0 vs 1.94.1 for `aws-sdk-s3`: adopting `aws-s3-transfer`
   raises the toolchain floor for the whole workspace. Recorded as a cost,
   not a blocker (local rustc is 1.100.0).
@@ -539,7 +539,7 @@ Requirements:
    `NotFound` on reads, `InvalidRequest`/`BadDigest`. 409
    `ConditionalRequestConflict` on `PutObject` consumes the same total
    budget as other retries; on multipart complete it restarts the upload
-   as a **new** logical attempt (§5), it does not retry the complete call.
+   as a **new** logical attempt (section 5), it does not retry the complete call.
 5. `RetryConfig::disabled()` (or `with_max_attempts(1)`) must be set
    explicitly wherever the adapter implements its own loop, so the SDK
    layer can never add hidden attempts.
@@ -562,7 +562,7 @@ Requirements:
 3. The transfer manager, if used anywhere, must run with
    `RuntimeConfig::multi_thread_tokio` (caller's runtime) and an explicit
    memory budget — its default managed runtime creates its own threads
-   and transport (§7), which violates the no-extra-threads rule. Test:
+   and transport (section 7), which violates the no-extra-threads rule. Test:
    thread count of the process does not grow after a transfer completes.
 
 ### 8.3 Background work: debounce and pause, never continuous polling
@@ -574,7 +574,7 @@ Requirements:
    configurable) and a **debounce**: remote-change checks requested while
    a scan is running or within the quiet window coalesce into at most one
    follow-up scan. No `loop { list; }` polling of the bucket.
-2. Background scans acquire the same semaphore permits (§8.2) at lowest
+2. Background scans acquire the same semaphore permits (section 8.2) at lowest
    priority: foreground file I/O is never starved by a scan. A scan that
    cannot get a permit within a bounded wait is skipped, not queued
    unboundedly.
@@ -594,14 +594,14 @@ Requirements:
 
 1. Exactly one `aws_sdk_s3::Client` per (endpoint, credentials, region)
    tuple, built once at adapter construction and cloned (cheap) for tasks.
-   Per docs (§2), client construction is expensive because of connection
+   Per docs (section 2), client construction is expensive because of connection
    thread pool initialization; constructing a client per request/file is
    a defect. Test: instrumented client-construction counter stays at 1
    per endpoint for the process lifetime.
 2. Keep-alive pooling stays at SDK defaults unless explicitly configured
    once on the shared `http_client`; the adapter must not create a new
    HTTP client per operation. Two `SdkConfig`s (base client + transfer
-   manager) do **not** share a connection pool (developer guide, §7) —
+   manager) do **not** share a connection pool (developer guide, section 7) —
    if both are used, that duplication must be a deliberate, documented
    choice.
 3. Idle connections must not spin threads: no per-request connector
@@ -613,11 +613,11 @@ Requirements:
 
 ### 8.5 What "good" looks like in tests
 
-- Stub-server request counting proves §8.1(2), §8.2(1), §8.3(3).
+- Stub-server request counting proves sections 8.1(2), 8.2(1), 8.3(3).
 - A 60-second idle soak with an empty mounted bucket issues zero S3
   requests outside scheduled, permit-bounded scans.
 - Memory: multipart upload of a large staging file holds at most
-  `concurrency × part_size` bytes of part buffers (§8.2(2)), verified by
+  `concurrency × part_size` bytes of part buffers (section 8.2(2)), verified by
   allocation accounting or by construction (buffers allocated only after
   permit + byte-budget charge).
 
@@ -634,9 +634,9 @@ placement is designed.
 
 - **Documented:** virtual-hosted addressing is the default model; the SDK
   endpoint ruleset falls back to path-style for non-DNS-compatible bucket
-  names (§2), and directory buckets require virtual-hosted requests
+  names (section 2), and directory buckets require virtual-hosted requests
   ("Path-style requests are not supported" — builder docs). Conditional
-  writes (§5), multipart limits (§3.3), checksum algorithms (§6) as above.
+  writes (section 5), multipart limits (section 3.3), checksum algorithms (section 6) as above.
 - Region comes from the `Region` in config; endpoint override via
   `endpoint_url` for VPC/Outposts/custom endpoints (builder docs).
 
@@ -735,22 +735,22 @@ B2 files overview (updated 2026-05-07).
   create with `*`, conditional overwrite with stale ETag).
 - Because buckets are versioned by default, B2 ETag/`version_id` handling
   differs from AWS unversioned buckets: conditional headers evaluate
-  against the current version (AWS rule quoted in §5), and deletes do not
+  against the current version (AWS rule quoted in section 5), and deletes do not
   purge older versions. The adapter must not assume delete == gone on B2.
 
 ### 9.5 Custom endpoints (generic rule)
 
 - **Documented (SDK mechanics):** any endpoint can be set with
   `endpoint_url(...)`; addressing forced with `force_path_style(bool)`;
-  region and static/helper credentials through the §2 builders. With a
+  region and static/helper credentials through the section 2 builders. With a
   custom endpoint, non-virtual-hostable bucket names fall back to
-  path-style automatically (§2).
+  path-style automatically (section 2).
 - Everything else (conditional writes, checksum algorithms, multipart
   limits, strong read-after-write) is per-endpoint behavior, not an SDK
   guarantee. The adapter needs a provider profile with explicit flags —
   `conditional_writes: confirmed|unavailable|unknown`, `checksum_algorithms`
   supported set, path-style requirement — populated by the conformance
-  probe in §10, defaulting to **unknown = treated as unavailable** for
+  probe in section 10, defaulting to **unknown = treated as unavailable** for
   commit safety.
 
 Summary table (documented column only; "—" = not documented in pages fetched):
@@ -772,7 +772,7 @@ during adapter wave if the conformance probe contradicts it.)
 ## 10. Conformance probe required before adapter wave
 
 For each provider profile (AWS, R2, MinIO, B2, custom), run against a
-scratch bucket and record verbatim results; only then flip flags in §9.5:
+scratch bucket and record verbatim results; only then flip flags in section 9.5:
 
 1. Addressing: `force_path_style(true/false)` × HeadBucket/PutObject.
 2. Conditional create: two concurrent `if_none_match("*")` writes of the
@@ -789,7 +789,7 @@ scratch bucket and record verbatim results; only then flip flags in §9.5:
    code on mismatch; behavior when SDK default checksum is left enabled.
 7. Errors: capture raw XML codes for NoSuchKey/NotFound/NoSuchUpload/
    InvalidPart on this provider — the adapter's code-based classification
-   (§4) is only as good as these strings.
+   (section 4) is only as good as these strings.
 8. Limits: single-PUT ceiling, key-length handling, concurrent-write
    throttling (R2: 429 beyond 1 write/s/key).
 
@@ -802,16 +802,16 @@ scratch bucket and record verbatim results; only then flip flags in §9.5:
    planned context7 → Ref → firecrawl chain is recorded here as blocked,
    not silently skipped.
 2. **412/409 and `InvalidPart` are untyped** (`Unhandled` + `code()`) in
-   `aws-sdk-s3` 1.166.0 (§4). Adapter error design must be code-based;
+   `aws-sdk-s3` 1.166.0 (section 4). Adapter error design must be code-based;
    typed-variant-only matching would miss every conditional-write failure.
 3. **B2 and MinIO conditional writes are unconfirmed** in official docs
-   fetched (§9.3–9.4). Optimistic concurrency cannot be promised on those
-   providers until §10 probes pass.
-4. **R2 addressing style unconfirmed** in official pages fetched (§9.2).
-5. **Transfer manager conditional-complete support unconfirmed** (§7);
+   fetched (sections 9.3–9.4). Optimistic concurrency cannot be promised on those
+   providers until section 10 probes pass.
+4. **R2 addressing style unconfirmed** in official pages fetched (section 9.2).
+5. **Transfer manager conditional-complete support unconfirmed** (section 7);
    core commit path stays on `aws-sdk-s3` until proven otherwise.
 6. **`SdkError` kind enumeration and default HTTP-client pool knobs**
-   were not fully enumerated (§4, §8.4) — adapter wave must pin them from
+   were not fully enumerated (sections 4, 8.4) — adapter wave must pin them from
    `aws-smithy-runtime-api` 1.23.0 / `aws-smithy-http-client` 1.5.x docs.
 7. **AWS key-length limit** was not fetched from AWS docs in this pass
    (R2/B2 values above are documented). Do not hardcode a key limit for

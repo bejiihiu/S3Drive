@@ -83,7 +83,7 @@ addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style
 | `checksums` | list of algorithm names | what `put` / `upload-part` / `complete` may carry; an empty list claims nothing |
 | `addressing` | `auto` / `path` | not a probe result: `path` forces `endpoint/bucket/key`, which MinIO and most S3 clones need |
 
-`confirmed` is a claim, not a wish: fill it in from the §10 probe run
+`confirmed` is a claim, not a wish: fill it in from the section 10 probe run
 against this exact endpoint (see the matrix and
 [testing-providers.md](testing-providers.md)). `s3drive probe --mount
 <name> --write` runs that probe from the installed binary and writes the
@@ -285,14 +285,14 @@ A capability flag is only ever flipped by a live probe against a
 scratch key, never by a doc quote. The full suite — twelve checks from
 addressing style through conditional-write races, multipart boundaries,
 checksum round-trips and stale-upload sweeps — is specified in
-[provider-matrix.md §10](research/provider-matrix.md#10-live-probe-suite-for-ci).
+[provider-matrix.md section 10](research/provider-matrix.md#10-live-probe-suite-for-ci).
 
 `docs/research/s3-provider.md` used to end with "there is no probe
 binary yet". There is one: `s3drive probe`, built on the same client the
-adapter uses, running the subset of §10 that does not need a scratch
+adapter uses, running the subset of section 10 that does not need a scratch
 bucket of its own:
 
-| §10 item | `s3drive probe` |
+| section 10 item | `s3drive probe` |
 | --- | --- |
 | 10.1 addressing | yes — `HeadBucket` path-style and virtual-hosted, both tried |
 | 10.2 conditional create | yes — a scratch key, then the same create again; `412` is the answer that confirms the flag |
@@ -309,9 +309,9 @@ two-part upload with `--write`) and deletes both again. It never claims
 anything it did not ask: a check it skipped stays `unknown`, which the
 engine treats as unavailable.
 
-The two checks that decide the `conditional_writes` flag remain §10.2
+The two checks that decide the `conditional_writes` flag remain section 10.2
 (one 200, then 412 on the same key — a 200 means the header is ignored)
-and §10.5 (conditional complete on MinIO — do not flip the flag on a
+and section 10.5 (conditional complete on MinIO — do not flip the flag on a
 guess); the CI suite additionally runs eight parallel creates, where any
 200/200 pair means the header is ignored.
 
@@ -320,12 +320,12 @@ guess); the CI suite additionally runs eight parallel creates, where any
 | Check | Why |
 | --- | --- |
 | Run `s3drive probe --mount <name> --write` against this exact endpoint | a doc quote is not a capability; account endpoints and custom domains behave differently, and the command records what it measured |
-| Confirm conditional writes (§10.2–10.4) before `Confirmed` | silently ignoring `If-Match` loses other clients' writes — the failure the capability gate exists to prevent |
-| Confirm conditional multipart complete (§10.3, §10.5) | R2 aborts the upload on a failed condition; MinIO does not document it at all |
+| Confirm conditional writes (sections 10.2–10.4) before `Confirmed` | silently ignoring `If-Match` loses other clients' writes — the failure the capability gate exists to prevent |
+| Confirm conditional multipart complete (sections 10.3, 10.5) | R2 aborts the upload on a failed condition; MinIO does not document it at all |
 | Verify addressing style and the region host | MinIO wants path-style; a wrong Wasabi region host passes reads and fails writes |
-| Verify multipart boundaries (§10.6) | B2's decimal 5 MB minimum is not AWS's 5 MiB; a part one byte over the maximum and 10,001 parts must produce the documented errors |
-| Verify ranged GET forms (§10.7) | one range per GET is documented; the suffix form `bytes=-N` is documented by none of the five |
-| Verify stale-upload cleanup interval (§10.12) | R2 7 days, MinIO 24 h, Wasabi ~31 days, AWS/B2 only with a lifecycle rule — the recovery grace must fit inside it |
+| Verify multipart boundaries (section 10.6) | B2's decimal 5 MB minimum is not AWS's 5 MiB; a part one byte over the maximum and 10,001 parts must produce the documented errors |
+| Verify ranged GET forms (section 10.7) | one range per GET is documented; the suffix form `bytes=-N` is documented by none of the five |
+| Verify stale-upload cleanup interval (section 10.12) | R2 7 days, MinIO 24 h, Wasabi ~31 days, AWS/B2 only with a lifecycle rule — the recovery grace must fit inside it |
 | Check the MinIO version | `If-Match` on absent keys was broken before the September 2025 fix |
 | Check name rules against your users' files | Wasabi rejects emoji in keys; MinIO breaks `LIST` at prefix collisions |
 | Decide the trade for unproven providers | mount without optimistic concurrency (explicit `unconditional_commits`), or choose a provider with confirmed conditional writes |

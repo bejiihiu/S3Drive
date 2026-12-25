@@ -361,7 +361,7 @@ span remains an error. The scenario is green against SeaweedFS 4.59
   own suite with a versioned bucket.
 - **Key-name edges and rate limits** (1,024-byte keys, emoji keys, 429/503
   behaviour, part-size boundaries). These are rows 1, 6, 9 and 11 of the live
-  probe suite in `research/provider-matrix.md` §10 and need a deliberate,
+  probe suite in `research/provider-matrix.md` section 10 and need a deliberate,
   provider-specific profile -- they are not part of this contract suite.
 - **Every provider except SeaweedFS.** CI drives one endpoint, and it is the one
   that answers "yes" to both conditional probes. The branches that only appear
