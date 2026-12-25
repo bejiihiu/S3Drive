@@ -12,6 +12,12 @@
 //! means somebody else wrote and the operation stays open as a conflict the
 //! user has to resolve.
 //!
+//! a redo is where the journal's multipart record pays off: the operation
+//! remembers its upload id and the parts the provider accepted, so the retry
+//! sends only the parts that are missing instead of the whole object. An
+//! upload the provider no longer knows (expired, aborted) is started over, and
+//! the staged bytes are the copy that makes that possible.
+//!
 //! an operation whose staging bytes are gone rolls back instead: the journal
 //! is advanced to `committed` with the entry's *unchanged* revision, which
 //! closes it without inventing content. that is the safe direction -- the
@@ -261,7 +267,13 @@ impl Inner {
         self.advance_journal(operation.id, JournalState::Uploading)
             .await?;
         let revision = match self
-            .upload_content(&entry, &mut staging, &operation.base_revision)
+            .upload_content(
+                &entry,
+                &mut staging,
+                &operation.base_revision,
+                operation.id,
+                &operation.multipart,
+            )
             .await
         {
             Ok(revision) => revision,

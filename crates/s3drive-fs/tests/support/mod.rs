@@ -52,8 +52,13 @@ struct FakeObject {
     etag: String,
 }
 
+struct FakePart {
+    data: Bytes,
+    etag: String,
+}
+
 struct FakeUpload {
-    parts: BTreeMap<u32, Bytes>,
+    parts: BTreeMap<u32, FakePart>,
 }
 
 struct FakeState {
@@ -79,6 +84,7 @@ pub struct FakeStore {
     /// Part number `upload_part` refuses with a provider error (0 = none).
     part_fault: AtomicU32,
     put_checksums: Mutex<Vec<Option<Checksum>>>,
+    complete_checksums: Mutex<Vec<Option<Checksum>>>,
 }
 
 impl FakeStore {
@@ -112,6 +118,7 @@ impl FakeStore {
             parts_peak: AtomicUsize::new(0),
             part_fault: AtomicU32::new(0),
             put_checksums: Mutex::new(Vec::new()),
+            complete_checksums: Mutex::new(Vec::new()),
         }
     }
 
@@ -144,6 +151,11 @@ impl FakeStore {
     /// The checksums every put carried, in order.
     pub fn put_checksums(&self) -> Vec<Option<Checksum>> {
         self.put_checksums.lock().unwrap().clone()
+    }
+
+    /// The checksums every multipart complete carried, in order.
+    pub fn complete_checksums(&self) -> Vec<Option<Checksum>> {
+        self.complete_checksums.lock().unwrap().clone()
     }
 
     /// Make every call take `delay` before it answers: the deadline tests
@@ -447,14 +459,21 @@ impl ObjectStore for FakeStore {
                 let mut state = self.state.lock().unwrap();
                 let n = state.next;
                 state.next += 1;
+                let etag = format!("\"p{n}\"");
                 let Some(upload) = state.uploads.get_mut(request.upload_id.as_str()) else {
                     return Err(StorageError::NoSuchUpload(
                         request.upload_id.as_str().to_owned(),
                     ));
                 };
-                upload.parts.insert(request.part_number.get(), request.data);
+                upload.parts.insert(
+                    request.part_number.get(),
+                    FakePart {
+                        data: request.data,
+                        etag: etag.clone(),
+                    },
+                );
                 Ok(UploadPartOutcome {
-                    etag: Etag::new(format!("\"p{n}\"")).unwrap(),
+                    etag: Etag::new(etag).unwrap(),
                     checksum: None,
                 })
             }
@@ -470,6 +489,10 @@ impl ObjectStore for FakeStore {
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<CompleteMultipartOutcome>> {
         Box::pin(async move {
+            self.complete_checksums
+                .lock()
+                .unwrap()
+                .push(request.checksum.clone());
             let mut state = self.state.lock().unwrap();
             let fault = state.fault;
             if fault == CompleteFault::FailBeforeApply {
@@ -494,7 +517,7 @@ impl ObjectStore for FakeStore {
                         part.part_number
                     )));
                 };
-                data.extend_from_slice(bytes);
+                data.extend_from_slice(&bytes.data);
             }
             let etag = state.next_etag();
             let size = data.len() as u64;
@@ -536,10 +559,40 @@ impl ObjectStore for FakeStore {
 
     fn list_parts<'a>(
         &'a self,
-        _request: ListPartsRequest,
+        request: ListPartsRequest,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, StoreResult<ListPartsOutcome>> {
-        Box::pin(async { Err(StorageError::InvalidRequest("not implemented".to_owned())) })
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            let Some(upload) = state.uploads.get(request.upload_id.as_str()) else {
+                return Err(StorageError::NoSuchUpload(
+                    request.upload_id.as_str().to_owned(),
+                ));
+            };
+            // one page is all this fake ever has; the resume path only needs to
+            // see what the provider really holds
+            let parts = upload
+                .parts
+                .iter()
+                .filter(|(number, _)| {
+                    request
+                        .part_number_marker
+                        .as_ref()
+                        .is_none_or(|marker| **number > marker.get())
+                })
+                .map(|(number, part)| s3drive_core::PartInfo {
+                    part_number: s3drive_core::PartNumber::new(*number).unwrap(),
+                    etag: Some(Etag::new(part.etag.clone()).unwrap()),
+                    size: part.data.len() as u64,
+                    checksum: None,
+                })
+                .collect();
+            Ok(ListPartsOutcome {
+                parts,
+                is_truncated: false,
+                next_part_number_marker: None,
+            })
+        })
     }
 
     fn list_uploads<'a>(

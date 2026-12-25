@@ -4,9 +4,9 @@
 //!
 //! 1. journal `pending -> staged -> uploading` (with the staging path), so a
 //!    crash from here on leaves a resumable record;
-//! 2. stream the logical content into a multipart upload and complete it
-//!    under the *base* revision's write condition -- the base captured when
-//!    the operation began, not whatever the entry says now;
+//! 2. push the logical content to the bucket and land it under the *base*
+//!    revision's write condition -- the base captured when the operation
+//!    began, not whatever the entry says now;
 //! 3. `commit_file`, which lands the journal's `committed` state and the
 //!    entry's new size/revision in one sqlite transaction;
 //! 4. journal `cleaned`, staging file removed.
@@ -14,22 +14,19 @@
 //! a conflict at step 2 aborts the upload and stops: staging keeps the user's
 //! bytes, the journal keeps the operation open, and the caller gets a typed
 //! conflict. nothing is retried against a fresh base behind the user's back.
+//!
+//! step 2 has two shapes. a small file takes one conditional put; anything
+//! larger takes the multipart lifecycle, which lives in `multipart` and is the
+//! one that can be resumed: the journal's upload id, part layout and accepted
+//! parts are what let the next attempt send only the missing parts.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::SystemTime;
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
-use s3drive_core::{
-    CompletedPart, ObjectKey, PartNumber, Revision as StorageRevision, UploadId, WriteCondition,
-};
-use s3drive_metadata::{JournalOpType, JournalState};
+use s3drive_core::{ObjectKey, Revision as StorageRevision, WriteCondition};
+use s3drive_metadata::{JournalOpType, JournalOperation, JournalState, MultipartProgress};
 use s3drive_namespace::{EntryId, EntryKind, EntryRecord, Revision};
-use s3drive_storage::{
-    AbortMultipartRequest, CompleteMultipartRequest, CreateMultipartRequest, StorageError,
-    UploadPartRequest,
-};
-use tokio::sync::Semaphore;
+use s3drive_storage::StorageError;
 use uuid::Uuid;
 
 use crate::engine::{Inner, OpenState};
@@ -125,23 +122,36 @@ impl Inner {
     }
 
     /// Journal the operation, upload the content, leave the journal at
-    /// `uploading`. failures keep staging and journal exactly as they are.
+    /// `uploading`. failures keep staging and journal exactly as they are --
+    /// including the multipart upload a failed attempt already started, which
+    /// is what the next attempt resumes.
     async fn stage_upload(
         &self,
         entry: &EntryRecord,
         staging: &mut crate::staging::Staging,
     ) -> Result<StagedUpload> {
-        let (journal, base) = self.journal_for_put(entry, &staging.path).await?;
-        self.advance_journal(journal, JournalState::Uploading)
+        let operation = self.journal_for_put(entry, &staging.path).await?;
+        self.advance_journal(operation.id, JournalState::Uploading)
             .await?;
         let size = staging.size;
-        let revision = match self.upload_content(entry, staging, &base).await {
+        let revision = match self
+            .upload_content(
+                entry,
+                staging,
+                &operation.base_revision,
+                operation.id,
+                &operation.multipart,
+            )
+            .await
+        {
             Ok(revision) => revision,
-            Err(FsError::Storage(error)) => return Err(classify_commit(entry.id, base, error)),
+            Err(FsError::Storage(error)) => {
+                return Err(classify_commit(entry.id, operation.base_revision, error));
+            }
             Err(other) => return Err(other),
         };
         Ok(StagedUpload {
-            journal,
+            journal: operation.id,
             revision,
             size,
         })
@@ -149,23 +159,23 @@ impl Inner {
 
     /// Reuse the open put operation for this entry, or begin one. reusing
     /// matters: a second operation would carry a fresher base revision and
-    /// quietly defeat the conflict check the first one was founded on.
-    async fn journal_for_put(&self, entry: &EntryRecord, path: &Path) -> Result<(Uuid, Revision)> {
+    /// quietly defeat the conflict check the first one was founded on -- and it
+    /// would also forget the multipart upload the first one already started.
+    async fn journal_for_put(&self, entry: &EntryRecord, path: &Path) -> Result<JournalOperation> {
         let mut index = self.index.lock().await;
         let pending = index.list_pending_journal()?;
         if let Some(operation) = pending.into_iter().rfind(|operation| {
             operation.entry_id == entry.id && operation.op_type == JournalOpType::Put
         }) {
-            return Ok((operation.id, operation.base_revision));
+            return Ok(operation);
         }
-        let operation = index.begin_journal(
+        Ok(index.begin_journal(
             entry.id,
             JournalOpType::Put,
             entry.revision.clone(),
             Some(path.to_path_buf()),
             SystemTime::now(),
-        )?;
-        Ok((operation.id, operation.base_revision))
+        )?)
     }
 
     /// Walk an operation forward to `target`, one legal step at a time.
@@ -192,20 +202,28 @@ impl Inner {
         }
     }
 
-    /// Stream the file's logical content into the bucket and return the new
+    /// Push the file's logical content to the bucket and return the new
     /// revision. A file at or below the single-put threshold (and every empty
     /// file -- providers reject a multipart upload with no parts) goes out as
-    /// one conditional put; anything larger takes the multipart lifecycle.
+    /// one conditional put; anything larger takes the multipart lifecycle,
+    /// which continues the operation's own upload when one is still usable.
     pub(crate) async fn upload_content(
         &self,
         entry: &EntryRecord,
         staging: &mut crate::staging::Staging,
         base: &Revision,
+        journal: Uuid,
+        progress: &MultipartProgress,
     ) -> Result<StorageRevision> {
         let condition = self.commit_condition(base, "commit")?;
         let key = ObjectKey::new(entry.object_key.clone())?;
         let size = staging.size;
         if self.fits_one_put(size) {
+            // a small write needs no multipart state, so an upload an earlier,
+            // larger attempt started is dead weight from here on
+            if progress.is_resumable() {
+                self.abandon_multipart(journal, &key, progress).await;
+            }
             return self
                 .upload_single(entry, staging, key, condition, size)
                 .await;
@@ -216,130 +234,8 @@ impl Inner {
         // and finding that out after the bytes went up costs the operator a
         // slow upload for nothing
         let condition = self.resolve_complete_condition(condition, "complete_multipart")?;
-        let upload_id = self
-            .bounded("create_multipart", |cancel| {
-                self.store
-                    .create_multipart(CreateMultipartRequest::new(key.clone()), cancel)
-            })
-            .await?
-            .upload_id;
-
-        let mut parts: Vec<CompletedPart> = Vec::new();
-        let mut offset = 0u64;
-        let mut number = 1u32;
-        // every failure after `create_multipart` owns the upload: the loop
-        // that feeds it, the part count, and the complete below. a multipart
-        // that is neither completed nor aborted keeps invisible parts alive
-        // until the provider's own orphan sweep, which is up to a day.
-        let parts_result = async {
-            // the window is the semaphore: a part is read out of staging only
-            // with a permit in hand, so `part_concurrency` bounds both the
-            // calls on the wire and the bytes in flight
-            let permits = Arc::new(Semaphore::new(self.config.part_concurrency.max(1)));
-            let limit = self.config.part_concurrency.max(1);
-            let mut uploading: FuturesUnordered<_> = FuturesUnordered::new();
-            loop {
-                while offset < size && uploading.len() < limit {
-                    let len = (size - offset).min(self.config.part_size);
-                    let chunk_len = usize::try_from(len).map_err(|_| {
-                        FsError::InvalidConfig("part does not fit usize".to_owned())
-                    })?;
-                    let data = self
-                        .read_range(entry, Some(&mut *staging), offset, chunk_len)
-                        .await?;
-                    if data.len() != chunk_len {
-                        return Err(FsError::Unsupported(format!(
-                            "assembled {} bytes for a {chunk_len}-byte part",
-                            data.len()
-                        )));
-                    }
-                    let part_number = PartNumber::new(number)?;
-                    let permit = Arc::clone(&permits).acquire_owned().await.map_err(|_| {
-                        FsError::Unsupported("the part semaphore was closed".to_owned())
-                    })?;
-                    let part_key = key.clone();
-                    let part_upload = upload_id.clone();
-                    uploading.push(async move {
-                        let result = self
-                            .bounded("upload_part", |cancel| {
-                                self.store.upload_part(
-                                    UploadPartRequest::new(
-                                        part_key,
-                                        part_upload,
-                                        part_number,
-                                        data,
-                                    ),
-                                    cancel,
-                                )
-                            })
-                            .await;
-                        drop(permit);
-                        result.map(|uploaded| CompletedPart::new(part_number, uploaded.etag))
-                    });
-                    offset += len;
-                    number += 1;
-                }
-                match uploading.next().await {
-                    // parts come back in whatever order the provider answered;
-                    // `complete` wants part order, so it is restored below
-                    Some(uploaded) => parts.push(uploaded?),
-                    None => break,
-                }
-            }
-            parts.sort_by_key(|part| part.part_number.get());
-            Ok::<_, FsError>(parts)
-        }
-        .await;
-        let parts = match parts_result {
-            Ok(parts) => parts,
-            Err(error) => {
-                self.abort_upload(&key, &upload_id).await;
-                return Err(error);
-            }
-        };
-
-        let complete = CompleteMultipartRequest {
-            key: key.clone(),
-            upload_id: upload_id.clone(),
-            parts,
-            condition,
-            checksum: None,
-        };
-        match self
-            .bounded("complete_multipart", |cancel| {
-                self.store.complete_multipart(complete, cancel)
-            })
+        self.upload_multipart(entry, staging, key, condition, journal, progress)
             .await
-        {
-            Ok(outcome) => Ok(outcome.revision),
-            Err(error) => {
-                // the upload is dead either way; aborting keeps the bucket
-                // from collecting invisible parts. a conflict is not fixed by
-                // a retry of the same upload, see the storage trait docs.
-                self.abort_upload(&key, &upload_id).await;
-                Err(error)
-            }
-        }
-    }
-
-    /// Best-effort abort of a multipart upload nothing will complete. the
-    /// failure that brought us here is the one the caller gets, so an abort
-    /// that also fails is a warning and never a replacement error.
-    async fn abort_upload(&self, key: &ObjectKey, upload_id: &UploadId) {
-        if let Err(abort) = self
-            .bounded("abort_multipart", |cancel| {
-                self.store.abort_multipart(
-                    AbortMultipartRequest {
-                        key: key.clone(),
-                        upload_id: upload_id.clone(),
-                    },
-                    cancel,
-                )
-            })
-            .await
-        {
-            tracing::warn!(error = %abort, "aborting a multipart upload failed");
-        }
     }
 
     /// The write condition a commit will use, after resolving whether the
