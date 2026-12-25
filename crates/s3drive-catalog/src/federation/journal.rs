@@ -20,12 +20,17 @@
 //! pending ──► applied ──► committed               (terminal)
 //!    │           │
 //!    ├──────────►├────────► failed ──► abandoned   (terminal)
+//!    │           │            │
+//!    │           │            └─────► applied      (the bytes were there after all)
 //!    └──────────►└──────────────────► abandoned
 //! ```
 //!
 //! `pending -> applied -> committed` is the happy path, `pending|applied ->
 //! failed` is "the member said no", `pending|applied|failed -> abandoned` is
-//! "give up, discard the destination copy if any". Everything else — including
+//! "give up, discard the destination copy if any", and `failed -> applied` is the
+//! pass finding out that the attempt did land — an error is not a verdict about the
+//! bytes, and a `failed` row whose destination holds our object must be able to
+//! become `committed` instead of sitting open for ever. Everything else — including
 //! any touch of a terminal row — is [`JournalError::InvalidTransition`], which
 //! names both states so a caller never has to guess which half was wrong.
 //! `pending -> committed` is deliberately absent: `applied` is what the member
@@ -458,11 +463,19 @@ impl IntentOutcome {
 ///
 /// Kept as one match so the table is one readable block instead of a chain of
 /// guards in `finish_intent`.
+///
+/// `failed -> applied` is the edge that keeps `failed` from being a trap. A row is
+/// marked `failed` when a member answered with an error, and an error is not a verdict
+/// about the bytes: the write may have landed and lost its answer. When a later pass
+/// proves the bytes are there and are ours, the row has to be able to say "the member
+/// write did land after all" — otherwise the only way out of `failed` is `abandoned`,
+/// and a pool with an open row refuses a read-only mount for ever.
 const fn allowed(from: JournalState, to: JournalState) -> bool {
     matches!(
         (from, to),
         (JournalState::Pending, JournalState::Applied)
             | (JournalState::Applied, JournalState::Committed)
+            | (JournalState::Failed, JournalState::Applied)
             | (JournalState::Pending, JournalState::Failed)
             | (JournalState::Applied, JournalState::Failed)
             | (JournalState::Pending, JournalState::Abandoned)

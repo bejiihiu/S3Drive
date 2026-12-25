@@ -16,11 +16,12 @@ use s3drive_catalog::federation::{
 };
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ObjectKey, PutOutcome, WriteCondition};
 use s3drive_pool::{MemberHealth, MemberId, OnReplicaFailure};
-use s3drive_storage::{DeleteRequest, PutRequest, StorageError, ensure_not_cancelled};
+use s3drive_storage::{DeleteRequest, HeadRequest, PutRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
+use crate::evidence::{self, Claim, Verdict};
 use crate::{
-    CapacityView, FederatedStore, StoreError, commit, revision, router::Route,
+    CapacityView, FederatedStore, MemberStore, StoreError, commit, revision, router::Route,
 };
 
 use super::control_put;
@@ -365,9 +366,108 @@ async fn write_copy(
                 // flag, and placement must stop choosing it
                 member.set_health(MemberHealth::Full);
             }
-            release(store, &reservation).await;
-            finish_best_effort(store, intent, IntentOutcome::Failed, now).await;
-            Err(error)
+            // an error is not a verdict about the bytes. The member may have stored them
+            // and lost the answer (a reset connection, a killed process, a timeout that
+            // fired after the write landed), and the pool's own rule for that window is
+            // §3.5's: look, and roll forward when the bytes are ours. Treating the missing
+            // answer as "nothing landed" is what leaves a user's bytes on a member with no
+            // catalog row and no ledger entry — invisible in `Free`, unnamed for ever.
+            //
+            // Only a failure that leaves the outcome open is worth the extra call: a
+            // refusal (`412`, a full member, a bad digest) has already decided the bytes,
+            // and asking again would cost a round trip to learn what the member just said.
+            let decided = if outcome_is_unknown(&error) {
+                after_a_lost_answer(member, target, &entry, size, cancel).await
+            } else {
+                None
+            };
+            match decided {
+                Some(member_etag) => Ok(Landed {
+                    target: CopyTarget {
+                        member: target.member.clone(),
+                        physical_key: target.physical_key.clone(),
+                        role: target.role,
+                        recorded_etag: target.recorded_etag.clone(),
+                    },
+                    intent,
+                    reservation,
+                    member_etag,
+                }),
+                None => {
+                    release(store, &reservation).await;
+                    finish_best_effort(store, intent, IntentOutcome::Failed, now).await;
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+/// Did this put failure leave the bytes undecided?
+///
+/// The two shapes that do: a member that could not be reached (the answer may have died
+/// with the connection), and a provider error that means "come back later" — which is what
+/// a timeout is. Everything else is a refusal, and a refusal has decided the bytes.
+fn outcome_is_unknown(error: &StorageError) -> bool {
+    match error {
+        StorageError::Unavailable { .. } => true,
+        StorageError::Provider { code: None, .. } => true,
+        StorageError::Provider { .. } => error.is_retryable(),
+        _ => false,
+    }
+}
+
+/// Ask the destination what it holds, so a lost answer is decided by the bytes and not by
+/// the silence.
+///
+/// `Some(member_etag)` means the bytes this copy wrote are there and the caller may commit
+/// them. `None` means either "they are not there" or "the member could not say": both end
+/// the same way at the write path — the claim goes back and the intent is left for the
+/// recovery pass, which asks again without a caller waiting on it.
+async fn after_a_lost_answer(
+    member: &MemberStore,
+    target: &CopyTarget,
+    digest: &StoredChecksum,
+    size: u64,
+    cancel: &CancellationToken,
+) -> Option<Option<String>> {
+    let key = physical_key(&target.physical_key).ok()?;
+    let head = member
+        .object_store()
+        .head(HeadRequest::new(key), cancel.clone())
+        .await;
+    let claim = Claim {
+        size: Some(size),
+        checksum: Some(digest),
+        recorded_etag: target.recorded_etag.as_deref(),
+    };
+    match head {
+        Ok(metadata) => match evidence::land(&metadata, &claim) {
+            Verdict::Ours { member_etag, .. } => {
+                tracing::warn!(
+                    member = %target.member,
+                    "a put answered with an error and the bytes are there; the copy is committed"
+                );
+                Some(member_etag)
+            }
+            other => {
+                tracing::warn!(
+                    member = %target.member,
+                    verdict = ?other,
+                    "a put answered with an error and the destination is not these bytes"
+                );
+                None
+            }
+        },
+        Err(StorageError::NotFound { .. }) => None,
+        Err(error) => {
+            tracing::warn!(
+                member = %target.member,
+                %error,
+                "a put answered with an error and the destination could not be asked; \
+                 the intent is left for the recovery pass"
+            );
+            None
         }
     }
 }

@@ -14,13 +14,31 @@
 //! it is not asked and its intent stays open; a `404` is only "nothing landed" when the
 //! member that said it is reachable.
 //!
+//! What the answer *means* is [`crate::evidence::land`]'s question, and the write path asks
+//! it the same way when a member loses its answer mid-put. One decision, two callers:
+//!
 //! ```text
 //! the pool has no store for the member            -> LeftPending (touch, keep the claim)
 //! the member is not provably reachable            -> LeftPending (touch, keep the claim)
 //! NotFound from a reachable member                -> Abandoned (roll back, release the claim)
-//! Found, size != bytes, or both checksums differ  -> Failed (flag; the bytes are not
-//!                                                    ours and are left in place)
-//! Found, size == bytes (checksum matches when both are known) -> roll forward:
+//! Found, the digest is the intent's               -> roll forward (the size recorded is the
+//!                                                    size the intent sent, never the member's
+//!                                                    number: a hash beats a size claim)
+//! Found, the digest is not the intent's           -> Abandoned (our bytes are provably not
+//!                                                    there; the copy is marked `stale` and
+//!                                                    the bytes stay in place)
+//! Found, another size, nothing to compare         -> Failed (flag; those bytes are somebody's
+//!                                                    and are left in place)
+//! Found, same size, no digest, and the catalog
+//!   recorded a member etag for that copy          -> Failed (the bytes may be the previous
+//!                                                    revision of the same size)
+//! Found, same size, no digest, no recorded etag   -> roll forward, `unverified`
+//! the member answered an error that is not 404    -> Failed (leave the row open, retry later)
+//! ```
+//!
+//! Rolling forward is the same in both directions:
+//!
+//! ```text
 //!     the copy is already recorded                -> Committed (finish the record)
 //!     place / import: commit_put, CreateNew or If-Match(expected)
 //!         the revision advanced                   -> Committed
@@ -29,8 +47,14 @@
 //!     replicate: commit_put, no version move      -> Adopted (the orphan bytes get a name)
 //!     move: swap_location, the revision stays     -> Committed
 //!     delete: commit_delete (a tombstone)         -> Committed
-//! the member answered an error that is not 404    -> Failed (leave the row open, retry later)
 //! ```
+//!
+//! `failed` is not a trap. The write path marks a row `failed` when a member answers with an
+//! error, and an error is not a verdict about the bytes: the write may have landed and lost
+//! its answer. This pass therefore settles a `failed` row exactly like a `pending` one — it
+//! commits it when the bytes are provably ours (the journal has the edge `failed -> applied`
+//! for that) and abandons it when they are not — because a row a pool can never close is a
+//! row that keeps a read-only mount refused (`mount-pool.md`).
 //!
 //! Two open intents for one key are arbitrated by the **catalog revision**, not by the
 //! journal: the journal is told not to police ("a second intent for a key in flight
@@ -81,8 +105,7 @@ mod sweep;
 use std::collections::BTreeSet;
 
 use s3drive_catalog::federation::journal::{self, JournalError};
-use s3drive_catalog::federation::{Checksum, FederationError, JournalOp, JournalRow};
-use s3drive_core::Checksum as CoreChecksum;
+use s3drive_catalog::federation::{FederationError, JournalOp, JournalRow};
 use s3drive_core::Etag;
 use s3drive_pool::MemberId;
 use tokio_util::sync::CancellationToken;
@@ -107,7 +130,7 @@ pub enum Decision {
     /// The intent and its claim are untouched for a pass that can ask.
     LeftPending,
     /// The member answered with something that is not `404`, or the destination holds
-    /// bytes that are not ours. The row is left open to be retried or looked at.
+    /// bytes nothing here can identify. The row is left open to be retried or looked at.
     Failed,
 }
 
@@ -358,13 +381,6 @@ pub(super) fn member_store<'a>(store: &'a FederatedStore, member: &str) -> Optio
         .ok()
         .and_then(|id| store.member(&id))
         .map(|member| member.as_ref())
-}
-
-/// Does the member's checksum describe the same bytes the intent recorded?
-pub(super) fn same_checksum(wanted: &Checksum, got: &CoreChecksum) -> bool {
-    let algorithm = got.clone().algorithm();
-    s3drive_core::algorithm_of_tag(&wanted.algorithm) == Some(algorithm)
-        && wanted.value == got.value()
 }
 
 /// The pool revision as an etag (`"pN"`). A literal this build builds is always legal,

@@ -11,15 +11,16 @@ use s3drive_catalog::federation::objects::{
     self, CommittedLocation, CommittedPut, LocationSwap, ObjectError,
 };
 use s3drive_catalog::federation::{
-    FederationError, JournalOp, JournalRow, JournalState, LocationRole, LocationState, ObjectOrigin,
+    FederationError, JournalOp, JournalRow, LocationRole, LocationState, ObjectOrigin,
 };
 use s3drive_core::{ObjectKey, UploadId, WriteCondition};
 use s3drive_storage::{AbortMultipartRequest, HeadRequest, StorageError};
 use tokio_util::sync::CancellationToken;
 
+use crate::evidence::{self, Claim, Verdict};
 use crate::{FederatedStore, MemberStore, StoreError, commit};
 
-use super::{Decision, Settle, journal_to_federation, match_etag, member_store, same_checksum};
+use super::{Decision, Settle, journal_to_federation, match_etag, member_store};
 
 pub(super) async fn settle(
     store: &FederatedStore,
@@ -91,53 +92,60 @@ async fn settle_write(
         }
     };
 
-    if let Some(expected) = row.bytes
-        && expected != head.size
-    {
-        touch(store, row.seq, now_ms).await?;
-        return Ok((
-            Decision::Failed,
-            format!(
-                "the destination holds {} bytes, the intent expected {expected}; those bytes \
-                 are not ours and were left in place",
-                head.size
-            ),
-        ));
-    }
-    let checksum_ok = match (&row.checksum, &head.checksum) {
-        (Some(wanted), Some(got)) => Some(same_checksum(wanted, got)),
-        _ => None,
+    // what the catalog already said about this copy: the member etag recorded for that
+    // member *and that physical key* is the one thing that tells a same-size destination
+    // apart from our bytes when the member reports no digest. A row for the same member at
+    // another physical key is a different copy, and its etag says nothing about this one.
+    let recorded = recorded_copy(store, &row.object_key, &dst_member, &physical).await?;
+    let claim = Claim {
+        size: row.bytes,
+        checksum: row.checksum.as_ref(),
+        recorded_etag: recorded
+            .as_ref()
+            .and_then(|copy| copy.member_etag.as_deref()),
     };
-    if checksum_ok == Some(false) {
-        touch(store, row.seq, now_ms).await?;
-        return Ok((
-            Decision::Failed,
-            "the destination holds bytes whose checksum is not the intent's; left in place"
-                .to_owned(),
-        ));
-    }
-    // we can vouch for the digest only when the member reported one and it matched; a
-    // missing member checksum with a recorded intent checksum is "size verified, digest
-    // not", which is recorded as unverified rather than claimed as present
-    let verified = checksum_ok == Some(true) || row.checksum.is_none();
-    let role = if row.op == JournalOp::Replicate {
-        LocationRole::Replica
-    } else {
-        LocationRole::Primary
-    };
-    let size = head.size;
-    let member_etag = head
-        .revision
-        .etag
-        .as_ref()
-        .map(|etag| etag.as_str().to_owned());
-    let landing = Landing {
-        member: dst_member,
-        physical,
-        size,
-        verified,
-        role,
-        member_etag,
+
+    let landing = match evidence::land(&head, &claim) {
+        Verdict::Ours { size, member_etag } => Landing {
+            member: dst_member,
+            physical,
+            size,
+            // we can vouch for the digest only when the member reported one and it matched;
+            // a missing member checksum with a recorded intent checksum is "size verified,
+            // digest not", which is recorded as unverified rather than claimed as present
+            verified: head.checksum.is_some() && row.checksum.is_some(),
+            role: if row.op == JournalOp::Replicate {
+                LocationRole::Replica
+            } else {
+                LocationRole::Primary
+            },
+            member_etag,
+        },
+        // the destination holds different content of a size this write knows: the previous
+        // revision of this object, or a write that lost. Our bytes are provably not there,
+        // so there is nothing to commit and nothing to keep asking about — `failed` is not
+        // a state a pool may sit in, and a bare 503 during an overwrite is exactly how a
+        // pool used to stay out of read-only use until somebody edited the catalog.
+        Verdict::Superseded(detail) => {
+            mark_recorded_stale(store, row, recorded, now_ms).await?;
+            abandon(store, row, now_ms).await?;
+            return Ok((
+                Decision::Abandoned,
+                format!(
+                    "{detail}; the bytes are left in place and the copy is not this revision's"
+                ),
+            ));
+        }
+        // somebody else's object, or bytes nothing here can identify: not ours, not
+        // deletable, and not decidable by this pass. The row stays open and `doctor` shows
+        // it — that is the flag §3.5 asks for.
+        Verdict::Foreign(detail) | Verdict::Unknown(detail) => {
+            touch(store, row.seq, now_ms).await?;
+            return Ok((
+                Decision::Failed,
+                format!("{detail}; those bytes are not ours and were left in place"),
+            ));
+        }
     };
     let row = row.clone();
     store
@@ -145,6 +153,65 @@ async fn settle_write(
         .write(move |tx| forward_write(tx, &row, &landing, now_ms))
         .await
         .map_err(Settle::Failed)
+}
+
+/// The catalog's own row for the destination copy, when it has one.
+///
+/// "The destination copy" is `(member, physical key)`: a row on the same member under a
+/// different physical key is another copy of the same object, and its etag belongs to those
+/// bytes.
+async fn recorded_copy(
+    store: &FederatedStore,
+    key: &str,
+    member: &str,
+    physical: &str,
+) -> Result<Option<s3drive_catalog::federation::LocationRow>, Settle> {
+    let key = key.to_owned();
+    let member = member.to_owned();
+    let physical = physical.to_owned();
+    let copies = store
+        .catalog()
+        .read(move |catalog| catalog.read(|conn| objects::locations_of(conn, &key)))
+        .await
+        .map_err(Settle::Failed)?;
+    Ok(copies
+        .into_iter()
+        .find(|copy| copy.member_id == member && copy.physical_key == physical))
+}
+
+/// Say what the catalog may no longer claim about the destination copy.
+///
+/// A destination holding different content is not a copy of the revision the catalog names,
+/// so the row goes `stale`: readers stop being served from it, and `pool verify`/`repair`
+/// can find it. Best effort — the row is about to be abandoned either way, and a copy that
+/// stays `unverified` is what a verify pass fixes after the fact.
+async fn mark_recorded_stale(
+    store: &FederatedStore,
+    row: &JournalRow,
+    recorded: Option<s3drive_catalog::federation::LocationRow>,
+    now_ms: u64,
+) -> Result<(), Settle> {
+    let Some(copy) = recorded else {
+        return Ok(());
+    };
+    if copy.state == LocationState::Stale {
+        return Ok(());
+    }
+    let key = row.object_key.clone();
+    let member = copy.member_id;
+    let answer = store
+        .catalog()
+        .write(move |tx| {
+            objects::mark_location(tx, &key, &member, LocationState::Stale, now_ms)
+                .map_err(StoreError::from)
+        })
+        .await;
+    match answer {
+        Ok(()) => Ok(()),
+        // the row went away under the pass: nothing to mark
+        Err(StoreError::Object(ObjectError::LocationNotFound { .. })) => Ok(()),
+        Err(error) => Err(Settle::Failed(error)),
+    }
 }
 
 /// The destination facts a write intent landed with: what the member said, turned into
@@ -174,14 +241,8 @@ fn forward_write(
         .any(|location| location.member_id == member && location.physical_key == physical)
     {
         // the catalog already has this copy: the crash landed between `commit_put` and
-        // the journal's terminal state
-        if row.state == JournalState::Failed {
-            return Ok((
-                Decision::Failed,
-                "the journal marks this attempt failed; recovery does not commit a failed attempt"
-                    .to_owned(),
-            ));
-        }
+        // the journal's terminal state, and the record is the only thing missing — a row
+        // marked `failed` describes an attempt, not the bytes, and the bytes are here
         finish_forward(tx, row, now_ms)?;
         let decision = if row.op == JournalOp::Replicate {
             Decision::Adopted
@@ -192,12 +253,6 @@ fn forward_write(
             decision,
             "the destination copy was already recorded; the intent only needed finishing"
                 .to_owned(),
-        ));
-    }
-    if row.state == JournalState::Failed {
-        return Ok((
-            Decision::Failed,
-            "the journal marks this attempt failed; a retry writes a new intent".to_owned(),
         ));
     }
 
@@ -447,23 +502,10 @@ fn forward_move(
         location.member_id == landing.to && location.physical_key == landing.physical
     }) {
         // the swap already happened; only the journal record is behind
-        if row.state == JournalState::Failed {
-            return Ok((
-                Decision::Failed,
-                "the journal marks this attempt failed; recovery does not commit a failed attempt"
-                    .to_owned(),
-            ));
-        }
         finish_forward(tx, row, now_ms)?;
         return Ok((
             Decision::Committed,
             "the destination copy is already recorded; the move only needed finishing".to_owned(),
-        ));
-    }
-    if row.state == JournalState::Failed {
-        return Ok((
-            Decision::Failed,
-            "the journal marks this attempt failed; a retry writes a new intent".to_owned(),
         ));
     }
     let Some(object) = existing.as_ref().filter(|object| !object.is_deleted()) else {
@@ -536,12 +578,6 @@ fn delete_in(
     row: &JournalRow,
     now_ms: u64,
 ) -> Result<(Decision, String), StoreError> {
-    if row.state == JournalState::Failed {
-        return Ok((
-            Decision::Failed,
-            "the journal marks this attempt failed; a retry writes a new intent".to_owned(),
-        ));
-    }
     let existing = objects::object_get(tx, &row.object_key)?;
     let live = existing.as_ref().filter(|object| !object.is_deleted());
     if live.is_none() {

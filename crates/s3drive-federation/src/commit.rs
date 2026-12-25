@@ -24,9 +24,12 @@ use crate::StoreError;
 
 /// Mark one intent `applied` then `committed`, and move the watermark past it.
 ///
-/// `from` is the state the caller read the row in. Only a `pending` row takes the
-/// `applied` step: a row that crashed between the member's answer and the catalog commit
-/// is already `applied`, and the table has no `applied -> applied` edge.
+/// `from` is the state the caller read the row in. A `pending` row and a `failed` one both
+/// take the `applied` step first: `pending` because the journal has no `pending ->
+/// committed` edge on purpose, and `failed` because a row the pool marked "the member said
+/// no" and later proved otherwise (the bytes are there and they are ours) has to be able to
+/// say so. A row that crashed between the member's answer and the catalog commit is already
+/// `applied`, and the table has no `applied -> applied` edge.
 ///
 /// # Errors
 ///
@@ -51,7 +54,7 @@ pub(crate) fn mark_committed(
     from: JournalState,
     now_ms: u64,
 ) -> Result<(), StoreError> {
-    if from == JournalState::Pending {
+    if matches!(from, JournalState::Pending | JournalState::Failed) {
         finish(tx, seq, IntentOutcome::Applied, now_ms)?;
     }
     finish(tx, seq, IntentOutcome::Committed, now_ms)
