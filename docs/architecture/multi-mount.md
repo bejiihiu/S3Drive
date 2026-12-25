@@ -14,7 +14,8 @@ configured mount, holds them in a Job Object, and blocks in a single
 Nothing in `s3drive-winfsp` or `s3drive-fs` changes. `MountedVolume` keeps being
 the only thing that can take its volume down, the per-mount unmount event keeps
 being the only stop channel, and the drain order stays as it is. The new code is
-one module in `s3drive-cli` (`supervise.rs`) plus a `mounts` verb and an `--all`
+one module in `s3drive-cli` (`supervise/`, with `mod.rs` for the supervisor and
+`system.rs` for the Windows spawn/job half) plus a `mounts` verb and an `--all`
 fan-out for `unmount`.
 
 Why this shape and not the others:
@@ -83,7 +84,7 @@ supervisor is ruled out.
 
 | Criterion | (a) one process | (b) supervisor | (c) task per mount |
 | --- | --- | --- | --- |
-| New code | ~250 lines inside `mount.rs` | ~200 lines in `supervise.rs` | ~150 across CLI, service, installer |
+| New code | ~250 lines inside `mount.rs` | ~200 lines in `supervise/` | ~150 across CLI, service, installer |
 | Fault isolation | one fault can take all | one volume = one process | one volume = one process |
 | Drain / unmount | one process drains N volumes | unchanged per volume, fan-out | unchanged per volume |
 | Threads | 14/volume shared CLI runtime | 14/volume + 1 parked thread | 14/volume |
@@ -101,7 +102,13 @@ supervisor is ruled out.
 | `s3drive unmount NAME` | trips that volume's event (unchanged) |
 | `s3drive unmount --all` | trips every configured mount's event, one line per mount |
 | `s3drive mounts` | what is live in this session: name, letter, `up` / `not mounted` / `broken` |
-| `s3drive status` | gains a per-mount `up`/`not mounted`/`unknown` marker |
+| `s3drive status` | gains a per-mount `up`/`not mounted`/`broken` marker |
+
+One quirk of the printed order worth knowing before scripting it: when
+`--metrics-listen` is given, the metrics endpoint is started before the
+settling passes run, so `serving metrics on …` appears above
+`settling the work an earlier run left behind …` — and above the
+`mounted … on S:` line that comes after them.
 
 Rules the implementation keeps:
 
