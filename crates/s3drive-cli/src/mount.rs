@@ -139,18 +139,31 @@ fn mount_all(
 }
 
 /// The mounts `--all` covers: every enabled one, with the letter it will take.
+///
+/// A disabled mount is skipped here and nowhere else: `s3drive mount <name>`
+/// still mounts it, which is how one volume is brought up for a session without
+/// editing the document.
 fn supervisor_targets(
     config: &s3drive_config::Config,
     config_path: &Path,
 ) -> Result<Vec<supervise::Target>, CliError> {
     let names = resolve_targets(config, config_path, None, true)?;
-    Ok(names
+    let targets: Vec<supervise::Target> = names
         .into_iter()
+        .filter(|name| config.mounts[name].enabled)
         .map(|name| {
             let letter = config.mounts[&name].normalized_drive_letter();
             supervise::Target { name, letter }
         })
-        .collect())
+        .collect();
+    if targets.is_empty() {
+        return Err(CliError::message(format!(
+            "{} mount(s) are configured but all are disabled; set `enabled = true` under \
+             [mounts.<name>] or mount one by name",
+            config.mounts.len()
+        )));
+    }
+    Ok(targets)
 }
 
 fn unmount_in(
@@ -478,6 +491,19 @@ bucket = "b1"
 drive_letter = "S:"
 "#;
 
+    const TWO_MOUNTS_WITH_ONE_DISABLED: &str = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "b1"
+drive_letter = "S:"
+
+[mounts.archive]
+endpoint = "https://s3.example.com"
+bucket = "b2"
+drive_letter = "T:"
+enabled = false
+"#;
+
     fn temp_config(name: &str, text: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("s3drive-cli-mount-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -531,6 +557,50 @@ drive_letter = "S:"
         let one = resolve_targets(&config, &path, Some("production"), false).unwrap();
         assert_eq!(one, vec!["production".to_owned()]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A disabled mount is not started by `--all` and is still mountable by
+    /// name: the flag decides what the logon task starts, nothing else.
+    #[test]
+    fn a_disabled_mount_is_skipped_by_all_and_still_mountable_by_name() {
+        let path = temp_config("enabled-flag", TWO_MOUNTS_WITH_ONE_DISABLED);
+        let config = config::load(&path).unwrap();
+
+        let targets = supervisor_targets(&config, &path).unwrap();
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].name, "production");
+        assert_eq!(targets[0].letter, "S:");
+
+        // by name it is a normal mount: resolution does not look at the flag
+        assert_eq!(
+            resolve_name(&config, &path, Some("archive")).unwrap(),
+            "archive"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_document_where_every_mount_is_disabled_starts_nothing_and_says_why() {
+        let all_off = temp_config(
+            "enabled-all-off",
+            r#"
+[mounts.one]
+endpoint = "https://s3.example.com"
+bucket = "b1"
+enabled = false
+
+[mounts.two]
+endpoint = "https://s3.example.com"
+bucket = "b2"
+drive_letter = "T:"
+enabled = false
+"#,
+        );
+        let config_off = config::load(&all_off).unwrap();
+        let error = supervisor_targets(&config_off, &all_off).unwrap_err();
+        assert!(error.to_string().contains("all are disabled"), "{error}");
+        assert_eq!(error.exit_code(), crate::EXIT_FAILURE);
+        let _ = std::fs::remove_dir_all(all_off.parent().unwrap());
     }
 
     #[test]

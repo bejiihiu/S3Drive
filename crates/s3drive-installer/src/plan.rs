@@ -197,6 +197,9 @@ impl InstallPlan {
             region: self.region.clone(),
             bucket: self.bucket.clone(),
             prefix: self.prefix.clone(),
+            // an install that just wrote the document means the mount to come
+            // up at logon
+            enabled: true,
             drive_letter: self.drive_letter.clone(),
             volume_size: s3drive_config::mount::default_volume_size(),
             namespace: self.namespace,

@@ -67,6 +67,8 @@ pub struct MountLine {
     /// Whether the mount is live in this session: `up`, `not mounted` or
     /// `broken`. The same three answers `s3drive mounts` prints.
     pub presence: String,
+    /// Whether `mount --all` starts it.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,6 +216,7 @@ fn config_line(config_path: &Path, config: &Config) -> ConfigLine {
                     endpoint: mount.endpoint.clone(),
                     bucket: mount.bucket.clone(),
                     presence: Presence::of(name, &drive_letter).as_str().to_owned(),
+                    enabled: mount.enabled,
                     drive_letter,
                 }
             })
@@ -282,11 +285,16 @@ pub fn render(report: &StatusReport) -> String {
             ));
             for mount in &report.config.mounts {
                 out.push_str(&format!(
-                    "          {name}: {endpoint} -> {letter} ({presence})\n",
+                    "          {name}: {endpoint} -> {letter} ({presence}{disabled})\n",
                     name = mount.name,
                     endpoint = mount.endpoint,
                     letter = mount.drive_letter,
-                    presence = mount.presence
+                    presence = mount.presence,
+                    disabled = if mount.enabled {
+                        String::new()
+                    } else {
+                        ", disabled".to_owned()
+                    }
                 ));
             }
         }
