@@ -320,9 +320,30 @@ pub async fn take_for(
     if mount.consistency != ConsistencyMode::Exclusive {
         return Ok(None);
     }
-    let key = lock_key(&mount.prefix)?;
+    take_at(&format!("mounts.{name}"), &mount.prefix, store).await
+}
+
+/// The same lock, for a volume whose namespace is not a `[mounts.<name>]`
+/// table.
+///
+/// A pool locks its own root: `prefix` is empty there, so the key is the
+/// `.s3drive/locks/exclusive.json` the pool reserves for control objects, which
+/// its placement rules route to the control member. The caller decides whether
+/// it wants a lock at all (a read-only pool mount does not) and passes the name
+/// the refusal should use.
+///
+/// # Errors
+///
+/// [`LockError`] with `label` in front: a live holder, a lost race, an
+/// unreadable object, or a bucket that refused the call.
+pub async fn take_at(
+    label: &str,
+    prefix: &str,
+    store: Arc<dyn ObjectStore>,
+) -> Result<Option<Taken>, CliError> {
+    let key = lock_key(prefix)?;
     let now = SystemTime::now();
-    let owner = Record::new(name, &host_name(), std::process::id(), now);
+    let owner = Record::new(label, &host_name(), std::process::id(), now);
     let io: Arc<dyn LockIo> = Arc::new(BucketLock {
         store,
         // the engine's token is tripped by unmount, and the lock is released
@@ -332,7 +353,7 @@ pub async fn take_for(
     take(io, key, owner, now)
         .await
         .map(Some)
-        .map_err(|error| CliError::message(format!("mounts.{name}: {error}")))
+        .map_err(|error| CliError::message(format!("{label}: {error}")))
 }
 
 /// `<prefix>/.s3drive/locks/exclusive.json`, or the same tail at the bucket

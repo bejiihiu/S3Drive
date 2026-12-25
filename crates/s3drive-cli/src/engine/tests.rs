@@ -183,7 +183,7 @@ fn the_escape_hatch_is_what_makes_the_engine_write_unconditionally() {
     let mount = config.mounts["work"].clone();
     let layout = Layout::under(&root);
 
-    assert!(engine_config("work", &mount, &layout).unconditional_commits);
+    assert!(engine_config("work", Some(&mount), &layout).unconditional_commits);
     // and an operator who accepted the trade does not get lectured
     assert!(provider::unproven_notice("work", &mount).is_none());
 }

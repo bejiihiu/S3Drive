@@ -75,6 +75,17 @@ pub enum CliError {
     #[error("{0}")]
     Pool(#[from] crate::pool::PoolError),
 
+    /// A pool volume could not be brought up.
+    ///
+    /// Its own variant because the code matters: exit 4 is "the run happened
+    /// and did not reach its target", which is what a wrapper needs to see for
+    /// a volume that never appeared. A pool whose catalog will not open, a
+    /// member whose sealed keys will not decrypt, a store the pool refuses to
+    /// build -- all of them are this, and none of them is ever a half-mounted
+    /// volume: the letter does not exist yet when they happen.
+    #[error("{0}")]
+    PoolMount(String),
+
     #[error("service error: {0}")]
     Service(#[from] s3drive_service::ServiceError),
 
@@ -108,6 +119,10 @@ impl CliError {
         match self {
             Self::EngineNotLinked { .. } => EXIT_ENGINE_NOT_LINKED,
             Self::Pool(error) => error.exit_code(),
+            // the same code the rest of the CLI gives a run that started and
+            // did not reach its target: nothing was mounted, and a wrapper has
+            // to be able to tell that apart from "you typed it wrong"
+            Self::PoolMount(_) => crate::EXIT_INCOMPLETE_STEPS,
             _ => EXIT_FAILURE,
         }
     }

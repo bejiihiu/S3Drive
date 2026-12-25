@@ -31,10 +31,12 @@ s3drive-config = { path = "../s3drive-config" }
 s3drive-consistency = { path = "../s3drive-consistency" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-credentials = { path = "../s3drive-credentials" }
+s3drive-federation = { path = "../s3drive-federation" }
 s3drive-fs = { path = "../s3drive-fs" }
 s3drive-installer = { path = "../s3drive-installer", optional = true }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
+s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-provider-s3 = { path = "../s3drive-provider-s3" }
 s3drive-replication = { path = "../s3drive-replication" }
@@ -43,11 +45,16 @@ s3drive-storage = { path = "../s3drive-storage" }
 s3drive-telemetry = { path = "../s3drive-telemetry" }
 s3drive-updater = { path = "../s3drive-updater", optional = true }
 s3drive-utils = { path = "../s3drive-utils" }
-s3drive-winfsp = { path = "../s3drive-winfsp", optional = true }
+# Not optional: the volume values a mount advertises (`VolumeShape`,
+# `VolumeNumbers`, the capacity source) are what a pool mount is assembled
+# around, and the crate keeps building without libclang as long as its own
+# `winfsp-host` feature stays off. The feature below is what links the host in.
+s3drive-winfsp = { path = "../s3drive-winfsp" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
@@ -69,7 +76,7 @@ update = ["dep:s3drive-updater"]
 # Link the WinFsp host into the binary so `s3drive mount` can actually mount.
 # Off by default: it pulls the bindings in and needs libclang at build time, so
 # the plain `cargo build` of this workspace keeps working without either.
-winfsp-host = ["dep:s3drive-winfsp", "s3drive-winfsp/winfsp-host"]
+winfsp-host = ["s3drive-winfsp/winfsp-host"]
 # Record metrics and let `s3drive metrics` hand them out: the counting features
 # of the library crates this binary links, plus the Prometheus renderer. Off by
 # default; with it on, the recorder is installed by the commands that do work
@@ -89,5 +96,6 @@ metrics = [
 ]
 
 [dev-dependencies]
+s3drive-fault-tests = { path = "../s3drive-fault-tests" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

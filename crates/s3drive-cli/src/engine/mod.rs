@@ -10,13 +10,17 @@
 //! the engine is opened over the *same* shared index and store the cache fetcher
 //! holds -- two indexes over one bucket would be two different namespaces.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use s3drive_cache::{CacheConfig, CacheEngine, CacheMode as EngineCacheMode};
-use s3drive_config::{CacheMode, Config, MountConfig, OnConflict};
+use s3drive_config::{
+    CacheMode, Config, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, OnConflict,
+    PoolConfig, VolumeShape,
+};
 use s3drive_consistency::conflict::ConflictPolicy;
+use s3drive_federation::FederatedStore;
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
 use s3drive_namespace::{EntryId, ManagedConfig, NamespaceMode, NativeConfig};
@@ -28,6 +32,8 @@ use crate::error::CliError;
 use crate::exclusive;
 use crate::provider;
 use crate::recovery::{Recovery, StartupReport};
+
+pub(crate) mod pool;
 
 /// How much of the disk budget the RAM tier gets: a tenth, bounded so a small
 /// cache still has a usable L1 and a large one does not hold a gigabyte of RAM
@@ -46,6 +52,12 @@ impl Layout {
     /// A layout under an explicit directory (tests, portable installs).
     pub fn under(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    /// The root every volume's directory hangs under.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// The machine-wide layout: `%ProgramData%\S3Drive`.
@@ -78,6 +90,23 @@ impl Layout {
     pub fn conflicts(&self, name: &str) -> PathBuf {
         self.mount_dir(name).join("conflicts")
     }
+
+    /// The per-pool directory: the pool's own catalog, and nothing else.
+    ///
+    /// A pool is not a mount: its index and staging belong to whichever mount is
+    /// up, while the catalog is shared by every mount of that pool and outlives
+    /// them (`pools/<name>/catalog.db`, the same path `s3drive pool status`
+    /// reads).
+    #[must_use]
+    pub fn pool_dir(&self, name: &str) -> PathBuf {
+        self.root.join("pools").join(name)
+    }
+
+    /// The pool's catalog file.
+    #[must_use]
+    pub fn pool_catalog(&self, name: &str) -> PathBuf {
+        self.pool_dir(name).join("catalog.db")
+    }
 }
 
 /// A live engine, plus the token that takes it down.
@@ -104,17 +133,38 @@ pub struct Opened {
     pub live: LiveEngine,
     /// What recovery found and settled, ready to be printed.
     pub startup: StartupReport,
+    /// Set for a pool: the live numbers Windows shows and what the pool journal
+    /// pass settled.
+    pub pool: Option<PoolOpening>,
+}
+
+/// What a pool mount has that a single mount does not.
+pub struct PoolOpening {
+    /// The live total/free source; the adapter's volume settings are built
+    /// around it.
+    ///
+    /// Read by the mount path, which is compiled only with the host linked in;
+    /// in a build without it the volume never gets a drive letter, so there is
+    /// nothing to build the settings for.
+    #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
+    pub(crate) capacity: Arc<pool::Capacity>,
+    /// The adapter-facing values of the volume: read-only, serial, and the
+    /// configured claim the ledger replaces once it has reported.
+    pub shape: VolumeShape,
+    /// The pool journal pass, rendered. `None` when the mount settles nothing
+    /// (`--no-recover`, or a read-only mount).
+    pub recovery: Option<String>,
 }
 
 /// Everything `open` needs that the mount work below only reads.
 struct Wiring<'a> {
     name: &'a str,
     config: &'a Config,
-    mount: &'a MountConfig,
     layout: &'a Layout,
     recovery: Recovery,
     rebuild_index: bool,
     now: SystemTime,
+    now_ms: u64,
 }
 
 /// Open the index, the bucket client, the cache and the engine for one mount.
@@ -152,33 +202,282 @@ pub async fn open(
     recovery: Recovery,
     rebuild_index: bool,
 ) -> Result<Opened, CliError> {
+    let stores = Stores::Mount(open_store(name, mount, config)?);
+    open_volume(
+        Volume::Mount(mount),
+        stores,
+        name,
+        config,
+        layout,
+        recovery,
+        rebuild_index,
+    )
+    .await
+}
+
+/// Open the engine for a pool: one managed namespace whose object plane is the
+/// federated store.
+///
+/// A pool mount is a managed mount whose store happens to be federated, so the
+/// whole path below is the mount path with three differences, each decided
+/// before the drive letter exists:
+///
+/// * the pool's own journal is settled *first* (`federation::recovery`), because
+///   the fs journal it is about to read describes objects in that catalog;
+/// * the volume advertises the ledger's numbers, not a configured size, so
+///   Explorer's "x free of y" follows the pool;
+/// * `--readonly` settles nothing, takes no exclusive lock and refuses a catalog
+///   that an earlier mount left half-written.
+///
+/// Everything else the pool does not state (part size, deadlines, the conflict
+/// policy) is the default this build ships: `[pool]` refuses those keys rather
+/// than pretending to honour them.
+///
+/// # Errors
+///
+/// [`CliError::PoolMount`] (exit 4) for anything the pool refuses: an unreadable
+/// catalog, a member whose sealed keys will not decrypt, a store the pool will
+/// not build, a capacity mode that cannot state a total. Plus everything
+/// [`open`] refuses.
+pub async fn open_pool(
+    name: &str,
+    document: &PoolConfig,
+    config: &Config,
+    layout: &Layout,
+    recovery: Recovery,
+    readonly: bool,
+) -> Result<Opened, CliError> {
+    let now_ms = crate::pool::now_ms();
+    let prepared = Prepared::new(name, document, config, layout, readonly, now_ms)?;
+    let volume = prepared.volume;
+    let stores = prepared.stores;
+    // a read-only mount writes nothing, and settling the journal is a write
+    let recovery = if readonly { Recovery::Off } else { recovery };
+    open_volume(
+        Volume::Pool(volume),
+        stores,
+        name,
+        config,
+        layout,
+        recovery,
+        false,
+    )
+    .await
+}
+
+/// What a volume takes from its document.
+///
+/// A single mount has a `[mounts.<name>]` table for everything. A pool has no
+/// such table: its namespace is catalog-addressed, its numbers are the ledger's,
+/// and the two knobs it does not state (part size, deadlines) fall back to the
+/// defaults this build ships rather than to an invented mount table.
+enum Volume<'a> {
+    /// One `[mounts.<name>]`.
+    Mount(&'a MountConfig),
+    /// The pool.
+    Pool(PoolVolume),
+}
+
+/// One volume's object plane: the bucket client, or the pool's federated store.
+enum Stores {
+    /// One `[mounts.<name>]`: a single bucket client.
+    Mount(Arc<dyn ObjectStore>),
+    /// The pool: the federated store, with the numbers it admits against.
+    Pool {
+        store: Arc<FederatedStore>,
+        capacity: Arc<pool::Capacity>,
+    },
+}
+
+impl Stores {
+    fn object_store(&self) -> Arc<dyn ObjectStore> {
+        match self {
+            Self::Mount(store) => Arc::clone(store),
+            Self::Pool { store, .. } => {
+                let store: Arc<FederatedStore> = Arc::clone(store);
+                store
+            }
+        }
+    }
+}
+
+/// A pool built up to the point where an engine can be put on it.
+///
+/// Everything here is decided before the index exists: the catalog, the members'
+/// adapters, the capacity view and the store itself. The index only comes in for
+/// the directory rules, which is why the resolver answers `None` until it is
+/// shared.
+struct Prepared {
+    volume: PoolVolume,
+    stores: Stores,
+}
+
+struct PoolVolume {
+    shape: VolumeShape,
+    paths: Arc<pool::IndexPaths>,
+    /// `--readonly`: no lock, no recovery, and a volume Windows cannot write.
+    readonly: bool,
+}
+
+impl Prepared {
+    fn new(
+        name: &str,
+        document: &PoolConfig,
+        config: &Config,
+        layout: &Layout,
+        readonly: bool,
+        now_ms: u64,
+    ) -> Result<Self, CliError> {
+        // a pool is catalog-addressed, so its namespace is the managed one and
+        // its service prefix is the one `.s3drive` tree the pool already owns
+        let managed = ManagedConfig::default();
+        let pool = document
+            .to_pool()
+            .map_err(|error| CliError::PoolMount(error.to_string()))?;
+
+        let catalog_path = layout.pool_catalog(name);
+        if let Some(parent) = catalog_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let catalog = pool::open_catalog(&catalog_path, name, now_ms)?;
+        if readonly {
+            // a read-only mount cannot settle anything, so an open journal row
+            // would be a volume showing sizes nobody can back up
+            let open = pool::open_intents(&catalog_path)?;
+            if open > 0 {
+                return Err(CliError::PoolMount(format!(
+                    "the pool catalog at {} holds {open} unfinished operation(s) from a mount that \
+                     did not finish. A read-only mount settles nothing and would show sizes no \
+                     bytes back up, so it is refused: mount without --readonly first (that settles \
+                     the journal), then mount it read-only",
+                    catalog_path.display()
+                )));
+            }
+            if document.consistency != ConsistencyMode::Readonly {
+                return Err(CliError::PoolMount(format!(
+                    "`--readonly` asks for a read-only volume, and [pool] consistency is {:?}: this \
+                     build does not overrule the pool document from a command line. Set \
+                     `consistency = \"readonly\"` under [pool], or drop --readonly",
+                    document.consistency
+                )));
+            }
+        }
+
+        let fleet = pool::members(name, document, &pool, config, layout.root())?;
+        let capacity = Arc::new(pool::Capacity::new(Arc::clone(&catalog), &pool));
+        let paths = Arc::new(pool::IndexPaths::new(&managed));
+        let store = pool::store(
+            pool,
+            Arc::clone(&catalog),
+            Arc::clone(&capacity),
+            fleet,
+            Arc::clone(&paths),
+            now_ms,
+        )?;
+
+        let mut shape = document.shape();
+        shape.read_only |= readonly;
+        Ok(Self {
+            volume: PoolVolume {
+                shape,
+                paths,
+                readonly,
+            },
+            stores: Stores::Pool {
+                store: Arc::new(store),
+                capacity,
+            },
+        })
+    }
+}
+
+/// The document-facing knobs of a volume, when it has a document of its own.
+impl Volume<'_> {
+    fn mount_table(&self) -> Option<&MountConfig> {
+        match self {
+            Self::Mount(mount) => Some(mount),
+            Self::Pool(_) => None,
+        }
+    }
+
+    /// The namespace mode: a pool is always managed (its object keys are the
+    /// catalog's), a mount says so in its own table.
+    fn namespace_mode(&self, name: &str) -> Result<NamespaceMode, CliError> {
+        match self {
+            Self::Mount(mount) => namespace_mode(name, mount),
+            Self::Pool(_) => Ok(NamespaceMode::Managed(ManagedConfig::default())),
+        }
+    }
+
+    /// The cache mode: a pool takes the build's default, because `[pool]` has no
+    /// `cache_mode` key and the one cache budget is `[cache]`.
+    fn cache_mode(&self) -> CacheMode {
+        self.mount_table()
+            .map_or(CacheMode::Standard, |mount| mount.cache_mode)
+    }
+
+    /// True when the volume writes nothing at all: a native or exclusive mount
+    /// says so in its own table, a pool either in `[pool]` or for this mount
+    /// with `--readonly`.
+    fn readonly(&self) -> bool {
+        match self {
+            Self::Mount(mount) => mount.consistency == ConsistencyMode::Readonly,
+            Self::Pool(pool) => pool.readonly,
+        }
+    }
+
+    fn paths(&self) -> Option<&Arc<pool::IndexPaths>> {
+        match self {
+            Self::Mount(_) => None,
+            Self::Pool(pool) => Some(&pool.paths),
+        }
+    }
+
+    /// The adapter-facing shape of the volume: what it advertises before the
+    /// live numbers have reported.
+    fn shape(&self) -> VolumeShape {
+        match self {
+            Self::Mount(mount) => mount.shape(),
+            Self::Pool(pool) => pool.shape.clone(),
+        }
+    }
+}
+
+/// The rest of `open_pool`: the engine over a prepared pool.
+async fn open_volume(
+    volume: Volume<'_>,
+    stores: Stores,
+    name: &str,
+    config: &Config,
+    layout: &Layout,
+    recovery: Recovery,
+    rebuild_index: bool,
+) -> Result<Opened, CliError> {
     let mount_dir = layout.mount_dir(name);
     std::fs::create_dir_all(&mount_dir)?;
 
     let now = SystemTime::now();
-    let mode = namespace_mode(name, mount)?;
+    let now_ms = crate::pool::now_ms();
+    let mode = volume.namespace_mode(name)?;
     let index = MetadataDb::open(&layout.index(name), mode.clone(), now)?;
 
-    // the store comes before the pass: settling a stale multipart upload and
-    // the upload half of the orphan report both need a bucket handle, and a
-    // bucket that does not answer degrades inside `settle` rather than here
-    let store = open_store(name, mount, config)?;
+    let store = stores.object_store();
     let cancel = CancellationToken::new();
 
     // `consistency = "exclusive"` is a claim about the whole namespace, so it
     // is checked before a single journal row is read
-    let taken = exclusive::take_for(name, mount, Arc::clone(&store)).await?;
+    let taken = take_lock(&volume, name, Arc::clone(&store)).await?;
 
     let wiring = Wiring {
         name,
         config,
-        mount,
         layout,
         recovery,
         rebuild_index,
         now,
+        now_ms,
     };
-    match build(&wiring, index, store, mode, cancel).await {
+    match build(&wiring, &volume, &stores, index, store, mode, cancel).await {
         Ok(mut opened) => {
             if let Some(taken) = taken {
                 if let Some(stale) = taken.stale {
@@ -200,10 +499,34 @@ pub async fn open(
     }
 }
 
+/// The lock the volume's document asks for, if it asks for one.
+///
+/// A pool locks its own root: the key is the one the pool reserves for control
+/// objects, which its placement rules route to the control member.
+async fn take_lock(
+    volume: &Volume<'_>,
+    name: &str,
+    store: Arc<dyn ObjectStore>,
+) -> Result<Option<exclusive::Taken>, CliError> {
+    match volume {
+        Volume::Mount(mount) => exclusive::take_for(name, mount, store).await,
+        Volume::Pool(pool) => {
+            if pool.readonly {
+                return Ok(None);
+            }
+            exclusive::take_at(name, "", store)
+                .await
+                .map_err(|error| CliError::PoolMount(format!("pool {name:?}: {error}")))
+        }
+    }
+}
+
 /// The rest of `open`: discover, settle, cache, engine, scan. Kept apart so
 /// the lock is given back when any of it fails.
 async fn build(
     wiring: &Wiring<'_>,
+    volume: &Volume<'_>,
+    stores: &Stores,
     mut index: MetadataDb,
     store: Arc<dyn ObjectStore>,
     mode: NamespaceMode,
@@ -212,12 +535,13 @@ async fn build(
     let Wiring {
         name,
         config,
-        mount,
         layout,
         recovery,
         rebuild_index,
         now,
+        now_ms,
     } = *wiring;
+    let mount = volume.mount_table();
 
     // a bucket walk comes first: it is a statement about what the volume is,
     // and settling a journal against a half-discovered tree would answer for
@@ -248,6 +572,14 @@ async fn build(
         }
     }
 
+    // a pool's own journal is the object plane this mount is about to read, so
+    // it settles first and before the fs journal: an intent that never landed
+    // describes bytes the fs side would otherwise ask for
+    let pool_recovery = match (stores, recovery.settles()) {
+        (Stores::Pool { store, .. }, true) => Some(pool_settle(store, now_ms, &cancel).await?),
+        _ => None,
+    };
+
     // recovery is the owner of the raw index: it writes the journal and the
     // staging registry, and this is the last moment a `&mut` handle exists
     let startup = crate::recovery::settle(
@@ -261,7 +593,18 @@ async fn build(
     .await?;
 
     let index = shared_index(index);
-    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
+    // the pool's directory rules need the mount's tree, which only exists now
+    if let Some(paths) = volume.paths() {
+        paths.attach(index.clone());
+    }
+    let cache = open_cache(
+        name,
+        config,
+        volume.cache_mode(),
+        index.clone(),
+        Arc::clone(&store),
+    )
+    .await?;
 
     let engine = FileEngine::with_shared_index(
         index.clone(),
@@ -298,8 +641,25 @@ async fn build(
     // the mount is the one moment the cache can go and get it. Runs after
     // recovery, because a crash-settled journal is the more urgent work, and
     // before the letter exists, so a read never races the warm-up.
-    notices.extend(crate::pins::apply(name, mount, config, &cache, &index, &cancel).await);
-    notices.extend(provider::unproven_notice(name, mount));
+    if let Some(mount) = mount {
+        notices.extend(crate::pins::apply(name, mount, config, &cache, &index, &cancel).await);
+        notices.extend(provider::unproven_notice(name, mount));
+    }
+
+    // what a pool owes the operator before the letter exists: the capacity
+    // mode's own refusals (a provider pool with a member that states no total
+    // cannot answer at all), and the warning about a total nobody stated
+    let pool = match stores {
+        Stores::Pool { capacity, .. } => {
+            notices.extend(pool_notices(name, capacity, volume.readonly(), now_ms)?);
+            Some(PoolOpening {
+                capacity: Arc::clone(capacity),
+                shape: volume.shape(),
+                recovery: pool_recovery,
+            })
+        }
+        Stores::Mount(_) => None,
+    };
 
     // the volume date Windows shows is the root entry's creation time, which is
     // a real value and not a magic constant
@@ -314,7 +674,126 @@ async fn build(
             notices,
         },
         startup,
+        pool,
     })
+}
+
+/// Settle the pool's own journal, before the fs journal is read.
+///
+/// The pass never deletes a member's bytes: it finishes intents, rolls back
+/// what never landed, ends uploads the member has forgotten and reports the
+/// rest. `--sweep` does not reach in here either -- purging an orphan is a
+/// decision with a verb of its own.
+async fn pool_settle(
+    store: &FederatedStore,
+    now_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<String, CliError> {
+    // an intent older than a minute is one nobody is still working on, which is
+    // the same grace the fs journal pass uses
+    let stale_before = now_ms.saturating_sub(60_000);
+    let report = s3drive_federation::recovery::recover(store, stale_before, now_ms, cancel.clone())
+        .await
+        .map_err(|error| {
+            CliError::PoolMount(format!(
+                "the pool journal could not be settled ({error}); nothing was mounted, because a \
+             volume on top of an unsettled journal shows sizes no bytes back up"
+            ))
+        })?;
+    Ok(render_pool_recovery(&report))
+}
+
+/// The pool journal pass in one line, plus the parts a person has to look at.
+fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -> String {
+    let mut line = format!(
+        "pool recovery: {} intent(s) seen, {} committed, {} adopted, {} abandoned, {} left \
+         pending, {} failed",
+        report.intents_seen,
+        report.committed,
+        report.adopted,
+        report.abandoned,
+        report.left_pending,
+        report.failed
+    );
+    if report.cancelled {
+        line.push_str(" (cancelled; what was settled is settled)");
+    }
+    if report.orphans > 0 {
+        line.push_str(&format!(
+            "; {} orphan key(s) on the members, left in place (`pool verify` names them)",
+            report.orphans
+        ));
+    }
+    if report.uploads_ended > 0 || report.uploads_reported > 0 {
+        line.push_str(&format!(
+            "; uploads: {} ended, {} left for a person",
+            report.uploads_ended, report.uploads_reported
+        ));
+    }
+    line.push('\n');
+    line
+}
+
+/// What a pool mount has to say before the driver gets the letter.
+///
+/// Three answers, and each is a refusal or a warning rather than a number:
+/// a capacity mode that cannot state a total is a mount error naming the
+/// members (the design refuses to degrade a provider pool into a quota one);
+/// a pool that states no total mounts with 0 free and says so once; and a
+/// read-only mount says that nothing was settled.
+fn pool_notices(
+    name: &str,
+    capacity: &pool::Capacity,
+    readonly: bool,
+    now_ms: u64,
+) -> Result<Vec<String>, CliError> {
+    use s3drive_federation::CapacitySource as _;
+
+    let limits = capacity.limits();
+    let view = capacity.view(now_ms).map_err(|error| {
+        CliError::PoolMount(format!(
+            "the pool cannot state its capacity: {error}. Nothing was mounted: a volume whose \
+             free space nobody can compute would refuse every write for a reason the user cannot \
+             see"
+        ))
+    })?;
+    let mut notices = Vec::new();
+    if readonly {
+        notices.push(
+            "  read-only mount: nothing was settled and no exclusive lock was taken; the numbers \
+             below are the ledger's last figure\n"
+                .to_owned(),
+        );
+    }
+    if view.totals.total.is_none() {
+        notices.push(format!(
+            "  warning: no member of pool {name} states a capacity_limit, so the pool has no total \
+             to promise and\n        Windows will show 0 bytes free. Writes are refused until this \
+             is fixed: `s3drive pool member update {name} <id> --capacity-limit 500GB` (or set \
+             `[pool.capacity] limit` with `mode = \"virtual\"`). This is said once, at mount\n"
+        ));
+    } else if !view.totals.members_without_limit.is_empty() {
+        let names: Vec<&str> = view
+            .totals
+            .members_without_limit
+            .iter()
+            .map(s3drive_pool::MemberId::as_str)
+            .collect();
+        notices.push(format!(
+            "  warning: {} member(s) of pool {name} state no capacity_limit ({}), so they take no \
+             new objects\n        until one is set; the pool's total is the sum of the others\n",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    if limits.mode() == s3drive_capacity::CapacityMode::Virtual {
+        notices.push(format!(
+            "  note: the total below is the limit the operator picked, not what the providers \
+             hold: {} bytes\n",
+            view.totals.total.unwrap_or(0)
+        ));
+    }
+    Ok(notices)
 }
 
 /// Open the engine for a one-shot maintenance command: same index, store,
@@ -341,12 +820,19 @@ pub async fn open_maintenance(
     let store = open_store(name, mount, config)?;
     let cancel = CancellationToken::new();
     let index = shared_index(index);
-    let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
+    let cache = open_cache(
+        name,
+        config,
+        mount.cache_mode,
+        index.clone(),
+        Arc::clone(&store),
+    )
+    .await?;
     let engine = FileEngine::with_shared_index(
         index,
         store,
         cache,
-        engine_config(name, mount, layout),
+        engine_config(name, Some(mount), layout),
         cancel,
     )
     .await?;
@@ -381,11 +867,11 @@ pub(crate) fn open_store(
     Ok(Arc::new(builder.build()?))
 }
 
-/// The block cache for one mount, over the same index and store as the engine.
+/// The block cache for one volume, over the same index and store as the engine.
 pub(crate) async fn open_cache(
     name: &str,
     config: &Config,
-    mount: &MountConfig,
+    cache_mode: CacheMode,
     index: SharedIndex,
     store: Arc<dyn ObjectStore>,
 ) -> Result<Arc<CacheEngine>, CliError> {
@@ -396,7 +882,7 @@ pub(crate) async fn open_cache(
         config.cache.block_size.as_bytes(),
         l1_budget(disk_budget),
         disk_budget,
-        engine_cache_mode(mount.cache_mode),
+        engine_cache_mode(cache_mode),
     )?
     .with_read_ahead(config.cache.read_ahead_blocks)?;
     let fetcher: Arc<dyn s3drive_cache::BlockFetcher> = block_fetcher(index, store);
@@ -408,25 +894,38 @@ pub(crate) async fn open_cache(
 
 /// The engine's own settings: staging, part size, part concurrency, the
 /// ceiling on one store call, and where a commit conflict is catalogued.
-fn engine_config(name: &str, mount: &MountConfig, layout: &Layout) -> EngineConfig {
+///
+/// A volume with no `[mounts.<name>]` table (a pool) gets the defaults this
+/// build ships for everything the table would have said, because `[pool]`
+/// refuses those keys instead of pretending to honour them.
+fn engine_config(name: &str, mount: Option<&MountConfig>, layout: &Layout) -> EngineConfig {
+    let multipart = mount.map_or_else(MultipartConfig::default, |mount| mount.multipart.clone());
+    let deadlines = mount.map_or_else(DeadlineConfig::default, |mount| mount.deadlines);
     EngineConfig::new(layout.staging(name))
-        .with_part_size(mount.multipart.part_size.as_bytes())
-        .with_part_concurrency(
-            usize::try_from(mount.multipart.max_concurrency).unwrap_or(usize::MAX),
-        )
+        .with_part_size(multipart.part_size.as_bytes())
+        .with_part_concurrency(usize::try_from(multipart.max_concurrency).unwrap_or(usize::MAX))
         // the commit class is the one that talks to the store for the longest,
         // so its deadline is the right ceiling for one store call
-        .with_store_timeout(std::time::Duration::from_millis(mount.deadlines.commit_ms))
+        .with_store_timeout(std::time::Duration::from_millis(deadlines.commit_ms))
         // documented escape hatch, off by default: writing without a condition
-        // on an endpoint that never confirmed one is last-writer-wins
-        .with_unconditional_commits(mount.unconditional_commits)
+        // on an endpoint that never confirmed one is last-writer-wins. a pool
+        // never needs it -- every pool write carries a condition -- so it stays
+        // off there whatever the document says
+        .with_unconditional_commits(mount.is_some_and(|mount| mount.unconditional_commits))
         // a stale index hands out a stale size and an etag nobody holds;
         // the ttl is what keeps this from being one head per file open
-        .with_revalidate_on_open(mount.revalidate_on_open)
-        .with_revalidate_ttl(std::time::Duration::from_millis(mount.revalidate_ttl_ms))
+        .with_revalidate_on_open(mount.is_none_or(|mount| mount.revalidate_on_open))
+        .with_revalidate_ttl(std::time::Duration::from_millis(
+            mount.map_or(s3drive_config::mount::DEFAULT_REVALIDATE_TTL_MS, |mount| {
+                mount.revalidate_ttl_ms
+            }),
+        ))
         // a conflict is copied here before anything is dropped or overwritten,
         // and the document says who wins when nobody is asked
-        .with_conflicts(layout.conflicts(name), conflict_policy(mount.on_conflict))
+        .with_conflicts(
+            layout.conflicts(name),
+            conflict_policy(mount.map_or(OnConflict::Manual, |mount| mount.on_conflict)),
+        )
 }
 
 /// The document's conflict policy in the engine's terms.

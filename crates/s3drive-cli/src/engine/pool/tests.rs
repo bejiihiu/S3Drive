@@ -1,0 +1,359 @@
+//! The pool's assembly, over a fake member fleet: no live mount, no network.
+//!
+//! Every test here builds the same three things the mount path builds -- a
+//! catalog, a fleet of members and the capacity view -- and then asks one
+//! question of the result. The members are [`FakeMember`]s: they implement the
+//! whole `ObjectStore` seam, and a test can leave the catalog exactly as a crash
+//! would.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use s3drive_capacity::CapacityMode;
+use s3drive_catalog::federation::journal::{self, NewIntent};
+use s3drive_catalog::federation::{JournalOp, PoolCatalog, PoolMeta};
+use s3drive_config::{ByteSize, Config, PoolConfig};
+use s3drive_core::{ObjectKey, WriteCondition};
+use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
+use s3drive_federation::CapacitySource as _;
+use s3drive_namespace::ManagedConfig;
+use s3drive_pool::MemberId;
+use s3drive_storage::{ObjectStore, PutRequest};
+use s3drive_testkit::TestDir;
+use s3drive_winfsp::volume::VolumeCapacity as _;
+use tokio_util::sync::CancellationToken;
+
+use super::{Capacity, IndexPaths, Member, open_catalog, open_intents};
+use crate::engine::Layout;
+use crate::recovery::Recovery;
+
+/// The instant every test stamps its catalog with.
+const NOW: u64 = 1_000_000;
+
+/// A pool of two members, each with `limit` bytes (or none at all).
+fn document(limit: Option<u64>) -> PoolConfig {
+    let limit = limit.map_or_else(String::new, |bytes| format!("capacity_limit = {bytes}\n"));
+    let text = format!(
+        r#"
+name = "bulk"
+drive_letter = "U:"
+consistency = "exclusive"
+
+[capacity]
+mode = "quota"
+
+[metadata]
+member = "aws"
+
+[[members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "pool-aws"
+{limit}
+[members.capabilities]
+conditional_writes = "confirmed"
+
+[[members]]
+id = "cold"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "pool-cold"
+{limit}
+[members.capabilities]
+conditional_writes = "confirmed"
+"#
+    );
+    let document: PoolConfig = toml::from_str(&text).unwrap();
+    document.validate().unwrap();
+    document
+}
+
+struct Fixture {
+    catalog_path: std::path::PathBuf,
+    catalog: Arc<Mutex<PoolCatalog>>,
+    aws: Arc<FakeMember>,
+    cold: Arc<FakeMember>,
+    capacity: Arc<Capacity>,
+    store: s3drive_federation::FederatedStore,
+    /// Last field on purpose: the catalog's connection has to be dropped before
+    /// the directory can be removed on Windows (`os error 32` otherwise).
+    dir: TestDir,
+}
+
+impl Fixture {
+    fn new(limit: Option<u64>) -> Self {
+        let document = document(limit);
+        let pool = document.to_pool().unwrap();
+        let dir = TestDir::new("cli-pool-mount");
+        let catalog_path = dir.join("pools/bulk/catalog.db");
+        let catalog = open_catalog(&catalog_path, "bulk", NOW).unwrap();
+
+        let aws = Arc::new(FakeMember::new(MemberProfile::new("aws").domain("aws")));
+        let cold = Arc::new(FakeMember::new(MemberProfile::new("cold").domain("cold")));
+        let fleet = vec![
+            Member {
+                spec: pool.member(&id("aws")).unwrap().clone(),
+                store: Arc::clone(&aws) as Arc<dyn ObjectStore>,
+            },
+            Member {
+                spec: pool.member(&id("cold")).unwrap().clone(),
+                store: Arc::clone(&cold) as Arc<dyn ObjectStore>,
+            },
+        ];
+        let capacity = Arc::new(Capacity::new(Arc::clone(&catalog), &pool));
+        let paths = Arc::new(IndexPaths::new(&ManagedConfig::default()));
+        let store = super::store(
+            pool,
+            Arc::clone(&catalog),
+            Arc::clone(&capacity),
+            fleet,
+            paths,
+            NOW,
+        )
+        .unwrap();
+        Self {
+            catalog_path,
+            catalog,
+            aws,
+            cold,
+            capacity,
+            store,
+            dir,
+        }
+    }
+
+    /// One object through the seam, the way a commit would write it.
+    async fn put(&self, key: &str, bytes: &[u8]) {
+        let object = ObjectKey::new(key).unwrap();
+        let mut request = PutRequest::new(object, Bytes::copy_from_slice(bytes));
+        // every pool write carries a condition: the fake members honour it
+        request.condition = WriteCondition::CreateNew;
+        self.store
+            .put(request, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    /// The wreckage a crash leaves: an intent that was written and never
+    /// finished, on a key no member holds.
+    fn leave_an_open_intent(&self) {
+        self.catalog
+            .lock()
+            .unwrap()
+            .write(|tx| {
+                journal::begin_intent(
+                    tx,
+                    NewIntent::new(JournalOp::Place, "objects/one")
+                        .sized(400)
+                        .destination("aws")
+                        .destination_physical("objects/one"),
+                    NOW,
+                )
+            })
+            .unwrap();
+    }
+
+    /// How many members the catalog's registry knows.
+    fn registered(&self) -> usize {
+        self.catalog.lock().unwrap().members().unwrap().len()
+    }
+}
+
+fn id(raw: &str) -> MemberId {
+    MemberId::new(raw).unwrap()
+}
+
+fn config() -> Config {
+    Config::default()
+}
+
+/// The document reaches the store: one adapter per member, all of them
+/// registered in the catalog the store routes through.
+#[test]
+fn a_pool_document_becomes_a_store_over_every_member() {
+    let fixture = Fixture::new(Some(1_000));
+    assert_eq!(fixture.store.members().count(), 2);
+    // `build` is the door that registers members; `locations.member_id` is a
+    // foreign key into this table, so a pool that could not register itself
+    // would refuse its first copy
+    assert_eq!(fixture.registered(), 2);
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        fixture.put("objects/one", &[7u8; 400]).await;
+        // one copy, on one member -- never the same key on both
+        assert_eq!(fixture.aws.object_count() + fixture.cold.object_count(), 1);
+    });
+}
+
+/// The number Windows shows as free is the admission budget, not the total: the
+/// two are equal only on an empty pool, which is exactly the lie a fixed source
+/// would tell forever.
+#[test]
+fn the_capacity_view_reports_the_budget_and_not_the_total() {
+    let fixture = Fixture::new(Some(1_000));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        fixture.put("objects/one", &[7u8; 400]).await;
+
+        // 2 members x 1000 bytes promised, 400 used: total 2000, free 1600.
+        // The view is read first because the atomics are refreshed by a store
+        // call or by a query older than the refresh window -- which is the whole
+        // rule: no timer, and never a number from the future.
+        let view = fixture.capacity.view(NOW).unwrap();
+        assert_eq!(view.totals.total, Some(2_000));
+        assert_eq!(view.totals.free, 1_600);
+        assert_eq!(view.totals.used, 400);
+        assert_eq!(fixture.capacity.total(), 2_000);
+        assert_eq!(fixture.capacity.free(), 1_600);
+    });
+}
+
+/// A pool that states no total shows `0` free and says why, once, at mount. It
+/// never shows the members' bytes as free space: nothing promised them.
+#[test]
+fn a_pool_without_a_total_states_zero_free_and_warns() {
+    let fixture = Fixture::new(None);
+    assert_eq!(fixture.capacity.total(), 0, "no total was stated");
+    assert_eq!(fixture.capacity.free(), 0, "no total means no promise");
+
+    let notices = super::super::pool_notices("bulk", &fixture.capacity, false, NOW).unwrap();
+    let text = notices.join("");
+    assert!(
+        text.contains("no member of pool bulk states a capacity_limit"),
+        "{text}"
+    );
+    assert!(text.contains("0 bytes free"), "{text}");
+    assert!(
+        text.contains("pool member update bulk"),
+        "the warning says how to fix it: {text}"
+    );
+}
+
+/// A member the document points at a key file that is not there is refused by
+/// name and with the path: signing as somebody else is a data-loss bug, so this
+/// never falls back to whatever the SDK chain finds.
+#[test]
+fn a_member_whose_sealed_keys_are_missing_is_refused_by_name() {
+    let dir = TestDir::new("cli-pool-mount-keys");
+    let mut document = document(Some(1_000));
+    let missing = dir.join("credentials/aws.dpapi");
+    document.members[0].credentials_file = Some(missing.clone());
+    let pool = document.to_pool().unwrap();
+
+    let error = match super::members("bulk", &document, &pool, &config(), dir.path()) {
+        Err(error) => error,
+        Ok(_) => panic!("a member with no key file must be refused"),
+    };
+    let text = error.to_string();
+    assert!(text.contains("aws"), "{text}");
+    assert!(text.contains(&missing.display().to_string()), "{text}");
+    assert!(text.contains("use_installer_credentials"), "{text}");
+    assert_eq!(
+        error.exit_code(),
+        crate::EXIT_INCOMPLETE_STEPS,
+        "a pool that cannot be assembled exits 4, never as a mounted volume"
+    );
+}
+
+/// A journal row an earlier mount left open is what the recovery pass is for:
+/// it runs before the drive letter exists, and it settles the row.
+#[test]
+fn recovery_settles_the_pool_journal_before_the_volume_exists() {
+    let fixture = Fixture::new(Some(1_000));
+    fixture.leave_an_open_intent();
+    assert_eq!(open_intents(&fixture.catalog_path).unwrap(), 1);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // the pass settles what nobody has touched for a minute, so "now" is the
+    // real clock and the intent above is old by then
+    let report = runtime
+        .block_on(super::super::pool_settle(
+            &fixture.store,
+            crate::pool::now_ms(),
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+    assert!(report.contains("1 intent(s) seen"), "{report}");
+    assert_eq!(
+        open_intents(&fixture.catalog_path).unwrap(),
+        0,
+        "the journal is settled"
+    );
+}
+
+/// A catalog that will not open is exit 4 with the path in the message: the
+/// mount stops there, because a pool with no catalog addresses nothing.
+#[test]
+fn a_catalog_that_will_not_open_is_an_exit_four_failure() {
+    let dir = TestDir::new("cli-pool-mount-badcatalog");
+    let path = dir.join("pools/bulk/catalog.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"this is not a sqlite file").unwrap();
+
+    let error = open_catalog(&path, "bulk", NOW).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(&path.display().to_string()), "{text}");
+    assert!(text.contains("could not be opened"), "{text}");
+    assert_eq!(error.exit_code(), crate::EXIT_INCOMPLETE_STEPS);
+}
+
+/// `--readonly` settles nothing, so a catalog an earlier mount left
+/// half-written is refused by count instead of being mounted over.
+#[test]
+fn a_read_only_mount_refuses_a_catalog_with_unsettled_work() {
+    let fixture = Fixture::new(Some(1_000));
+    fixture.leave_an_open_intent();
+
+    let document = document(Some(1_000));
+    let layout = Layout::under(fixture.dir.path());
+    // the catalog the mount would open is the fixture's, so point the layout at
+    // the same file
+    let error = crate::engine::Prepared::new("bulk", &document, &config(), &layout, true, NOW)
+        .err()
+        .expect("a read-only mount over an open journal is refused");
+    let text = error.to_string();
+    assert!(text.contains("1 unfinished operation"), "{text}");
+    assert!(text.contains("--readonly"), "{text}");
+    assert_eq!(error.exit_code(), crate::EXIT_INCOMPLETE_STEPS);
+}
+
+/// The mode survives the assembly: a `virtual` pool's total is the operator's
+/// limit, not the members' sum.
+#[test]
+fn a_virtual_pool_claims_the_limit_the_operator_set() {
+    let mut document = document(Some(1_000));
+    document.capacity.mode = CapacityMode::Virtual;
+    document.capacity.limit = Some(ByteSize::from_bytes(700));
+    // nothing is registered in this in-memory catalog, so the overcommit check
+    // (a claim above what the members declare) has nothing to compare against:
+    // the operator said so, and the mode is exercised for its arithmetic
+    document.capacity.allow_overcommit = true;
+    document.validate().unwrap();
+    let pool = document.to_pool().unwrap();
+    let catalog = Arc::new(Mutex::new(
+        PoolCatalog::open_in_memory(PoolMeta::new("bulk"), NOW).unwrap(),
+    ));
+    let capacity = Capacity::new(Arc::clone(&catalog), &pool);
+    let view = capacity.view(NOW).unwrap();
+    assert_eq!(view.totals.total, Some(700), "the claim is the total");
+    assert_eq!(capacity.total(), 700);
+    // `free` is 0 here because this catalog has no members registered, and a
+    // pool with no member has no room: the arithmetic is the catalog's, and the
+    // budget test above is the one with bytes in it
+    assert_eq!(view.totals.free, 0);
+}
+
+/// A read-only mount brings nothing up: it is the CLI's `Recovery::Off` pass and
+/// no lock, which is why the "unsettled catalog" refusal above is the only safe
+/// answer for a dirty one.
+#[test]
+fn a_read_only_mount_settles_nothing() {
+    let fixture = Fixture::new(Some(1_000));
+    fixture.leave_an_open_intent();
+    // the mount path turns `--readonly` into "settle nothing"; the count is what
+    // it refuses on, and this is the same count
+    assert_eq!(open_intents(&fixture.catalog_path).unwrap(), 1);
+    assert!(!Recovery::Off.settles());
+}
