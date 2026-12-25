@@ -13,7 +13,7 @@ same file serves the interactive commands.
 | `mount` / `unmount` | implemented. Real mounting needs a build with the `winfsp-host` feature and WinFsp 2.2 installed; a build without the feature ends the command with the "engine not linked" exit code (3) and a hint to rebuild |
 | Interactive installer wizard | `s3drive setup` runs the wizard from the `s3drive-installer` crate (install, reconfigure, repair, uninstall, unattended install). It is hidden from `s3drive --help` because setup is the thing a new user runs, and a copy of the exe named `installer.exe` reaches the same code |
 | Updating | `s3drive update check` / `s3drive update apply` from the `s3drive-updater` crate: exit 10 when a newer release exists |
-| Metrics | `s3drive metrics` prints this process's Prometheus scrape text; `--serve ADDR` exposes it as `/metrics`. Both need a build with the `metrics` feature — see [Reading metrics](#reading-metrics) |
+| Metrics | `s3drive metrics` prints this process's Prometheus scrape text; `--serve ADDR` exposes it as `/metrics`; `s3drive mount --metrics-listen ADDR` serves a live volume's counters from inside the mounting process. All need a build with the `metrics` feature - see [Reading metrics](#reading-metrics) |
 
 Exit codes are part of the contract, because scripts and scheduled tasks
 branch on them:
@@ -58,7 +58,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |
 | `s3drive service autostart enable\|disable\|status` | Control the per-user logon task | the logon task is the only mode that can mount a drive letter; session 0 has none |
-| `s3drive mount [NAME] [--all] [--sweep] [--no-recover]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); needs the `winfsp-host` feature |
+| `s3drive mount [NAME] [--all] [--sweep] [--no-recover] [--metrics-listen ADDR [--allow-remote]]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); `--metrics-listen` serves the live volume's `/metrics` from this process (see [Reading metrics](#reading-metrics)); needs the `winfsp-host` feature |
 | `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; `--all` does that for every configured mount, one line each; same feature requirement as `mount` |
 | `s3drive mounts` | What is mounted in this session: name, letter, `up` / `not mounted` / `broken`, and one line per configured mount | read-only, asks the per-mount stop event and the drive letter; no thread, no timer |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
@@ -289,6 +289,7 @@ off).
 | (none) | settle the journal, count the leftovers, finish the interrupted writes |
 | `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
 | `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
+| `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Refused under `--all`, where every volume is a process of its own - see [Reading metrics](#reading-metrics) |
 
 The bucket is optional throughout: everything except aborting remote
 uploads is local work, so a mount whose endpoint is unreachable still
@@ -446,11 +447,28 @@ this build" — and exits 0, so a script probing the surface does not read a
 build choice as a failure.
 
 One thing to keep in mind: metrics live in a process, not on disk. `mount`
-installs the recorder before it opens the engine, but it serves nothing, so
-what `metrics --serve` answers is *that* process's registry. Scraping a
-running mount needs an endpoint inside the mounting process, which this
-build does not have — see
-[observability](observability.md#turning-it-on) for where the pieces sit.
+installs the recorder before it opens the engine, and can serve it from the
+same process:
+
+```console
+> s3drive mount production --metrics-listen 127.0.0.1:9101
+...
+mounted production on S: (4 dispatcher threads, 32 concurrent operations)
+serving metrics on http://127.0.0.1:9101/metrics
+  waiting for `s3drive unmount production` or Ctrl+C
+```
+
+That endpoint is the live volume's counters - read/write bytes and rates,
+cache hits and misses, commits and their latency, in-flight operations, the
+upload queue - answered by the mounting process itself. It has the same rules
+as `--serve`: `/metrics` only, loopback unless `--allow-remote`, refused (with
+exit 1) on a non-loopback address without the flag, and stopped by the same
+`unmount` or Ctrl+C that ends the mount. It is the one background thread in a
+mounting process and only exists when the flag is given. `mount --all` starts
+one process per volume and therefore refuses the flag; mount a volume by name
+with its own address. See
+[observability](observability.md#watching-a-mounted-volume) for the catalogue
+and the thread/shutdown story.
 
 ## Provider capabilities and keys
 

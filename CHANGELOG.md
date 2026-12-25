@@ -15,6 +15,15 @@ version bump and the tag ship together — see
 
 ### Added
 
+- Live metrics of a mounted volume (`s3drive-cli`, behind the `metrics`
+  feature): `s3drive mount --metrics-listen ADDR` answers `GET /metrics`
+  from inside the mounting process, on one named thread that exists only
+  when the flag is given and stops with the unmount; the endpoint binds
+  loopback unless `--allow-remote` is passed. The file engine now reports
+  bytes read and written, read/write operation counts, io and metadata
+  latency histograms, and the upload queue depth and parts on the wire
+  (`s3drive-fs`). See
+  [docs/observability.md](docs/observability.md#watching-a-mounted-volume).
 - Multi-volume mounts (`s3drive-cli`): `s3drive mount --all` is a launcher
   that starts one `s3drive mount <name>` process per enabled mount, holds
   them in a Job Object that kills them with it, checks their start-up for a

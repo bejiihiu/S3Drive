@@ -125,10 +125,64 @@ scrape_configs:
 ```
 
 The endpoint belongs to the process that runs it: a registry is memory, not a
-file. `s3drive mount` records while it runs but serves nothing, so scraping a
-mounted volume's counters needs an endpoint inside the mounting process — not
-in this build. Until then `--serve` is for a process that is itself worth
-watching, and `render()` stays available programmatically, which is all a test
+file. `--serve` is for a process that is itself worth watching; `render()` stays
+available programmatically, which is all a test or an embedding application
+needs. To watch a *volume*, the endpoint has to live inside the mounting
+process - see below.
+
+### Watching a mounted volume
+
+A mount is the process worth scraping: it is the one holding the cache, the
+staging files and the bucket traffic. Ask for an endpoint while mounting:
+
+```console
+> s3drive mount production --metrics-listen 127.0.0.1:9101
+settling the work an earlier run left behind in production (Ctrl+C gives up)
+...
+mounted production on S: (4 dispatcher threads, 32 concurrent operations)
+serving metrics on http://127.0.0.1:9101/metrics
+  waiting for `s3drive unmount production` or Ctrl+C
+
+> curl -s http://127.0.0.1:9101/metrics | grep -E 'bytes_(read|written)|upload'
+```
+
+Rules, all of them deliberate:
+
+- **One flag, one process.** `--metrics-listen` names the endpoint of the
+  volume that process mounts. `mount --all` starts one process per volume, so
+  it refuses the flag; mount each volume by name with its own address.
+- **Loopback unless told otherwise.** A non-loopback address without
+  `--allow-remote` is refused before the engine opens, with the same sentence
+  `s3drive metrics --serve` uses. There is still no authentication: the flag
+  is for an operator who means to expose it.
+- **It fails before the drive letter.** The address is bound before the engine
+  is built, so a taken port is a plain mount error and never a volume that
+  comes up without the endpoint it asked for.
+- **It stops with the unmount.** The accept loop watches a shutdown signal;
+  `s3drive unmount` (or Ctrl+C) takes the volume down, then the endpoint, then
+  the command returns. A process that dies another way stops it too - the
+  thread never outlives the endpoint value.
+- **It is the one background thread, and only opt-in.** A mount without the
+  flag starts no thread and no runtime for metrics, exactly as before. With
+  the flag, the thread runs the same current-thread runtime and accept loop
+  `metrics --serve` uses, and is idle (no timer, no wakeup) between scrapes.
+- **It needs a `metrics` build.** Without the feature the flag is refused
+  rather than ignored: mounting without the endpoint that was asked for would
+  be a quiet lie.
+
+`GET /metrics` answers exactly as `s3drive metrics --serve` does (200,
+`text/plain; version=0.0.4`, everything else 404), from the same registry, and
+counts itself in `s3drive_cli_scrapes_total`.
+
+```yaml
+# prometheus.yml - one target per mounted volume
+scrape_configs:
+  - job_name: s3drive-volume
+    static_configs:
+      - targets: ["127.0.0.1:9101"]
+```
+
+`render()` stays available programmatically, which is all a test
 or an embedding application needs.
 
 ### What is deliberately not here
@@ -145,8 +199,9 @@ or an embedding application needs.
   someone calls `Prometheus::upkeep()`. Rendering needs no upkeep; a process with
   a long-running histogram calls it from a loop it already runs. The CLI
   endpoint does not arm one either: a scrape renders, it does not sweep.
-- **No thread, no timer, no wakeup** anywhere else in this path. `mount` gains
-  no thread either: it installs a recorder and goes on mounting.
+- **No thread, no timer, no wakeup** anywhere else in this path. `mount` starts
+  no metrics thread unless `--metrics-listen` names one, and that thread ends
+  with the volume (see above).
 
 ## The metric catalogue
 
@@ -181,13 +236,35 @@ and reads run from L1 and the network).
 
 | Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `s3drive_fs_opens_total` | counter | — | files opened (by path or by entry id) |
-| `s3drive_fs_commits_total` | counter | — | commits that finished; a flush of a clean file is not one |
-| `s3drive_fs_commit_seconds` | histogram (s) | — | wall time of one commit attempt, failed attempts included |
-| `s3drive_fs_conflicts_total` | counter | — | writes refused because the object moved under the base revision |
+| `s3drive_fs_opens_total` | counter | - | files opened (by path or by entry id) |
+| `s3drive_fs_commits_total` | counter | - | commits that finished; a flush of a clean file is not one |
+| `s3drive_fs_commit_seconds` | histogram (s) | - | wall time of one commit attempt, failed attempts included |
+| `s3drive_fs_conflicts_total` | counter | - | writes refused because the object moved under the base revision |
 | `s3drive_fs_errors_total` | counter | `class` | failures by class |
 | `s3drive_fs_recovery_outcomes_total` | counter | `outcome` | what an offline recovery scan settled |
-| `s3drive_fs_in_flight_ops` | gauge | — | reads and writes in flight right now |
+| `s3drive_fs_in_flight_ops` | gauge | - | reads and writes in flight right now |
+| `s3drive_fs_bytes_read_total` | counter | - | bytes handed back by content reads |
+| `s3drive_fs_bytes_written_total` | counter | - | bytes taken in by content writes |
+| `s3drive_fs_read_ops_total` | counter | - | content reads that came back |
+| `s3drive_fs_write_ops_total` | counter | - | content writes that came back |
+| `s3drive_fs_io_seconds` | histogram (s) | - | wall time of one content read or write, failed ones included |
+| `s3drive_fs_metadata_seconds` | histogram (s) | - | wall time of one metadata lookup against the index |
+| `s3drive_fs_upload_queue_depth` | gauge | - | commits inside the engine that have not finished uploading |
+| `s3drive_fs_uploads_active` | gauge | - | multipart parts on the wire right now |
+
+Rates that read straight off this table: `rate(bytes_written_total[1m])` is the
+volume's write throughput, `rate(bytes_read_total[1m])` its read throughput,
+`read_ops`/`write_ops` the operation rates, `upload_queue_depth` how many files
+are queued to go up and `uploads_active` how many parts are actually moving.
+Bytes are counted where the handle serves them, so the engine's own reads
+during a commit (assembling a part out of staging) are not reported as somebody
+reading the volume - a write is not a read.
+
+`io_seconds` covers the handle-facing read and write, `metadata_seconds` the
+index lookups behind them (a path resolve or an entry fetch). Both record every
+attempt, failed ones included, so `count(io_seconds)` is "operations attempted"
+and `read_ops + write_ops` is "operations that came back". The three latency
+histograms share one fixed bucket list (`SECONDS_BUCKETS`).
 
 `class` values: `conflict`, `storage`, `metadata`, `index`, `cache`, `core`,
 `io`, `corrupt`, `request`, `cancelled`, `timeout`, `unsupported`. The set is
@@ -257,10 +334,12 @@ surface is safe to leave on:
 - With `metrics --serve` running: one runtime and one accept loop on the
   command's own thread, alive only while the flag is given. It answers one
   request at a time and waits on the socket otherwise; no timer runs between
-  requests.
+  requests. `mount --metrics-listen` is the same loop on one named thread,
+  alive while that volume is mounted.
 - The in-flight gauge is an RAII guard: it goes up when a read or a write starts
   and comes down when that call's future is dropped, including on cancel and on
-  early return.
+  early return. The upload queue depth and the parts-on-the-wire gauge work the
+  same way, so a commit that fails or is cancelled takes its count back.
 
 ## How this is tested
 
@@ -275,7 +354,15 @@ surface is safe to leave on:
   `AlreadyInstalled` failure; the endpoint on an ephemeral loopback port answers
   `GET /metrics` with 200, the exposition content type and the whole body, and
   404 for another path; a wildcard address is refused without `--allow-remote`.
+- The background endpoint a mount uses is tested directly, without WinFsp: it
+  is spawned on an ephemeral loopback port, a scrape comes back with this
+  process's samples (an `s3drive_fs_*` family included), `shutdown()` joins the
+  thread and the port stops answering, and a wildcard address is refused
+  without the flag. `mount --all` with `--metrics-listen` is refused before
+  anything starts.
 - Each counting crate has one test with the feature on that drives its real path
   (cache counters, an actual commit through the engine harness, a recovery pass,
   an apply cycle) and asserts the sample, so a hook that stops firing fails a
-  test instead of quietly flat-lining a dashboard.
+  test instead of quietly flat-lining a dashboard. The engine test also checks
+  the byte counts, the io/metadata histograms and that both upload gauges come
+  back to zero after a commit.
