@@ -135,6 +135,9 @@ pub struct CacheSummary {
     pub dirty_entries: usize,
     /// Blocks flagged pinned.
     pub pinned_entries: usize,
+    /// Data bytes held by pinned blocks: what the cache keeps on purpose, and
+    /// therefore what the disk budget spends without being able to reclaim it.
+    pub pinned_bytes: u64,
     /// Sidecars that failed validation.
     pub malformed_entries: usize,
     /// Data files with no sidecar.
@@ -407,6 +410,7 @@ fn cache_from(
             summary.total_bytes = report.total_bytes;
             summary.dirty_entries = report.dirty_entries;
             summary.pinned_entries = report.pinned_entries;
+            summary.pinned_bytes = report.pinned_bytes;
             summary.malformed_entries = report.malformed_entries;
             summary.orphan_data_files = report.orphan_data_files;
         }

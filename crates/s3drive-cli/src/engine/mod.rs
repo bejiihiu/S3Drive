@@ -220,9 +220,9 @@ async fn build(
     let cache = open_cache(name, config, mount, index.clone(), Arc::clone(&store)).await?;
 
     let engine = FileEngine::with_shared_index(
-        index,
+        index.clone(),
         store,
-        cache,
+        Arc::clone(&cache),
         engine_config(name, mount, layout),
         cancel.clone(),
     )
@@ -237,6 +237,14 @@ async fn build(
         startup.record_scan(engine.recover().await?);
     }
 
+    // a pinned path is warmed and then held: pins mean "keep this local", so
+    // the mount is the one moment the cache can go and get it. Runs after
+    // recovery, because a crash-settled journal is the more urgent work, and
+    // before the letter exists, so a read never races the warm-up.
+    let mut notices: Vec<String> =
+        crate::pins::apply(name, mount, config, &cache, &index, &cancel).await;
+    notices.extend(provider::unproven_notice(name, mount));
+
     // the volume date Windows shows is the root entry's creation time, which is
     // a real value and not a magic constant
     let root_created = engine.getattr_by_id(EntryId::root()).await?.created_at;
@@ -247,7 +255,7 @@ async fn build(
             cancel,
             root_created,
             lock: None,
-            notices: provider::unproven_notice(name, mount).into_iter().collect(),
+            notices,
         },
         startup,
     })
@@ -259,7 +267,7 @@ async fn build(
 /// The profile is not a detail: an endpoint nobody confirmed refuses every
 /// write that needs a condition, so what the document says here decides
 /// whether the volume can write at all.
-fn open_store(
+pub(crate) fn open_store(
     name: &str,
     mount: &MountConfig,
     config: &Config,
@@ -283,7 +291,7 @@ fn open_store(
 }
 
 /// The block cache for one mount, over the same index and store as the engine.
-async fn open_cache(
+pub(crate) async fn open_cache(
     name: &str,
     config: &Config,
     mount: &MountConfig,

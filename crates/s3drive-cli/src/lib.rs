@@ -19,6 +19,7 @@ pub mod exclusive;
 pub mod metrics;
 pub mod mount;
 pub mod paths;
+pub mod pins;
 pub mod provider;
 pub mod recovery;
 pub mod service;
@@ -122,13 +123,130 @@ fn run_cache(command: CacheCommand, config_path: &Path) -> Result<Outcome, CliEr
         CacheCommand::Inspect { dir } => {
             let root = cache_root(dir.as_deref(), config_path)?;
             print!("{}", cache::inspect_report(&root)?);
+            Ok(Outcome::DONE)
         }
         CacheCommand::Clear { dir, yes } => {
             let root = cache_root(dir.as_deref(), config_path)?;
             print!("{}", cache::clear_report(&root, yes)?);
+            Ok(Outcome::DONE)
+        }
+        CacheCommand::Pin { path, mount } => run_pin(&path, mount.as_deref(), true, config_path),
+        CacheCommand::Unpin { path, mount } => run_pin(&path, mount.as_deref(), false, config_path),
+        CacheCommand::Prefetch { path, mount } => {
+            run_prefetch(&path, mount.as_deref(), config_path)
         }
     }
-    Ok(Outcome::DONE)
+}
+
+/// The mount a cache verb acts on: the named one, or the only one configured.
+fn pick_mount(
+    config: &s3drive_config::Config,
+    config_path: &Path,
+    name: Option<&str>,
+) -> Result<(String, s3drive_config::MountConfig), CliError> {
+    if let Some(name) = name {
+        return match config.mounts.get(name) {
+            Some(mount) => Ok((name.to_owned(), mount.clone())),
+            None => Err(CliError::message(format!(
+                "no mount named {name:?} in {}; configured: {}",
+                config_path.display(),
+                configured_names(config)
+            ))),
+        };
+    }
+    match config.mounts.len() {
+        0 => Err(CliError::message(format!(
+            "{} has no mounts configured",
+            config_path.display()
+        ))),
+        1 => {
+            let (name, mount) = config
+                .mounts
+                .iter()
+                .next()
+                .map(|(name, mount)| (name.clone(), mount.clone()))
+                .ok_or_else(|| {
+                    CliError::message(format!(
+                        "{} has no mounts configured",
+                        config_path.display()
+                    ))
+                })?;
+            Ok((name, mount))
+        }
+        _ => Err(CliError::message(format!(
+            "several mounts are configured ({}); name the one to act on with --mount",
+            configured_names(config)
+        ))),
+    }
+}
+
+fn configured_names(config: &s3drive_config::Config) -> String {
+    if config.mounts.is_empty() {
+        return "none".to_owned();
+    }
+    config.mounts.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+
+/// `cache pin` / `cache unpin`. Both work straight on the block directory, so
+/// a volume does not have to be mounted -- which is the moment somebody has
+/// time to decide what to keep.
+///
+/// A pin that matched no cached block ends with the "incomplete steps" code:
+/// the command ran, but the file is not kept, and a script has to be able to
+/// tell that from success. Unpinning nothing is a success: there is nothing to
+/// undo.
+fn run_pin(
+    path: &str,
+    mount: Option<&str>,
+    pin: bool,
+    config_path: &Path,
+) -> Result<Outcome, CliError> {
+    let config = config::load(config_path)?;
+    let (name, mount) = pick_mount(&config, config_path, mount)?;
+    let root = cache::resolve_root(None, Some(&config.cache.directory));
+    let layout = engine::Layout::machine();
+    let action = if pin {
+        s3drive_cache::PinAction::Pin
+    } else {
+        s3drive_cache::PinAction::Unpin
+    };
+    let (text, complete) = pins::offline(&name, &mount, &layout, &root, path, action)?;
+    print!("{text}");
+    Ok(if complete {
+        Outcome::DONE
+    } else {
+        Outcome::new(EXIT_INCOMPLETE_STEPS)
+    })
+}
+
+/// `cache prefetch`. Needs the bucket, so it opens the store and a cache engine
+/// for the length of the run: the same fetcher, block size and budgets a mount
+/// would use, driven once and cancellable by Ctrl+C.
+fn run_prefetch(path: &str, mount: Option<&str>, config_path: &Path) -> Result<Outcome, CliError> {
+    let config = config::load(config_path)?;
+    let (name, mount) = pick_mount(&config, config_path, mount)?;
+    let layout = engine::Layout::machine();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            CliError::message(format!("the local runtime could not start: {error}"))
+        })?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let tripped = cancel.clone();
+    runtime.spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        tripped.cancel();
+    });
+    let (text, complete) = runtime.block_on(pins::prefetch(
+        &name, &mount, &config, &layout, path, &cancel,
+    ))?;
+    print!("{text}");
+    Ok(if complete {
+        Outcome::DONE
+    } else {
+        Outcome::new(EXIT_INCOMPLETE_STEPS)
+    })
 }
 
 /// Both `status` shapes: the engine block comes from the on-disk state, so a

@@ -197,6 +197,31 @@ pub enum CacheCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Keep a path's cached blocks: eviction stops at them.
+    Pin {
+        /// Path inside the mount (a file, or a directory for every file under
+        /// it). Logical paths use `/`: `photos/2024`.
+        path: String,
+        /// Mount to act on; optional when only one is configured.
+        #[arg(long, value_name = "NAME")]
+        mount: Option<String>,
+    },
+    /// Hand a path's pinned blocks back to eviction.
+    Unpin {
+        /// Path inside the mount, as spelled for `pin`.
+        path: String,
+        /// Mount to act on; optional when only one is configured.
+        #[arg(long, value_name = "NAME")]
+        mount: Option<String>,
+    },
+    /// Fetch a path's blocks into the cache before something reads them.
+    Prefetch {
+        /// Path inside the mount, as spelled for `pin`.
+        path: String,
+        /// Mount to act on; optional when only one is configured.
+        #[arg(long, value_name = "NAME")]
+        mount: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -440,6 +465,50 @@ mod tests {
             }
             other => panic!("expected cache clear, got {other:?}"),
         }
+    }
+
+    /// The three pinning verbs take a logical path and an optional mount name:
+    /// the name is only needed when the document holds several mounts.
+    #[test]
+    fn cache_pin_unpin_prefetch_parse() {
+        let pin = Cli::try_parse_from(["s3drive", "cache", "pin", "photos/2024"]).unwrap();
+        match pin.command {
+            Command::Cache(CacheCommand::Pin { path, mount }) => {
+                assert_eq!(path, "photos/2024");
+                assert!(mount.is_none());
+            }
+            other => panic!("expected cache pin, got {other:?}"),
+        }
+
+        let unpin =
+            Cli::try_parse_from(["s3drive", "cache", "unpin", "docs/a.pdf", "--mount", "work"])
+                .unwrap();
+        match unpin.command {
+            Command::Cache(CacheCommand::Unpin { path, mount }) => {
+                assert_eq!(path, "docs/a.pdf");
+                assert_eq!(mount.as_deref(), Some("work"));
+            }
+            other => panic!("expected cache unpin, got {other:?}"),
+        }
+
+        let prefetch =
+            Cli::try_parse_from(["s3drive", "cache", "prefetch", "docs", "--mount", "work"])
+                .unwrap();
+        match prefetch.command {
+            Command::Cache(CacheCommand::Prefetch { path, mount }) => {
+                assert_eq!(path, "docs");
+                assert_eq!(mount.as_deref(), Some("work"));
+            }
+            other => panic!("expected cache prefetch, got {other:?}"),
+        }
+
+        // the path is the point of the verb: no path, no parse
+        assert_eq!(
+            Cli::try_parse_from(["s3drive", "cache", "pin"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
