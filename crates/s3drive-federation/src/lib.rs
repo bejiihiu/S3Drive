@@ -36,6 +36,16 @@
 //! `.await`. Rows are cloned out of it; nothing borrowed from the connection leaves
 //! the closure.
 //!
+//! Why that is the right trade here and not a smell: the engine calls this store from
+//! WinFsp dispatcher threads, and a dispatcher thread parks for the whole duration of
+//! the call it is serving. A blocking read of one connection therefore costs that
+//! thread's request and nothing else — while a lock held across an `.await` would
+//! stall every other request on the same runtime worker, which is the failure this
+//! rule exists to prevent. There are three ways in, and no fourth: [`CatalogHandle::read`]
+//! (`&Connection`), [`CatalogHandle::write`] (one `&mut Transaction`, one commit), and
+//! [`CatalogHandle::with_pool`] (`&mut PoolCatalog`, for the ledger's own `IMMEDIATE`
+//! transaction).
+//!
 //! ## What is not here
 //!
 //! No placement decision, no rebalancing, no repair, no analytics: this crate
@@ -63,14 +73,22 @@ use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_t
 use s3drive_catalog::federation::{
     FederationError, PoolCatalog, Result as CatalogResult, SyncReport, objects::ObjectError,
 };
-use s3drive_core::ObjectKey;
+use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_pool::{
     LifecycleError, MemberHealth, MemberId, MemberLifecycle, MemberRuntime, MemberSet, MemberSpec,
     Placement, Pool,
 };
 use s3drive_replication::MemberHealthMap;
-use s3drive_storage::{Capabilities, ObjectStore};
+use s3drive_storage::{
+    AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
+    CompleteMultipartRequest, CopyOutcome, CopyRequest, CreateMultipartOutcome,
+    CreateMultipartRequest, DeleteRequest, GetRangeOutcome, GetRangeRequest, HeadRequest,
+    ListPageOutcome, ListPartsOutcome, ListPartsRequest, ListRequest, ListUploadsOutcome,
+    ListUploadsRequest, ObjectStore, PutOutcome, PutRequest, StorageError, UploadPartOutcome,
+    UploadPartRequest, ensure_not_cancelled,
+};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 /// What the federation layer itself can fail with, as opposed to a member or the
 /// caller.
@@ -543,12 +561,6 @@ impl FederatedStore {
         self.paths.as_ref().and_then(|paths| paths.path_of(key))
     }
 
-    /// The capabilities this store may claim — worked out once, at construction.
-    #[must_use]
-    pub fn capabilities(&self) -> &Capabilities {
-        &self.caps
-    }
-
     /// The member every control object lives on.
     #[must_use]
     pub fn control_member(&self) -> &MemberId {
@@ -566,6 +578,167 @@ impl FederatedStore {
             .values()
             .map(|member| (member.id().clone(), member.health()))
             .collect()
+    }
+}
+
+/// The seam, complete: one method per `ObjectStore` call, each a route to the module that
+/// owns the behaviour.
+///
+/// Two things live here and nowhere else, because they are the trait's demands rather than
+/// one module's:
+///
+/// - **cancellation is answered before any work.** A token that fired while the call was
+///   waiting costs neither a catalog row nor a member request, and the token then travels
+///   down *unchanged* — the modules repeat the check at their own entry, and the seam
+///   allows no second cancellation mechanism (no ad-hoc flag in a request struct);
+/// - **one clock read per operation.** A module that needs `now_ms` reads it once and
+///   passes the value down; no path asks the host twice for one call.
+///
+/// Nothing is added on top: no retry, no probe, no decision. A method that grew arithmetic
+/// here would be a method that belongs in its module.
+impl ObjectStore for FederatedStore {
+    /// What the pool may claim, worked out once at construction.
+    ///
+    /// The engine trusts this answer and never probes, so it is a promise about routing
+    /// rather than about the members' own matrices — [`caps::synthesise`] says which member
+    /// fact each field is derived from and why a claim can be `confirmed` while the pool
+    /// holds a member that ignores conditions.
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        request: GetRangeRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<GetRangeOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            read::get_range(self, request, cancel).await
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        request: PutRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PutOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            write::put(self, request, cancel).await
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        request: HeadRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            read::head(self, request, cancel).await
+        })
+    }
+
+    fn list_page<'a>(
+        &'a self,
+        request: ListRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            listing::list_page(self, request, cancel).await
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        request: DeleteRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            write::delete(self, request, cancel).await
+        })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        request: CopyRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<CopyOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            listing::copy(self, request, cancel).await
+        })
+    }
+
+    fn create_multipart<'a>(
+        &'a self,
+        request: CreateMultipartRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<CreateMultipartOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::create_multipart(self, request, cancel).await
+        })
+    }
+
+    fn upload_part<'a>(
+        &'a self,
+        request: UploadPartRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<UploadPartOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::upload_part(self, request, cancel).await
+        })
+    }
+
+    fn complete_multipart<'a>(
+        &'a self,
+        request: CompleteMultipartRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<CompleteMultipartOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::complete_multipart(self, request, cancel).await
+        })
+    }
+
+    fn abort_multipart<'a>(
+        &'a self,
+        request: AbortMultipartRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::abort_multipart(self, request, cancel).await
+        })
+    }
+
+    fn list_parts<'a>(
+        &'a self,
+        request: ListPartsRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ListPartsOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::list_parts(self, request, cancel).await
+        })
+    }
+
+    /// The trait's default refuses by name; this store can do better, because the pool
+    /// knows its members and asks each of them.
+    fn list_uploads<'a>(
+        &'a self,
+        request: ListUploadsRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ListUploadsOutcome, StorageError>> {
+        Box::pin(async move {
+            ensure_not_cancelled(&cancel)?;
+            multipart::list_uploads(self, request, cancel).await
+        })
     }
 }
 
