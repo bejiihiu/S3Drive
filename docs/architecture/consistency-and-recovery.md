@@ -116,7 +116,10 @@ conflict against a base nobody holds.
 Three outcomes, and each is typed:
 
 - **the object moved** — size, revision and modified time are written into the
-  index and the caller sees the current object;
+  index and the caller sees the current object. The time is the bucket's own
+  `LastModified`, not the moment this mount noticed: a file somebody else wrote
+  last week reports last week, and the local clock is used only when the answer
+  carried no time at all;
 - **the object is gone** — `FsError::NotFound` (`STATUS_OBJECT_NAME_NOT_FOUND`
   to Windows). It is never an empty file: a vanished object reported as zero
   bytes is a silent data loss the person would act on. The entry itself stays
@@ -220,8 +223,9 @@ Two details that matter under crashes:
   cannot retroactively rewrite what an in-flight operation was
   uploading to.
 - a multipart commit records its upload id, part layout and accepted parts
-  on the same row (schema v3), which is what turns a crashed upload into a
-  resume — see [Multipart resume](#multipart-resume).
+  on the same row (schema v3; the parts themselves moved to their own table in
+  v4), which is what turns a crashed upload into a resume — see
+  [Multipart resume](#multipart-resume).
 - `recover_journal` finds every non-`cleaned` operation untouched since
   `stale_before`, bumps its retry count, and returns it. An operation
   stamped *in the future* — a clock that ran ahead and came back —
@@ -281,10 +285,11 @@ user's back.
 ### Multipart resume
 
 A multipart commit is the one shape that can be *continued*. The journal row
-carries, next to the operation, the provider `upload_id`, the layout the file
-was cut with (`object_size`, `part_size`) and the parts the provider accepted
-(`parts_done`: part number → etag, size, checksum). Nothing else has to
-survive, because everything else can be asked:
+carries, next to the operation, the provider `upload_id` and the layout the file
+was cut with (`object_size`, `part_size`); the parts the provider accepted live
+in `journal_parts`, one row per `(op_id, part_number)` with the etag, size and
+checksum the endpoint answered. Nothing else has to survive, because everything
+else can be asked:
 
 - **a failed part keeps the upload.** The parts that landed are exactly the
   work a retry should not repeat, so the commit returns the error and leaves
@@ -306,6 +311,25 @@ survive, because everything else can be asked:
 
 The staging file is untouched through all four paths: it is the only copy of
 the bytes, and resume is a promise about the *remote* half.
+
+#### Where the parts live
+
+`journal_parts` (schema v4) holds one row per accepted part —
+`(op_id, part_number)` as the key, then etag, size, checksum. v3 kept the same
+records as a JSON array in a column on the operation row, and that made
+recording a part a rewrite of the whole list: writing part N cost as much as the
+list it grew into, the total bytes written were quadratic, and the last part of a
+10 000-part object was a single ~1 MB `UPDATE`. As rows it is one ~60-byte
+upsert per part and the count does not enter the cost; a resume reads the set
+back with one `SELECT`, and the recovery scans read every operation's parts in
+one query rather than one per operation. The old `parts_done` column is emptied
+by the v3 → v4 migration (its contents backfilled into the table first) and never
+written again, so nothing can answer from a stale list.
+
+The rows are a *hint*, not the truth: a resume compares them against
+`ListParts` and re-sends whatever does not match. That is why an unreadable
+`parts_done` in an old database is ignored by the upgrade instead of failing the
+open — losing the list costs a re-upload of the parts, not a mount.
 
 #### The checksum on a complete
 
