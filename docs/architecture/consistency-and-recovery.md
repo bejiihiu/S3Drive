@@ -146,6 +146,9 @@ Two details that matter under crashes:
 - `begin_journal` snapshots the object key at open, so a later rename
   cannot retroactively rewrite what an in-flight operation was
   uploading to.
+- a multipart commit records its upload id, part layout and accepted parts
+  on the same row (schema v3), which is what turns a crashed upload into a
+  resume — see [Multipart resume](#multipart-resume).
 - `recover_journal` finds every non-`cleaned` operation untouched since
   `stale_before`, bumps its retry count, and returns it. An operation
   stamped *in the future* — a clock that ran ahead and came back —
@@ -200,9 +203,51 @@ multipart upload with no parts.
 A conflict at step 2 stops the commit: staging keeps the user's bytes,
 the journal keeps the operation open, and the caller gets a typed
 `FsError::Conflict`. Nothing is retried against a fresh base behind the
-user's back. Any failure once a multipart upload exists aborts it
-best-effort — a multipart that is neither completed nor aborted keeps
-invisible parts alive until the provider's own orphan sweep.
+user's back.
+
+### Multipart resume
+
+A multipart commit is the one shape that can be *continued*. The journal row
+carries, next to the operation, the provider `upload_id`, the layout the file
+was cut with (`object_size`, `part_size`) and the parts the provider accepted
+(`parts_done`: part number → etag, size, checksum). Nothing else has to
+survive, because everything else can be asked:
+
+- **a failed part keeps the upload.** The parts that landed are exactly the
+  work a retry should not repeat, so the commit returns the error and leaves
+  them where they are. The next flush of the same file — or the next start's
+  recovery — reads the journal, calls `ListParts`, keeps every part whose etag
+  and size still match the record, and sends only the rest.
+- **a refused complete aborts the upload.** A condition that failed, a
+  checksum the provider rejected (`BadDigest`), a 409: none of those get
+  better by completing the same upload again, and leaving it alive would only
+  collect invisible parts. The journal's multipart record is cleared and the
+  staged bytes stay, so the next attempt starts a new upload from them.
+- **an upload the provider does not know is started over.** `ListParts` on an
+  expired, aborted or never-seen id answers `NoSuchUpload`; the operation
+  forgets the dead upload (aborting it best-effort), creates a new one, and
+  sends every part — from staging, which is never touched by any of this.
+- **a changed layout invalidates the record.** A file re-cut with a different
+  `part_size` has different boundaries, so the remembered parts assemble a
+  different object. The old upload is aborted and a new one cut.
+
+The staging file is untouched through all four paths: it is the only copy of
+the bytes, and resume is a promise about the *remote* half.
+
+#### The checksum on a complete
+
+When the endpoint confirmed SHA-256, every part goes out with its digest
+(`UploadPart` checksums the body at the endpoint), and the complete carries
+the object checksum. That value is **composite**, not a digest of the whole
+file: S3 defines SHA-256 over a multipart object as the SHA-256 of the raw
+part digests, concatenated in part order — full-object SHA-256 does not exist
+for multipart uploads, and an endpoint that verifies would reject the wrong
+shape. The digests come from the journal, so a resumed upload completes with
+the checksum of the parts it actually sent, without reading staging twice.
+
+An endpoint that never confirmed SHA-256 gets no checksum at all, on the parts
+or on the complete: a value a provider silently ignores is worse than none.
+
 
 ### The capability gate
 
@@ -279,6 +324,11 @@ revision, which closes it without inventing content. The lost bytes
 were bytes nobody was told were durable — the safe direction is the
 index and the bucket continuing to agree.
 
+A redo is not necessarily a whole object again: the operation's own
+multipart record lets it send only the parts the provider is missing, and
+an upload that is gone (expired, or aborted by the grace sweep below) is
+started over from staging — see [Multipart resume](#multipart-resume).
+
 A staging file that is *shorter* than its registry row claims is
 refused, not repaired (`FsError::StagingCorrupt`, `STATUS_CRC_ERROR` at
 the adapter): stretching it back would upload the gap as zeros.
@@ -311,7 +361,9 @@ policy:
   past the grace are aborted; fresh ones are left for a later pass. An
   upload whose timestamp the provider did not give in a readable form
   is never aborted — an upload we cannot date is not an upload we get
-  to abort.
+  to abort. Aborting a journal-owned upload past the grace is a policy
+  call, not a loss: the operation's staged bytes are still the copy the
+  engine re-uploads from, just as a whole object instead of a resume.
 - `committed` operations: the bucket has the bytes; release the local
   copy and close the operation.
 
@@ -374,13 +426,19 @@ test did not actually visit proves nothing.
 - **Crash windows** (`tests/crash_window.rs`): a lost complete response
   is settled by comparing bytes and resumed, not re-uploaded on top of
   a moved base; a complete that failed before applying is uploaded
-  again; an interrupted part leaves no object behind; a failed abort
-  warns and never replaces the original failure; a committed put only
-  needs its local half finished; staging that vanished rolls back
-  without inventing bytes; a lost put response for an empty file is
-  settled by size; a locked metadata database is a typed error and a
-  retry works; a future-stamped operation is still recovered; a broken
-  listing fails the pass and the next one finishes it. The property
+  again; an interrupted part leaves no object behind; a failed part is
+  finished by the next start, which sends only the missing parts (a
+  crashed three-part file costs one part, not three); an upload the
+  provider expired starts over from staging and still lands the whole
+  file; a complete the provider refused on its checksum aborts and keeps
+  staging; a complete on a checksum-confirming endpoint carries the
+  composite SHA-256 of the parts; a failed abort warns and never replaces
+  the original failure; a committed put only needs its local half
+  finished; staging that vanished rolls back without inventing bytes; a
+  lost put response for an empty file is settled by size; a locked
+  metadata database is a typed error and a retry works; a future-stamped
+  operation is still recovered; a broken listing fails the pass and the
+  next one finishes it. The property
   test runs 16 seeded plans — one fault each, optionally a foreign
   write — and asserts the same invariant every time: *after a crash
   and one recovery pass, the file is entirely the old version or
