@@ -1,0 +1,21 @@
+[package]
+name = "s3drive-placement"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Choosing a member: hard filters, integer scoring, seven strategies, deterministic tie-breaks, directory-rule precedence"
+
+[lints]
+workspace = true
+
+[dependencies]
+s3drive-pool = { path = "../s3drive-pool" }
+# The spread of `balanced` and `round-robin` is a hash of (key, epoch) and never
+# a random draw: a retry of the same decision has to pick the same member, and a
+# `StdRng` stream is neither reproducible across versions nor stateless.
+blake3 = { workspace = true }
+
+[dev-dependencies]
+# tests build the `ObjectKey` a `PlacementRequest` points at
+s3drive-core = { path = "../s3drive-core" }

@@ -2799,6 +2799,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-placement"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "s3drive-core",
+ "s3drive-pool",
+]
+
+[[package]]
 name = "s3drive-pool"
 version = "0.1.0"
 dependencies = [
