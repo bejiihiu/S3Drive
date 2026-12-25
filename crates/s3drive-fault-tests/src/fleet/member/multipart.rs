@@ -19,7 +19,7 @@ use super::super::Fault;
 use super::super::faults;
 use super::super::timeline::Method;
 use super::state::{StoredObject, StoredPart, StoredUpload};
-use super::{FakeMember, Ticket, revision_of};
+use super::{FakeMember, Ticket, own_checksum, revision_of};
 
 type StoreResult<T> = Result<T, StorageError>;
 
@@ -139,6 +139,8 @@ impl FakeMember {
                 request.upload_id.as_str().to_owned(),
             ));
         }
+        // a part's checksum describes the part's body, and is checked like a put's
+        let checksum = self.landed_checksum(request.checksum.as_ref(), &request.data)?;
         let etag = state.next_etag(self.id());
         let upload = state.uploads.get_mut(request.upload_id.as_str()).unwrap();
         upload.parts.insert(
@@ -146,11 +148,12 @@ impl FakeMember {
             StoredPart {
                 data: request.data,
                 etag: etag.clone(),
+                checksum: checksum.clone(),
             },
         );
         Ok(UploadPartOutcome {
             etag: Etag::new(etag).unwrap(),
-            checksum: None,
+            checksum,
         })
     }
 
@@ -197,18 +200,24 @@ impl FakeMember {
         let etag = state.next_etag(self.id());
         let modified_ms = self.clock.now_ms();
         state.uploads.remove(request.upload_id.as_str());
+        // the assembled object's own digest, which this member answers on a read. A
+        // checksum supplied on the complete is *not* compared: what a caller means by
+        // one there is a composite of the part digests, and modelling that belongs to
+        // the store under test, not to the member it talks to (see `FaultStore`)
+        let checksum = own_checksum(&assembled).ok();
         state.objects.insert(
             request.key.as_str().to_owned(),
             StoredObject {
                 data: Bytes::from(assembled),
                 etag: etag.clone(),
                 modified_ms,
+                checksum: checksum.clone(),
             },
         );
         Ok(CompleteMultipartOutcome {
             revision: revision_of(&etag),
             size: Some(size),
-            checksum: None,
+            checksum,
         })
     }
 
@@ -242,7 +251,7 @@ impl FakeMember {
                 part_number: PartNumber::new(*number).unwrap(),
                 etag: Etag::new(part.etag.clone()).ok(),
                 size: part.data.len() as u64,
-                checksum: None,
+                checksum: part.checksum.clone(),
             })
             .collect();
         let cap = request.max_parts.min(self.limits().max_parts) as usize;

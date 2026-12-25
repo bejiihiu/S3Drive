@@ -112,9 +112,10 @@ pub(crate) use reported_checksum;
 /// verification is not worth the dependency weight). Callers passing
 /// any other algorithm get a pre-flight `InvalidRequest` from
 /// `get_range` before a single byte moves, instead of a download that
-/// was doomed at the end. The expected value may be hex (what a caller
-/// computed over its own buffer) or base64 (the provider spelling);
-/// both match.
+/// was doomed at the end. The comparison is wire against wire: the expected
+/// value is already the algorithm's base64 spelling (a `Checksum` cannot hold
+/// anything else), and the digest computed here is spelled the same way, so two
+/// encodings of one digest never meet.
 pub(crate) fn verify_checksum(
     expected: &s3drive_core::Checksum,
     data: &[u8],
@@ -122,9 +123,9 @@ pub(crate) fn verify_checksum(
     use sha2::Digest as _;
 
     let algorithm = expected.clone().algorithm();
-    let (digest, algorithm) = match algorithm {
-        ChecksumAlgorithm::Sha256 => (sha2::Sha256::digest(data).to_vec(), algorithm),
-        ChecksumAlgorithm::Sha512 => (sha2::Sha512::digest(data).to_vec(), algorithm),
+    let digest = match algorithm {
+        ChecksumAlgorithm::Sha256 => sha2::Sha256::digest(data).to_vec(),
+        ChecksumAlgorithm::Sha512 => sha2::Sha512::digest(data).to_vec(),
         other => {
             return Err(invalid(format!(
                 "expected_checksum verification not implemented for {other} \
@@ -132,13 +133,15 @@ pub(crate) fn verify_checksum(
             )));
         }
     };
-    let hex = hex_encode(&digest);
-    let b64 = s3drive_utils::base64_encode(&digest);
-    let want = expected.value();
-    if !want.eq_ignore_ascii_case(&hex) && want != b64 {
+    let actual = s3drive_core::Checksum::from_digest(algorithm, &digest)
+        .map_err(|error| invalid(format!("a local digest is not a checksum: {error}")))?;
+    if &actual != expected {
         return Err(StorageError::ChecksumMismatch {
-            expected: want.to_owned(),
-            actual: format!("{algorithm}:{hex}"),
+            expected: expected.value().to_owned(),
+            actual: format!(
+                "{algorithm}:{}",
+                actual.hex().unwrap_or_else(|| actual.value().to_owned())
+            ),
         });
     }
     Ok(())
@@ -152,15 +155,6 @@ pub(crate) fn locally_verifiable(algorithm: ChecksumAlgorithm) -> bool {
     )
 }
 
-/// Lowercase hex, no separators (the shape sha2 digests are usually kept in).
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -168,37 +162,43 @@ mod tests {
     use super::*;
     use s3drive_core::Checksum;
 
-    #[test]
-    fn verify_checksum_sha256_matches() {
+    /// A checksum in the one spelling the type allows: base64.
+    fn wire(algorithm: ChecksumAlgorithm, data: &[u8]) -> Checksum {
         use sha2::Digest as _;
 
-        let data = b"hello world";
-        let digest = sha2::Sha256::digest(data);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let expected = Checksum::new(ChecksumAlgorithm::Sha256, hex).unwrap();
-        assert!(verify_checksum(&expected, data).is_ok());
+        let digest = match algorithm {
+            ChecksumAlgorithm::Sha256 => sha2::Sha256::digest(data).to_vec(),
+            ChecksumAlgorithm::Sha512 => sha2::Sha512::digest(data).to_vec(),
+            other => panic!("no local digest for {other}"),
+        };
+        Checksum::from_digest(algorithm, &digest).unwrap()
+    }
+
+    #[test]
+    fn verify_checksum_sha256_matches() {
+        let expected = wire(ChecksumAlgorithm::Sha256, b"hello world");
+        assert!(verify_checksum(&expected, b"hello world").is_ok());
     }
 
     #[test]
     fn verify_checksum_sha256_mismatch() {
-        let data = b"hello world";
-        let expected = Checksum::new(ChecksumAlgorithm::Sha256, "deadbeef").unwrap();
-        let err = verify_checksum(&expected, data).unwrap_err();
+        let other = wire(ChecksumAlgorithm::Sha256, b"some other object");
+        let err = verify_checksum(&other, b"hello world").unwrap_err();
         assert!(matches!(err, StorageError::ChecksumMismatch { .. }));
     }
 
     #[test]
     fn verify_checksum_unsupported_algorithm() {
-        let expected = Checksum::new(ChecksumAlgorithm::Crc64Nvme, "abc").unwrap();
+        let expected = Checksum::from_digest(ChecksumAlgorithm::Crc64Nvme, &[0; 8]).unwrap();
         let err = verify_checksum(&expected, b"data").unwrap_err();
         assert!(matches!(err, StorageError::InvalidRequest(_)));
     }
 
     #[test]
-    fn verify_checksum_accepts_base64_spelling() {
-        // sha256("hello world") in base64 -- the provider spelling. callers
-        // that took the value from provider headers must match too, not
-        // just callers that hashed their own buffer to hex.
+    fn verify_checksum_reads_the_provider_spelling() {
+        // sha256("hello world") in base64 -- the provider spelling. a caller that took
+        // the value off a header and one that hashed its own buffer agree, because it
+        // is the same string in the same encoding.
         let expected = Checksum::new(
             ChecksumAlgorithm::Sha256,
             "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=",
@@ -209,5 +209,17 @@ mod tests {
             s3drive_utils::base64_encode(b"hello world"),
             "aGVsbG8gd29ybGQ="
         );
+    }
+
+    /// A hex digest never becomes a `Checksum`, so it never reaches the comparison as
+    /// something the check could tolerate: it is refused at construction, naming both
+    /// shapes.
+    #[test]
+    fn verify_checksum_has_no_hex_branch() {
+        let hex = wire(ChecksumAlgorithm::Sha256, b"hello world")
+            .hex()
+            .unwrap();
+        let refused = Checksum::new(ChecksumAlgorithm::Sha256, hex).unwrap_err();
+        assert!(refused.to_string().contains("base64"), "{refused}");
     }
 }

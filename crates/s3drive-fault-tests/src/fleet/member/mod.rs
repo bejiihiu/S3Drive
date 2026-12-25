@@ -196,6 +196,18 @@ impl FakeMember {
             .map(|object| object.data.clone())
     }
 
+    /// The checksum the member holds for an object, which is what it answers on a
+    /// read: the same value it verified on the write.
+    #[must_use]
+    pub fn object_checksum(&self, key: &str) -> Option<s3drive_core::Checksum> {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .get(key)
+            .and_then(|object| object.checksum.clone())
+    }
+
     /// The etag the member gave the object, if any.
     #[must_use]
     pub fn object_etag(&self, key: &str) -> Option<String> {
@@ -228,12 +240,16 @@ impl FakeMember {
         let mut state = self.state.lock().unwrap();
         let etag = state.next_etag(self.profile.id());
         let modified_ms = self.clock.now_ms();
+        // a member that holds bytes holds their digest too, and answers with it: this
+        // is the value a `verify = "checksum"` move compares against
+        let checksum = own_checksum(data).ok();
         state.objects.insert(
             key.to_owned(),
             state::StoredObject {
                 data: bytes::Bytes::copy_from_slice(data),
                 etag: etag.clone(),
                 modified_ms,
+                checksum,
             },
         );
         etag
@@ -388,8 +404,47 @@ impl FakeMember {
         Ok(())
     }
 
-    /// Whether the member's own ledger has room for `needed` bytes under `key`.
+    /// What a write put leaves as the object's checksum.
     ///
+    /// A real endpoint checks the `x-amz-checksum-<algorithm>` header it was given: the
+    /// value has to be the digest of the bytes that actually arrived, or the answer is
+    /// `BadDigest` (`StorageError::ChecksumMismatch` here) and nothing is stored. The
+    /// *form* is already the caller's problem — a [`s3drive_core::Checksum`] cannot hold
+    /// anything but its algorithm's base64 spelling — so what is left to check here is
+    /// the digest itself, which is the part a lenient member used to swallow.
+    ///
+    /// A write with no checksum at all still gets the member's own: that is the value
+    /// `head` and `get_range` answer with, so `verify = "checksum"` has something to
+    /// compare against.
+    fn landed_checksum(
+        &self,
+        given: Option<&s3drive_core::Checksum>,
+        data: &[u8],
+    ) -> Result<Option<s3drive_core::Checksum>, StorageError> {
+        let own = own_checksum(data)?;
+        let Some(given) = given else {
+            return Ok(Some(own));
+        };
+        if given.clone().algorithm() != s3drive_core::ChecksumAlgorithm::Sha256 {
+            return Err(StorageError::InvalidRequest(format!(
+                "member {} checks sha256 only, not {}",
+                self.id(),
+                given.clone().algorithm()
+            )));
+        }
+        if given != &own {
+            return Err(StorageError::ChecksumMismatch {
+                expected: given.value().to_owned(),
+                actual: format!(
+                    "SHA256:{}",
+                    own.hex().unwrap_or_else(|| own.value().to_owned())
+                ),
+            });
+        }
+        Ok(Some(given.clone()))
+    }
+
+    /// Whether the member's own ledger has room for `needed` bytes under `key`.    ///
     /// The ledger is `capacity_bytes` minus what the member already holds; an
     /// overwrite gives its key's bytes back before the new ones are measured,
     /// so replacing an object the same size is never refused. A profile with no
@@ -436,7 +491,24 @@ pub(crate) fn metadata_of(
     size: u64,
     etag: &str,
     modified_ms: u64,
+    checksum: Option<s3drive_core::Checksum>,
 ) -> ObjectMetadata {
-    ObjectMetadata::new(key.clone(), size, revision_of(etag))
-        .with_last_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified_ms))
+    let mut metadata = ObjectMetadata::new(key.clone(), size, revision_of(etag))
+        .with_last_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified_ms));
+    metadata.checksum = checksum;
+    metadata
+}
+
+/// The digest a member computes over a body it accepted: sha256 is the one algorithm
+/// this fake can hash itself.
+pub(crate) fn own_checksum(data: &[u8]) -> Result<s3drive_core::Checksum, StorageError> {
+    use sha2::Digest as _;
+
+    s3drive_core::Checksum::from_digest(
+        s3drive_core::ChecksumAlgorithm::Sha256,
+        &sha2::Sha256::digest(data),
+    )
+    .map_err(|error| {
+        StorageError::InvalidRequest(format!("a body this member cannot digest: {error}"))
+    })
 }

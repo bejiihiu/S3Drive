@@ -310,11 +310,10 @@ fn entry_of(object: &ObjectRow) -> Result<ObjectMetadata, s3drive_core::CoreErro
 }
 
 /// The catalog's checksum in the provider type, when the algorithm is one this build knows.
-/// An unknown tag is `None`: a checksum nobody can compute is not a checksum.
+/// An unknown tag — or a value in a shape this build cannot read — is `None`: a listing
+/// hands out facts, and a digest nobody can compare is not one of them.
 fn core_checksum(stored: Option<&s3drive_catalog::federation::Checksum>) -> Option<Checksum> {
-    let stored = stored?;
-    let algorithm = s3drive_core::algorithm_of_tag(&stored.algorithm)?;
-    Checksum::new(algorithm, stored.value.clone()).ok()
+    stored?.to_core().ok()
 }
 
 /// The catalog's time, when a host clock can represent it.

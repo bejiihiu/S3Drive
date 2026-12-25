@@ -287,6 +287,19 @@ pub enum MoveError {
         /// what changed.
         reason: String,
     },
+    /// The catalog's digest for this object is spelled in a shape this build does not
+    /// read as its algorithm's wire form, so it cannot be compared with the bytes.
+    ///
+    /// Refused rather than re-encoded: a move that quietly reconciled two spellings of
+    /// one digest could pass the check on a foreign value and then delete the source of
+    /// an object nobody verified.
+    #[error("{key:?}: the catalog's digest cannot be compared with the bytes: {reason}")]
+    ChecksumNotWire {
+        /// the object.
+        key: String,
+        /// what is stored and what a value has to look like, in one sentence.
+        reason: String,
+    },
     /// The destination already holds an object this move did not put there.
     #[error("{member} already holds an object at {key:?}; the move is refused, not rebased")]
     DestinationExists {

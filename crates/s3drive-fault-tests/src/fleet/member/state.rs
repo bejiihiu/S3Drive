@@ -17,6 +17,8 @@ pub(crate) struct StoredObject {
     pub(crate) data: Bytes,
     pub(crate) etag: String,
     pub(crate) modified_ms: u64,
+    /// The digest this member holds for the bytes, which it answers on a read.
+    pub(crate) checksum: Option<s3drive_core::Checksum>,
 }
 
 /// A deleted object that a stale `head` can still see, and how many `heads`
@@ -33,6 +35,8 @@ pub(crate) struct Ghost {
 pub(crate) struct StoredPart {
     pub(crate) data: Bytes,
     pub(crate) etag: String,
+    /// The part's own digest, when the upload carried one.
+    pub(crate) checksum: Option<s3drive_core::Checksum>,
 }
 
 #[derive(Debug, Clone)]

@@ -8,11 +8,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use bytes::Bytes;
-use s3drive_core::{ByteRange, ObjectKey, WriteCondition};
+use s3drive_core::{ByteRange, Checksum, ChecksumAlgorithm, ObjectKey, PartNumber, WriteCondition};
 use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
 use s3drive_storage::{
-    CopyRequest, DeleteRequest, GetRangeRequest, HeadRequest, ListRequest, ObjectStore, PutRequest,
-    StorageError,
+    CopyRequest, CreateMultipartRequest, DeleteRequest, GetRangeRequest, HeadRequest, ListRequest,
+    ObjectStore, PutRequest, StorageError, UploadPartRequest,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -254,6 +254,106 @@ async fn every_trait_method_answers() {
         .unwrap();
 }
 
+/// A checksum that does not describe the body is the provider's `BadDigest`, and the
+/// object is not stored.
+///
+/// This is the hole that hid a real bug: the member used to accept any string, so a
+/// caller could put hex into `x-amz-checksum-sha256` and only a live endpoint noticed.
+#[tokio::test]
+async fn a_put_whose_checksum_does_not_describe_the_body_is_refused() {
+    let member = one(MemberProfile::new("strict").checksums(vec![ChecksumAlgorithm::Sha256]));
+    let other_body =
+        Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha256(b"another body")).unwrap();
+
+    let mut request = PutRequest::new(key("obj"), Bytes::from_static(b"the real body"));
+    request.checksum = Some(other_body.clone());
+    let error = member.put(request, token()).await.unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::ChecksumMismatch { .. }),
+        "a digest that is not the body's is a BadDigest, got {error:?}"
+    );
+    assert!(
+        member.object("obj").is_none(),
+        "and nothing was stored: a refused write leaves no object behind"
+    );
+}
+
+/// A member that accepted bytes answers the digest it holds, on the write, on a head
+/// and on a read — the value a `verify = "checksum"` move compares against.
+#[tokio::test]
+async fn a_member_answers_with_its_own_checksum() {
+    let member = one(MemberProfile::new("strict").checksums(vec![ChecksumAlgorithm::Sha256]));
+    let wire = Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha256(b"the real body")).unwrap();
+
+    let mut request = PutRequest::new(key("obj"), Bytes::from_static(b"the real body"));
+    request.checksum = Some(wire.clone());
+    let written = member.put(request, token()).await.unwrap();
+    assert_eq!(written.checksum.as_ref(), Some(&wire), "the put's answer");
+
+    let head = member
+        .head(HeadRequest::new(key("obj")), token())
+        .await
+        .unwrap();
+    assert_eq!(head.checksum.as_ref(), Some(&wire), "the head's answer");
+
+    let read = member
+        .get_range(
+            GetRangeRequest::new(key("obj"), ByteRange::open_ended(0)),
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.checksum.as_ref(), Some(&wire), "the read's answer");
+    assert_eq!(
+        read.data,
+        &b"the real body"[..],
+        "and the bytes are still the ones that were verified"
+    );
+}
+
+/// A part's checksum is the part's own digest: the same rule one level down, because a
+/// streamed object is verified part by part.
+#[tokio::test]
+async fn a_part_whose_checksum_does_not_describe_the_part_is_refused() {
+    let member = one(MemberProfile::new("strict").checksums(vec![ChecksumAlgorithm::Sha256]));
+    let upload = member
+        .create_multipart(CreateMultipartRequest::new(key("m")), token())
+        .await
+        .unwrap();
+    let mut request = UploadPartRequest::new(
+        key("m"),
+        upload.upload_id.clone(),
+        PartNumber::new(1).unwrap(),
+        Bytes::from_static(b"the part body"),
+    );
+    request.checksum =
+        Some(Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha256(b"something else")).unwrap());
+
+    let error = member.upload_part(request, token()).await.unwrap_err();
+    assert!(
+        matches!(error, StorageError::ChecksumMismatch { .. }),
+        "a part checksum is checked like a put's, got {error:?}"
+    );
+    assert_eq!(
+        member
+            .list_parts(
+                s3drive_storage::ListPartsRequest::new(key("m"), upload.upload_id),
+                token()
+            )
+            .await
+            .unwrap()
+            .parts
+            .len(),
+        0,
+        "and the part was not kept"
+    );
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(data).into()
+}
 /// `assert_no_writes_for` is only useful if it can tell a read from a write and
 /// a different key from the one asked about.
 #[tokio::test]

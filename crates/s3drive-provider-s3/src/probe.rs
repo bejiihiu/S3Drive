@@ -672,12 +672,10 @@ fn describe(result: &Result<(), StorageError>) -> String {
     }
 }
 
-/// Base64 SHA256 of `data`, which is how a provider spells a native checksum.
+/// SHA256 of `data`, in the one spelling a provider checksum has: base64.
 fn sha256_checksum(data: &Bytes) -> Result<Checksum, StorageError> {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(data);
-    let encoded = aws_smithy_types::base64::encode(digest);
-    Checksum::new(ChecksumAlgorithm::Sha256, encoded)
+    Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha2::Sha256::digest(data))
         .map_err(|error| StorageError::InvalidRequest(format!("probe checksum: {error}")))
 }
 

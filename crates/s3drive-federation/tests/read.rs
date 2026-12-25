@@ -219,23 +219,36 @@ fn cancel() -> CancellationToken {
     CancellationToken::new()
 }
 
-/// The catalog's spelling of one content checksum.
+/// The catalog's spelling of one content checksum: the algorithm's wire form, which is
+/// base64 for a sha256 digest.
 fn sha256_entry(bytes: &[u8]) -> StoredChecksum {
     StoredChecksum {
         algorithm: "sha256".to_owned(),
-        value: hex_sha256(bytes),
+        value: wire_sha256(bytes),
     }
 }
 
 /// The provider type for the same digest, as an outcome would carry it.
 fn sha256_core(bytes: &[u8]) -> Checksum {
-    Checksum::new(ChecksumAlgorithm::Sha256, hex_sha256(bytes)).unwrap()
+    Checksum::from_digest(ChecksumAlgorithm::Sha256, &sha256_raw(bytes)).unwrap()
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+fn sha256_raw(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn wire_sha256(bytes: &[u8]) -> String {
+    sha256_core(bytes).value().to_owned()
+}
+
+/// The same digest in hex: a display form, and the shape a row written by a build that
+/// spelled it differently carries.
+fn hex_sha256(bytes: &[u8]) -> String {
+    sha256_raw(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The store refuses a pool it cannot honour before a single key is routed.
@@ -535,6 +548,42 @@ async fn a_matching_revision_is_forwarded_as_the_member_etag() {
         other => panic!("a drifted copy must not serve a conditional read, got {other:?}"),
     }
     assert_eq!(harness.member("aws").calls().len(), 1);
+}
+
+/// A catalog digest in another spelling is refused before a byte is served, and the
+/// refusal names both shapes. The alternative — accepting it because the bytes happen to
+/// agree — is what let a real pool compare hex with base64 and call it a change.
+#[tokio::test]
+async fn a_catalog_digest_in_another_spelling_refuses_the_read() {
+    let harness = Harness::two(11).await;
+    let hex = hex_sha256(b"real bytes");
+    harness
+        .commit(
+            "photos/2024.jpg",
+            b"real bytes",
+            &[("aws", LocationRole::Primary)],
+            Some(StoredChecksum {
+                algorithm: "sha256".to_owned(),
+                value: hex.clone(),
+            }),
+        )
+        .await;
+
+    match read::get_range(&harness.store, open_ended(), cancel()).await {
+        Err(StorageError::InvalidRequest(reason)) => {
+            assert!(reason.contains(&hex), "the stored value is named: {reason}");
+            assert!(
+                reason.contains("base64 of a 32-byte SHA256 digest"),
+                "and the shape it had to have: {reason}"
+            );
+        }
+        other => panic!("a digest nobody can compare must fail closed, got {other:?}"),
+    }
+    assert_eq!(
+        harness.member("aws").calls().len(),
+        0,
+        "the refusal happens before the member is asked"
+    );
 }
 
 /// Wrong bytes are never handed up: with the catalog's checksum known, a copy that

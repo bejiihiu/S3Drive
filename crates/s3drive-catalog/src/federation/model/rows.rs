@@ -193,7 +193,8 @@ pub struct ObjectRow {
     /// Pool revision, bumped on every successful put. `"p<version>"` is the etag
     /// the layer above sees; a member's own etag never leaves the catalog.
     pub version: u64,
-    /// Content checksum when known (`sha256:<hex>`), used to verify a read.
+    /// Content checksum when known, in its algorithm's wire form (`sha256:<base64>`),
+    /// used to verify a read.
     pub checksum: Option<Checksum>,
     /// Content type as recorded on the write, when the caller had one.
     pub content_type: Option<String>,

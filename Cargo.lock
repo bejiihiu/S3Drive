@@ -3115,6 +3115,7 @@ name = "s3drive-utils"
 version = "0.1.0"
 dependencies = [
  "rand 0.10.5",
+ "s3drive-core",
  "thiserror",
  "tokio",
  "tokio-util",

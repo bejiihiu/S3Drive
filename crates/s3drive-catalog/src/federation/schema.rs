@@ -80,7 +80,7 @@ CREATE TABLE objects (
   key             TEXT PRIMARY KEY,          -- the federation key (what the fs layer uses)
   size            INTEGER NOT NULL,
   version         INTEGER NOT NULL,          -- pool revision; \"p<version>\" is the etag
-  checksum        TEXT,                      -- \"sha256:<hex>\" when known, else NULL
+  checksum        TEXT,                      -- \"sha256:<base64>\" when known, else NULL
   content_type    TEXT,
   created_at_ms   INTEGER NOT NULL,
   modified_at_ms  INTEGER NOT NULL,

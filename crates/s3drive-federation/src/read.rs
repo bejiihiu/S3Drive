@@ -49,11 +49,9 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use s3drive_catalog::federation::{
-    Checksum as StoredChecksum, LocationRole, LocationRow, ObjectRow,
+    Checksum as StoredChecksum, DigestShape, LocationRole, LocationRow, ObjectRow,
 };
-use s3drive_core::{
-    ByteRange, Checksum, ChecksumAlgorithm, ObjectKey, ObjectMetadata, algorithm_of_tag,
-};
+use s3drive_core::{ByteRange, Checksum, ChecksumAlgorithm, ObjectKey, ObjectMetadata};
 use s3drive_pool::MemberId;
 use s3drive_replication::read_order;
 use s3drive_storage::{
@@ -156,7 +154,7 @@ async fn object_range(
 ) -> Result<GetRangeOutcome, StorageError> {
     let copies = known_copies(store, &route.copies);
     let order = order_copies(store, &copies)?;
-    let expected = expected_checksum(&route.object, request.range);
+    let expected = expected_checksum(&route.object, request.range)?;
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut tried: BTreeSet<MemberId> = BTreeSet::new();
 
@@ -306,9 +304,7 @@ fn metadata_of(object: &ObjectRow, key: &ObjectKey) -> ObjectMetadata {
 /// The catalog's checksum in the provider type, when the algorithm is one this build
 /// knows. An unknown tag is `None`: a checksum nobody can compute is not a checksum.
 fn core_checksum(stored: Option<&StoredChecksum>) -> Option<Checksum> {
-    let stored = stored?;
-    let algorithm = algorithm_of_tag(&stored.algorithm)?;
-    Checksum::new(algorithm, stored.value.clone()).ok()
+    stored?.to_core().ok()
 }
 
 /// The catalog's time, when a host clock can represent it.
@@ -323,19 +319,37 @@ fn system_time(ms: u64) -> Option<SystemTime> {
 /// block of a large file. Only algorithms this build can hash itself are filled in — an
 /// adapter refuses anything else before the request, so filling one would turn a read
 /// into an error.
-fn expected_checksum(object: &ObjectRow, range: ByteRange) -> Option<Checksum> {
-    let stored = object.checksum.as_ref()?;
+///
+/// A whole-object digest in any spelling but its algorithm's wire form is a *refusal*,
+/// not a `None`: the pool cannot compare what it does not read, and serving the bytes
+/// anyway would turn an integrity check into decoration.
+fn expected_checksum(
+    object: &ObjectRow,
+    range: ByteRange,
+) -> Result<Option<Checksum>, StorageError> {
+    let Some(stored) = object.checksum.as_ref() else {
+        return Ok(None);
+    };
     if !covers_whole_object(object.size, range) {
-        return None;
+        return Ok(None);
     }
-    let algorithm = algorithm_of_tag(&stored.algorithm)?;
-    if !matches!(
-        algorithm,
-        ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Sha512
-    ) {
-        return None;
+    match stored.to_core() {
+        Ok(checksum)
+            if matches!(
+                checksum.clone().algorithm(),
+                ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Sha512
+            ) =>
+        {
+            Ok(Some(checksum))
+        }
+        // an algorithm this build cannot hash itself: unverifiable here, and the
+        // adapter would refuse the request outright if it were filled in
+        Ok(_) | Err(DigestShape::UnknownAlgorithm(_)) => Ok(None),
+        Err(shape) => Err(StorageError::InvalidRequest(format!(
+            "the catalog's digest for {:?} cannot be checked against the bytes: {shape}",
+            object.key
+        ))),
     }
-    Checksum::new(algorithm, stored.value.clone()).ok()
 }
 
 /// Does this range ask for the whole object? An open-ended range from zero does; a
@@ -347,33 +361,27 @@ fn covers_whole_object(size: u64, range: ByteRange) -> bool {
 /// The bytes' own digest, when it is not the one the catalog recorded.
 ///
 /// Returns the `algorithm:hex` of what actually arrived, so the attempt can say what
-/// went wrong. `None` means either "it matches" or "this build cannot compute that
-/// algorithm" — and the second case cannot reach here, because
+/// went wrong — hex only in that sentence, because a human compares a failure better
+/// than a stored value. `None` means either "it matches" or "this build cannot compute
+/// that algorithm" — and the second case cannot reach here, because
 /// [`expected_checksum`] only fills what it can verify.
 fn mismatch(expected: &Checksum, data: &[u8]) -> Option<String> {
     use sha2::Digest as _;
 
-    let (digest, name) = match expected.clone().algorithm() {
-        ChecksumAlgorithm::Sha256 => (sha2::Sha256::digest(data).to_vec(), "sha256"),
-        ChecksumAlgorithm::Sha512 => (sha2::Sha512::digest(data).to_vec(), "sha512"),
+    let algorithm = expected.clone().algorithm();
+    let digest = match algorithm {
+        ChecksumAlgorithm::Sha256 => sha2::Sha256::digest(data).to_vec(),
+        ChecksumAlgorithm::Sha512 => sha2::Sha512::digest(data).to_vec(),
         _ => return None,
     };
-    let hex = hex_encode(&digest);
-    let base64 = s3drive_utils::base64_encode(&digest);
-    let want = expected.value();
-    if want.eq_ignore_ascii_case(&hex) || want == base64 {
-        None
-    } else {
-        Some(format!("{name}:{hex}"))
+    // the comparison is wire against wire: same algorithm, same spelling, so an equal
+    // digest is equal and a different one is different
+    let actual = Checksum::from_digest(algorithm, &digest).ok()?;
+    if &actual == expected {
+        return None;
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    let shown = actual.hex().unwrap_or_else(|| actual.value().to_owned());
+    Some(format!("{algorithm}:{shown}"))
 }
 
 /// The copies this store can actually ask: a row for a member the pool no longer holds

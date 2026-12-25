@@ -437,7 +437,7 @@ async fn read_verifies_an_expected_checksum() {
 
     let mut matching = GetRangeRequest::new(key.clone(), slice);
     matching.expected_checksum = Some(
-        Checksum::new(ChecksumAlgorithm::Sha256, sha256_hex(expected_slice))
+        Checksum::new(ChecksumAlgorithm::Sha256, sha256_wire(expected_slice))
             .expect("a valid checksum value"),
     );
     let verified = it
@@ -453,7 +453,7 @@ async fn read_verifies_an_expected_checksum() {
 
     let mut wrong = GetRangeRequest::new(key, slice);
     wrong.expected_checksum = Some(
-        Checksum::new(ChecksumAlgorithm::Sha256, sha256_hex(b"not these bytes"))
+        Checksum::new(ChecksumAlgorithm::Sha256, sha256_wire(b"not these bytes"))
             .expect("a valid checksum value"),
     );
     let err = it

@@ -13,6 +13,23 @@ version bump and the tag ship together — see
 
 ## [Unreleased]
 
+### Fixed
+
+- A pool move no longer refuses its own bytes (`s3drive-core`, `s3drive-catalog`,
+  `s3drive-federation`, `s3drive-rebalancer`, `s3drive-provider-s3`). One digest
+  was being written in two encodings: the catalog stored the sha256 in base64 (as
+  `x-amz-checksum-sha256` carries it), the rebalancer computed hex and compared the
+  two strings, and the same hex went into the provider header where base64 is
+  required. On a real endpoint every `pool rebalance` move therefore failed with
+  `SourceChanged` and wrote nothing, or was answered `BadDigest`. `Checksum` now
+  *is* an algorithm plus a value in that algorithm's wire form: it refuses any
+  other spelling at construction, `from_digest` encodes, `hex` exists only for
+  display, and the catalog, the write path, the import path, the read path and the
+  move all speak that one spelling. A catalog row that still holds another shape
+  is a typed refusal naming both shapes, never a silent re-encode. The fake fleet
+  member now verifies a checksum against the body it received and answers with its
+  own, so the suite can catch this class again.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added
