@@ -8,6 +8,7 @@
 //! The tracker never reads a clock. Every outcome carries the `Instant` its
 //! failure happened at, and the caller decides what "now" is.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,12 @@ impl MemberHealth {
             MemberHealth::ReadOnly => "read_only",
             MemberHealth::Full => "full",
         }
+    }
+}
+
+impl fmt::Display for MemberHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

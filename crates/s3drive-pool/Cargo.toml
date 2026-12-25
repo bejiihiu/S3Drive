@@ -10,6 +10,7 @@ description = "What a storage pool is: member identity, health, lifecycle, failu
 workspace = true
 
 [dependencies]
+s3drive-utils = { path = "../s3drive-utils" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

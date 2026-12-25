@@ -89,6 +89,12 @@ impl ConditionalWriteSupport {
     }
 }
 
+impl fmt::Display for ConditionalWriteSupport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A stable hash of `(provider, endpoint host)`, for binding a sealed
 /// credential blob to the member it belongs to and for grouping members that
 /// are really the same place.
