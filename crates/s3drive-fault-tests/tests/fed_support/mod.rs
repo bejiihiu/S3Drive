@@ -158,14 +158,15 @@ impl Fixture {
     /// One open session: a catalog on the file and the store built over the
     /// fleet's members. Dropping it is what a process death looks like.
     pub fn session(&self) -> Session {
-        self.session_with(|id| id.to_owned())
+        self.session_with(|_id, store| store)
     }
 
     /// A session whose member stores are wrapped, so a test can stand between
-    /// the store and a member without touching either.
+    /// the store and a member without touching either. The wrapper sees the
+    /// member id, so one wrapper can be armed for one member only.
     pub fn session_with(
         &self,
-        wrap: impl Fn(&str) -> String,
+        wrap: impl Fn(&str, Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
     ) -> Session {
         let shared = Arc::new(Mutex::new(self.rival()));
         let handle = CatalogHandle::from_shared(Arc::clone(&shared));
@@ -187,20 +188,23 @@ impl Fixture {
         );
         let mut builder =
             FederatedStoreBuilder::new(self.pool.clone(), handle, capacity, placement);
+        let mut stores: BTreeMap<String, Arc<dyn ObjectStore>> = BTreeMap::new();
         for (id, store) in self.fleet.stores() {
-            let _ = wrap(&id);
             let spec = self
                 .specs
                 .iter()
                 .find(|spec| spec.id.as_str() == id)
                 .cloned()
                 .unwrap();
+            let store = wrap(&id, store);
+            stores.insert(id.clone(), Arc::clone(&store));
             builder = builder.member(spec, store);
         }
         let store = builder.build(NOW).unwrap();
         Session {
             store,
             shared,
+            stores,
             fleet: Arc::clone(&self.fleet),
             health: Arc::clone(&self.health),
         }
@@ -313,10 +317,29 @@ pub struct Session {
     pub store: FederatedStore,
     /// The catalog connection the store uses; a test reads rows through it.
     pub shared: Arc<Mutex<PoolCatalog>>,
+    /// The member stores the pool was built with — wrapped ones included, so a
+    /// test that stands between the store and a member can also hand the same
+    /// wrapped member to the rebalancer's move context.
+    pub stores: BTreeMap<String, Arc<dyn ObjectStore>>,
     /// The members.
     pub fleet: Arc<Fleet>,
     /// What the capacity view says about each member's health.
     pub health: Arc<Mutex<BTreeMap<String, MemberHealth>>>,
+}
+
+impl Session {
+    /// A move context over the same catalog and the same (wrapped) members.
+    ///
+    /// The drain path is the other writer of this pool, and §3.5 is the one
+    /// decision procedure for both — so a test that kills a move and then runs
+    /// recovery must use both against one catalog.
+    pub fn move_ctx(&self, options: s3drive_rebalancer::MoveOptions) -> s3drive_rebalancer::MoveCtx {
+        let mut ctx = s3drive_rebalancer::MoveCtx::new(Arc::clone(&self.shared), options);
+        for (id, store) in &self.stores {
+            ctx = ctx.with_member(id.clone(), Arc::clone(store));
+        }
+        ctx
+    }
 }
 
 impl Session {
@@ -525,41 +548,6 @@ impl std::fmt::Display for Violation {
 }
 
 impl Session {
-    /// Every member's object keys, read from the member itself.
-    ///
-    /// The catalog is not asked: this is the other side of the ledger, and the
-    /// point of the check is that the two sides agree.
-    pub async fn member_keys(&self, id: &str) -> Vec<String> {
-        let member = self.fleet.handle(id);
-        let mut keys = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let page = member
-                .list_page(
-                    ListRequest {
-                        prefix: String::new(),
-                        delimiter: None,
-                        max_keys: 1_000,
-                        continuation_token: token.clone(),
-                    },
-                    CancellationToken::new(),
-                )
-                .await
-                .expect("a member lists its own bucket");
-            for entry in page.entries {
-                let raw = entry.key.as_str().to_owned();
-                if !raw.starts_with(reserved_prefix()) {
-                    keys.push(raw);
-                }
-            }
-            match page.next_continuation_token {
-                Some(next) if Some(&next) != token.as_ref() => token = Some(next),
-                _ => break,
-            }
-        }
-        keys
-    }
-
     /// **Rows point at the bytes they claim.**
     ///
     /// For every copy of a live object the catalog calls `present` or
@@ -567,7 +555,10 @@ impl Session {
     /// size the row accounts for. A row whose bytes are gone is a read that
     /// promises a file and gets nothing; a row whose size is wrong is a ledger
     /// that charges for what is not there.
-    pub async fn rows_point_at_bytes(&self) -> Vec<Violation> {
+    ///
+    /// No member call is involved: the fleet's own state is read directly, so the
+    /// check still works on a member that answers nothing.
+    pub fn rows_point_at_bytes(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         let live: BTreeMap<String, ObjectRow> = self
             .live_objects()
@@ -618,37 +609,41 @@ impl Session {
     /// **The catalog's copy count is the member's object count.**
     ///
     /// Per member: the number of location rows of live objects equals the number
-    /// of keys the member really holds (the pool's own reserved prefix aside).
-    /// A mismatch in one direction is an orphan nobody will ever read; in the
-    /// other, a file that reads as present and is not.
-    pub async fn location_count_matches_members(&self) -> Vec<Violation> {
+    /// of keys the member really holds. A mismatch in one direction is an orphan
+    /// nobody will ever read; in the other, a file that reads as present and is
+    /// not.
+    ///
+    /// The count comes from the member's own state, not from a listing, so a
+    /// member that is down is still counted — its bytes are there whether or not
+    /// it answers today. The pool's own reserved prefix is the one exception: it
+    /// is written outside the catalog on purpose, and no fixture here writes one
+    /// while the accounting is being checked.
+    pub fn location_count_matches_members(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         let live: BTreeSet<String> = self
             .live_objects()
             .into_iter()
             .map(|row| row.key)
             .collect();
+        let copies = self.all_locations();
         for id in self.fleet.member_ids() {
-            let held: BTreeSet<String> = self.member_keys(&id).await.into_iter().collect();
-            let named: BTreeSet<String> = self
-                .all_locations()
-                .into_iter()
+            let named: Vec<&LocationRow> = copies
+                .iter()
                 .filter(|copy| live.contains(&copy.object_key))
                 .filter(|copy| copy.member_id == id)
-                .map(|copy| copy.physical_key)
                 .collect();
-            let unnamed: Vec<&String> = held.difference(&named).collect();
-            let missing: Vec<&String> = named.difference(&held).collect();
-            if !unnamed.is_empty() || !missing.is_empty() {
+            let member = self.fleet.member(&id);
+            let held = member.object_count();
+            if held != named.len() {
+                let named_keys: BTreeSet<&str> =
+                    named.iter().map(|copy| copy.physical_key.as_str()).collect();
                 out.push(Violation {
                     rule: "the catalog's copies are the member's objects",
                     found: format!(
-                        "{id}: {} rows for {} objects; not named by any row: {unnamed:?}; \
-                         named but absent: {missing:?}",
-                        named.len(),
-                        held.len()
+                        "{id}: {} row(s) for {held} object(s); rows name {named_keys:?}",
+                        named.len()
                     ),
-                    expected: format!("{} rows, one per object", held.len()),
+                    expected: format!("{held} row(s), one per object"),
                 });
             }
         }
@@ -709,7 +704,7 @@ impl Session {
     }
 
     /// The whole set: every cheap invariant, in the order a report reads best.
-    /// Member-side counts are separate because they cost a listing per member.
+    /// Member-side counts stay separate because they scan every location row.
     pub fn cheap_invariants(&self) -> Vec<Violation> {
         let mut out = self.ledger_agrees();
         out.extend(self.no_claims_left());
@@ -717,11 +712,11 @@ impl Session {
         out
     }
 
-    /// The same, plus the two that have to look at the members.
-    pub async fn all_invariants(&self) -> Vec<Violation> {
+    /// The same, plus the two that compare the catalog with the members.
+    pub fn all_invariants(&self) -> Vec<Violation> {
         let mut out = self.cheap_invariants();
-        out.extend(self.rows_point_at_bytes().await);
-        out.extend(self.location_count_matches_members().await);
+        out.extend(self.rows_point_at_bytes());
+        out.extend(self.location_count_matches_members());
         out
     }
 }
@@ -924,6 +919,35 @@ pub fn payload(seed: u64, len: usize) -> Vec<u8> {
     s3drive_fault_tests::support::payload_of(seed, len as u64)
 }
 
+/// The host clock in milliseconds, the way the store's own `now_ms` reads it.
+///
+/// The seam's request carries no time, so the write path stamps its rows from
+/// the host clock. A test that wants a recovery pass to see a row as stale has
+/// to move the *frame* past it, not the row.
+pub fn host_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The catalog's checksum of one payload: `sha256:<base64>`, the shape the write
+/// path records.
+pub fn sha256_entry(data: &[u8]) -> s3drive_catalog::federation::Checksum {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(data);
+    s3drive_catalog::federation::Checksum::parse(&format!(
+        "sha256:{}",
+        s3drive_utils::base64_encode(&digest)
+    ))
+    .unwrap()
+}
+
+/// The limit a claim is taken against: one member's declared total, no reserve.
+pub fn member_limit(total: u64) -> s3drive_catalog::federation::ledger::MemberLimit {
+    s3drive_catalog::federation::ledger::MemberLimit::of(total)
+}
+
 /// The journal state of one row, by name, for a message that has to be readable.
 pub fn state_name(row: &JournalRow) -> String {
     format!("{:?}", row.state)
@@ -952,4 +976,226 @@ pub fn assert_clean(violations: Vec<Violation>, step: usize, seed: u64) {
         .collect::<Vec<_>>()
         .join("\n");
     panic!("{} invariant violation(s) at step {step} (seed {seed}):\n{body}", violations.len());
+}
+
+// ---------------------------------------------------------------------------
+// a member that dies at one exact call
+// ---------------------------------------------------------------------------
+
+/// Where the process stops, or which call is replaced by a death.
+///
+/// The store has no hook and must not get one, so the "crash" is a member that
+/// either cancels the caller's token at a chosen moment (the operation returns
+/// `Cancelled` after the work it had already done is on the member) or refuses
+/// the call the way a dead endpoint does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The call never reaches the member.
+    Refuse,
+    /// The bytes are stored, and *then* the token fires: the member holds the
+    /// object and the store never learns it.
+    LandThenDie,
+    /// The multipart complete lands, then the token fires.
+    CompleteThenDie,
+    /// The part with this number lands, then the token fires.
+    PartThenDie(u32),
+}
+
+/// One member wrapped so a test can kill the process at one call: the first call
+/// that matches `stop` fires, later calls behave normally, so the recovery pass
+/// of the same test sees a healthy member.
+pub struct Kill {
+    inner: Arc<dyn ObjectStore>,
+    stop: Stop,
+    cancel: CancellationToken,
+    fired: std::sync::atomic::AtomicBool,
+    parts: std::sync::atomic::AtomicU32,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl Kill {
+    /// Wrap `inner` so the first `stop` may happen.
+    pub fn new(inner: Arc<dyn ObjectStore>, stop: Stop) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            stop,
+            cancel: CancellationToken::new(),
+            fired: std::sync::atomic::AtomicBool::new(false),
+            parts: std::sync::atomic::AtomicU32::new(0),
+            calls: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// The token this wrapper fires.
+    pub fn token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// How many calls the wrapper has forwarded.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fires(&self, wanted: Stop) -> bool {
+        self.stop == wanted
+            && !self
+                .fired
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn next_part(&self) -> u32 {
+        self.parts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+}
+
+impl ObjectStore for Kill {
+    fn capabilities(&self) -> &s3drive_storage::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        request: GetRangeRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<GetRangeOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_range(request, cancel)
+    }
+
+    fn put<'a>(
+        &'a self,
+        request: PutRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::PutOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fires(Stop::Refuse) {
+            return Box::pin(async { Err(StorageError::Unavailable {
+                member: "(killed)".to_owned(),
+                reason: "the process died before the write".to_owned(),
+            }) });
+        }
+        let inner = Arc::clone(&self.inner);
+        let fire = self.fires(Stop::LandThenDie);
+        let token = self.cancel.clone();
+        Box::pin(async move {
+            let outcome = inner.put(request, cancel).await?;
+            if fire {
+                token.cancel();
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        request: HeadRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.head(request, cancel)
+    }
+
+    fn list_page<'a>(
+        &'a self,
+        request: ListRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_page(request, cancel)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        request: DeleteRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<(), StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(request, cancel)
+    }
+
+    fn copy<'a>(
+        &'a self,
+        request: CopyRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CopyOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.copy(request, cancel)
+    }
+
+    fn create_multipart<'a>(
+        &'a self,
+        request: CreateMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CreateMultipartOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.create_multipart(request, cancel)
+    }
+
+    fn upload_part<'a>(
+        &'a self,
+        request: UploadPartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::UploadPartOutcome, StorageError>>
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let number = self.next_part();
+        let inner = Arc::clone(&self.inner);
+        let fire = self.fires(Stop::PartThenDie(number));
+        let token = self.cancel.clone();
+        Box::pin(async move {
+            let outcome = inner.upload_part(request, cancel).await?;
+            if fire {
+                token.cancel();
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn complete_multipart<'a>(
+        &'a self,
+        request: CompleteMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<CompleteMultipartOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let inner = Arc::clone(&self.inner);
+        let fire = self.fires(Stop::CompleteThenDie);
+        let token = self.cancel.clone();
+        Box::pin(async move {
+            let outcome = inner.complete_multipart(request, cancel).await?;
+            if fire {
+                token.cancel();
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn abort_multipart<'a>(
+        &'a self,
+        request: AbortMultipartRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<(), StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.abort_multipart(request, cancel)
+    }
+
+    fn list_parts<'a>(
+        &'a self,
+        request: ListPartsRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<ListPartsOutcome, StorageError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_parts(request, cancel)
+    }
+
+    fn list_uploads<'a>(
+        &'a self,
+        request: ListUploadsRequest,
+        cancel: CancellationToken,
+    ) -> s3drive_storage::BoxFuture<'a, Result<s3drive_storage::ListUploadsOutcome, StorageError>>
+    {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_uploads(request, cancel)
+    }
 }

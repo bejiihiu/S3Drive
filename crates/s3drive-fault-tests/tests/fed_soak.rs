@@ -411,7 +411,7 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
             assert_eq!(got, want, "listing after step {step} (seed {seed})");
         }
         if step % 32 == 31 {
-            let violations = session.all_invariants().await;
+            let violations = session.all_invariants();
             assert_clean(violations, step, seed);
         }
 
@@ -425,7 +425,7 @@ async fn walk_with_copies(seed: u64, steps: usize, copies: u8) {
     }
 
     // after the walk the pool must be describable by the model and nothing else
-    let violations: Vec<Violation> = session.all_invariants().await;
+    let violations: Vec<Violation> = session.all_invariants();
     assert_clean(violations, steps, seed);
     let mut want = model.objects.keys().cloned().collect::<Vec<_>>();
     want.sort();
