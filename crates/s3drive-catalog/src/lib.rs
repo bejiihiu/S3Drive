@@ -24,6 +24,14 @@
 //! ids (the data objects are keyed by them) and refusing to guess when the
 //! snapshot and the per-entry records disagree.
 //!
+//! ## The pool catalog: object identity -> physical locations ([`federation`])
+//!
+//! A storage pool is several buckets seen as one volume, so the map from a pool
+//! object to the copies of its bytes is shared by every mount of that pool and
+//! outlives them. It gets its own SQLite file and its own schema:
+//! [`federation::PoolCatalog`]. Nothing here reuses the mount's index, and the
+//! discovery / mirror side above is untouched by it.
+//!
 //! ## what this crate is not
 //!
 //! - no timers and no threads: every entry point is an explicit call, and the
@@ -31,13 +39,16 @@
 //! - no policy about *when* discovery runs: the CLI decides, because "index
 //!   the whole bucket" is a decision with a bill attached;
 //! - no rewriting of existing entries: a rebuild imports what the index does
-//!   not know yet and leaves the rest alone.
+//!   not know yet and leaves the rest alone;
+//! - no placement or rebalancing: [`federation`] stores what those crates decide,
+//!   it does not decide for them.
 
 #![warn(missing_docs)]
 
 pub mod discovery;
 mod entry;
 pub mod error;
+pub mod federation;
 pub mod mirror;
 pub mod restore;
 
