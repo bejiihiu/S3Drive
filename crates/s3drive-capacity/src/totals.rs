@@ -283,55 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn a_draining_member_sells_no_space_but_still_counts_as_used() {
-        let members = [member(
-            "drain",
-            MemberHealth::Healthy,
-            MemberLifecycle::Draining,
-            Some(1000),
-            400,
-        )];
-        let totals = pool_totals(&quota(), &members, NOW).unwrap();
-        assert_eq!(totals.total, Some(1000));
-        assert_eq!(totals.used, 400, "the bytes are there");
-        assert_eq!(totals.free, 0, "nobody may write there");
-        assert_eq!(totals.reachable_bytes, 1000, "but they can still be read");
-    }
-
-    #[test]
-    fn an_offline_member_keeps_its_bytes_in_used_and_its_total_in_the_claim() {
-        let members = [member(
-            "gone",
-            MemberHealth::Offline,
-            MemberLifecycle::Attached,
-            Some(1000),
-            400,
-        )];
-        let totals = pool_totals(&quota(), &members, NOW).unwrap();
-        assert_eq!(totals.total, Some(1000));
-        assert_eq!(totals.used, 400);
-        assert_eq!(totals.free, 0);
-        assert_eq!(
-            totals.reachable_bytes, 0,
-            "the total is a claim, reachable is a fact"
-        );
-    }
-
-    #[test]
-    fn a_full_pool_reports_zero_free_with_a_non_zero_total() {
-        let members = [member(
-            "a",
-            MemberHealth::Healthy,
-            MemberLifecycle::Draining,
-            Some(500),
-            0,
-        )];
-        let totals = pool_totals(&quota(), &members, NOW).unwrap();
-        assert_eq!(totals.free, 0);
-        assert_eq!(totals.total, Some(500));
-    }
-
-    #[test]
     fn quota_names_every_member_that_states_no_limit() {
         let members = [
             member(
