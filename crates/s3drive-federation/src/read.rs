@@ -378,22 +378,29 @@ fn expected_checksum(
         return Ok(None);
     }
     match stored.to_core() {
-        Ok(checksum)
-            if matches!(
-                checksum.clone().algorithm(),
-                ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Sha512
-            ) =>
-        {
-            Ok(Some(checksum))
-        }
         // an algorithm this build cannot hash itself: unverifiable here, and the
         // adapter would refuse the request outright if it were filled in
-        Ok(_) | Err(DigestShape::UnknownAlgorithm(_)) => Ok(None),
+        Ok(_) => Ok(comparable_checksum(Some(stored))),
+        Err(DigestShape::UnknownAlgorithm(_)) => Ok(None),
         Err(shape) => Err(StorageError::InvalidRequest(format!(
             "the catalog's digest for {:?} cannot be checked against the bytes: {shape}",
             object.key
         ))),
     }
+}
+
+/// The digest this build can compare bytes against, or nothing.
+///
+/// One rule for both callers that check content — a whole-object read and a
+/// [`crate::import::verify`] pass in `VerifyDepth::Bytes` — so a pass cannot claim to
+/// have compared an algorithm the read path would have refused.
+pub(crate) fn comparable_checksum(stored: Option<&StoredChecksum>) -> Option<Checksum> {
+    let checksum = stored?.to_core().ok()?;
+    matches!(
+        checksum.clone().algorithm(),
+        ChecksumAlgorithm::Sha256 | ChecksumAlgorithm::Sha512
+    )
+    .then_some(checksum)
 }
 
 /// Does this range ask for the whole object? An open-ended range from zero does; a
@@ -408,8 +415,8 @@ fn covers_whole_object(size: u64, range: ByteRange) -> bool {
 /// went wrong — hex only in that sentence, because a human compares a failure better
 /// than a stored value. `None` means either "it matches" or "this build cannot compute
 /// that algorithm" — and the second case cannot reach here, because
-/// [`expected_checksum`] only fills what it can verify.
-fn mismatch(expected: &Checksum, data: &[u8]) -> Option<String> {
+/// [`expected_checksum`] and [`comparable_checksum`] only fill what they can verify.
+pub(crate) fn mismatch(expected: &Checksum, data: &[u8]) -> Option<String> {
     use sha2::Digest as _;
 
     let algorithm = expected.clone().algorithm();

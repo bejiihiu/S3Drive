@@ -309,6 +309,7 @@ fn verify_prints_all_four_verdicts() {
             member: Some("aws".to_owned()),
             sample: None,
             full: true,
+            deep: false,
             json: false,
         }))
         .unwrap();
@@ -330,10 +331,32 @@ fn verify_prints_all_four_verdicts() {
 }
 
 /// The JSON shape carries the same four verdicts and the schema stamp.
+///
+/// `--deep` is what makes a clean pass mean "the bytes were read": the fixture's
+/// objects are seeded without a digest, so the pass reports them as unverifiable
+/// rather than pretending it compared them.
 #[test]
 fn verify_json_carries_the_schema_and_the_verdicts() {
     let world = World::new("verify-json");
     world.seed("ok.bin", b"okokok", &["aws"], 1);
+
+    let metadata = world
+        .run(PoolCommand::Verify(VerifyArgs {
+            name: "prod".to_owned(),
+            member: None,
+            sample: None,
+            full: true,
+            deep: false,
+            json: true,
+        }))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&metadata.text).unwrap();
+    let reports = json["reports"].as_array().unwrap();
+    assert_eq!(
+        reports[0]["detach_ready"], false,
+        "size and etag are not the bytes"
+    );
+    assert_eq!(reports[0]["content"], false);
 
     let report = world
         .run(PoolCommand::Verify(VerifyArgs {
@@ -341,6 +364,7 @@ fn verify_json_carries_the_schema_and_the_verdicts() {
             member: None,
             sample: None,
             full: true,
+            deep: true,
             json: true,
         }))
         .unwrap();
@@ -351,8 +375,83 @@ fn verify_json_carries_the_schema_and_the_verdicts() {
     assert_eq!(reports[0]["member"], "aws");
     assert_eq!(reports[0]["ok"], 1);
     assert_eq!(reports[0]["missing"], 0);
+    assert_eq!(reports[0]["content"], true);
+    assert_eq!(
+        reports[0]["unverifiable"], 1,
+        "the seeded row records no digest, so the bytes could not be compared"
+    );
     assert_eq!(reports[0]["detach_ready"], true);
     assert_eq!(report.outcome.code(), 0, "{}", report.text);
+}
+
+/// The clamp on what a metadata pass proves: bytes that changed under a catalog
+/// whose size and etag still agree. Only `--deep` reads them, and it says `differs`.
+#[test]
+fn a_content_pass_catches_bytes_that_agree_on_size_and_etag() {
+    use sha2::Digest as _;
+
+    let world = World::new("verify-content");
+    world.seed("a.bin", b"one", &["aws"], 1);
+    let digest = s3drive_core::Checksum::from_digest(
+        ChecksumAlgorithm::Sha256,
+        &sha2::Sha256::digest(b"one"),
+    )
+    .unwrap();
+    let stored = s3drive_catalog::federation::Checksum::from_core(&digest);
+    world
+        .catalog()
+        .write::<(), rusqlite::Error>(move |tx| {
+            tx.execute(
+                "UPDATE objects SET checksum = ?1 WHERE key = 'a.bin'",
+                [stored.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // the member's copy is rewritten with the same length and its new etag is what
+    // the catalog now holds: the two metadata answers agree, the bytes do not
+    let replaced = world.fleet.member("aws").put_external("a.bin", b"TWO");
+    world
+        .catalog()
+        .write::<(), rusqlite::Error>(move |tx| {
+            tx.execute(
+                "UPDATE locations SET member_etag = ?1 WHERE object_key = 'a.bin'",
+                [replaced],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let shallow = world
+        .run(PoolCommand::Verify(VerifyArgs {
+            name: "prod".to_owned(),
+            member: Some("aws".to_owned()),
+            sample: None,
+            full: true,
+            deep: false,
+            json: false,
+        }))
+        .unwrap();
+    assert!(shallow.text.contains("ok 1"), "{}", shallow.text);
+
+    let deep = world
+        .run(PoolCommand::Verify(VerifyArgs {
+            name: "prod".to_owned(),
+            member: Some("aws".to_owned()),
+            sample: None,
+            full: true,
+            deep: true,
+            json: false,
+        }))
+        .unwrap();
+    assert!(deep.text.contains("differs 1"), "{}", deep.text);
+    assert!(
+        deep.text.contains("the bytes are not the catalog's"),
+        "{}",
+        deep.text
+    );
+    assert_eq!(deep.outcome.code(), 1, "{}", deep.text);
 }
 
 // ---------------------------------------------------------------------------

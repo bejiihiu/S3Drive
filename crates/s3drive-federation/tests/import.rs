@@ -156,10 +156,17 @@ impl Harness {
         &self,
         member: &str,
         scope: VerifyScope,
+        depth: s3drive_federation::import::VerifyDepth,
     ) -> s3drive_federation::import::VerifyReport {
-        verify_member(&self.store, &mid(member), scope, CancellationToken::new())
-            .await
-            .unwrap()
+        verify_member(
+            &self.store,
+            &mid(member),
+            scope,
+            depth,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
     }
 
     /// A row the pool itself created at `key`, so a test can occupy a name.
@@ -795,7 +802,13 @@ async fn verify_finds_a_missing_a_differing_and_a_foreign_copy() {
     harness.seed(OTHER, "b.txt", b"TWO");
     harness.seed(OTHER, "d.txt", b"new");
 
-    let report = harness.verify(OTHER, VerifyScope::Full).await;
+    let report = harness
+        .verify(
+            OTHER,
+            VerifyScope::Full,
+            s3drive_federation::import::VerifyDepth::Metadata,
+        )
+        .await;
 
     assert_eq!(report.copies, 3);
     assert_eq!(report.checked, 3);
@@ -833,7 +846,13 @@ async fn verify_needs_the_full_pass_to_back_a_detach() {
         .await
         .unwrap();
 
-    let sampled = harness.verify(OTHER, VerifyScope::Sample(1)).await;
+    let sampled = harness
+        .verify(
+            OTHER,
+            VerifyScope::Sample(1),
+            s3drive_federation::import::VerifyDepth::Bytes,
+        )
+        .await;
     assert!(sampled.is_clean());
     assert_eq!(sampled.checked, 1);
     assert!(
@@ -845,10 +864,46 @@ async fn verify_needs_the_full_pass_to_back_a_detach() {
         "a clean sample is not a clean bucket"
     );
 
-    let full = harness.verify(OTHER, VerifyScope::Full).await;
+    let full = harness
+        .verify(
+            OTHER,
+            VerifyScope::Full,
+            s3drive_federation::import::VerifyDepth::Bytes,
+        )
+        .await;
     assert_eq!(full.checked, 2);
     assert!(full.foreign_scanned);
-    assert!(full.detach_ready(), "a clean full pass does back a detach");
+    assert!(full.content, "the pass was asked for the bytes");
+    assert!(
+        full.detach_ready(),
+        "a clean full content pass backs a detach"
+    );
+}
+
+/// Size and etag are the catalog's numbers, not the bytes: a pass that compares
+/// only them says so and cannot back a detach, however clean it looks.
+#[tokio::test]
+async fn a_metadata_only_pass_never_backs_a_detach() {
+    let harness = Harness::new(&[(CONTROL, MemberMode::Import), (OTHER, MemberMode::Import)]).await;
+    harness.seed(OTHER, "a.txt", b"one");
+    harness
+        .run(ImportOptions::new(mid(OTHER), NOW))
+        .await
+        .unwrap();
+
+    let full = harness
+        .verify(
+            OTHER,
+            VerifyScope::Full,
+            s3drive_federation::import::VerifyDepth::Metadata,
+        )
+        .await;
+    assert!(full.is_clean());
+    assert!(!full.content, "the bytes were not read");
+    assert!(
+        !full.detach_ready(),
+        "a clean metadata pass cannot answer \"the content is ours\""
+    );
 }
 
 #[tokio::test]
@@ -862,7 +917,13 @@ async fn verify_reports_an_unreachable_member_once_instead_of_per_key() {
         .unwrap();
     harness.member(OTHER).set_offline(true);
 
-    let report = harness.verify(OTHER, VerifyScope::Full).await;
+    let report = harness
+        .verify(
+            OTHER,
+            VerifyScope::Full,
+            s3drive_federation::import::VerifyDepth::Metadata,
+        )
+        .await;
 
     assert_eq!(report.unreachable, 1);
     assert!(report.stopped.is_some(), "the pass says why it stopped");
