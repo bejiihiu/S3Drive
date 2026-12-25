@@ -1,0 +1,14 @@
+[package]
+name = "s3drive-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Test-only harness: unique temporary directories that remove themselves"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+uuid = { workspace = true }

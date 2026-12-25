@@ -2677,6 +2677,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-testkit"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "s3drive-updater"
 version = "0.1.0"
 dependencies = [
