@@ -16,4 +16,5 @@
 //! - `S3DRIVE_FAULT_VOLUME=<path>` -- fills a *small* volume until the disk
 //!   reports full, then checks the engine says so typed.
 
+pub mod fleet;
 pub mod support;
