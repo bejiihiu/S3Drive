@@ -90,6 +90,15 @@ impl FakeSpawner {
         }
     }
 
+    /// A mount that is still starting when the budget runs out and then fails.
+    fn slow_then_failing(live: std::sync::Arc<Live>, code: i32) -> Self {
+        Self {
+            comes_up: false,
+            code,
+            ..Self::of(live)
+        }
+    }
+
     fn failing(live: std::sync::Arc<Live>) -> Self {
         Self {
             fail: true,
@@ -201,6 +210,31 @@ fn a_mount_that_is_already_up_is_not_started_again() {
     assert_eq!(summary.code, 0, "{}", summary.text);
 }
 
+/// A run that started nothing has no volume of its own to boast about: every
+/// target was already up, so "came up" would credit this process with somebody
+/// else's work.
+#[test]
+fn a_run_where_everything_was_already_up_says_so() {
+    let (live, _spawner, probe) = stage();
+    FakeProbe::already(&live, &["work", "archive"]);
+    let spawner = FakeSpawner::ending(live, 0);
+    let supervisor = Supervisor::with_budget(&spawner, &probe, START_BUDGET);
+    let summary = supervisor.run(&targets(&["work", "archive"])).unwrap();
+
+    assert!(spawner.spawned().is_empty(), "nothing needed starting");
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(
+        summary.text.contains("all 2 mounts were already up"),
+        "{}",
+        summary.text
+    );
+    assert!(
+        !summary.text.contains("came up and ended cleanly"),
+        "no volume of this run came up: {}",
+        summary.text
+    );
+}
+
 #[test]
 fn a_child_that_dies_before_its_letter_is_a_failed_start() {
     let (live, _spawner, probe) = stage();
@@ -218,16 +252,51 @@ fn a_child_that_dies_before_its_letter_is_a_failed_start() {
     assert!(summary.text.contains("ended with 3"), "{}", summary.text);
 }
 
+/// The start-up check is progress, not a verdict. A mount that is still
+/// settling when the budget runs out and then ends cleanly *did* come up --
+/// `mount` only exits 0 after a volume served -- so the run must not report a
+/// volume that was working as a failed start.
 #[test]
-fn a_mount_that_never_appears_is_reported_after_the_budget() {
+fn a_mount_that_is_still_starting_when_the_budget_runs_out_is_not_a_failure() {
     let (live, _spawner, probe) = stage();
     let spawner = FakeSpawner::slow(live);
-    let supervisor = Supervisor::with_budget(&spawner, &probe, Duration::from_millis(20));
+    let supervisor = Supervisor::with_budget(&spawner, &probe, Duration::ZERO);
+    let summary = supervisor.run(&targets(&["work"])).unwrap();
+
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(
+        summary.text.contains("this run never saw its volume"),
+        "the check's blind spot is said, not hidden: {}",
+        summary.text
+    );
+    assert!(
+        summary
+            .text
+            .contains("all 1 mounts came up (1 that the start check never saw)"),
+        "{}",
+        summary.text
+    );
+}
+
+/// The other half of the same rule: a mount the check never saw and that ends
+/// with an error is a failed start, however long it took to die.
+#[test]
+fn a_mount_that_dies_after_the_start_check_is_still_a_failed_start() {
+    let (live, _spawner, probe) = stage();
+    let spawner = FakeSpawner::slow_then_failing(live, 3);
+    let supervisor = Supervisor::with_budget(&spawner, &probe, Duration::ZERO);
     let summary = supervisor.run(&targets(&["work"])).unwrap();
 
     assert_eq!(
         summary.code,
         crate::EXIT_INCOMPLETE_STEPS,
+        "{}",
+        summary.text
+    );
+    assert!(
+        summary
+            .text
+            .contains("ended with 3 and this run never saw a volume"),
         "{}",
         summary.text
     );
