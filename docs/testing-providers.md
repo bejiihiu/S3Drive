@@ -193,6 +193,80 @@ cargo test -p s3drive-provider-s3 --test provider_it --test provider_it_objects 
 
 and read the log the same way: `grep` for `SKIP` and for the `PROBE` lines.
 
+## The federation matrix: a pool of real endpoints
+
+`crates/s3drive-provider-s3/tests/provider_it_federation.rs` is the same
+idea one layer up: a **pool** of real endpoints, wired the way `mount
+<pool>` wires one — a catalog file, one adapter per member, the real
+placement engine, the real store. Every other federation test runs against
+a fake fleet, which is the right shape for fault injection and says
+nothing about the wire; this suite asks the questions only a real endpoint
+can answer:
+
+- a pool of one lives a whole object's life — put, whole and sliced reads,
+  head, a delimited page, copy, delete — and the revision it reports is
+  the pool's `"p<version>"`, never a provider etag;
+- a conditional create is refused by the endpoint itself (`412`), and a
+  member whose adapter says it ignores `If-None-Match` is never offered a
+  conditional write — even when the pool document claims otherwise;
+- a 12 MiB object rides the pool's multipart lifecycle, and a resume after
+  an aborted attempt reaches the same bytes;
+- the store needs no attribute API from the endpoint: every fact `head`
+  reports comes from the catalog;
+- the plan a `pool rebalance --dry-run` would print moves nothing, and the
+  move it then proposes keeps the pool revision — the invariant the cache
+  depends on;
+- a copy tampered with behind the pool's back is refused by the read path,
+  not served;
+- with `S3DRIVE_LIVE_MOUNT`, the open path `mount <pool>` runs before the
+  drive letter exists: catalog opened, store built, members synced, a file
+  written, read back, and the volume reopened. The letter itself is the
+  named gap: that half needs the `winfsp-host` build of `s3drive-cli`,
+  which would make this suite unbuildable on the Linux runners.
+
+The suite is a dev-dependency of the adapter crate, so it compiles into
+every `cargo test -p s3drive-provider-s3`; nothing in the adapter's own
+build knows about the layer above it. The `providers` CI job does not run
+it yet — it is a live run against endpoints you point it at:
+
+```powershell
+cargo test -p s3drive-provider-s3 --test provider_it_federation -- --nocapture
+```
+
+### The environment contract
+
+The first member is the provider suite's own `S3DRIVE_IT_*` contract — the
+same five variables, the same "unset endpoint means the whole suite skips"
+behaviour, on purpose: a box that can run one suite can run the other.
+
+| variable | meaning |
+| --- | --- |
+| `S3DRIVE_IT_ENDPOINT` / `_BUCKET` / `_KEY` / `_SECRET` / `_REGION` | member 1, exactly as for the provider suite |
+| `S3DRIVE_IT_ENDPOINT_2` / `_REGION_2` / `_BUCKET_2` / `_KEY_2` / `_SECRET_2` | a second member. When only `S3DRIVE_IT_BUCKET_2` is given, member 2 is a second bucket on the first endpoint with the first member's credentials — a legal two-member pool, because a member is an endpoint *and* a bucket, and the only shape a single-endpoint fixture can offer |
+| `S3DRIVE_LIVE_MOUNT=1` | the mount-shaped row. Opening a pool volume takes the pool's exclusive lock and writes a journal, which an unmarked run must not do on somebody's machine |
+
+Every test works under the provider suite's own `it/<run-uuid>/fed/<test>/`
+prefix and cleans up through the pool — which is what removes a member's
+bytes — and through each member directly, so an object written before its
+catalog row committed does not survive the run either.
+
+### What a skip means here
+
+Cargo's `ok` cannot tell a skip from a pass, so the rows print their own
+verdict lines and a run is read from the log, not from the exit code:
+
+- `SKIP provider_it: S3DRIVE_IT_ENDPOINT is not set …` — the provider
+  suite's own line: no endpoint, nothing verified;
+- `SKIP fed_live[row=N]: <reason>` — the endpoint was there, but the
+  environment cannot offer the shape the row needs: no second bucket for a
+  two-member row, or no `S3DRIVE_LIVE_MOUNT` for the mount row;
+- `PASS fed_live[row=N]` — the row ran and its assertions held.
+
+A skip is not a pass. A green run is green because the log says which rows
+ran — grep it for `SKIP` and `PASS` the same way the `providers` job greps
+the single-bucket suite — and a row that cannot state its expectation
+prints why it did not, instead of returning quietly.
+
 ## What the scenarios prove
 
 | test | what it pins down |
