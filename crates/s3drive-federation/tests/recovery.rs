@@ -69,7 +69,8 @@ impl Harness {
         for (id, store) in fleet.stores() {
             builder = builder.member(spec(&id), store);
         }
-        let store = builder.build().unwrap();
+        // the store is opened at the fixture's own clock, the same instant its intents carry
+        let store = builder.build(NOW).unwrap();
         Self { fleet, store }
     }
 
