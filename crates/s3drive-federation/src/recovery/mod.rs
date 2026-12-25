@@ -14,8 +14,8 @@
 //! it is not asked and its intent stays open; a `404` is only "nothing landed" when the
 //! member that said it is reachable.
 //!
-//! What the answer *means* is [`crate::evidence::land`]'s question, and the write path asks
-//! it the same way when a member loses its answer mid-put. One decision, two callers:
+//! What the answer *means* is the evidence check's question (`evidence::land`), and the write
+//! path asks it the same way when a member loses its answer mid-put. One decision, two callers:
 //!
 //! ```text
 //! the pool has no store for the member            -> LeftPending (touch, keep the claim)
