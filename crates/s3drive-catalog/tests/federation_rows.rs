@@ -104,6 +104,7 @@ fn pool_state_round_trips() {
     assert!(!row.epoch.is_empty());
     assert_eq!(row.seq, 0);
     assert_eq!(row.format_version, 1);
+    assert_eq!(row.membership_epoch, 1);
     assert_eq!(row.created_at_ms, 1_700_000_000_000);
     assert_eq!(row.updated_at_ms, 1_700_000_000_000);
 }
@@ -195,9 +196,11 @@ fn location_round_trips() {
     fixture
         .reader
         .execute(
-            "INSERT INTO locations(object_key, member_id, physical_key, member_etag,
-                 member_size, role, state, verified_at_ms, written_at_ms)
-             VALUES ('ns/file.txt', 'aws.primary-1', 'data/objects/abc', '\"etag\"',
+            "INSERT INTO locations(object_key, member_id, physical_key, key_digest,
+                 endpoint_fingerprint, member_etag, member_size, role, state,
+                 verified_at_ms, written_at_ms)
+             VALUES ('ns/file.txt', 'aws.primary-1', 'data/objects/abc',
+                 'blake3:5f2c0a', 'sha256:9d1e77', '\"etag\"',
                  40, 'primary', 'present', 30, 20)",
             [],
         )
@@ -211,6 +214,8 @@ fn location_round_trips() {
     assert_eq!(row.object_key, "ns/file.txt");
     assert_eq!(row.member_id, "aws.primary-1");
     assert_eq!(row.physical_key, "data/objects/abc");
+    assert_eq!(row.key_digest.as_deref(), Some("blake3:5f2c0a"));
+    assert_eq!(row.endpoint_fingerprint.as_deref(), Some("sha256:9d1e77"));
     assert_eq!(row.member_etag.as_deref(), Some("\"etag\""));
     assert_eq!(row.member_size, Some(40));
     assert_eq!(row.role, LocationRole::Primary);
@@ -220,12 +225,46 @@ fn location_round_trips() {
     assert_eq!(row.accounted_size(42), 40);
 }
 
+/// A key adopted by `pool import` predates the derivation, so the identity fields
+/// are legitimately absent — the reader has nothing to compare and must not pretend
+/// otherwise.
+#[test]
+fn an_imported_location_carries_no_key_digest() {
+    let fixture = Fixture::new("rows-location-imported");
+    fixture.member();
+    fixture.object();
+    fixture
+        .reader
+        .execute(
+            "INSERT INTO locations(object_key, member_id, physical_key, role, state,
+                 written_at_ms)
+             VALUES ('ns/file.txt', 'aws.primary-1', 'projects/old/main.rs', 'primary',
+                 'unverified', 20)",
+            [],
+        )
+        .unwrap();
+    let row = read(
+        &fixture.reader,
+        "SELECT * FROM locations WHERE object_key = 'ns/file.txt'",
+        LocationRow::from_row,
+    )
+    .unwrap();
+    assert_eq!(row.physical_key, "projects/old/main.rs");
+    assert_eq!(row.key_digest, None);
+    assert_eq!(row.endpoint_fingerprint, None);
+    assert_eq!(row.member_etag, None);
+    assert_eq!(row.member_size, None);
+    assert_eq!(row.state, LocationState::Unverified);
+}
+
 #[test]
 fn a_location_without_a_member_size_accounts_the_object_size() {
     let row = LocationRow {
         object_key: "k".to_owned(),
         member_id: "m".to_owned(),
         physical_key: "p".to_owned(),
+        key_digest: None,
+        endpoint_fingerprint: None,
         member_etag: None,
         member_size: None,
         role: LocationRole::Replica,

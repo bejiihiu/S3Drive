@@ -31,7 +31,29 @@ fn a_fresh_path_becomes_a_catalog() {
     let state = catalog.pool_state().unwrap();
     assert_eq!(state.name, "production");
     assert_eq!(state.format_version, 1);
+    assert_eq!(state.membership_epoch, 1);
     assert_eq!(state.created_at_ms, 1_700_000_000_000);
+}
+
+#[test]
+fn bumping_the_membership_epoch_survives_a_reopen() {
+    let dir = TestDir::new("catalog-membership");
+    let path = dir.join("catalog.db");
+    {
+        let mut catalog = PoolCatalog::open(&path, PoolMeta::new("production"), 100).unwrap();
+        assert_eq!(catalog.pool_state().unwrap().membership_epoch, 1);
+        assert_eq!(catalog.bump_membership_epoch(200).unwrap(), 2);
+    }
+
+    // a member was added while one process held the catalog; the next one to open
+    // it must see the new epoch, or a placement decision stamped 1 would still
+    // look current
+    let reopened = PoolCatalog::open(&path, PoolMeta::new("production"), 300).unwrap();
+    let state = reopened.pool_state().unwrap();
+    assert_eq!(state.membership_epoch, 2);
+    assert_eq!(state.updated_at_ms, 200);
+    assert_eq!(state.created_at_ms, 100);
+    assert_eq!(reopened.epoch().len(), 36);
 }
 
 #[test]

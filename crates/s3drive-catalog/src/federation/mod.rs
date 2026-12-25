@@ -26,7 +26,7 @@
 //! | file | owns |
 //! |---|---|
 //! | [`schema`] | the DDL of every table and index, `SCHEMA_VERSION`, `FORMAT_VERSION` |
-//! | [`db`] | `PoolCatalog`, `PoolMeta`: opening, pragmas, migrations, `pool_state` |
+//! | [`db`] | `PoolCatalog`, `PoolMeta`: opening, pragmas, migrations, `pool_state`, the membership epoch |
 //! | [`model`] | one row struct per table, the enums the schema spells, key/member validation |
 //! | [`error`] | `FederationError`: schema refusals and value refusals |
 //! | `objects` | object and location rows: `object_get`, `locations_of`, `commit_put`, `commit_delete`, `swap_location`, the pool conditions |
@@ -35,6 +35,13 @@
 //! | `multipart` | the upload map and the `fed1:<member>:<raw>` codec |
 //! | `snapshot` | snapshot write and restore |
 //! | `control` | the control area over `Arc<dyn ObjectStore>`: records, snapshot lookup, compaction |
+//!
+//! Row structs are row *mappers* and nothing else: `from_row` takes a
+//! `&rusqlite::Row`, so the same mapping serves a statement on a `&Connection` and
+//! one on a `&Transaction`. The store crate (T14) will grow a
+//! `PoolCatalog::with_write<F>(&mut self, f: F)` that hands a `&mut Transaction` to
+//! a closure; that is deliberate and not implemented here, and no helper in this
+//! tree needs to know about it.
 //!
 //! The `objects`/`journal`/`ledger`/`multipart`/`snapshot`/`control` modules are
 //! empty on purpose and compile that way: an empty module with a doc comment is a

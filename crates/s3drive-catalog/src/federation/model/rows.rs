@@ -29,6 +29,11 @@ pub struct PoolStateRow {
     pub seq: u64,
     /// Format stamp, see [`super::super::schema::FORMAT_VERSION`].
     pub format_version: u32,
+    /// Monotone membership epoch: bumped whenever the member set or the placement
+    /// policy changes. Not the uuid `epoch` above — that names the catalog, this
+    /// one orders decisions, so a member detached after a placement decision
+    /// cannot receive the object.
+    pub membership_epoch: u64,
     /// Creation time, ms since the epoch.
     pub created_at_ms: u64,
     /// Last time anything in `pool_state` moved, ms since the epoch.
@@ -55,6 +60,12 @@ impl PoolStateRow {
                 "pool_state",
                 &id_text,
                 "format_version",
+            )?,
+            membership_epoch: u64_of(
+                row.get("membership_epoch")?,
+                "pool_state",
+                &id_text,
+                "membership_epoch",
             )?,
             created_at_ms: u64_of(
                 row.get("created_at_ms")?,
@@ -263,6 +274,15 @@ pub struct LocationRow {
     /// The key the member really stores — never derived again after this row
     /// exists, because a derived key may point at an overwritten object.
     pub physical_key: String,
+    /// Digest of the derivation that produced [`LocationRow::physical_key`]:
+    /// `(member prefix, pool namespace, entry id)` hashed. A read or a write
+    /// re-derives the key from those parts and compares; a mismatch is a typed
+    /// refusal and never a redirect to another bucket. `None` for a key imported
+    /// from a member, which predates the derivation.
+    pub key_digest: Option<String>,
+    /// Fingerprint of the member endpoint as it was when this copy was written.
+    /// A member whose endpoint changed identity cannot serve this row.
+    pub endpoint_fingerprint: Option<String>,
     /// The member's own etag at last verification. The only place a provider etag
     /// lives.
     pub member_etag: Option<String>,
@@ -304,6 +324,8 @@ impl LocationRow {
         let state: String = row.get("state")?;
         Ok(Self {
             physical_key: row.get("physical_key")?,
+            key_digest: row.get("key_digest")?,
+            endpoint_fingerprint: row.get("endpoint_fingerprint")?,
             member_etag: row.get("member_etag")?,
             member_size: opt_u64_of(row.get("member_size")?, "locations", &id, "member_size")?,
             role: LocationRole::from_db(&role)

@@ -195,6 +195,44 @@ impl PoolCatalog {
         }
     }
 
+    /// Bump the membership epoch and return the new value.
+    ///
+    /// Called when the member set changes (add, drain, detach) or when the
+    /// placement policy changes — not on any ordinary write. A placement decision
+    /// carries the epoch it was taken in, so a member detached after that decision
+    /// cannot receive the object. This is *not* the uuid [`PoolCatalog::epoch`]:
+    /// that names the catalog and never moves.
+    ///
+    /// # Errors
+    ///
+    /// sqlite failures, [`FederationError::TimestampOutOfRange`] for a `now_ms`
+    /// that does not fit sqlite's integer, or [`FederationError::CorruptRow`] if
+    /// the stored counter is not a `u64`.
+    pub fn bump_membership_epoch(&mut self, now_ms: u64) -> Result<u64> {
+        let now_ms = ms_to_i64(now_ms)?;
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE pool_state SET membership_epoch = membership_epoch + 1, updated_at_ms = ?1
+             WHERE id = 1",
+            params![now_ms],
+        )?;
+        let stored: i64 = tx.query_row(
+            "SELECT membership_epoch FROM pool_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let epoch = u64::try_from(stored).map_err(|_| FederationError::CorruptRow {
+            table: "pool_state",
+            id: "1".to_owned(),
+            reason: format!("membership_epoch does not fit u64: {stored}"),
+        })?;
+        // both statements are one unit: the counter and its timestamp move together
+        tx.commit()?;
+        Ok(epoch)
+    }
+
     /// The connection, for the sibling modules that own the mutations.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
@@ -504,6 +542,29 @@ mod tests {
     fn a_timestamp_that_does_not_fit_is_refused() {
         assert!(ms_to_i64(u64::MAX).is_err());
         assert_eq!(ms_to_i64(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_membership_epoch_starts_at_one_and_bumps() {
+        let (_dir, mut catalog) = fresh("db-membership");
+        assert_eq!(catalog.pool_state().unwrap().membership_epoch, 1);
+
+        assert_eq!(catalog.bump_membership_epoch(500).unwrap(), 2);
+        assert_eq!(catalog.bump_membership_epoch(600).unwrap(), 3);
+
+        let state = catalog.pool_state().unwrap();
+        assert_eq!(state.membership_epoch, 3);
+        assert_eq!(state.updated_at_ms, 600);
+        // the catalog's uuid identity is a different thing and does not move
+        assert_eq!(state.epoch, catalog.epoch());
+    }
+
+    #[test]
+    fn a_membership_epoch_timestamp_that_does_not_fit_is_refused() {
+        let (_dir, mut catalog) = fresh("db-membership-range");
+        assert!(catalog.bump_membership_epoch(u64::MAX).is_err());
+        // and the counter did not move
+        assert_eq!(catalog.pool_state().unwrap().membership_epoch, 1);
     }
 
     #[test]

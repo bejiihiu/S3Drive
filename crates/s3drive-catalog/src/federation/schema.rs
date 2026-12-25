@@ -44,6 +44,11 @@ CREATE TABLE pool_state (                    -- exactly one row
                                              -- a snapshot with another epoch is refused
   seq            INTEGER NOT NULL,           -- last committed journal seq = snapshot watermark
   format_version INTEGER NOT NULL,
+  membership_epoch INTEGER NOT NULL DEFAULT 1,
+                                             -- monotone counter, NOT the uuid above: bumped when the
+                                             -- member set or the placement policy changes. a placement
+                                             -- decision carries it, so a member detached after the
+                                             -- decision cannot receive the object
   created_at_ms  INTEGER NOT NULL,
   updated_at_ms  INTEGER NOT NULL
 );
@@ -88,6 +93,15 @@ CREATE TABLE locations (
   object_key    TEXT NOT NULL REFERENCES objects(key) ON DELETE CASCADE,
   member_id     TEXT NOT NULL REFERENCES members(id),
   physical_key  TEXT NOT NULL,               -- what the member really stores
+  key_digest    TEXT,                        -- blake3 of the derivation (member prefix, pool
+                                             -- namespace, entry id). at read/write time the key is
+                                             -- DERIVED from those parts and this digest must match
+                                             -- it: a mismatch is a typed refusal, never a redirect
+                                             -- to another bucket. NULL for imported keys that
+                                             -- predate the derivation
+  endpoint_fingerprint TEXT,                 -- sha256 of the member endpoint as it was when this
+                                             -- copy was written: a member whose endpoint changed
+                                             -- identity cannot serve this row
   member_etag   TEXT,                        -- the member's own etag at last verification
   member_size   INTEGER,
   role          TEXT NOT NULL,               -- primary|replica
