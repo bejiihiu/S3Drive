@@ -5,6 +5,11 @@
 //! deliberately tight (`[a-z0-9._-]{1,32}`) because it travels inside a
 //! multipart upload id — `fed1:<member>:<raw>` — so a colon has to be
 //! impossible, not merely refused somewhere later.
+//!
+//! A member id is also the name of that member's sealed credential file
+//! (`<id>.dpapi`, built by `s3drive-credentials`), so it carries one rule the
+//! pool alphabet alone would let through: Windows device names are refused,
+//! because a file called `con.dpapi` cannot be created.
 
 use std::fmt;
 use std::str::FromStr;
@@ -32,6 +37,11 @@ pub enum IdError {
     Char { raw: String },
     #[error("identifier cannot be a dot name: {raw:?}")]
     DotName { raw: String },
+    #[error(
+        "identifier {raw:?} is a reserved Windows device name; it is also the file name of the \
+         member's credential blob, so it has to be a legal file name"
+    )]
+    DeviceName { raw: String },
 }
 
 fn check_id(raw: &str, max: usize) -> Result<(), IdError> {
@@ -60,8 +70,39 @@ fn check_id(raw: &str, max: usize) -> Result<(), IdError> {
     Ok(())
 }
 
+/// Device names Windows keeps for devices, with or without an extension.
+///
+/// The same list `s3drive-credentials` refuses in `validate_member_id`; keep the
+/// two in sync if it ever moves. It lives here too because the pool must refuse
+/// the id before a member is loaded, not leave the caller to discover that its
+/// credentials file cannot be written.
+const DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// `CON`, `prn.txt`, `LPT1` — the stem before the first dot is a device name.
+fn is_device_name(raw: &str) -> bool {
+    let stem = raw.split('.').next().unwrap_or(raw);
+    DEVICE_NAMES.contains(&stem)
+}
+
+fn check_pool_id(raw: &str) -> Result<(), IdError> {
+    check_id(raw, MAX_POOL_ID_LEN)
+}
+
+fn check_member_id(raw: &str) -> Result<(), IdError> {
+    check_id(raw, MAX_MEMBER_ID_LEN)?;
+    if is_device_name(raw) {
+        return Err(IdError::DeviceName {
+            raw: raw.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 macro_rules! id_type {
-    ($(#[$meta:meta])* $name:ident, $max:expr) => {
+    ($(#[$meta:meta])* $name:ident, $check:path) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
@@ -70,7 +111,7 @@ macro_rules! id_type {
             /// Validate and wrap a raw identifier.
             pub fn new(raw: impl Into<String>) -> Result<Self, IdError> {
                 let raw = raw.into();
-                check_id(&raw, $max)?;
+                $check(&raw)?;
                 Ok(Self(raw))
             }
 
@@ -113,13 +154,19 @@ id_type! {
     /// The name of a pool. This is the name a user types and the name of the
     /// pool's catalog file, so it must not collide with a mount name — the
     /// config layer owns that check, not this type.
-    PoolId, MAX_POOL_ID_LEN
+    PoolId, check_pool_id
 }
 
 id_type! {
     /// The name of one member inside a pool. Stable for the life of the member:
     /// it is the catalog's foreign key and part of every physical key.
-    MemberId, MAX_MEMBER_ID_LEN
+    ///
+    /// It is also the file name of that member's sealed credential blob, so
+    /// Windows device names (`con`, `prn`, `nul`, `com1`..`com9`, `lpt1`..`lpt9`,
+    /// with or without an extension) are refused even though they fit the
+    /// alphabet — a member that loads but cannot be handed keys is worse than a
+    /// refused id.
+    MemberId, check_member_id
 }
 
 #[cfg(test)]
@@ -159,6 +206,35 @@ mod tests {
         assert_eq!(member("."), Err(IdError::DotName { raw: ".".into() }));
         assert!(member("aws primary").is_err());
         assert!(member("aws/primary").is_err());
+    }
+
+    #[test]
+    fn member_ids_refuse_windows_device_names() {
+        // a member id becomes `<id>.dpapi`, so these never become a file
+        for bad in [
+            "con",
+            "prn",
+            "aux",
+            "nul",
+            "com1",
+            "com9",
+            "lpt1",
+            "lpt9",
+            "con.dpapi",
+            "nul.txt",
+        ] {
+            assert!(
+                matches!(member(bad), Err(IdError::DeviceName { .. })),
+                "{bad:?} should be refused as a device name"
+            );
+        }
+        // near misses are ordinary ids: only the exact device stems are reserved
+        for ok in ["console", "com0", "com10", "lpt0", "primary", "con-1"] {
+            assert!(
+                member(ok).is_ok(),
+                "{ok:?} should still be a valid member id"
+            );
+        }
     }
 
     #[test]
