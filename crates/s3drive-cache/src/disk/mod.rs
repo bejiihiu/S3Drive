@@ -54,7 +54,8 @@
 //! the block is written again.
 //!
 //! Where each piece lives: `entry` is a block record and its sidecar, `io`
-//! the read/write/remove paths, `evict` the LRU budget, `scan` both the
+//! the read/write/remove paths, `evict` the LRU budget, `pin` the offline
+//! pin/unpin pass a command line runs without an engine, `scan` both the
 //! startup index rebuild and the offline inspect/clear reports, `resource`
 //! the cachegirl seam.
 
@@ -62,12 +63,14 @@ mod entry;
 mod evict;
 mod io;
 mod layout;
+mod pin;
 mod resource;
 mod scan;
 
 #[cfg(test)]
 mod tests;
 
+pub use pin::{PinAction, PinReport, pin_file_blocks_in_dir};
 pub use scan::{CacheClearReport, CacheDirReport, clear_cache_dir_clean, inspect_cache_dir};
 
 use std::path::{Path, PathBuf};
@@ -200,6 +203,29 @@ impl DiskCache {
 
     pub(crate) fn total_bytes(&self) -> u64 {
         self.read_index().total_bytes
+    }
+
+    /// Disk bytes held by pinned blocks.
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        self.read_index()
+            .map
+            .values()
+            .filter(|entry| entry.pinned)
+            .map(|entry| entry.len)
+            .sum()
+    }
+
+    /// Every key the index holds for one file, whatever revision it was
+    /// minted for. Pinning and unpinning are about "this file", so a block
+    /// cached under an older revision is included: it is on the user's disk
+    /// either way.
+    pub(crate) fn keys_of_file(&self, file_id: s3drive_core::FileId) -> Vec<BlockKey> {
+        self.read_index()
+            .map
+            .keys()
+            .filter(|key| key.file_id() == file_id)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn entry_count(&self) -> usize {

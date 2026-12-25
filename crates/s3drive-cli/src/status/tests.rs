@@ -391,6 +391,33 @@ fn a_degraded_cache_and_stale_staging_read_the_way_the_doctor_says_them() {
     );
 }
 
+/// What the cache block says about protection: dirty blocks and pinned bytes
+/// are why a cache can be over its budget on purpose, so both have to be on the
+/// screen a person reads before deleting anything.
+#[test]
+fn the_cache_line_counts_pinned_bytes() {
+    let state = MountState {
+        mount: "production".to_owned(),
+        cache: CacheSummary {
+            root: "D:/cache/production".to_owned(),
+            present: true,
+            l2_available: true,
+            entries: 4,
+            total_bytes: 8192,
+            dirty_entries: 1,
+            pinned_entries: 2,
+            pinned_bytes: 4096,
+            ..CacheSummary::default()
+        },
+        ..MountState::default()
+    };
+    let text = shard_text(&state);
+    assert_eq!(
+        text, "disk layer ok (4 blocks, 8.0 KiB), 1 dirty, 2 pinned (4.0 KiB)",
+        "pinned bytes are part of the cache line"
+    );
+}
+
 #[test]
 fn a_cache_directory_that_cannot_be_read_is_unknown_and_not_fatal() {
     let root = tree("cache-error");

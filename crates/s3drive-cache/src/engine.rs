@@ -34,6 +34,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CacheConfig, CacheMode};
+use crate::disk::PinReport;
 use crate::error::CacheError;
 use crate::fetcher::{BlockFetchError, BlockFetcher, FetchRequest};
 use crate::flight::{Flights, fetch_single_flight};
@@ -78,7 +79,7 @@ pub struct CacheEngine {
     /// inside the permit its block already holds, so it never takes a second
     /// one (a limit of 1 would deadlock on itself). See the `range` module.
     pub(crate) range_semaphore: Arc<Semaphore>,
-    metrics: Arc<CacheMetrics>,
+    pub(crate) metrics: Arc<CacheMetrics>,
 }
 
 impl CacheEngine {
@@ -459,6 +460,76 @@ impl CacheEngine {
             .is_some_and(|disk| disk.peek(key).is_some_and(|(_, pinned, _)| pinned))
     }
 
+    /// Disk bytes the pinned flag holds right now. A cache with no disk layer
+    /// holds nothing.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.l2.disk().map_or(0, |disk| disk.pinned_bytes())
+    }
+
+    /// Pin every block of `file_id` the disk layer holds, whatever revision it
+    /// was minted for. This is the call behind a mount's `pins` list and the
+    /// online half of `s3drive cache pin`: pinning is per file on purpose,
+    /// because "keep this photo" is a statement about a file, not about one
+    /// 256 KiB slice of it.
+    ///
+    /// Blocks that are not on disk are not fetched here -- warming is
+    /// [`CacheEngine::prefetch`]'s job, and the two are separate so a caller
+    /// can decide to pin what is already there without paying for the rest.
+    /// Refuses like [`CacheEngine::pin`] when the engine opened degraded.
+    pub async fn pin_blocks_of(&self, file_id: FileId) -> Result<PinReport, CacheError> {
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        let mut report = PinReport::default();
+        for key in disk.keys_of_file(file_id) {
+            let Some((dirty, pinned, len)) = disk.peek(&key) else {
+                continue;
+            };
+            report.blocks += 1;
+            report.bytes += len;
+            if pinned {
+                report.unchanged += 1;
+                continue;
+            }
+            if dirty {
+                // staged bytes are protected by the dirty flag; a pin would
+                // outlive the flush that is meant to free them
+                report.skipped_dirty += 1;
+                continue;
+            }
+            if self.pin(&key).await? {
+                report.changed += 1;
+            } else {
+                report.unchanged += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Remove the pin from every block of `file_id`, then evict once: the
+    /// bytes the pins were holding become candidates again in the same call,
+    /// so "unpin" actually gives the disk back instead of only promising to.
+    ///
+    /// Refuses like [`CacheEngine::unpin`] when there is no disk layer.
+    pub async fn unpin_blocks_of(&self, file_id: FileId) -> Result<PinReport, CacheError> {
+        let disk = self.l2.disk().ok_or_else(|| self.l2.unavailable())?;
+        let mut report = PinReport::default();
+        for key in disk.keys_of_file(file_id) {
+            let Some((_, pinned, len)) = disk.peek(&key) else {
+                continue;
+            };
+            report.blocks += 1;
+            report.bytes += len;
+            if !pinned || !self.unpin(&key).await? {
+                report.unchanged += 1;
+                continue;
+            }
+            report.changed += 1;
+        }
+        if report.changed > 0 {
+            disk.evict_to_budget().await?;
+        }
+        Ok(report)
+    }
+
     /// Whether the block is in L1 or L2 right now. No fetch, no promotion.
     pub async fn contains_block(&self, key: &BlockKey) -> bool {
         self.peek_contains(key).await
@@ -501,17 +572,21 @@ impl CacheEngine {
     }
 
     /// Snapshot counters and sizes. Runs moka maintenance first so the L1
-    /// size estimate is honest.
+    /// size estimate is honest, and republishes the pinned byte total -- the
+    /// one cache number a person decides, so it has to show up on the surface
+    /// a scraper reads, not only in a struct somebody has to go looking for.
     pub async fn stats(&self) -> CacheStats {
         self.l1.run_pending_tasks().await;
-        let (l2_bytes, l2_entries) = match self.l2.disk() {
-            Some(disk) => (disk.total_bytes(), disk.entry_count()),
-            None => (0, 0),
+        let (l2_bytes, l2_entries, pinned_bytes) = match self.l2.disk() {
+            Some(disk) => (disk.total_bytes(), disk.entry_count(), disk.pinned_bytes()),
+            None => (0, 0, 0),
         };
+        self.metrics.observe_pinned(pinned_bytes);
         self.metrics.snapshot(
             self.l1.weighted_size(),
             l2_bytes,
             l2_entries,
+            pinned_bytes,
             self.config.mode,
             self.l2.available(),
         )

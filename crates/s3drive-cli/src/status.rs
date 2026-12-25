@@ -455,8 +455,10 @@ fn shard_text(state: &engine_state::MountState) -> String {
     );
     if cache.dirty_entries > 0 || cache.pinned_entries > 0 {
         text.push_str(&format!(
-            ", {} dirty, {} pinned",
-            cache.dirty_entries, cache.pinned_entries
+            ", {} dirty, {} pinned ({})",
+            cache.dirty_entries,
+            cache.pinned_entries,
+            human_bytes(cache.pinned_bytes)
         ));
     }
     if cache.malformed_entries > 0 || cache.orphan_data_files > 0 {

@@ -27,6 +27,16 @@ pub mod cache {
     /// L2 stores the disk refused on the read path. The read was served from
     /// L1 or the network anyway; the counter says the cache is shrinking.
     pub const WRITE_FAILURES: &str = "s3drive_cache_write_failures_total";
+    /// Blocks an explicit `prefetch` call pulled from the network. `FETCHES`
+    /// counts every logical fetch the cache makes; this one is the share a
+    /// caller asked for on purpose, which is what a warming report measures.
+    pub const PREFETCH_FETCHES: &str = "s3drive_cache_prefetch_fetches_total";
+    /// Bytes those prefetches carried.
+    pub const PREFETCH_BYTES: &str = "s3drive_cache_prefetch_bytes_total";
+    /// Disk bytes currently under the pinned flag, as of the last snapshot.
+    /// A gauge, not a counter: pins come and go, so the honest reading is
+    /// "how much is held right now".
+    pub const PINNED_BYTES: &str = "s3drive_cache_pinned_bytes";
 }
 
 /// Counters, a gauge and a histogram from the file engine.
@@ -98,6 +108,9 @@ mod tests {
             cache::EVICTIONS,
             cache::HASH_FAILURES,
             cache::WRITE_FAILURES,
+            cache::PREFETCH_FETCHES,
+            cache::PREFETCH_BYTES,
+            cache::PINNED_BYTES,
             fs::OPENS,
             fs::COMMITS,
             fs::CONFLICTS,
@@ -127,8 +140,9 @@ mod tests {
     #[test]
     fn counters_end_in_total() {
         for name in all_names() {
-            if name.ends_with("_ops") || name.ends_with("_seconds") {
-                continue; // gauge and histogram
+            // gauges and a histogram: a unit suffix is their naming, not a counter
+            if name.ends_with("_ops") || name.ends_with("_seconds") || name.ends_with("_bytes") {
+                continue;
             }
             assert!(
                 name.ends_with("_total"),

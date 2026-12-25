@@ -70,8 +70,16 @@ fn default_cache_block_size() -> ByteSize {
     ByteSize::from_bytes(256 * 1024)
 }
 
-/// The cache section: where the disk layer lives, how big it may get, and the
-/// block it works in.
+/// Sanity cap on the read-ahead window, matching the cache crate's own bound:
+/// a typo in the document must not turn one read into a thousand fetches.
+pub const MAX_READ_AHEAD_BLOCKS: u32 = 256;
+
+fn default_read_ahead_blocks() -> u32 {
+    2
+}
+
+/// The cache section: where the disk layer lives, how big it may get, the block
+/// it works in, and how far `cache_mode = "aggressive"` reads ahead.
 ///
 /// Unknown keys are refused here (`deny_unknown_fields`): the document is
 /// hand-written, so a setting this build does not read is a typo or a leftover
@@ -90,6 +98,14 @@ pub struct CacheConfig {
     /// written with.
     #[serde(default = "default_cache_block_size")]
     pub block_size: ByteSize,
+    /// Neighbour blocks fetched after each network fetch when
+    /// `cache_mode = "aggressive"`: the inline read-ahead window. `0` turns it
+    /// off, the cap is [`MAX_READ_AHEAD_BLOCKS`]. The window runs inside the
+    /// permit the read already holds, so it costs latency on that one read and
+    /// no extra concurrency; `s3drive cache prefetch` is the way to warm
+    /// without paying it.
+    #[serde(default = "default_read_ahead_blocks")]
+    pub read_ahead_blocks: u32,
 }
 
 impl Default for CacheConfig {
@@ -98,6 +114,7 @@ impl Default for CacheConfig {
             directory: default_cache_directory(),
             max_size: default_cache_max_size(),
             block_size: default_cache_block_size(),
+            read_ahead_blocks: default_read_ahead_blocks(),
         }
     }
 }
@@ -118,6 +135,15 @@ impl CacheConfig {
                 "cache.block_size",
                 format!(
                     "block size {size} bytes is not a whole number of {ALLOCATION_UNIT_BYTES}-byte allocation units"
+                ),
+            ));
+        }
+        if self.read_ahead_blocks > MAX_READ_AHEAD_BLOCKS {
+            return Err(ConfigError::invalid(
+                "cache.read_ahead_blocks",
+                format!(
+                    "{} neighbours is past the sanity cap of {MAX_READ_AHEAD_BLOCKS}",
+                    self.read_ahead_blocks
                 ),
             ));
         }
@@ -426,6 +452,60 @@ max_backoff_ms = 30000
         assert_eq!(mount.cache_mode, crate::mount::CacheMode::Standard);
         assert_eq!(mount.multipart.part_size.as_bytes(), 32 * 1024 * 1024);
         assert_eq!(mount.retry.max_attempts, 5);
+    }
+
+    /// Pins are a plain list of logical paths: no table, no per-entry knobs. A
+    /// path is validated like a path (relative, forward slashes), because a
+    /// pin that matches nothing is a promise the volume silently breaks.
+    /// The read-ahead window is a document value with a default and a sanity
+    /// cap: aggressive mode is the only reader, and a typo must not turn one
+    /// read into a thousand fetches.
+    #[test]
+    fn the_read_ahead_window_has_a_default_and_a_cap() {
+        let bare = Config::from_toml_str("").unwrap();
+        assert_eq!(bare.cache.read_ahead_blocks, 2);
+
+        let four = Config::from_toml_str("[cache]\nread_ahead_blocks = 4\n").unwrap();
+        assert_eq!(four.cache.read_ahead_blocks, 4);
+
+        let off = Config::from_toml_str("[cache]\nread_ahead_blocks = 0\n").unwrap();
+        assert_eq!(off.cache.read_ahead_blocks, 0);
+
+        let too_far = Config::from_toml_str("[cache]\nread_ahead_blocks = 257\n").unwrap_err();
+        assert!(
+            too_far.to_string().contains("read_ahead_blocks"),
+            "{too_far}"
+        );
+    }
+
+    #[test]
+    fn pins_parse_and_are_validated_as_paths() {
+        let text = r#"
+[mounts.work]
+endpoint = "https://s3.example.com"
+bucket = "b"
+pins = ["photos/2024", "docs/report.pdf"]
+"#;
+        let config = Config::from_toml_str(text).unwrap();
+        assert_eq!(
+            config.mounts["work"].pins,
+            vec!["photos/2024".to_owned(), "docs/report.pdf".to_owned()]
+        );
+
+        for bad in [
+            r#"pins = [""]"#,
+            r#"pins = ["/absolute"]"#,
+            r#"pins = ["S:/photos"]"#,
+            r#"pins = ["photos\\2024"]"#,
+            r#"pins = ["../outside"]"#,
+        ] {
+            let document = format!(
+                "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n{bad}\n"
+            );
+            let error = Config::from_toml_str(&document)
+                .expect_err("a pin that is not a logical path has to be refused");
+            assert!(error.to_string().contains("pins"), "{bad} produced {error}");
+        }
     }
 
     #[test]

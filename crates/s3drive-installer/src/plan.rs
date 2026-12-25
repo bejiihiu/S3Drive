@@ -223,6 +223,7 @@ impl InstallPlan {
             unconditional_commits: false,
             use_installer_credentials: true,
             credentials_file: None,
+            pins: Vec::new(),
         };
         let mut mounts = std::collections::BTreeMap::new();
         mounts.insert(self.mount_name.clone(), mount);

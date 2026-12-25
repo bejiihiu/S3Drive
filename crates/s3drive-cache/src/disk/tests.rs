@@ -303,3 +303,98 @@ async fn invalidate_outranks_a_lease() {
     drop(disk);
     let _ = tokio::fs::remove_dir_all(&root).await;
 }
+
+fn key_of(file: FileId, idx: u64) -> BlockKey {
+    BlockKey::new(
+        file,
+        s3drive_core::Revision::from_etag(Etag::new("\"c\"").unwrap()),
+        idx,
+    )
+}
+
+/// The CLI path, end to end on a directory: no engine is open when the pin
+/// happens, and the sidecar is the only state that changes. A second pass says
+/// "already pinned" instead of rewriting files, and the report a person reads
+/// comes from the same scan `cache inspect` uses.
+#[tokio::test]
+async fn pinning_offline_flips_the_sidecars_of_one_file_only() {
+    let root = root();
+    let kept = FileId::from_uuid(uuid::Uuid::from_bytes([7u8; 16]));
+    let other = FileId::from_uuid(uuid::Uuid::from_bytes([8u8; 16]));
+    {
+        let disk = DiskCache::open(&root, 4096, 4096, metrics()).await.unwrap();
+        for index in 0..3u64 {
+            disk.put(&key_of(kept, index), b"12345678", false, false)
+                .await
+                .unwrap();
+        }
+        disk.put(&key_of(other, 0), b"abcdefgh", false, false)
+            .await
+            .unwrap();
+    }
+
+    let pinned = pin_file_blocks_in_dir(&root, PinAction::Pin, &[kept]).unwrap();
+    assert_eq!(pinned.blocks, 3);
+    assert_eq!(pinned.changed, 3);
+    assert_eq!(pinned.unchanged, 0);
+    assert_eq!(pinned.skipped_dirty, 0);
+    assert_eq!(pinned.bytes, 24);
+    assert!(pinned.matched_anything());
+
+    let report = inspect_cache_dir(&root).unwrap();
+    assert_eq!(report.pinned_entries, 3);
+    assert_eq!(report.pinned_bytes, 24, "the status numbers come from here");
+    assert_eq!(report.clean_entries, 1, "the other file is untouched");
+
+    // idempotent: nothing to rewrite the second time
+    let again = pin_file_blocks_in_dir(&root, PinAction::Pin, &[kept]).unwrap();
+    assert_eq!(again.changed, 0);
+    assert_eq!(again.unchanged, 3);
+
+    let cleared = pin_file_blocks_in_dir(&root, PinAction::Unpin, &[kept]).unwrap();
+    assert_eq!(cleared.changed, 3);
+    assert_eq!(inspect_cache_dir(&root).unwrap().pinned_entries, 0);
+
+    // and the flags survived every rewrite as a live sidecar, not a tmp file
+    let after = inspect_cache_dir(&root).unwrap();
+    assert_eq!(after.entries, 4);
+    assert_eq!(after.orphan_data_files, 0);
+    assert_eq!(after.malformed_entries, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A pin leaves dirty blocks alone, and a directory that was never written is
+/// an empty report rather than an error -- the same shape every other offline
+/// cache call has.
+#[test]
+fn pinning_offline_skips_dirty_blocks_and_missing_roots() {
+    let root = root();
+    let empty = pin_file_blocks_in_dir(&root, PinAction::Pin, &[FileId::new_v7()]).unwrap();
+    assert!(!empty.matched_anything());
+    let _ = std::fs::remove_dir_all(&root);
+
+    let blocks = blocks_dir(&root);
+    std::fs::create_dir_all(&blocks).unwrap();
+    let file = FileId::from_uuid(uuid::Uuid::from_bytes([5u8; 16]));
+    let dirty = key_of(file, 0);
+    let hex = blake3::hash(b"dirty-payload").to_hex().to_string();
+    std::fs::write(
+        blocks.join(format!("{}.bin", dirty.fingerprint())),
+        b"dirty-payload",
+    )
+    .unwrap();
+    std::fs::write(
+        blocks.join(format!("{}.meta", dirty.fingerprint())),
+        format_sidecar(&dirty, 13, &hex, true, false),
+    )
+    .unwrap();
+
+    let report = pin_file_blocks_in_dir(&root, PinAction::Pin, &[file]).unwrap();
+    assert_eq!(report.blocks, 1);
+    assert_eq!(report.changed, 0);
+    assert_eq!(report.skipped_dirty, 1);
+    let after = inspect_cache_dir(&root).unwrap();
+    assert_eq!(after.pinned_entries, 0, "staged bytes stay unprotected");
+    assert_eq!(after.dirty_entries, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}

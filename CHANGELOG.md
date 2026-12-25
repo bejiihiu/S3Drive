@@ -35,6 +35,33 @@ version bump and the tag ship together — see
   `s3drive unmount --all` before stopping the service, reports a drive
   that will not let go as a typed `MountInUse` error, and asks the logon
   task to mount again after a healthy swap.
+- Selective pinning (`s3drive-cache`, `s3drive-config`, `s3drive-cli`):
+  keeping a file local is a product feature instead of a library call.
+  `[mounts.<name>] pins = ["photos/2024", "docs/report.pdf"]` warms and pins
+  those paths on the way up, `s3drive cache pin|unpin <path>` does the same by
+  hand straight on the block directory (no engine, so the volume does not have
+  to be mounted), and `s3drive status` reports the pinned byte total next to
+  the dirty count, read without opening an engine. Pinning flips the flag
+  eviction already respects, so it is the existing policy aimed at files; dirty
+  blocks are left alone, a pin list that would push pinned data past
+  `cache.max_size` is skipped and reported instead of applied, and unpin evicts
+  once so the bytes actually come back. See
+  [docs/cli.md](docs/cli.md#pinning-and-prefetching) and
+  [docs/architecture/storage-and-cache.md](docs/architecture/storage-and-cache.md#pinning-and-warming).
+- Prefetch, reachable (`s3drive-cache`, `s3drive-cli`): `CacheEngine::prefetch`
+  was library surface nobody called. `s3drive cache prefetch <path>` fetches a
+  path's blocks into the cache through the same store, block size and budgets a
+  mount uses, under the prefetch semaphore, cancellable with Ctrl+C, and reports
+  what it moved. `PrefetchReport` gained `fetched_bytes`; the cache counts
+  `prefetch_fetches`/`prefetch_bytes` in its snapshot and, with the `metrics`
+  feature, on the process surface (`s3drive_cache_prefetch_fetches_total`,
+  `s3drive_cache_prefetch_bytes_total`, and the `s3drive_cache_pinned_bytes`
+  gauge).
+- Block cache (`s3drive-config`): `cache.read_ahead_blocks` is the inline
+  read-ahead window `cache_mode = "aggressive"` uses (default 2, `0` off,
+  capped at 256). It was a cache-crate field nothing could set, so aggressive
+  mode always read two blocks ahead; now the document decides, and the window
+  still runs inside the permit the triggering read holds.
 - Core value types and contracts (`s3drive-core`): object keys, file
   ids, revisions and etags, byte ranges, conditional read/write
   requests, checksums, multipart part types and listing outcomes.
