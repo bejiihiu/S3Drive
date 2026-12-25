@@ -200,8 +200,6 @@ async fn a_member_that_comes_back_does_not_double_its_copies() {
 /// (`crates/s3drive-federation/src/write.rs`, the ack-rules section). Nothing in
 /// the tree ever writes `LocationState::Stale`.
 #[tokio::test]
-#[ignore = "bug: a copy a degraded overwrite could not rewrite stays 'unverified' and keeps \
-            serving the previous bytes under the new revision"]
 async fn a_copy_a_failed_rewrite_could_not_reach_is_not_offered_to_readers() {
     let fixture = two_copy_fixture("fed-flap-stale", 24);
     let session = fixture.session();
@@ -244,8 +242,6 @@ async fn a_copy_a_failed_rewrite_could_not_reach_is_not_offered_to_readers() {
 /// not: `expected_checksum` is left empty for a slice on purpose, so the only
 /// thing standing between the cache and the old bytes is the copy's own state.
 #[tokio::test]
-#[ignore = "bug: after a degraded overwrite, a ranged read from the copy it could not \
-            rewrite serves the previous version's bytes under the new pool revision"]
 async fn a_ranged_read_never_serves_the_bytes_a_failed_rewrite_left_behind() {
     let fixture = two_copy_fixture("fed-flap-range", 25);
     let session = fixture.session();
@@ -304,8 +300,6 @@ async fn a_ranged_read_never_serves_the_bytes_a_failed_rewrite_left_behind() {
 /// is enough to keep the pool out of read-only use until somebody edits the catalog
 /// by hand.
 #[tokio::test]
-#[ignore = "bug: a write that failed against a member still holding the previous bytes leaves a \
-            journal row recovery never settles, and a readonly mount refuses such a pool"]
 async fn a_degraded_rewrite_leaves_no_open_intent() {
     let fixture = two_copy_fixture("fed-flap-intent", 26);
     let session = fixture.session();
@@ -355,8 +349,6 @@ async fn a_degraded_rewrite_leaves_no_open_intent() {
 /// and the fake fleet (like most providers) reports no checksum, so a copy still
 /// holding the previous version's bytes is committed as a copy of the new one.
 #[tokio::test]
-#[ignore = "bug: recovery adopts the previous version's bytes as a copy of the current \
-            revision when the member reports no checksum"]
 async fn recovery_does_not_adopt_the_previous_revisions_bytes() {
     let fixture = two_copy_fixture("fed-flap-adopt", 28);
     let session = fixture.session();

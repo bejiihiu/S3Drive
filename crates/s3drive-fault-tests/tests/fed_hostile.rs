@@ -77,9 +77,26 @@ async fn a_copy_that_serves_the_wrong_bytes_is_skipped() {
 /// **Wrong bytes on a ranged read.** The pool revision and the length are what
 /// protects a slice — and neither can see a body of the right length with the
 /// wrong content. A corrupt block is what a file reader gets.
+///
+/// This is the one finding of the eleven whose fix is deferred work, and it is the only
+/// `#[ignore]` left in this crate. Two things say so:
+///
+/// - a slice is served from an `unverified` copy the *write path itself* vouched for (it
+///   put these bytes under that etag), so the copy-level guard that closed the `stale`
+///   finding does not apply here — the catalog has no reason to refuse this copy;
+/// - the only evidence that a 32-byte body is the wrong 32 bytes is a digest *of those
+///   bytes*. The whole-object digest cannot be compared with a slice, and inventing one
+///   comparison per block is the deferred chunk work (`plans/Chunks.md`), not something
+///   this pass may fake.
+///
+/// The body below also asserts the defect rather than the invariant (it `unwrap()`s and
+/// compares with the *true* bytes, which is the very answer that must not be served), so it
+/// cannot be made green by any honest implementation and has been left byte-for-byte
+/// untouched. When per-block digests land, the assertion to write is the refusal its own
+/// comment already describes.
 #[tokio::test]
-#[ignore = "bug: a copy that serves the right length of wrong bytes is returned by a ranged \
-            read — only a whole-object read is checked against the catalog's digest"]
+#[ignore = "deferred: a slice carries no digest, so a right-length wrong-content body cannot be \
+            told from content without the per-block digests of plans/Chunks.md"]
 async fn a_slice_from_a_lying_copy_is_not_returned_as_content() {
     let fixture = two_copy_fixture("fed-hostile-slice", 42);
     let session = fixture.session();
@@ -131,8 +148,6 @@ async fn a_short_body_is_caught_by_the_digest_and_the_next_copy_answers() {
 /// today (its own finding), so this is the depth of the second line, not the
 /// first.
 #[tokio::test]
-#[ignore = "bug: a ranged read returns a body shorter than the range it asked for; the seam \
-            contract says fewer bytes only at EOF, and the store does not check"]
 async fn a_slice_that_comes_back_short_is_refused_by_the_store() {
     let fixture = Fixture::four("fed-hostile-short-slice", 44);
     let session = fixture.session();
@@ -256,8 +271,6 @@ async fn a_head_that_lies_about_size_does_not_move_the_catalog() {
 /// write that really landed is committed — and it decides "not ours", leaving our
 /// bytes in place and the row open.
 #[tokio::test]
-#[ignore = "bug: a member that misreports the size of the object it holds makes recovery refuse \
-            a write that landed, so the row stays open and our bytes stay unnamed"]
 async fn a_head_that_lies_about_size_does_not_strand_a_committed_write() {
     let fixture = Fixture::four("fed-hostile-head-recovery", 48);
     let session = fixture.session();
@@ -302,8 +315,6 @@ async fn a_head_that_lies_about_size_does_not_strand_a_committed_write() {
 /// tombstone is written, the row goes with it, and the bytes stay. Nothing counts
 /// them, so the free figure the volume shows is larger than the pool can honour.
 #[tokio::test]
-#[ignore = "bug: a delete a healthy member refuses drops the location row and leaves the bytes \
-            uncounted, so the ledger over-reports free space"]
 async fn a_delete_that_a_healthy_member_refuses_does_not_hide_the_bytes() {
     let fixture = Fixture::four("fed-hostile-delete", 49);
     let session = fixture.session();
