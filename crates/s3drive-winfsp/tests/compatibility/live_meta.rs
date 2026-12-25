@@ -196,6 +196,43 @@ fn a_timestamp_write_moves_the_write_time_and_nothing_else() {
 }
 
 // ---------------------------------------------------------------------------
+// sizes
+// ---------------------------------------------------------------------------
+
+/// The length a write just gave the file is the length the very next `stat`
+/// reports, and an application that writes a file and maps it at once gets a
+/// mapping of what it wrote.
+///
+/// two things used to hide that length, and this test asserts the *first*
+/// sample so neither can come back: the driver's file-info cache, which the
+/// volume declared for a second and had no way to invalidate, and the window
+/// between `close` and the commit that publishes the bytes. a bounded wait
+/// would pass even if the length only became visible a second later, which is
+/// exactly the regression this pins.
+#[test]
+fn a_size_a_write_just_gave_is_the_one_the_next_stat_reports() {
+    skip_without_live!();
+    let Some(live) = Live::mount() else {
+        eprintln!("skipping: no free drive letter on this machine");
+        return;
+    };
+    let path = live.root.join("sized.bin");
+    let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+
+    // a file that already exists at a different length, so the number the stat
+    // has to see is a change and not the first value the driver ever cached
+    fs::write(&path, b"short").expect("the first write lands");
+    fs::write(&path, &data).expect("the write that this test is about lands");
+
+    let seen = fs::metadata(&path).expect("the file has metadata").len();
+    assert_eq!(
+        seen,
+        data.len() as u64,
+        "the stat right after a write reported a length from before it"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // attributes
 // ---------------------------------------------------------------------------
 
@@ -409,12 +446,9 @@ fn a_memory_mapping_reads_back_the_bytes_that_were_written() {
     let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
     fs::write(&path, &data).expect("the file is written");
 
-    // a mapping is sized from the metadata, and this volume caches file info for
-    // a second: mapping before the size is visible asks for a zero-byte view.
-    // waiting for the size is the application's side of that contract, and the
-    // deadline is what makes it a wait and not a sleep
-    wait_for_size(&path, data.len() as u64);
-
+    // no wait: a mapping is sized from the metadata, so the write has to be the
+    // length the next query sees. an application that writes a file and maps it
+    // in the same breath used to get a zero-byte view here
     let file = File::open(&path).expect("the file opens for mapping");
     // SAFETY: the file is not truncated for as long as the map is alive, which is
     // the one thing `Mmap` asks of its caller

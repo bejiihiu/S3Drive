@@ -699,9 +699,16 @@ impl Inner {
     /// Overlay the pending local size, if any, onto an entry record. a file
     /// being written reports the size it will have, not the size it had.
     ///
-    /// only a live writer's view is overlaid: without one, whatever staging
-    /// is around is a leftover nobody has confirmed (a crash, a dropped
-    /// handle), and the committed size is the honest answer.
+    /// a writer that is *closing* counts too: its bytes are confirmed and the
+    /// commit that publishes them is already running, so the size the file will
+    /// have is the staged one. without that, the window between `close` and the
+    /// commit -- milliseconds against a bucket in memory, seconds against a real
+    /// one -- reports the size from before the write, and an application that
+    /// writes a file and immediately maps or stats it gets a stale length.
+    ///
+    /// without a live writer or a close in flight, whatever staging is around is
+    /// a leftover nobody has confirmed (a crash, a dropped handle, a commit that
+    /// failed), and the committed size is the honest answer.
     pub(crate) async fn with_pending_size(&self, mut entry: EntryRecord) -> EntryRecord {
         if entry.kind != EntryKind::File {
             return entry;
@@ -711,7 +718,7 @@ impl Inner {
             map.get(&entry.id).cloned()
         };
         let Some(open) = open else { return entry };
-        if open.writer_count() == 0 {
+        if open.writer_count() == 0 && !open.is_closing() {
             return entry;
         }
         let state = open.state.lock().await;

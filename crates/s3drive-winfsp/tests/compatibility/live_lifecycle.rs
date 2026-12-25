@@ -155,8 +155,8 @@ fn an_unmount_finishes_while_a_read_is_still_in_flight() {
     const SIZE: usize = 4 * 1024 * 1024;
     let path = live.root.join("bulk.bin");
     fs::write(&path, vec![0xa5_u8; SIZE]).expect("the file is written");
-    // the size has to be visible before the reader can be asked to read the whole
-    // thing: see `wait_for_size` (the volume caches file info for a second)
+    // the reader asks for the whole thing by size, so the number has to be the
+    // committed one before it starts: see `wait_for_size`
     wait_for_size(&path, SIZE as u64);
 
     let progress = Arc::new(AtomicU64::new(0));
