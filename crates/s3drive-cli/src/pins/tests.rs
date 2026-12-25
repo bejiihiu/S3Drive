@@ -339,6 +339,58 @@ pins = ["photos"]
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A cache that came up without its disk layer (an unusable cache root
+/// degrades instead of failing the mount) cannot keep a single byte, so the
+/// whole pin list is refused in one line that names every path: path-by-path
+/// refusal would report the first pin and silently leave the rest unmentioned.
+#[tokio::test]
+async fn a_cache_without_a_disk_layer_refuses_the_whole_pin_list() {
+    let root = scratch("no-l2");
+    let layout = Layout::under(&root);
+    let config = document(&root, "pins = [\"photos\", \"photos/one.bin\"]");
+    let mount = config.mounts["work"].clone();
+    seed_index(&layout, FILE_BYTES);
+
+    // a file where the cache wants a directory: the disk layer cannot open
+    std::fs::create_dir_all(root.join("cache")).unwrap();
+    std::fs::write(root.join("cache").join("work"), b"not a directory").unwrap();
+    let cache = Arc::new(
+        CacheEngine::open(
+            root.join("cache").join("work"),
+            CacheConfig::new(BLOCK, 1 << 20, 1 << 20, CacheMode::Standard).unwrap(),
+            Arc::new(FakeFetcher {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .await
+        .expect("an unusable cache root must not fail the open"),
+    );
+    assert!(!cache.l2_available(), "the disk layer is gone");
+
+    let mode = engine::namespace_mode("work", &mount).unwrap();
+    let index = shared_index(MetadataDb::open_read_only(&layout.index("work"), mode).unwrap());
+    let notices = apply(
+        "work",
+        &mount,
+        &config,
+        &cache,
+        &index,
+        &CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(notices.len(), 1, "one line, not one per path: {notices:?}");
+    let line = &notices[0];
+    assert!(line.contains("no disk layer"), "{line}");
+    assert!(
+        line.contains("\"photos\"") && line.contains("\"photos/one.bin\""),
+        "every pin in the list is named: {line}"
+    );
+    assert_eq!(cache.pinned_bytes(), 0, "nothing was pinned");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_file_that_was_never_written_has_no_blocks_to_fetch() {
     let unwritten = EntryRecord {
