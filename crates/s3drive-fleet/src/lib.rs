@@ -24,10 +24,12 @@
 #![warn(missing_docs)]
 
 mod caps;
+mod fleet;
 mod health;
 mod member;
 
 pub use caps::{MemberFacts, synthesise};
+pub use fleet::{Fleet, FleetBuilder, FleetError};
 pub use health::FailureKind;
 pub use member::MemberStore;
 pub use s3drive_pool::{
