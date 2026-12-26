@@ -2802,6 +2802,7 @@ dependencies = [
  "s3drive-erasure",
  "s3drive-fault-tests",
  "s3drive-fleet",
+ "s3drive-gc",
  "s3drive-manifest",
  "s3drive-placement",
  "s3drive-pool",

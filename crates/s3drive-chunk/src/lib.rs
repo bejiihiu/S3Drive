@@ -36,6 +36,7 @@ pub mod piece_read;
 pub mod piece_write;
 pub mod plan;
 pub mod policy;
+pub mod store;
 
 pub use cache::{BlockCache, CacheStats, ChunkBlockCache};
 pub use chunking::{
@@ -66,6 +67,10 @@ pub use policy::{
     MAX_WRITE_CONCURRENCY, MIN_MANIFEST_BYTES, encoding_from_capacity, encoding_to_capacity,
     normalize_rule_path, protection_from_capacity, protection_from_config, protection_to_capacity,
     validate_rule_path,
+};
+pub use store::{
+    ChunkStore, ChunkStoreBuilder, DeferReason, DeletePieceOutcome, LogicalPathResolver,
+    PieceDeleter, StorePieceDeleter, dedup_key_from_chain_key,
 };
 
 // The manifest contract is the one vocabulary: ids, digests, protections and

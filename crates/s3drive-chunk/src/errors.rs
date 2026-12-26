@@ -15,10 +15,15 @@ use s3drive_storage::StorageError;
 /// Everything a chunk operation can refuse.
 #[derive(Debug, thiserror::Error)]
 pub enum ChunkError {
-    /// A [`crate::ChunkPolicy`] or one of its values (chunk size profile,
-    /// limits, rule paths) is not acceptable.
+    /// A policy or builder knob is not acceptable. Builder refusals (missing
+    /// control store, chain key, confirmed conditional writes, wrong schema)
+    /// use this variant too.
     #[error("invalid chunk policy: {0}")]
     InvalidPolicy(String),
+
+    /// The store cannot be built from what the caller handed in.
+    #[error("chunk store refused: {0}")]
+    Config(String),
 
     /// The chunk geometry or input bytes cannot be split or checked the way
     /// the request asks.
@@ -151,6 +156,82 @@ pub enum ChunkError {
         /// Chunk size in bytes.
         size: u64,
     },
+
+    /// The pool catalog itself refused (sqlite, a corrupt row, a bad key).
+    #[error(transparent)]
+    Catalog(#[from] s3drive_catalog::pool::FederationError),
+
+    /// A chunk or piece statement refused.
+    #[error(transparent)]
+    Chunks(#[from] s3drive_catalog::pool::ChunksError),
+
+    /// A file/generation statement refused.
+    #[error(transparent)]
+    Files(#[from] s3drive_catalog::pool::FilesError),
+
+    /// The piece journal refused.
+    #[error(transparent)]
+    Journal(#[from] s3drive_catalog::pool::journal::JournalError),
+
+    /// The capacity ledger refused.
+    #[error(transparent)]
+    Ledger(#[from] s3drive_catalog::pool::ledger::LedgerError),
+
+    /// A GC candidate statement refused.
+    #[error(transparent)]
+    Gc(#[from] s3drive_catalog::pool::gc::GcError),
+
+    /// The control plane refused.
+    #[error(transparent)]
+    Control(#[from] s3drive_transaction::ControlError),
+
+    /// The chunk transaction protocol refused.
+    #[error(transparent)]
+    Txn(#[from] s3drive_transaction::TxnError),
+
+    /// The member fleet refused.
+    #[error(transparent)]
+    Fleet(#[from] s3drive_fleet::FleetError),
+
+    /// Piece placement refused.
+    #[error(transparent)]
+    Placement(#[from] s3drive_pool::PlacementError),
+
+    /// Capacity admission or ledger arithmetic refused.
+    #[error(transparent)]
+    Capacity(#[from] s3drive_capacity::CapacityError),
+
+    /// A piece-protocol refusal with no narrower variant here.
+    #[error("chunk operation refused: {0}")]
+    Operation(String),
+}
+
+impl From<rusqlite::Error> for ChunkError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Catalog(s3drive_catalog::pool::FederationError::from(error))
+    }
+}
+
+impl From<crate::piece_write::PieceWriteError> for ChunkError {
+    fn from(error: crate::piece_write::PieceWriteError) -> Self {
+        use crate::piece_write::PieceWriteError as Piece;
+        match error {
+            Piece::Chunk(error) => error,
+            Piece::Storage(error) => Self::Storage(error),
+            Piece::Catalog(error) => Self::Catalog(error),
+            Piece::Chunks(error) => Self::Chunks(error),
+            Piece::Journal(error) => Self::Journal(error),
+            Piece::Ledger(error) => Self::Ledger(error),
+            Piece::Txn(error) => Self::Txn(error),
+            Piece::Placement(error) => Self::Placement(error),
+            Piece::Capacity(error) => Self::Capacity(error),
+            Piece::Gc(error) => Self::Gc(error),
+            Piece::MissingMember { member } => {
+                Self::Fleet(s3drive_fleet::FleetError::MissingMember(member))
+            }
+            other => Self::Operation(other.to_string()),
+        }
+    }
 }
 
 impl ChunkError {
@@ -158,7 +239,15 @@ impl ChunkError {
     pub fn is_cancelled(&self) -> bool {
         matches!(
             self,
-            Self::Cancelled | Self::Storage(StorageError::Cancelled)
+            Self::Cancelled
+                | Self::Storage(StorageError::Cancelled)
+                | Self::Control(s3drive_transaction::ControlError::Cancelled)
+                | Self::Txn(s3drive_transaction::TxnError::Control(
+                    s3drive_transaction::ControlError::Cancelled
+                ))
+                | Self::Txn(s3drive_transaction::TxnError::Storage(
+                    StorageError::Cancelled
+                ))
         )
     }
 }

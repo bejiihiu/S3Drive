@@ -128,6 +128,18 @@ impl PieceReader {
         self.read_concurrency
     }
 
+    /// A reader over the same members and the same block cache with another
+    /// block concurrency bound. The store uses it to keep the total in-flight
+    /// fetches across several chunks within one `read_concurrency` budget.
+    #[must_use]
+    pub fn with_concurrency(&self, read_concurrency: usize) -> Self {
+        Self {
+            members: Arc::clone(&self.members),
+            cache: Arc::clone(&self.cache),
+            read_concurrency: read_concurrency.max(1),
+        }
+    }
+
     fn store_for(&self, member: &MemberId) -> Option<Arc<dyn ObjectStore>> {
         self.members.store(member)
     }
