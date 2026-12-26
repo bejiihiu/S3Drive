@@ -34,6 +34,7 @@ pub mod report;
 pub mod secret;
 pub mod unattended;
 pub mod uninstall;
+pub mod winfsp;
 pub mod wizard;
 
 #[cfg(test)]

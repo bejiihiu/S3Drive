@@ -32,24 +32,30 @@ own render; the coloured version is
 
 ## What setup does
 
-Installing puts four things on the machine and then the autostart entry the
+Installing puts five files on the machine and then the autostart entry the
 plan asks for:
 
 | Where | What |
 | --- | --- |
-| `%ProgramData%\S3Drive\bin\s3drive.exe` | the installed binary — the only one; the service and the logon task run it |
+| `%ProgramData%\S3Drive\bin\s3drive.exe` | the installed binary — the only exe; the service and the logon task run it |
+| `%ProgramData%\S3Drive\bin\winfsp-x64.dll` | the WinFsp runtime DLL copied from the installed WinFsp 2.x, so the binary starts without WinFsp's `bin` on PATH |
 | `%ProgramData%\S3Drive\config.toml` | the configuration the service reads, same format as the `s3drive` CLI |
 | `%ProgramData%\S3Drive\credentials.dpapi` | the S3 keys, DPAPI-encrypted, never inside the TOML |
 | `%ProgramData%\S3Drive\install-manifest.toml` | what setup put here, so repair and uninstall do not guess |
 | task `S3Drive-Mount` (default), service `S3Drive`, or nothing | the logon task brings the mount back at sign-in; the service is registered but mounts nothing yet — see [Autostart](#autostart-what-actually-mounts) |
 
 Whatever file setup runs from — `s3drive.exe` in Downloads, a copy named
-`installer.exe`, the installed binary itself — the copy that lands in `bin\` is
-always `s3drive.exe`, and it is the only file there. That name is what the SCM
-registration, the logon task and the manifest all point at, so upgrade, repair
-and update agree about which file is the program. A machine installed by an
-older release also has `bin\installer.exe` and `bin\updater.exe`; setup and
-uninstall remove those leftovers, because one exe is the whole program now.
+`installer.exe`, the installed binary itself — the exe that lands in `bin\` is
+always `s3drive.exe`, and the only other file there is `winfsp-x64.dll`, the
+WinFsp runtime DLL the mount host imports. The DLL is looked up in
+`%ProgramFiles(x86)%\WinFsp\bin`, then `%ProgramFiles%\WinFsp\bin`, then PATH;
+if there is none, install, repair and reconfigure fail at that step with a
+named error telling you to install WinFsp 2.x from winfsp.dev. The `s3drive.exe`
+name is what the SCM registration, the logon task and the manifest all point at, so
+upgrade, repair and update agree about which file is the program. A machine
+installed by an older release also has `bin\installer.exe` and
+`bin\updater.exe`; setup and uninstall remove those leftovers, because one exe
+is the whole program now.
 
 `--data-dir <path>` puts the same tree somewhere else, which is useful for a
 portable test. Everything below uses `%ProgramData%\S3Drive`.
@@ -63,8 +69,9 @@ last time, and only then touches the machine. Between that confirmation and the
 report the screen says what setup is doing; the work itself is a single pass,
 so there is no per-step progress to show.
 
-- The binary is copied through a staging file and renamed into place, so an
-  interrupted copy never leaves a half binary.
+- The binary and the WinFsp runtime DLL are copied through staging files and
+  renamed into place, so an interrupted copy never leaves half a file. A
+  machine with no WinFsp runtime stops at that step with a named error.
 - The existing configuration is prefilled into the questions; what you see on
   the confirmation screen is exactly what gets written.
 - Installing over an existing install reaches the desired state instead of
@@ -118,6 +125,7 @@ Checks what setup left behind and puts back the mechanical parts:
 | Check | If it fails |
 | --- | --- |
 | the installed binary is there | copied again from the installer |
+| `bin\winfsp-x64.dll` matches the installed WinFsp runtime | copied again from WinFsp; with no runtime found the step fails and names winfsp.dev |
 | the config parses | reported — run reconfigure, setup will not invent answers |
 | the keys decrypt for this account | reported — run reconfigure |
 | the logon task exists (logon task mode) | created again; the report says the task mounts at sign-in |
@@ -134,7 +142,9 @@ Stops the service, removes the SCM registration if there is one, deletes the
 logon task if there is one, removes the key file, and then asks about the two
 things that cost something to recreate — the configuration and the cache. The
 installed binary cannot delete itself while it runs; when that happens the
-report says which file to delete once the window closes.
+report says which file to delete once the window closes. The copy of
+`winfsp-x64.dll` setup placed in `bin\` goes with them; WinFsp itself is left
+installed, because it is not ours to remove.
 
 A cache folder is only removed when it sits inside the install directory. A
 cache pointed at `D:\` is not setup's to delete.
@@ -149,8 +159,9 @@ Nothing is asked. The file is read, validated and installed; a typo is an
 error, not a default.
 
 Add `--dry-run` to read the file, validate it and print the plan — the summary
-screen and the paths — without creating, writing or registering anything. That
-is the shape a fleet pipeline uses to check a file before it runs it:
+screen, the binary path and the WinFsp runtime DLL it would copy — without
+creating, writing or registering anything. That is the shape a fleet pipeline
+uses to check a file before it runs it:
 
 ```powershell
 s3drive setup --unattended C:\setup\s3drive-unattended.toml --dry-run

@@ -162,13 +162,22 @@ a download where `sha256sum` exists.
 
 ## Known limits
 
-- **WinFsp at runtime.** Mounting needs WinFsp 2.2 — already a prerequisite of
-  the product ([getting started](getting-started.md)), but nothing checks it
-  yet: the installer neither installs nor verifies the driver. The release is
-  built for msvc so the driver is delay-loaded: the CLI starts on a machine
+- **WinFsp at runtime.** Mounting needs WinFsp 2.x installed on the machine:
+  the runtime includes the driver, its service and `winfsp-x64.dll`. The
+  release asset alone is not enough for a mount — `s3drive.exe` imports
+  `winfsp-x64.dll` at load time and the DLL ships with WinFsp, not in the
+  download. On a machine that ran `s3drive setup` with WinFsp installed, the
+  installer copies the DLL next to `bin\s3drive.exe` (looked up in
+  `%ProgramFiles(x86)%\WinFsp\bin`, `%ProgramFiles%\WinFsp\bin`, then PATH),
+  so the volume starts without WinFsp's `bin` on PATH. On a machine with no
+  WinFsp runtime, setup stops at that step with a named error pointing at
+  winfsp.dev; install WinFsp 2.x first. Without the installer, either put
+  WinFsp's `bin` on PATH or copy `winfsp-x64.dll` beside the exe. The release
+  is built for msvc so the driver is delay-loaded: the CLI starts on a machine
   without WinFsp and only a mount call fails. (The gnu toolchain pinned for
-  local builds cannot delay-load — a gnu build of `s3drive.exe` would not
-  start at all without the driver. That is the reason the workflow installs
+  local builds cannot delay-load — a gnu build hard-imports
+  `winfsp-x64.dll`, so it needs the DLL beside the exe or WinFsp's `bin` on
+  PATH before it will start at all. That is the reason the workflow installs
   the msvc host of the same pinned version.)
 - **Signing.** The binary is unsigned: expect SmartScreen warnings until
   code signing is set up. Signing also changes the file, so it has to happen

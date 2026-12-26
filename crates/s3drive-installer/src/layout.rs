@@ -59,6 +59,12 @@ impl Layout {
         self.bin_dir().join(BINARY_NAME)
     }
 
+    /// The copy of the WinFsp runtime DLL that sits next to the binary, because
+    /// the mount host imports it at load time.
+    pub fn winfsp_dll(&self) -> PathBuf {
+        self.bin_dir().join(crate::winfsp::RUNTIME_DLL_NAME)
+    }
+
     pub fn config(&self) -> PathBuf {
         self.data_dir.join(CONFIG_FILE_NAME)
     }
@@ -141,6 +147,7 @@ mod tests {
         assert_eq!(layout.data_dir(), Path::new("C:/tmp/s3drive-test"));
         for path in [
             layout.binary(),
+            layout.winfsp_dll(),
             layout.config(),
             layout.credentials(),
             layout.manifest(),
@@ -149,6 +156,7 @@ mod tests {
             assert!(path.starts_with(layout.data_dir()), "{}", path.display());
         }
         assert!(layout.binary().ends_with("bin/s3drive.exe"));
+        assert!(layout.winfsp_dll().ends_with("bin/winfsp-x64.dll"));
         assert!(layout.config().ends_with("config.toml"));
     }
 

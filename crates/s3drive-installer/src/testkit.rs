@@ -271,6 +271,47 @@ impl crate::install::Prober for FakeProber {
     }
 }
 
+/// A WinFsp runtime a test controls: a stand-in DLL in the temp root, or
+/// nothing at all. The stand-in file is created on the first lookup, so a
+/// context that is never asked about WinFsp does not touch the file system.
+pub struct FakeWinFsp {
+    path: Option<PathBuf>,
+}
+
+impl FakeWinFsp {
+    pub fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// A machine without WinFsp installed.
+    pub fn missing() -> Self {
+        Self { path: None }
+    }
+}
+
+impl crate::winfsp::WinFspLocator for FakeWinFsp {
+    fn locate(&self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create winfsp dir");
+        }
+        if !path.is_file() {
+            std::fs::write(path, b"fake winfsp runtime").expect("write fake winfsp");
+        }
+        Some(path.clone())
+    }
+}
+
+/// Where the stand-in runtime of a test layout lives, under the temp root.
+pub fn fake_winfsp(layout: &Layout) -> PathBuf {
+    layout
+        .data_dir()
+        .join("test-winfsp")
+        .join("WinFsp")
+        .join("bin")
+        .join(crate::winfsp::RUNTIME_DLL_NAME)
+}
+
 pub fn context(
     layout: &Layout,
     source: &std::path::Path,
@@ -288,6 +329,9 @@ pub fn context(
         // and a directory owned by the account that is installing, which is
         // what a second run over an install of ours looks like
         ownership: Arc::new(TestOwnership::default()),
+        // a WinFsp runtime in the temp root; a test that wants the machine
+        // without WinFsp swaps this for FakeWinFsp::missing()
+        winfsp: Arc::new(FakeWinFsp::at(fake_winfsp(layout))),
     }
 }
 

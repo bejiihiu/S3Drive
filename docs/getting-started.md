@@ -10,9 +10,16 @@ where the remaining pieces stand).
 ## Prerequisites
 
 - Windows 10 or Windows 11, x86_64.
-- [WinFsp](https://winfsp.dev/) 2.2 — needed for anything that touches
+- [WinFsp](https://winfsp.dev/) 2.x — needed for anything that touches
   the mount path at runtime (`winget install WinFsp.WinFsp` works).
   Developer headers are not needed; S3Drive uses the installed runtime.
+  `s3drive setup` copies the WinFsp runtime DLL (`winfsp-x64.dll`) from
+  `%ProgramFiles(x86)%\WinFsp\bin` (falling back to
+  `%ProgramFiles%\WinFsp\bin` and PATH) into `%ProgramData%\S3Drive\bin\`
+  next to `s3drive.exe`, so the installed volume works without adding
+  WinFsp's `bin` folder to PATH. If no WinFsp runtime is found, setup stops
+  with a named error that points at winfsp.dev instead of installing an exe
+  that cannot start.
 - An S3-compatible bucket you can create and delete objects in: AWS S3,
   Cloudflare R2, MinIO or another endpoint. Provider support varies —
   see the [provider notes](faq.md#which-s3-providers-are-supported) and
@@ -55,8 +62,8 @@ Build from source (below), then:
 
 ## Mounting a drive
 
-With WinFsp 2.2 installed and a build that includes the
-`winfsp-host` feature:
+With WinFsp 2.x installed and a build that includes the `winfsp-host`
+feature:
 
 ```
 cargo build -p s3drive-cli --features winfsp-host

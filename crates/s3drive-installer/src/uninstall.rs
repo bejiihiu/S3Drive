@@ -168,8 +168,6 @@ fn remove_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 report.push(State::Done, "binary", "removed");
-                // the bin folder is ours and is empty once the binary is gone
-                let _ = std::fs::remove_dir(ctx.layout.bin_dir());
             }
             Err(_) => report.push(
                 State::Skipped,
@@ -177,6 +175,22 @@ fn remove_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerErro
                 format!(
                     "{} is in use by this window; delete it once the console closes",
                     path.display()
+                ),
+            ),
+        }
+    }
+    // the copy of the WinFsp DLL setup put in bin\ is ours to remove; WinFsp
+    // itself stays installed
+    let runtime = ctx.layout.winfsp_dll();
+    if runtime.exists() {
+        match std::fs::remove_file(&runtime) {
+            Ok(()) => report.push(State::Done, "winfsp runtime", "removed the copy from bin"),
+            Err(_) => report.push(
+                State::Skipped,
+                "winfsp runtime",
+                format!(
+                    "{} is in use by this window; delete it once the console closes",
+                    runtime.display()
                 ),
             ),
         }
@@ -269,6 +283,25 @@ mod tests {
         let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
         assert!(report.all_ok(), "{}", report.render());
         assert!(!layout.bin_dir().exists(), "nothing is left in bin");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_copy_of_the_winfsp_runtime() {
+        let (_dir, layout, source, host) = installed("uninstall-winfsp", AutostartMode::LogonTask);
+        let runtime = crate::testkit::fake_winfsp(&layout);
+        assert!(layout.winfsp_dll().is_file());
+        let ctx = context(&layout, &source, &host, true);
+        let report = uninstall(&ctx, &UninstallOptions::default()).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Done));
+        assert!(
+            !layout.winfsp_dll().exists(),
+            "the copy in bin\\ outlived the uninstall"
+        );
+        assert!(!layout.bin_dir().exists(), "bin\\ was left behind");
+        // the WinFsp runtime we copied from is not ours to delete
+        assert!(runtime.is_file(), "uninstall touched the installed WinFsp");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
