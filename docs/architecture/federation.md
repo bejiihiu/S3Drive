@@ -363,6 +363,41 @@ answers "no path known" there — a directory rule never matches it and a
 path-scoped replication rule falls back to the pool's default. A write over
 an adopted object keeps that object's own copies and does not call placement.
 
+## Editing a pool while it is mounted
+
+A pool does not have to be unmounted to change its members or its policy. A
+running mount re-reads the configuration document on the store's reload window
+(2 seconds, checked by the next operation — no timer and no background thread),
+and applies what changed without dropping the volume:
+
+- **a member added** gets its bucket client built from its document entry and
+  the member's key file; from then on placement sees it, the capacity budget
+  includes it and the catalog's `members` table has its row;
+- **a member removed** is accepted only while the catalog says it holds no
+  copies and no work is in flight (an open journal row, a reservation, an
+  unfinished upload). Refused, the whole reload is refused with the member
+  named and nothing changes — drain it first;
+- **limits, weights, placement, replication and capacity policy** take effect
+  for the next decision; the live admission budget follows the new numbers at
+  once;
+- **an effective change moves the membership epoch exactly once**, in the same
+  catalog transaction that syncs the member rows. The epoch is what a placement
+  decision records (on its intent); a decision taken under an older epoch is
+  stale and the write plans again under the new set.
+
+The document reader lives in the CLI (`DocumentReloader`); the federation crate
+owns the diff, the catalog sync and the swap. The store holds its member set,
+pool description and chooser behind one pointer, so an operation that has
+already started keeps the snapshot (and the member adapters) it began with.
+A document that cannot replace the running pool — renamed pool, a changed
+control member or reserved prefix, a member whose bucket/endpoint/prefix moves
+while it still holds copies, a member with no usable keys, an unparsable file —
+is refused and the running set keeps working.
+
+Not covered by a reload: the capabilities the store advertises to the engine
+are worked out once at mount, and a sealed key file that changes without the
+document text changing is not re-read until the next mount.
+
 ## What this does not promise
 
 State the limits where they exist, so nobody discovers them on their own

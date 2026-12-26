@@ -28,6 +28,16 @@ version bump and the tag ship together — see
   between members does not turn the next save into a conflict. See
   [docs/architecture/federation.md](docs/architecture/federation.md) and
   [docs/cli.md](docs/cli.md#s3drive-pool).
+- Pools: adding, changing or removing a member and changing limits or
+  placement rules no longer needs a remount. A running pool mount re-reads
+  the configuration document on its reload window (about 2 seconds, checked
+  by the next operation — no timer) and swaps the member set, limits and
+  placement live; a changed membership moves the membership epoch once so a
+  placement decision taken under the old epoch is made again, and removing a
+  member that still holds copies or has work in flight is refused with the
+  member named. Each change is printed as `pool <name>: reloaded — …` with
+  the epoch; see
+  [docs/architecture/federation.md](docs/architecture/federation.md#editing-a-pool-while-it-is-mounted).
 - `s3drive pool create` and `s3drive pool member add|update|remove|probe`
   manage the pool document. Every edit validates first and writes last —
   the previous file kept as `<config>.bak`, the change confined to the

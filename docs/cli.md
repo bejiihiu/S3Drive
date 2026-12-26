@@ -683,7 +683,12 @@ matters for a script or a careful operator:
 
 - **editing the document** — `create`, `member add|update|remove` and
   `member probe`. These change the `[pool]` table of the configuration
-  file and nothing else.
+  file and nothing else. A running mount re-reads the file on its reload
+  window (2 seconds) and applies the edit without a remount: a new member
+  starts taking writes, changed limits and rules apply to the next decision,
+  and a removed member the catalog still holds copies for is refused by the
+  running store (drain it first). If no mount is running, the edit simply
+  waits for the next `mount`.
 - **reading** — `status`, `members`, `capacity`, `analytics`,
   `catalog snapshot`. These open the catalog read-side and print what it
   holds. They touch no bucket, and one of them still writes to the
