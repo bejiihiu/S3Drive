@@ -64,8 +64,7 @@ pub use path::{
 };
 pub use placement::{
     Filter, FilterMask, PathRule, PieceCandidate, PieceDecision, PiecePlacement,
-    PiecePlacementRequest, PieceRole, Placement, PlacementCandidate, PlacementDecision,
-    PlacementError, PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis,
+    PiecePlacementRequest, PieceRole, PlacementError, PlacementPolicy, RuleRef, SpreadAxis,
     Strategy,
 };
 pub use pool::{Pool, default_reserved_prefix};

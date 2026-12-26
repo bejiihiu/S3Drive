@@ -1,13 +1,13 @@
-//! The fixtures every integration test shares: a key, a request, a candidate and
-//! one pool whose numbers are the hand-computed ones in the strategy tests.
+//! The fixtures every integration test shares: a chunk id, a piece request, a
+//! candidate and one pool whose numbers are the hand-computed ones in the
+//! strategy tests.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
-use s3drive_core::ObjectKey;
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{
-    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PlacementCandidate,
-    PlacementPolicy, PlacementRequest, Strategy,
+    ConditionalWriteSupport, FailureDomain, MemberHealth, MemberId, MemberLifecycle,
+    PieceCandidate, PiecePlacementRequest, PieceRole, PlacementPolicy, Strategy,
 };
 
 /// A member id.
@@ -15,22 +15,33 @@ pub fn id(raw: &str) -> MemberId {
     MemberId::new(raw).expect("a test member id is valid")
 }
 
-/// An object key.
-pub fn key(raw: &str) -> ObjectKey {
-    ObjectKey::new(raw).expect("a test key is valid")
+/// A valid 64 lowercase hex chunk id for a numeric seed.
+pub fn chunk_id(seed: u64) -> String {
+    format!("{seed:016x}").repeat(4)
 }
 
-/// A request for a new object of `size` bytes.
-pub fn request<'a>(key: &'a ObjectKey, size: u64) -> PlacementRequest<'a> {
-    PlacementRequest::new_object(key, size)
+/// A failure domain from its config spelling.
+pub fn domain(raw: &str) -> FailureDomain {
+    FailureDomain::parse(raw).expect("a test domain is valid")
 }
 
-/// A member that would take any object it had room for.
-pub fn candidate(raw: &str, free: u64) -> PlacementCandidate {
-    PlacementCandidate {
+/// A request for a primary piece of `size` bytes.
+pub fn request<'a>(chunk: &'a str, size: u64) -> PiecePlacementRequest<'a> {
+    PiecePlacementRequest::new(chunk, PieceRole::Primary, 0, size)
+}
+
+/// A member that would take any piece it had room for, in its own named domain.
+pub fn candidate(raw: &str, free: u64) -> PieceCandidate {
+    candidate_in(raw, free, &format!("named:{raw}"))
+}
+
+/// A member in a stated failure domain.
+pub fn candidate_in(raw: &str, free: u64, domain_raw: &str) -> PieceCandidate {
+    PieceCandidate {
         id: id(raw),
         health: MemberHealth::Healthy,
         lifecycle: MemberLifecycle::Attached,
+        failure_domain: domain(domain_raw),
         free,
         total: Some(free),
         weight: 1,
@@ -39,7 +50,6 @@ pub fn candidate(raw: &str, free: u64) -> PlacementCandidate {
         max_object_bytes: u64::MAX,
         multipart: true,
         conditional_writes: ConditionalWriteSupport::Confirmed,
-        current_copies: 0,
     }
 }
 
@@ -59,7 +69,8 @@ pub fn engine(strategy: Strategy) -> PlacementEngine {
 ///
 /// The headroom alone says `bbb`; the weight says `ccc`; the price says `ccc`;
 /// the clock says `ccc`. That is the point: each strategy has its own answer.
-pub fn four() -> Vec<PlacementCandidate> {
+/// Each member sits in its own named domain (`named:<id>`).
+pub fn four() -> Vec<PieceCandidate> {
     // `aaa` stays as built: no measurement and no price, which is what makes the
     // median and the "cost-aware skips it" cases visible.
     let aaa = candidate("aaa", 100);

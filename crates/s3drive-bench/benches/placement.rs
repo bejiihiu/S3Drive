@@ -31,11 +31,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use s3drive_core::ObjectKey;
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{
-    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PathRule, Placement,
-    PlacementCandidate, PlacementError, PlacementPolicy, PlacementRequest, RuleRef, Strategy,
+    ConditionalWriteSupport, FailureDomain, MemberHealth, MemberId, MemberLifecycle, PathRule,
+    PieceCandidate, PiecePlacementRequest, PieceRole, PlacementError, PlacementPolicy, RuleRef,
+    Strategy,
 };
 
 /// The three pool sizes. 10 is a home pool, 100 a team one, 1000 the number the
@@ -58,12 +58,13 @@ fn strategy_label(strategy: Strategy) -> &'static str {
 }
 
 /// `N` members that all pass every hard filter, with numbers that really differ.
-fn candidates(n: usize) -> Vec<PlacementCandidate> {
+fn candidates(n: usize) -> Vec<PieceCandidate> {
     (0..n)
-        .map(|index| PlacementCandidate {
+        .map(|index| PieceCandidate {
             id: MemberId::new(format!("m{index:03}")).unwrap(),
             health: MemberHealth::Healthy,
             lifecycle: MemberLifecycle::Attached,
+            failure_domain: FailureDomain::Named(format!("d{index:03}")),
             // 40..(40 + n) GiB left: no two members tie on room unless n is tiny
             free: (40 + index as u64) << 30,
             total: Some(1 << 40),
@@ -74,7 +75,6 @@ fn candidates(n: usize) -> Vec<PlacementCandidate> {
             max_object_bytes: 1 << 40,
             multipart: true,
             conditional_writes: ConditionalWriteSupport::Confirmed,
-            current_copies: 0,
         })
         .collect()
 }
@@ -82,9 +82,9 @@ fn candidates(n: usize) -> Vec<PlacementCandidate> {
 /// A path under the rule every "with rules" engine carries.
 const PATH: &str = "projects/game/assets/world.bin";
 
-fn request<'a>(key: &'a ObjectKey) -> PlacementRequest<'a> {
-    // a 1 MiB object: nothing here is about size, and the size filter passes
-    PlacementRequest::new_object(key, 1 << 20).with_path(PATH)
+fn request<'a>(chunk_id: &'a str) -> PiecePlacementRequest<'a> {
+    // a 1 MiB piece: nothing here is about size, and the size filter passes
+    PiecePlacementRequest::new(chunk_id, PieceRole::Primary, 0, 1 << 20).with_path(PATH)
 }
 
 /// The engine for one strategy, with the rule table a document would carry or
@@ -115,8 +115,8 @@ fn engine(strategy: Strategy, with_rules: bool) -> PlacementEngine {
 }
 
 fn decisions(c: &mut Criterion) {
-    let key = ObjectKey::new(PATH).unwrap();
-    let ask = request(&key);
+    let chunk_id = "ab".repeat(32);
+    let ask = request(&chunk_id);
 
     let mut group = c.benchmark_group("placement");
     for n in SIZES {
@@ -136,7 +136,7 @@ fn decisions(c: &mut Criterion) {
                 &n,
                 |b, _| {
                     b.iter(|| {
-                        let decision = engine.choose(&ask, &set).unwrap();
+                        let decision = engine.choose_piece(&ask, &set).unwrap();
                         assert_eq!(
                             decision.considered as usize, n,
                             "every candidate has to be considered, or the filters ate the set"
@@ -179,7 +179,7 @@ fn decisions(c: &mut Criterion) {
                 &n,
                 |b, _| {
                     b.iter(|| {
-                        let decision = engine.choose(&ask, &set).unwrap();
+                        let decision = engine.choose_piece(&ask, &set).unwrap();
                         assert_eq!(decision.considered as usize, n);
                         assert_eq!(decision.rule, RuleRef::Rule(0));
                         let expected = if strategy == Strategy::Affinity { 1 } else { n };

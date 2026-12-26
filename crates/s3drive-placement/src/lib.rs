@@ -2,17 +2,18 @@
 //! and the directory rules.
 //!
 //! `s3drive-pool` owns the vocabulary and the policy document; this crate is the
-//! one implementation of its [`Placement`](s3drive_pool::Placement) and
-//! [`PiecePlacement`](s3drive_pool::PiecePlacement) traits. The decision is a
-//! pure function of the request, the candidate list and the engine's own
-//! configuration (policy, reserved prefix, control member, epoch): no clock, no
-//! I/O, no database, no RNG, no counter behind an atomic. The same three inputs
-//! give the same member twice, on this host and on any other.
+//! one implementation of its [`PiecePlacement`](s3drive_pool::PiecePlacement)
+//! trait. The decision is a pure function of the request, the candidate list and
+//! the engine's own configuration (policy, reserved prefix, control member,
+//! epoch): no clock, no I/O, no database, no RNG, no counter behind an atomic.
+//! The same three inputs give the same member twice, on this host and on any
+//! other.
 //!
-//! The piece chooser (`choose_piece`) shares the filters, score, strategies and
-//! tie-breaks with the object chooser; its spread key is the derived chunk key
-//! (so EC shards spread differently) and its domain guard refuses a candidate
-//! whose failure domain is in `exclude_domains` as `Filter::DomainExcluded`.
+//! The chooser is the piece version: its spread key is the derived chunk key
+//! `chunk_object_key(chunk, shard)` (so EC shards spread differently) and its
+//! domain guard refuses a candidate whose failure domain is in `exclude_domains`
+//! as `Filter::DomainExcluded`. The seven strategies, the integer score and the
+//! tie-breaks are the pool's placement arithmetic, applied per piece.
 //!
 //! # The order of operations
 //!
@@ -72,15 +73,9 @@
 //!
 //! # What this crate deliberately does not do
 //!
-//! - **An overwrite is not a placement decision.** The store answers one
-//!   with `PlacementDecision::in_place`. If an overwrite request is handed here
-//!   anyway, the answer is the one member that already holds a copy of the
-//!   object; two such members are refused (an empty mask, which the pool crate
-//!   documents as "a caller bug, not a full pool") rather than guessed between,
-//!   because the wrong guess forks the file.
 //! - **The member ceilings are the caller's arithmetic.** `max_object_bytes`
 //!   arrives already folded from multipart support, the part ceiling and the
-//!   member's declared maximum, so "the object is over the ceiling",
+//!   member's declared maximum, so "the piece is over the ceiling",
 //!   "multipart is required but unsupported" and "the part limit is exceeded"
 //!   are one number and one filter name here rather than three vocabularies for
 //!   the same fact.
@@ -93,20 +88,21 @@
 //!
 //! ```
 //! use s3drive_pool::{
-//!     MemberHealth, MemberId, MemberLifecycle, ConditionalWriteSupport, Placement,
-//!     PlacementCandidate, PlacementPolicy, PlacementRequest, Strategy,
+//!     ConditionalWriteSupport, FailureDomain, MemberHealth, MemberId, MemberLifecycle,
+//!     PieceCandidate, PiecePlacement, PiecePlacementRequest, PieceRole, PlacementPolicy,
+//!     Strategy,
 //! };
 //! use s3drive_placement::PlacementEngine;
-//! use s3drive_core::ObjectKey;
 //!
 //! let engine = PlacementEngine::new(PlacementPolicy::new(Strategy::Balanced)).expect("policy");
-//! let key = ObjectKey::new("objects/018f0a").expect("key");
-//! let request = PlacementRequest::new_object(&key, 1024);
+//! let chunk_id = "ab".repeat(32);
+//! let request = PiecePlacementRequest::new(&chunk_id, PieceRole::Primary, 0, 1024);
 //! let members = [
-//!     PlacementCandidate {
+//!     PieceCandidate {
 //!         id: MemberId::new("aws").expect("id"),
 //!         health: MemberHealth::Healthy,
 //!         lifecycle: MemberLifecycle::Attached,
+//!         failure_domain: FailureDomain::parse("provider:aws").expect("domain"),
 //!         free: 2_000,
 //!         total: Some(10_000),
 //!         weight: 1,
@@ -115,12 +111,12 @@
 //!         max_object_bytes: u64::MAX,
 //!         multipart: true,
 //!         conditional_writes: ConditionalWriteSupport::Confirmed,
-//!         current_copies: 0,
 //!     },
-//!     PlacementCandidate {
+//!     PieceCandidate {
 //!         id: MemberId::new("r2").expect("id"),
 //!         health: MemberHealth::Healthy,
 //!         lifecycle: MemberLifecycle::Attached,
+//!         failure_domain: FailureDomain::parse("provider:r2").expect("domain"),
 //!         free: 9_000,
 //!         total: Some(10_000),
 //!         weight: 1,
@@ -129,11 +125,10 @@
 //!         max_object_bytes: u64::MAX,
 //!         multipart: true,
 //!         conditional_writes: ConditionalWriteSupport::Confirmed,
-//!         current_copies: 0,
 //!     },
 //! ];
 //!
-//! let decision = engine.choose(&request, &members).expect("a member fits");
+//! let decision = engine.choose_piece(&request, &members).expect("a member fits");
 //! assert_eq!(decision.member.as_str(), "r2"); // nine times the headroom wins
 //! assert_eq!(decision.candidates, 2);
 //! ```
@@ -150,6 +145,6 @@ mod spread;
 mod tests_support;
 
 pub use engine::PlacementEngine;
-pub use filter::{FilterReport, apply_filters, apply_piece_filters};
+pub use filter::{FilterReport, apply_piece_filters};
 pub use score::SCORE_SCALE;
 pub use spread::spread_hash;

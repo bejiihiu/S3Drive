@@ -6,20 +6,24 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use s3drive_core::ObjectKey;
 use s3drive_pool::{
-    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PlacementCandidate,
-    PlacementRequest,
+    ConditionalWriteSupport, FailureDomain, MemberHealth, MemberId, MemberLifecycle,
+    PieceCandidate, PiecePlacementRequest, PieceRole,
 };
 
-/// A member that would take any object it had room for: healthy, attached,
+/// A valid 64 lowercase hex chunk id used by requests that do not vary the key.
+pub(crate) const CHUNK_ID: &str =
+    "abababababababababababababababababababababababababababababababab";
+
+/// A member that would take any piece it had room for: healthy, attached,
 /// weight 1, conditional writes confirmed, no stated ceiling, no measurement and
-/// no price.
-pub(crate) fn candidate(raw: &str, free: u64) -> PlacementCandidate {
-    PlacementCandidate {
+/// no price. Each member sits in its own named failure domain (`named:<id>`).
+pub(crate) fn candidate(raw: &str, free: u64) -> PieceCandidate {
+    PieceCandidate {
         id: MemberId::new(raw).expect("a test member id is valid"),
         health: MemberHealth::Healthy,
         lifecycle: MemberLifecycle::Attached,
+        failure_domain: FailureDomain::Named(raw.to_owned()),
         free,
         total: Some(free),
         weight: 1,
@@ -28,16 +32,15 @@ pub(crate) fn candidate(raw: &str, free: u64) -> PlacementCandidate {
         max_object_bytes: u64::MAX,
         multipart: true,
         conditional_writes: ConditionalWriteSupport::Confirmed,
-        current_copies: 0,
     }
 }
 
-/// An object key.
-pub(crate) fn key(raw: &str) -> ObjectKey {
-    ObjectKey::new(raw).expect("a test key is valid")
+/// A failure domain from its config spelling (`named:aaa`, `provider:aws`).
+pub(crate) fn domain(raw: &str) -> FailureDomain {
+    FailureDomain::parse(raw).expect("a test domain")
 }
 
-/// A request for a new object of `size` bytes.
-pub(crate) fn request<'a>(key: &'a ObjectKey, size: u64) -> PlacementRequest<'a> {
-    PlacementRequest::new_object(key, size)
+/// A primary piece request for the fixed chunk id.
+pub(crate) fn request(size: u64) -> PiecePlacementRequest<'static> {
+    PiecePlacementRequest::new(CHUNK_ID, PieceRole::Primary, 0, size)
 }

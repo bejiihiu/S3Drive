@@ -15,20 +15,17 @@
 
 mod common;
 
-use common::{candidate, engine, four, id, key, request};
+use common::{candidate, chunk_id, engine, four, id, request};
 use s3drive_pool::{
-    Placement, PlacementError, PlacementPolicy, PlacementReason, PlacementRequest, Strategy,
+    PieceCandidate, PiecePlacementRequest, PlacementError, PlacementPolicy, Strategy,
 };
 
-/// A request that carries the strategy, which is what a caller that resolved the
-/// policy itself passes (`PlacementRequest::strategy` is "already resolved from
-/// the policy", so the request is the answer for a request with no path).
-fn wanting<'a>(
-    key: &'a s3drive_core::ObjectKey,
-    size: u64,
-    strategy: Strategy,
-) -> PlacementRequest<'a> {
-    request(key, size).with_strategy(strategy)
+/// A piece request that carries the strategy, which is what a caller that resolved
+/// the policy itself passes (`PiecePlacementRequest::strategy` is "already
+/// resolved from the policy", so the request is the answer for a request with no
+/// path).
+fn wanting<'a>(chunk: &'a str, size: u64, strategy: Strategy) -> PiecePlacementRequest<'a> {
+    request(chunk, size).with_strategy(strategy)
 }
 
 #[test]
@@ -40,9 +37,9 @@ fn balanced_spreads_by_free_space_and_avoids_the_slow_member() {
     //   ccc        333 333 000 + 111 111 250 + 150 000 000 = 594 444 250
     //   ddd        466 666 200 +  55 555 750 +  37 500 000 = 559 721 950
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::Balanced)
-        .choose(&wanting(&key, 10, Strategy::Balanced), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::Balanced), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "bbb");
     assert_eq!(decision.strategy, Strategy::Balanced);
@@ -58,9 +55,9 @@ fn weighted_lets_a_weight_of_two_carry_the_bytes() {
     //   ccc 155 555 400 + 300 000 000 = 455 555 400   <- winner
     //   ddd 108 888 500 +  75 000 000 = 183 888 500
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::Weighted)
-        .choose(&wanting(&key, 10, Strategy::Weighted), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::Weighted), &members)
         .expect("a member fits");
     assert_eq!(
         decision.member.as_str(),
@@ -77,9 +74,9 @@ fn least_used_sends_new_bytes_to_the_most_headroom_proportionally() {
     //   ccc 499 999 500 + 22 727 200 = 522 726 700
     //   ddd 699 999 300 + 31 818 100 = 731 817 400
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::LeastUsed)
-        .choose(&wanting(&key, 10, Strategy::LeastUsed), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::LeastUsed), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "bbb");
 }
@@ -92,9 +89,9 @@ fn cost_aware_buys_the_cheapest_stated_price() {
     //   ccc 640 000 000 + 111 111 000 = 751 111 000   <- winner
     //   ddd         0 + 155 555 400 = 155 555 400
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::CostAware)
-        .choose(&wanting(&key, 10, Strategy::CostAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::CostAware), &members)
         .expect("three members state a price");
     assert_eq!(decision.member.as_str(), "ccc");
     assert_eq!(
@@ -110,9 +107,9 @@ fn cost_aware_refuses_to_invent_a_price() {
         .into_iter()
         .map(|name| candidate(name, 1_000))
         .collect();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let error = engine(Strategy::CostAware)
-        .choose(&wanting(&key, 10, Strategy::CostAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::CostAware), &members)
         .expect_err("nobody stated a price");
     assert_eq!(
         error,
@@ -128,9 +125,9 @@ fn a_member_with_a_price_is_skipped_while_another_one_still_has_one() {
     let mut priced = candidate("bbb", 10);
     priced.cost_micros_per_gib_month = Some(7);
     let members = [candidate("aaa", 1_000_000), priced];
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::CostAware)
-        .choose(&wanting(&key, 10, Strategy::CostAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::CostAware), &members)
         .expect("bbb states a price");
     assert_eq!(decision.member.as_str(), "bbb");
     assert_eq!(decision.candidates, 1);
@@ -144,9 +141,9 @@ fn latency_aware_takes_the_fastest_measured_member() {
     //   ccc 800 000 000 + 111 111 000 = 911 111 000   <- winner
     //   ddd 200 000 000 + 155 555 400 = 355 555 400
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::LatencyAware)
-        .choose(&wanting(&key, 10, Strategy::LatencyAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::LatencyAware), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "ccc");
 }
@@ -155,13 +152,13 @@ fn latency_aware_takes_the_fastest_measured_member() {
 fn latency_aware_without_a_single_measurement_falls_back_to_the_documented_order() {
     // Nobody was measured, so no member is "fast": the speed term is equal for
     // all four and the tie-break decides — more free space first, which is `bbb`.
-    let members: Vec<_> = [("aaa", 100), ("bbb", 900), ("ccc", 500), ("ddd", 700)]
+    let members: Vec<PieceCandidate> = [("aaa", 100), ("bbb", 900), ("ccc", 500), ("ddd", 700)]
         .into_iter()
         .map(|(name, free)| candidate(name, free))
         .collect();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::LatencyAware)
-        .choose(&wanting(&key, 10, Strategy::LatencyAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::LatencyAware), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "bbb");
 }
@@ -175,9 +172,9 @@ fn an_unmeasured_member_is_neutral_and_never_guessed_fast() {
     let mut slow = candidate("bbb", 1_000);
     slow.latency_ema_micros = Some(5_000);
     let members = [candidate("aaa", 1_000), slow];
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::LatencyAware)
-        .choose(&wanting(&key, 10, Strategy::LatencyAware), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::LatencyAware), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "bbb");
     assert_eq!(decision.candidates, 2, "and it was not dropped either");
@@ -192,9 +189,11 @@ fn affinity_places_on_the_member_the_rule_names() {
     };
     let engine = s3drive_placement::PlacementEngine::new(policy).expect("a valid rule table");
     let members = four();
-    let key = key("objects/018f");
-    let request = request(&key, 10).with_path("archive/2024/report.zip");
-    let decision = engine.choose(&request, &members).expect("ddd is healthy");
+    let chunk = chunk_id(1);
+    let request = request(&chunk, 10).with_path("archive/2024/report.zip");
+    let decision = engine
+        .choose_piece(&request, &members)
+        .expect("ddd is healthy");
     assert_eq!(decision.member.as_str(), "ddd");
     assert_eq!(decision.strategy, Strategy::Affinity);
     assert_eq!(decision.rule, s3drive_pool::RuleRef::Rule(0));
@@ -205,7 +204,7 @@ fn affinity_places_on_the_member_the_rule_names() {
 fn round_robin_rotates_over_the_bands_of_the_cumulative_weights() {
     // Capacity is the default spread axis, so the bands are the free bytes in
     // member-id order: aaa 0..100, bbb 100..1000, ccc 1000..1500, ddd 1500..2200.
-    // The slot is `blake3(key || epoch) % 2200`; the test recomputes the band
+    // The slot is `blake3(chunk_key || epoch) % 2200`; the test recomputes the band
     // allocation itself instead of calling the crate's walk.
     let members = four();
     let engine = engine(Strategy::RoundRobin);
@@ -213,12 +212,14 @@ fn round_robin_rotates_over_the_bands_of_the_cumulative_weights() {
     let total: u64 = bands.iter().map(|(_, weight)| weight).sum();
     let mut seen: Vec<&str> = Vec::new();
 
-    for index in 0..500 {
-        let key = key(&format!("objects/{index:04}"));
+    for index in 0..500u64 {
+        let chunk = chunk_id(index + 1);
+        let request = wanting(&chunk, 10, Strategy::RoundRobin);
+        let piece_key = request.piece_key().unwrap();
         let decision = engine
-            .choose(&wanting(&key, 10, Strategy::RoundRobin), &members)
+            .choose_piece(&request, &members)
             .expect("a member fits");
-        let mut slot = s3drive_placement::spread_hash(key.as_str(), 0, None) % total;
+        let mut slot = s3drive_placement::spread_hash(piece_key.as_str(), 0, None) % total;
         let expected = bands
             .iter()
             .find_map(|(name, weight)| {
@@ -230,7 +231,12 @@ fn round_robin_rotates_over_the_bands_of_the_cumulative_weights() {
                 }
             })
             .expect("a slot is always inside the weights");
-        assert_eq!(decision.member.as_str(), expected, "key {}", key.as_str());
+        assert_eq!(
+            decision.member.as_str(),
+            expected,
+            "chunk {}",
+            piece_key.as_str()
+        );
         assert_eq!(decision.strategy, Strategy::RoundRobin);
         if !seen.contains(&expected) {
             seen.push(expected);
@@ -249,10 +255,10 @@ fn round_robin_with_the_count_axis_ignores_how_full_a_member_is() {
     let engine = s3drive_placement::PlacementEngine::new(policy).expect("a valid policy");
     let members = four();
     let mut counts = std::collections::BTreeMap::new();
-    for index in 0..1_000 {
-        let key = key(&format!("objects/{index:04}"));
+    for index in 0..1_000u64 {
+        let chunk = chunk_id(index + 1);
         let decision = engine
-            .choose(&wanting(&key, 10, Strategy::RoundRobin), &members)
+            .choose_piece(&wanting(&chunk, 10, Strategy::RoundRobin), &members)
             .expect("a member fits");
         *counts
             .entry(decision.member.as_str().to_owned())
@@ -262,7 +268,7 @@ fn round_robin_with_the_count_axis_ignores_how_full_a_member_is() {
     for (member, count) in &counts {
         assert!(
             (150..350).contains(count),
-            "{member} took {count} of 1000 keys, which is not an even rotation"
+            "{member} took {count} of 1000 chunks, which is not an even rotation"
         );
     }
 }
@@ -270,12 +276,12 @@ fn round_robin_with_the_count_axis_ignores_how_full_a_member_is() {
 #[test]
 fn the_golden_balanced_decision_does_not_move_when_the_list_is_shuffled() {
     // Determinism over a permutation: the same four members in four different
-    // orders, the same key, the same winner.
+    // orders, the same chunk, the same winner.
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let engine = engine(Strategy::Balanced);
     let expected = engine
-        .choose(&wanting(&key, 10, Strategy::Balanced), &members)
+        .choose_piece(&wanting(&chunk, 10, Strategy::Balanced), &members)
         .expect("a member fits")
         .member;
 
@@ -288,7 +294,7 @@ fn the_golden_balanced_decision_does_not_move_when_the_list_is_shuffled() {
     orders.push(members.iter().rev().cloned().collect());
     for order in orders {
         let decision = engine
-            .choose(&wanting(&key, 10, Strategy::Balanced), &order)
+            .choose_piece(&wanting(&chunk, 10, Strategy::Balanced), &order)
             .expect("a member fits");
         assert_eq!(decision.member, expected, "the tie-break is total");
     }
@@ -296,28 +302,24 @@ fn the_golden_balanced_decision_does_not_move_when_the_list_is_shuffled() {
 
 #[test]
 fn a_request_with_no_size_still_lands_somewhere() {
-    // `size = 0` is "not known yet", not "an empty file": it passes every filter
+    // `size = 0` is "not known yet", not an empty piece: it passes every filter
     // and cannot overflow the capacity arithmetic.
     let members = four();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine(Strategy::Balanced)
-        .choose(&wanting(&key, 0, Strategy::Balanced), &members)
+        .choose_piece(&wanting(&chunk, 0, Strategy::Balanced), &members)
         .expect("a member fits");
     assert_eq!(decision.member.as_str(), "bbb");
 }
 
 #[test]
-fn a_replica_request_steps_around_the_members_that_already_hold_a_copy() {
+fn a_replica_request_steps_around_the_domain_that_already_holds_the_primary() {
     let members = four();
-    let key = key("objects/018f");
-    let request = PlacementRequest {
-        reason: PlacementReason::Replica,
-        copies: 2,
-        exclude: vec![id("bbb")],
-        ..wanting(&key, 10, Strategy::LeastUsed)
-    };
+    let chunk = chunk_id(1);
+    let request = wanting(&chunk, 10, Strategy::LeastUsed)
+        .excluding_domain(s3drive_pool::FailureDomain::parse("named:bbb").unwrap());
     let decision = engine(Strategy::LeastUsed)
-        .choose(&request, &members)
+        .choose_piece(&request, &members)
         .expect("a member fits");
     assert_ne!(decision.member.as_str(), "bbb");
     assert_eq!(decision.member.as_str(), "ddd", "700 beats 500 beats 100");
