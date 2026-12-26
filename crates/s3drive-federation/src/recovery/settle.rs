@@ -15,6 +15,8 @@
 //! no second writer to commit inside its read-then-write window. The `IMMEDIATE` door here
 //! would cost a lock acquisition and buy nothing.
 
+use std::time::Instant;
+
 use rusqlite::{Transaction, params};
 use s3drive_catalog::federation::journal::{self, IntentOutcome, JournalError};
 use s3drive_catalog::federation::objects::{
@@ -28,6 +30,7 @@ use s3drive_storage::{AbortMultipartRequest, HeadRequest, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::evidence::{self, Claim, Verdict};
+use crate::health::observe_call;
 use crate::{FederatedStore, MemberStore, StoreError, commit};
 
 use super::{Decision, Settle, journal_to_federation, match_etag, member_store};
@@ -84,7 +87,7 @@ async fn settle_write(
         ));
     }
 
-    let head = match head(member, &physical, cancel).await? {
+    let head = match head(store, member, &physical, cancel, now_ms).await? {
         Head::Found(head) => head,
         Head::NotFound => {
             abandon(store, row, now_ms).await?;
@@ -392,14 +395,14 @@ async fn settle_move(
         ));
     }
 
-    let head = match head(member, &physical, cancel).await? {
+    let head = match head(store, member, &physical, cancel, now_ms).await? {
         Head::Found(head) => head,
         Head::NotFound => {
             // the mid-write row of the crash matrix: the parts a crashed streamed move left are ours
             // and nothing will complete them, so they are ended before the intent
             // gives up on the move. Best effort — a member that cannot be asked
             // leaves them for the upload sweep, and losing the id would be worse
-            end_journaled_upload(member, row, cancel).await;
+            end_journaled_upload(store, member, row, now_ms, cancel).await;
             abandon(store, row, now_ms).await?;
             return Ok((
                 Decision::Abandoned,
@@ -457,7 +460,13 @@ async fn settle_move(
 /// its parts are ours. NoSuchUpload is the desired end state; any other refusal is a
 /// warning, because the row is about to be abandoned and this pass is the last thing
 /// that knows the id.
-async fn end_journaled_upload(member: &MemberStore, row: &JournalRow, cancel: &CancellationToken) {
+async fn end_journaled_upload(
+    store: &FederatedStore,
+    member: &MemberStore,
+    row: &JournalRow,
+    now_ms: u64,
+    cancel: &CancellationToken,
+) {
     let Some(detail) = journal::IntentDetail::of_row(row).ok().flatten() else {
         return;
     };
@@ -475,10 +484,12 @@ async fn end_journaled_upload(member: &MemberStore, row: &JournalRow, cancel: &C
         );
         return;
     };
+    let started = Instant::now();
     let answer = member
         .object_store()
         .abort_multipart(AbortMultipartRequest { key, upload_id }, cancel.clone())
         .await;
+    observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
     match answer {
         Ok(()) | Err(StorageError::NoSuchUpload(_)) | Err(StorageError::Cancelled) => {}
         Err(error) => tracing::warn!(
@@ -642,20 +653,24 @@ enum Head {
 }
 
 async fn head(
+    store: &FederatedStore,
     member: &MemberStore,
     physical: &str,
     cancel: &CancellationToken,
+    now_ms: u64,
 ) -> Result<Head, Settle> {
     let Ok(key) = ObjectKey::new(physical.to_owned()) else {
         return Ok(Head::Unanswered(StorageError::InvalidRequest(
             "the intent names a physical key this build cannot use".to_owned(),
         )));
     };
-    match member
+    let started = Instant::now();
+    let answer = member
         .object_store()
         .head(HeadRequest::new(key), cancel.clone())
-        .await
-    {
+        .await;
+    observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
+    match answer {
         Ok(metadata) => Ok(Head::Found(metadata)),
         Err(StorageError::Cancelled) => Err(Settle::Cancelled),
         Err(StorageError::NotFound { .. }) => Ok(Head::NotFound),

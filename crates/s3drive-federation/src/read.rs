@@ -73,7 +73,7 @@
 //! stale revision costs no round trip.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use s3drive_catalog::federation::{
     Checksum as StoredChecksum, DigestShape, LocationRole, LocationRow, LocationState, ObjectRow,
@@ -86,6 +86,7 @@ use s3drive_storage::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::health::observe_call;
 use crate::{
     FederatedStore, StoreError, revision, router,
     router::{ControlRoute, ObjectRoute, Route},
@@ -142,7 +143,8 @@ pub async fn head(
         Route::Control(control) => {
             let member = member_or_unavailable(store, &control.member)?;
             let key = physical_key(&control.physical_key)?;
-            member
+            let started = Instant::now();
+            let answer = member
                 .object_store()
                 .head(
                     HeadRequest {
@@ -151,7 +153,16 @@ pub async fn head(
                     },
                     cancel,
                 )
-                .await
+                .await;
+            observe_call(
+                store,
+                &control.member,
+                started.elapsed(),
+                &answer,
+                crate::write::now_ms(),
+            )
+            .await;
+            answer
         }
         Route::Object(object) => object_head(store, &object, request, cancel).await,
     }
@@ -168,10 +179,20 @@ async fn control_range(
 ) -> Result<GetRangeOutcome, StorageError> {
     let member = member_or_unavailable(store, &control.member)?;
     let key = physical_key(&control.physical_key)?;
-    member
+    let started = Instant::now();
+    let answer = member
         .object_store()
         .get_range(GetRangeRequest { key, ..request }, cancel)
-        .await
+        .await;
+    observe_call(
+        store,
+        &control.member,
+        started.elapsed(),
+        &answer,
+        crate::write::now_ms(),
+    )
+    .await;
+    answer
 }
 
 async fn object_range(
@@ -184,6 +205,7 @@ async fn object_range(
     let order = order_copies(store, &copies)?;
     let expected = expected_checksum(&route.object, request.range)?;
     let wanted = expected_length(request.range, route.object.size);
+    let now = crate::write::now_ms();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut tried: BTreeSet<MemberId> = BTreeSet::new();
 
@@ -211,6 +233,7 @@ async fn object_range(
             location.member_etag.as_deref(),
         )?;
 
+        let started = Instant::now();
         let answer = peer
             .get_range(
                 GetRangeRequest {
@@ -222,6 +245,9 @@ async fn object_range(
                 cancel.clone(),
             )
             .await;
+        // a member that answered is up; only a member fault moves its health, and that
+        // write is the transition, not the read (see `observe_call`)
+        observe_call(store, &member_id, started.elapsed(), &answer, now).await;
 
         match answer {
             Ok(outcome) => {
@@ -254,7 +280,7 @@ async fn object_range(
                     continue;
                 }
                 let bytes = outcome.data.len() as u64;
-                store.note_read(&member_id, bytes, crate::write::now_ms());
+                store.note_read(&member_id, bytes, now);
                 return Ok(GetRangeOutcome {
                     data: outcome.data,
                     revision: revision::revision_of(route.object.version),
@@ -291,6 +317,7 @@ async fn object_head(
 
     let copies = readable_copies(store, &route.copies);
     let order = order_copies(store, &copies)?;
+    let now = crate::write::now_ms();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut tried: BTreeSet<MemberId> = BTreeSet::new();
 
@@ -318,10 +345,12 @@ async fn object_head(
             location.member_etag.as_deref(),
         )?;
 
-        match peer
+        let started = Instant::now();
+        let answer = peer
             .head(HeadRequest { key, condition }, cancel.clone())
-            .await
-        {
+            .await;
+        observe_call(store, &member_id, started.elapsed(), &answer, now).await;
+        match answer {
             // the member answer proves reachability, not the numbers: the catalog owns
             // those, and a member-side change must not leak into them
             Ok(_) => return Ok(metadata_of(&route.object, &request.key)),

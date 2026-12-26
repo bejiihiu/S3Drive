@@ -17,11 +17,12 @@ use s3drive_catalog::federation::{
     Checksum as StoredChecksum, JournalOp, JournalState, LocationRole, LocationState, counters,
 };
 use s3drive_core::{Checksum, ChecksumAlgorithm, Etag, ObjectKey, PutOutcome, WriteCondition};
-use s3drive_pool::{ErrorKind, HealthOutcome, MemberHealth, MemberId, OnReplicaFailure};
+use s3drive_pool::{HealthOutcome, MemberHealth, MemberId, OnReplicaFailure};
 use s3drive_storage::{DeleteRequest, HeadRequest, PutRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
 
 use crate::evidence::{self, Claim, Verdict};
+use crate::health::fault_of;
 use crate::{
     CapacityView, FederatedStore, MemberStore, StoreError, commit, revision, router::Route,
 };
@@ -454,31 +455,6 @@ async fn write_copy(
             }
         }
     }
-}
-
-/// Which failures say something about the member rather than about the request.
-///
-/// Only the shapes a working member would not produce: an unreachable member, a timeout,
-/// a 5xx, a throttle. A precondition, a checksum mismatch, a bad request and a full
-/// member are all answers from a member that is up, so they must not move health — the
-/// full case is `mark_health`'s, from the refusal itself.
-fn fault_of(error: &StorageError) -> Option<ErrorKind> {
-    match error {
-        StorageError::Unavailable { .. } => Some(ErrorKind::Transport),
-        StorageError::Provider { code, .. } if error.is_retryable() => match code.as_deref() {
-            Some(code) if is_throttle(code) => Some(ErrorKind::Throttled),
-            _ => Some(ErrorKind::Server),
-        },
-        _ => None,
-    }
-}
-
-/// Codes that mean "the member asked us to slow down", as opposed to "the member broke".
-fn is_throttle(code: &str) -> bool {
-    matches!(
-        code,
-        "SlowDown" | "RequestThrottled" | "Throttling" | "ThrottlingException" | "429"
-    )
 }
 
 /// Did this put failure leave the bytes undecided?
