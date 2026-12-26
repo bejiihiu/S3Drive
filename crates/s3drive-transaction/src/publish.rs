@@ -52,7 +52,10 @@ use checks::{
     control_refusal_is_explicit, decide_head, ensure_cancel, explicit_txn_error,
     journal_failure_is_behind, validate_request,
 };
-pub use payload::{FILE_COMMIT_PAYLOAD_FORMAT, FileCommitPayload, refs_from_manifest};
+pub use payload::{
+    FILE_COMMIT_PAYLOAD_FORMAT, FILE_DELETE_PAYLOAD_FORMAT, FileCommitPayload, FileDeletePayload,
+    refs_from_manifest,
+};
 
 /// Everything the publish protocol needs for one generation commit.
 #[derive(Debug, Clone, Copy)]

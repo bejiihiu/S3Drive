@@ -19,7 +19,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use s3drive_catalog::pool::model::ChunkTxnRow;
+use s3drive_catalog::pool::model::{ChunkTxnRow, TxnChunkRow};
 use s3drive_catalog::pool::{
     CommitOutcome, FilesError, GenerationCommit, PoolCatalog, commit_generation, validate_file_key,
     validate_hex64, validate_key,
@@ -101,6 +101,71 @@ pub fn txn_get(conn: &Connection, txn_id: &str) -> Result<Option<ChunkTxnRow>, T
         Some(row) => Ok(Some(ChunkTxnRow::from_row(row)?)),
         None => Ok(None),
     }
+}
+
+/// Ids of every non-terminal transaction row, oldest first, capped at `limit`.
+///
+/// Recovery walks these; a row whose state text is not one of the seven
+/// spellings still shows up here (sqlite's `NOT IN` keeps it) and is then
+/// reported by [`txn_get`] as a corrupt row instead of vanishing from recovery.
+///
+/// # Errors
+///
+/// sqlite failures.
+pub fn open_txn_ids(conn: &Connection, limit: usize) -> Result<Vec<String>, TxnError> {
+    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare(
+        "SELECT id FROM chunk_transactions
+          WHERE state NOT IN ('complete', 'aborted')
+          ORDER BY created_at_ms ASC, id ASC
+          LIMIT ?1",
+    )?;
+    let mut rows = statement.query(params![limit])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        ids.push(row.get(0)?);
+    }
+    Ok(ids)
+}
+
+/// The most recently touched complete transaction rows, newest first.
+///
+/// The journal debt pass uses this to find the commits whose `file-commit`
+/// record never reached the control chain when no open control record remains.
+///
+/// # Errors
+///
+/// sqlite failures or a corrupt row.
+pub fn recent_complete_txns(conn: &Connection, limit: usize) -> Result<Vec<ChunkTxnRow>, TxnError> {
+    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare(
+        "SELECT * FROM chunk_transactions
+          WHERE state = 'complete'
+          ORDER BY touched_at_ms DESC, id DESC
+          LIMIT ?1",
+    )?;
+    let mut rows = statement.query(params![limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(ChunkTxnRow::from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// The planned chunks of one transaction, in chunk order.
+///
+/// # Errors
+///
+/// sqlite failures or a corrupt row.
+pub fn txn_chunks(conn: &Connection, txn_id: &str) -> Result<Vec<TxnChunkRow>, TxnError> {
+    let mut statement =
+        conn.prepare("SELECT * FROM chunk_txn_chunks WHERE txn_id = ?1 ORDER BY chunk_index ASC")?;
+    let mut rows = statement.query(params![txn_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(TxnChunkRow::from_row(row)?);
+    }
+    Ok(out)
 }
 
 /// The stored FSM state of one transaction row.

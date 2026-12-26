@@ -2,7 +2,10 @@
 //! hostile value gets in a message.
 
 use s3drive_catalog::pool::model::PieceOp;
-use s3drive_catalog::pool::{FederationError as CatalogError, FilesError};
+use s3drive_catalog::pool::{
+    ChunksError, FederationError as CatalogError, FilesError, journal::JournalError,
+    ledger::LedgerError, snapshots::SnapshotError, uploads::UploadError,
+};
 use s3drive_manifest::ManifestError;
 use s3drive_storage::StorageError;
 
@@ -279,6 +282,54 @@ pub enum TxnError {
         found: u32,
         /// Highest version this build knows.
         supported: u32,
+    },
+    /// A chunk or piece statement refused (recovery re-applying a piece row).
+    #[error(transparent)]
+    Chunks(#[from] ChunksError),
+    /// The ledger refused to move `indexed_used` or release a reservation.
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// A piece intent transition or the piece journal refused.
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// A snapshot statement refused.
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
+    /// An upload statement refused.
+    #[error(transparent)]
+    Upload(#[from] UploadError),
+    /// A GC candidate statement refused (recovery removing an unready chunk).
+    #[error(transparent)]
+    Gc(#[from] s3drive_catalog::pool::gc::GcError),
+    /// A filesystem operation of restore (backup rename, temp file) failed.
+    #[error("catalog restore I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    /// Restore will not overwrite an existing catalog without `--force`.
+    #[error("catalog already exists at {path}; pass force to back it up and replace it")]
+    TargetExists {
+        /// The path that is already taken.
+        path: String,
+    },
+    /// The bucket holds no signed chunk catalog snapshot to restore from.
+    #[error("the control plane holds no chunk catalog snapshot")]
+    NoCatalogSnapshot,
+    /// The snapshot and the control plane disagree: a manifest, refs list,
+    /// chunk digest or piece set does not match what the snapshot claims.
+    #[error("the catalog snapshot disagrees with the control plane: {what}: {detail}")]
+    SnapshotDisagrees {
+        /// What was being compared.
+        what: String,
+        /// What did not add up.
+        detail: String,
+    },
+    /// A journal record above the restore watermark names a record kind or
+    /// payload this build cannot replay yet.
+    #[error("journal record {seq} ({kind}) cannot be replayed by this build")]
+    UnsupportedJournalRecord {
+        /// Sequence number of the record.
+        seq: u64,
+        /// The record kind.
+        kind: String,
     },
 }
 
