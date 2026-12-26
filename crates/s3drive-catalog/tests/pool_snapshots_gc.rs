@@ -48,15 +48,50 @@ impl Fixture {
         conn.execute(sql, params).unwrap();
     }
 
-    /// One file with committed generations 1 (`SHA_1`) and 2 (`SHA_2`).
+    /// One member to hold pinned chunks' pieces (`pool` is the pool name the
+    /// fixture opens the catalog with).
+    fn member(&self) {
+        self.exec(
+            "INSERT OR IGNORE INTO members(id, provider, endpoint, region, bucket, prefix, mode,
+                 weight, capacity_limit, failure_domain, health, lifecycle, health_at_ms,
+                 added_at_ms, detached_at_ms)
+             VALUES ('m1', 's3', 'https://e.example', 'eu', 'pool', 'p/', 'managed', 1, NULL,
+                 'd1', 'healthy', 'attached', NULL, 10, NULL)",
+            [],
+        );
+    }
+
+    /// A ready raw chunk with its one primary piece on `m1`.
+    fn ready_raw_chunk(&self, id_text: &str) {
+        let id = chunk(id_text);
+        self.chunk(id_text);
+        let physical = s3drive_catalog::pool::model::canonical_piece_key(&id, None).unwrap();
+        let key_digest = s3drive_pool::piece_key_digest("p/", "pool", id_text, None);
+        let fingerprint =
+            s3drive_pool::member_endpoint_fingerprint("m1", "https://e.example", "pool", "p/");
+        self.exec(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, member_etag, member_size, state,
+                 verified_at_ms, written_at_ms)
+             VALUES (?1, 0, 'primary', 'm1', ?2, ?3, ?4, 'sha256:AAAA', '\"e1\"', 4, 'present',
+                 10, 10)",
+            params![id_text, physical, key_digest, fingerprint],
+        );
+    }
+
+    /// One file with committed generations 1 (`SHA_1`, chunk A) and 2 (`SHA_2`,
+    /// chunk B), each complete with its ref and piece.
     fn file_with_generations(&self, key: &str) {
+        self.member();
+        self.ready_raw_chunk(CHUNK_A);
+        self.ready_raw_chunk(CHUNK_B);
         self.exec(
             "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
                  created_at_ms, modified_at_ms)
              VALUES (?1, ?2, 0, 0, 4, 'live', 10, 10)",
             params![key, FileRef::of_key(key).as_str()],
         );
-        for (generation, sha) in [(1_u64, SHA_1), (2, SHA_2)] {
+        for (generation, sha, chunk_id) in [(1_i64, SHA_1, CHUNK_A), (2, SHA_2, CHUNK_B)] {
             self.exec(
                 "INSERT INTO chunk_generations(file_key, generation, manifest_key,
                      manifest_sha256, size, chunk_size, chunk_count, parent_generation,
@@ -64,10 +99,16 @@ impl Fixture {
                  VALUES (?1, ?2, ?3, ?4, 4, 4, 1, NULL, 10)",
                 params![
                     key,
-                    generation as i64,
+                    generation,
                     format!(".s3drive/chunks/manifests/r/{generation}.cbor"),
                     sha
                 ],
+            );
+            self.exec(
+                "INSERT INTO chunk_refs(file_key, generation, chunk_index, chunk_id, size,
+                     checksum, encoding, blocks_digest)
+                 VALUES (?1, ?2, 0, ?3, 4, 'sha256:AAAA', 'raw', ?4)",
+                params![key, generation, chunk_id, "3".repeat(64)],
             );
         }
     }

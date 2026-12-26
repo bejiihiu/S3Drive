@@ -21,6 +21,7 @@ pub mod journal;
 pub mod ledger;
 pub mod model;
 pub mod reach;
+mod snapshot_pin;
 pub mod snapshots;
 pub mod uploads;
 
