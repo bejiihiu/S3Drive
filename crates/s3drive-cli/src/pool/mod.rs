@@ -149,7 +149,6 @@ impl Context {
 /// # Errors
 ///
 /// the runtime could not start.
-#[allow(dead_code)]
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

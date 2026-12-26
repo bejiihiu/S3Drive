@@ -986,8 +986,12 @@ fn the_assembly_is_the_one_door_for_a_pool_verb_and_a_mount() {
     )
     .unwrap();
     // both assemblies see the same catalog file and the same fleet policy
-    assert_eq!(again.catalog_path(), fixture.assembly.catalog_path());
-    assert_eq!(again.policy().chunk_size, 16 << 20);
+    assert!(layout.pool_catalog("bulk").is_file());
+    assert_eq!(again.store().policy().chunk_size, 16 << 20);
+    assert_eq!(
+        again.catalog().lock().unwrap().pool_state().unwrap().name,
+        "bulk"
+    );
     assert_eq!(again.pool().id.as_str(), "bulk");
     assert_eq!(
         again.limits(),

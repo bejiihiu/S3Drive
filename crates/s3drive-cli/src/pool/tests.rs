@@ -10,7 +10,6 @@ use sha2::{Digest as _, Sha256};
 use super::command::{CatalogCommand, ManifestArgs, NewMember, PoolCommand, RefArgs};
 use super::fixtures::*;
 use super::{Context, PoolError, run_report, run_report_with};
-use crate::error::CliError;
 
 fn status(context: &Context, json: bool, verbose: bool) -> String {
     let report = run_report(
@@ -947,9 +946,4 @@ fn the_pool_codes_are_their_own() {
         assert_eq!(error.exit_code(), code);
         assert_eq!(crate::error::CliError::from(error).exit_code(), code);
     }
-}
-
-#[allow(dead_code)]
-fn unused_cli_error() -> CliError {
-    CliError::integrity("probe")
 }
