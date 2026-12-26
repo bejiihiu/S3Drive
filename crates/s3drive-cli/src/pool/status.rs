@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use s3drive_capacity::{Confidence, PoolTotals};
-use s3drive_chunk::{ChunkPolicy, protection_to_capacity};
+use s3drive_chunk::ChunkPolicy;
 use s3drive_config::PoolConfig;
 use s3drive_pool::MemberId;
 use serde::Serialize;
@@ -238,7 +238,7 @@ fn build(
     };
     let allocation = capacity::allocation_of(pool, totals.as_ref(), pool_total);
     let policy = ChunkPolicy::from_section(&pool.chunks);
-    let protection = capacity::protection_label(protection_to_capacity(policy.protection));
+    let protection = capacity::protection_label(policy.protection);
 
     Ok(StatusReport {
         schema: STATUS_SCHEMA,

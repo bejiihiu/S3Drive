@@ -116,6 +116,33 @@ protection = "single""#,
     assert_eq!(chunks.rules[0].path, "media/");
     assert_eq!(chunks.rules[0].protection, ChunkProtection::Mirror2);
     assert_eq!(chunks.rules[1].protection, ChunkProtection::Single);
+    // the same protection lands on the pool the engine reads: one policy, no
+    // second translation of the document's defaults or rules
+    let model = pool.to_pool().unwrap();
+    assert_eq!(model.protection.protection, ChunkProtection::Mirror2);
+    assert_eq!(model.protection.rules.len(), 2);
+    assert_eq!(model.protection.rules[0].path, "media/");
+    assert_eq!(
+        model.protection.rules[0].protection,
+        ChunkProtection::Mirror2
+    );
+    assert_eq!(model.protection.rules[1].path, "cold/");
+    assert_eq!(
+        model.protection.rules[1].protection,
+        ChunkProtection::Single
+    );
+    assert_eq!(
+        model.resolve_protection(Some("media/clip.mkv")),
+        ChunkProtection::Mirror2
+    );
+    assert_eq!(
+        model.resolve_protection(Some("cold/a.bin")),
+        ChunkProtection::Single
+    );
+    assert_eq!(
+        model.resolve_protection(Some("other/a.bin")),
+        ChunkProtection::Mirror2
+    );
 
     let serialized = config.to_toml_string().unwrap();
     let reparsed = Config::from_toml_str(&serialized).unwrap();
@@ -123,6 +150,21 @@ protection = "single""#,
         reparsed, config,
         "a chunk document has to survive a rewrite"
     );
+}
+
+#[test]
+fn a_rule_under_the_control_prefix_is_refused_by_the_pool_validator() {
+    let text = with_section(
+        r#"[pool.chunks]
+
+[[pool.chunks.rules]]
+path = ".s3drive/"
+protection = "single""#,
+    );
+    let message = refusal(&text);
+    assert_names(&message, "pool.chunks.rules.0.path");
+    assert_names(&message, "reserved");
+    assert_names(&message, ".s3drive/");
 }
 
 #[test]

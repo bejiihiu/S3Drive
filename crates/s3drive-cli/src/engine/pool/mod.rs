@@ -703,7 +703,7 @@ pub(crate) fn assemble(
         Arc::clone(&catalog),
         &built.pool,
         limits.clone(),
-        s3drive_chunk::protection_to_capacity(policy.protection),
+        policy.protection,
     ));
     let paths = Arc::new(IndexPaths::new(&managed));
     let placement: Arc<dyn PiecePlacement> = Arc::new(

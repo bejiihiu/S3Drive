@@ -294,11 +294,13 @@ impl PoolConfig {
                 })
                 .collect(),
         };
+        let protection = self.chunks.protection_policy();
         let mut pool =
             Pool::new(id, members, metadata).map_err(|error| document_error(self, &error))?;
         pool.capacity = capacity;
         pool.placement = placement;
         pool.replication = replication;
+        pool.protection = protection;
         pool.validate()
             .map_err(|error| document_error(self, &error))?;
         Ok(pool)
