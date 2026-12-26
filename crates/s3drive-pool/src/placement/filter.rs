@@ -22,6 +22,9 @@ pub enum Filter {
     Condition,
     /// the member's failure domain already holds a copy.
     Domain,
+    /// the member's failure domain is in the request's excluded domains: a
+    /// mirror replica or an EC shard must not share a domain with its siblings.
+    DomainExcluded,
     /// an affinity rule names another member.
     Affinity,
     /// the member's mode takes no new objects.
@@ -30,13 +33,14 @@ pub enum Filter {
 
 impl Filter {
     /// Every filter, in a stable order.
-    pub const ALL: [Filter; 8] = [
+    pub const ALL: [Filter; 9] = [
         Filter::Health,
         Filter::Lifecycle,
         Filter::Capacity,
         Filter::ObjectSize,
         Filter::Condition,
         Filter::Domain,
+        Filter::DomainExcluded,
         Filter::Affinity,
         Filter::Mode,
     ];
@@ -54,6 +58,7 @@ impl Filter {
             Filter::ObjectSize => "object size",
             Filter::Condition => "condition",
             Filter::Domain => "failure domain",
+            Filter::DomainExcluded => "domain excluded",
             Filter::Affinity => "affinity",
             Filter::Mode => "mode",
         }
@@ -137,6 +142,20 @@ mod tests {
         assert_eq!(mask.to_string(), "health, capacity, failure domain");
         assert_eq!(FilterMask::EMPTY.to_string(), "none");
         assert_eq!(mask.iter().count(), 3);
+    }
+
+    #[test]
+    fn an_excluded_domain_is_its_own_named_filter() {
+        let mask = FilterMask::of(Filter::DomainExcluded).with(Filter::Domain);
+        assert!(mask.contains(Filter::DomainExcluded));
+        assert!(mask.contains(Filter::Domain));
+        assert_eq!(mask.to_string(), "failure domain, domain excluded");
+        assert_eq!(
+            Filter::DomainExcluded.as_str(),
+            "domain excluded",
+            "the mask has to name it so the refusal is actionable"
+        );
+        assert_eq!(FilterMask::of(Filter::DomainExcluded).iter().count(), 1);
     }
 
     #[test]

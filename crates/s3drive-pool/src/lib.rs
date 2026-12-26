@@ -33,6 +33,7 @@ pub mod metadata;
 pub mod path;
 pub mod placement;
 pub mod pool;
+pub mod protection;
 pub mod provider;
 pub mod replication;
 pub mod runtime;
@@ -57,14 +58,18 @@ pub use member::{
 pub use member_set::{MemberSet, MemberSetError};
 pub use metadata::{DEFAULT_SNAPSHOT_EVERY_OPS, MetadataError, MetadataPolicy};
 pub use path::{
-    DEFAULT_RESERVED_PREFIX, MAX_PATH_LEN, PathError, RuleListError, is_normalized,
-    normalize_prefix, path_is_under, validate_rule_paths,
+    CHUNK_ID_HEX_LEN, CHUNK_KEY_PREFIX, ChunkId, ChunkKeyError, DEFAULT_RESERVED_PREFIX,
+    MAX_EC_SHARD, MAX_PATH_LEN, ParsedChunkKey, PathError, RuleListError, chunk_object_key,
+    is_normalized, normalize_prefix, parse_chunk_object_key, path_is_under, validate_rule_paths,
 };
 pub use placement::{
-    Filter, FilterMask, PathRule, Placement, PlacementCandidate, PlacementDecision, PlacementError,
-    PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis, Strategy,
+    Filter, FilterMask, PathRule, PieceCandidate, PieceDecision, PiecePlacement,
+    PiecePlacementRequest, PieceRole, Placement, PlacementCandidate, PlacementDecision,
+    PlacementError, PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis,
+    Strategy,
 };
 pub use pool::{Pool, default_reserved_prefix};
+pub use protection::{Protection, ProtectionError, ProtectionPolicy, ProtectionRule};
 pub use provider::ProviderKind;
 pub use replication::{
     OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,
