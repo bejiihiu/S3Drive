@@ -794,7 +794,7 @@ pub(crate) fn open(
 
 /// The piece placement engine for one pool description: the policy, the
 /// reserved prefix, the pinned control member and the epoch, in one place.
-fn placement_of(pool: &Pool, epoch: u64) -> Result<PlacementEngine, PlacementError> {
+pub(crate) fn placement_of(pool: &Pool, epoch: u64) -> Result<PlacementEngine, PlacementError> {
     Ok(PlacementEngine::new(pool.placement.clone())?
         .with_reserved_prefix(&pool.reserved_prefix)?
         .with_control_member(pool.metadata.control_member.clone())

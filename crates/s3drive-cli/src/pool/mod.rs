@@ -31,24 +31,37 @@
 //! once, and the verb adds only its mover context. One seam (`store::Adapters`)
 //! lets a test replace the member adapters with a fake fleet.
 
+mod analytics;
 mod capacity;
 mod catalog;
 mod command;
 mod document;
+mod drain;
 #[cfg(test)]
 mod edit_tests;
 mod error;
 #[cfg(test)]
 mod fixtures;
+mod gc;
 mod head;
+mod import;
 mod manifest;
 mod member;
 mod members;
+mod migrate;
+mod pool_snapshot;
+mod rebalance;
+mod rebuild;
+mod repair;
 mod restore;
 mod snapshot;
 mod status;
+mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verb_tests;
+mod verify;
 
 pub use command::{CatalogCommand, MemberCommand, PoolCommand};
 pub use error::PoolError;
@@ -172,7 +185,7 @@ pub(crate) fn run_report_with(
 ) -> Result<Report, CliError> {
     match command {
         PoolCommand::Create(args) => member::create(context, &args),
-        PoolCommand::Migrate(_) => pending("migrate"),
+        PoolCommand::Migrate(args) => migrate::run(context, &args, adapters),
         PoolCommand::Status {
             name,
             json,
@@ -184,18 +197,20 @@ pub(crate) fn run_report_with(
             refresh,
             json,
         } => capacity::run(context, name.as_deref(), refresh, json),
-        PoolCommand::Analytics { .. } => pending("analytics"),
+        PoolCommand::Analytics { name, days, json } => {
+            analytics::run(context, name.as_deref(), days, json)
+        }
         PoolCommand::Member(command) => member::run(context, command, adapters),
-        PoolCommand::Rebalance(_) => pending("rebalance"),
-        PoolCommand::Repair(_) => pending("repair"),
-        PoolCommand::Verify(_) => pending("verify"),
-        PoolCommand::Gc(_) => pending("gc"),
-        PoolCommand::Snapshot(_) => pending("snapshot"),
+        PoolCommand::Rebalance(args) => rebalance::run(context, &args, adapters),
+        PoolCommand::Repair(args) => repair::run(context, &args, adapters),
+        PoolCommand::Verify(args) => verify::run(context, &args, adapters),
+        PoolCommand::Gc(args) => gc::run(context, &args, adapters),
+        PoolCommand::Snapshot(command) => pool_snapshot::run(context, command, adapters),
         PoolCommand::Head(args) => head::run(context, &args, adapters),
         PoolCommand::Manifest(args) => manifest::run(context, &args, adapters),
         PoolCommand::Catalog(command) => snapshot::run(context, command, adapters),
-        PoolCommand::Import(_) => pending("import"),
-        PoolCommand::RebuildIndex(_) => pending("rebuild-index"),
+        PoolCommand::Import(args) => import::run(context, &args, adapters),
+        PoolCommand::RebuildIndex(args) => rebuild::run(context, &args),
     }
 }
 
@@ -225,19 +240,6 @@ pub(crate) fn open_assembly(
         }
         crate::engine::pool::AssemblyError::Unavailable(text) => CliError::message(text),
     })
-}
-
-/// A verb whose store half still talks the removed whole-object model.
-///
-/// It is refused with the chunk-refusal code (exit 26) and says what it did
-/// not do: a silent success or a quiet fall back to the old path would be a
-/// lie about what the pool holds. The chunk-model verbs replace these in the
-/// next cutover step.
-pub(crate) fn pending(verb: &str) -> Result<Report, CliError> {
-    Err(CliError::Pool(PoolError::ChunkRefusal(format!(
-        "`s3drive pool {verb}` has not been converted to the chunk storage model yet; it is \
-         refused instead of running the removed whole-object path, and nothing was changed"
-    ))))
 }
 
 /// Load the document. Missing and unreadable are the two errors a person can

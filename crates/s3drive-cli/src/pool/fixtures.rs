@@ -364,6 +364,19 @@ pub(super) fn seed_chunk_catalog(context: &Context) {
     drop(assembly);
 }
 
+pub(super) fn adapters_without_secret(document_text: &str) -> Arc<FakeAdapters> {
+    let config = Config::from_toml_str(document_text).unwrap();
+    let document = config.pool.clone().unwrap();
+    let mut adapters = FakeAdapters::new(None);
+    for entry in &document.members {
+        let fake = Arc::new(FakeMember::new(
+            MemberProfile::new(&entry.id).domain(&entry.id),
+        ));
+        adapters.add(&entry.id, Arc::clone(&fake) as Arc<dyn ObjectStore>);
+    }
+    Arc::new(adapters)
+}
+
 /// One member as the command line would describe it, with the control member's
 /// statement about conditional writes already made.
 pub(super) fn new_member(id: &str) -> NewMember {

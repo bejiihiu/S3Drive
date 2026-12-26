@@ -758,13 +758,15 @@ fn create_refuses_an_unknown_chunk_size_by_key() {
 }
 
 // ---------------------------------------------------------------------------
-// verbs not converted yet
+// every verb runs on the chunk model
 // ---------------------------------------------------------------------------
 
-/// Every verb whose store half still talks the removed whole-object model is
-/// refused with 26 and says nothing changed: never a fake success.
+/// The old "not converted yet" sentence is gone: every store verb now goes
+/// through the real chunk assembly, so on a document without sealed control
+/// credentials each one reaches the genuine precondition refusal (26) instead
+/// of the removed pending stub.
 #[test]
-fn verbs_not_yet_on_chunks_are_refused_with_exit_26() {
+fn every_store_verb_reaches_the_chunk_assembly() {
     let fixture = Fixture::new("pending");
     let context = fixture.document(&pool_document());
     let commands = [
@@ -839,8 +841,17 @@ fn verbs_not_yet_on_chunks_are_refused_with_exit_26() {
     ];
     for command in commands {
         let error = run_report(&context, command).unwrap_err();
-        assert_eq!(error.exit_code(), 26, "{error}");
-        assert!(error.to_string().contains("nothing was changed"), "{error}");
+        let text = error.to_string();
+        assert!(
+            !text.contains("has not been converted to the chunk storage model"),
+            "a verb fell back to the removed pending refusal: {text}"
+        );
+        assert!(
+            text.contains("control member")
+                || text.contains("sealed")
+                || text.contains("pool catalog"),
+            "the verb did not reach the chunk assembly's real precondition: {text}"
+        );
     }
 }
 

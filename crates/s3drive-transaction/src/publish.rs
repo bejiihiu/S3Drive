@@ -54,7 +54,8 @@ use checks::{
 };
 pub use payload::{
     FILE_COMMIT_PAYLOAD_FORMAT, FILE_DELETE_PAYLOAD_FORMAT, FileCommitPayload, FileDeletePayload,
-    refs_from_manifest,
+    SNAPSHOT_CREATED_PAYLOAD_FORMAT, SNAPSHOT_DELETED_PAYLOAD_FORMAT, SnapshotCreatedPayload,
+    SnapshotCreatedRef, SnapshotDeletedPayload, refs_from_manifest,
 };
 
 /// Everything the publish protocol needs for one generation commit.

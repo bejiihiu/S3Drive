@@ -599,8 +599,8 @@ pub(crate) fn run(
         MemberCommand::Update(args) => update(context, &args),
         MemberCommand::Remove { pool, id } => remove(context, &pool, &id),
         MemberCommand::Probe(args) => probe(context, &args, &measured_endpoint),
-        MemberCommand::Drain(_) => super::pending("member drain"),
-        MemberCommand::Detach(_) => super::pending("member detach"),
+        MemberCommand::Drain(args) => super::drain::drain(context, &args, adapters),
+        MemberCommand::Detach(args) => super::drain::detach(context, &args, adapters),
     }
 }
 
