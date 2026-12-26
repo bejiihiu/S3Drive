@@ -2791,15 +2791,22 @@ name = "s3drive-chunk"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "proptest",
  "s3drive-capacity",
+ "s3drive-catalog",
  "s3drive-config",
  "s3drive-core",
  "s3drive-erasure",
+ "s3drive-fleet",
  "s3drive-manifest",
+ "s3drive-pool",
+ "s3drive-replication",
  "s3drive-storage",
  "sha2",
  "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
