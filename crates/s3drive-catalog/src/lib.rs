@@ -71,6 +71,7 @@ pub mod discovery;
 mod entry;
 pub mod error;
 pub mod federation;
+pub mod legacy_v2;
 pub mod mirror;
 pub mod pool;
 pub mod pool_index;
