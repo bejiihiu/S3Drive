@@ -14,8 +14,14 @@
 //! single-writer discipline. Both types are re-exported here so chunk code has
 //! one import path while the cutover moves the definition out of `federation`.
 
+pub mod files;
 pub mod model;
 
 pub use crate::federation::db::{PoolCatalog, PoolMeta};
 pub use crate::federation::error::{FederationError, Result};
+pub use files::{
+    CommitOutcome, FileListPage, FileListQuery, FileTombstone, FilesError, GenerationCommit,
+    LIST_PAGE_MAX_KEYS, NewChunkRef, TombstoneOutcome, commit_generation, file_get, file_revision,
+    generation_get, list_live_files, reachable_chunks, refs_of_generation, tombstone_file,
+};
 pub use model::*;
