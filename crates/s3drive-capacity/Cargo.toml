@@ -10,6 +10,7 @@ description = "The arithmetic of Total/Used/Reserved/Free and the admission deci
 workspace = true
 
 [dependencies]
+s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-pool = { path = "../s3drive-pool" }
 serde = { workspace = true }
 thiserror = { workspace = true }

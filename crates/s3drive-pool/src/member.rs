@@ -32,10 +32,8 @@ pub enum MemberMode {
     /// the pool owns the keys under the member's prefix.
     #[default]
     Managed,
-    /// the member's own objects are mirrored into the pool; an edit goes back
-    /// to the same member.
-    Attach,
-    /// the member's objects are adopted (or copied) into the pool layout.
+    /// the member's existing foreign objects are ingested into chunked pool
+    /// files by `s3drive pool import`.
     Import,
 }
 
@@ -44,7 +42,6 @@ impl MemberMode {
     pub fn as_str(self) -> &'static str {
         match self {
             MemberMode::Managed => "managed",
-            MemberMode::Attach => "attach",
             MemberMode::Import => "import",
         }
     }
@@ -249,7 +246,7 @@ pub struct MemberSpec {
     pub bucket: String,
     /// the normalized key prefix inside that bucket; `""` is the bucket root.
     pub prefix: String,
-    /// managed, attach or import.
+    /// managed or import.
     pub mode: MemberMode,
     /// relative weight for the weighted strategy. `0` means "never by weight".
     pub weight: u32,

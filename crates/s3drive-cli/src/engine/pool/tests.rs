@@ -391,18 +391,118 @@ fn the_capacity_view_reports_allocation_numbers_not_raw_free() {
     assert_eq!(mirrored.assembly.capacity().total(), 1_000);
     assert_eq!(mirrored.assembly.capacity().free(), 600);
 
-    // ec-4-2 with only two declared domains promises nothing: allocation is 0,
-    // not a durability the pool cannot place
-    let short = Fixture::with_document(
-        document_with_chunks(Some(1_000), "protection = \"ec-4-2\"\n"),
-        MemberProfile::new("aws").domain("aws"),
-        MemberProfile::new("cold").domain("cold"),
+    // ec-4-2 with only two declared domains is refused before the store exists:
+    // the document asks for durability the pool cannot place
+    let short_document = document_with_chunks(Some(1_000), "protection = \"ec-4-2\"\n");
+    let dir = TestDir::new("cli-pool-chunk-short");
+    let layout = Layout::under(dir.path());
+    let mut short_adapters = FakeAdapters::new();
+    short_adapters.add(
+        "aws",
+        Arc::new(FakeMember::new(MemberProfile::new("aws").domain("aws"))) as Arc<dyn ObjectStore>,
     );
-    let view = short.assembly.capacity().view(NOW).unwrap();
+    short_adapters.add(
+        "cold",
+        Arc::new(FakeMember::new(MemberProfile::new("cold").domain("cold")))
+            as Arc<dyn ObjectStore>,
+    );
+    let refused = match super::open(
+        "bulk",
+        &short_document,
+        &Config::default(),
+        &layout,
+        NOW,
+        &short_adapters,
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("ec-4-2 over two declared domains must not assemble"),
+    };
+    assert!(
+        refused.contains("domain") && refused.contains("pool.chunks.protection"),
+        "the refusal names the key and the domains: {refused}"
+    );
+
+    // and the allocation arithmetic itself promises nothing for a protection
+    // the declared domains fall short of
+    let pool = document(Some(1_000)).to_pool().unwrap();
+    let catalog = Arc::new(std::sync::Mutex::new(
+        PoolCatalog::open_in_memory(
+            PoolMeta {
+                name: "bulk".to_owned(),
+                format_version: 3,
+            },
+            NOW,
+        )
+        .unwrap(),
+    ));
+    let capacity = Capacity::new(
+        catalog,
+        &pool,
+        super::limits_of(&short_document),
+        Protection::Ec42,
+    );
+    let view = capacity.view(NOW).unwrap();
     assert_eq!(view.protection, Protection::Ec42);
     assert_eq!(view.declared_domains, 2);
     assert_eq!(view.total_alloc, 0);
     assert_eq!(view.free_alloc, 0);
+}
+
+/// `[pool.chunks]` protection and rules land on the assembled pool, the store's
+/// policy and the placement vocabulary in the same values.
+#[test]
+fn chunk_protection_rules_reach_the_pool_and_the_store_policy() {
+    let document = document_with_chunks(
+        Some(1_000),
+        "protection = \"mirror-2\"\n\n[[chunks.rules]]\npath = \"media/\"\nprotection = \"single\"\n",
+    );
+    let policy = s3drive_chunk::ChunkPolicy::from_section(&document.chunks);
+    let pool = document.to_pool().unwrap();
+    assert_eq!(pool.protection.protection, Protection::Mirror2);
+    assert_eq!(pool.protection.rules.len(), 1);
+    assert_eq!(policy.protection, Protection::Mirror2);
+    assert_eq!(policy.rules.len(), 1);
+    for path in ["media/clip.mkv", "docs/a.txt"] {
+        assert_eq!(
+            pool.resolve_protection(Some(path)),
+            policy.protection_for(Some(path)),
+            "{path}: the pool and the chunk policy disagree"
+        );
+    }
+    assert_eq!(
+        pool.resolve_protection(Some("media/clip.mkv")),
+        Protection::Single
+    );
+    assert_eq!(
+        pool.resolve_protection(Some("docs/a.txt")),
+        Protection::Mirror2
+    );
+
+    let fixture = Fixture::with_document(
+        document,
+        MemberProfile::new("aws").domain("aws"),
+        MemberProfile::new("cold").domain("cold"),
+    );
+    assert_eq!(
+        fixture.assembly.pool().resolve_protection(Some("media/a")),
+        Protection::Single
+    );
+    assert_eq!(
+        fixture
+            .assembly
+            .store()
+            .policy()
+            .protection_for(Some("media/a")),
+        Protection::Single
+    );
+    assert_eq!(
+        fixture
+            .assembly
+            .store()
+            .policy()
+            .protection_for(Some("docs/b")),
+        Protection::Mirror2
+    );
 }
 
 /// A pool that states no total shows `0` free and says why, once, at mount; the

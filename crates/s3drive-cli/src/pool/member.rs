@@ -91,8 +91,8 @@ pub(crate) fn create(
         volume_size: None,
         capacity: Default::default(),
         placement: Default::default(),
-        replication: Default::default(),
         chunks,
+        removed_replication: (),
         metadata: MetadataSection {
             member: control,
             journal: true,
@@ -104,7 +104,7 @@ pub(crate) fn create(
     };
     // validate against the declared failure domains before touching the config:
     // the model also feeds the fresh v3 catalog create writes next
-    let model = pool.to_pool().map_err(config_error)?;
+    let model = pool.to_pool().map_err(validation_error)?;
     if let Err(error) = pool.chunks.validate(&model.members) {
         return Err(validation_error(error));
     }
@@ -775,12 +775,17 @@ fn provider_of(raw: &str, id: &str) -> Result<ProviderKind, CliError> {
 fn mode_of(raw: &str, id: &str) -> Result<MemberMode, CliError> {
     match raw {
         "managed" => Ok(MemberMode::Managed),
-        "attach" => Ok(MemberMode::Attach),
         "import" => Ok(MemberMode::Import),
+        "attach" => Err(member_error(
+            id,
+            "mode",
+            &"attach mode was removed: chunks are the only storage; use mode \"import\" and \
+              `s3drive pool import` to ingest foreign objects as chunked files",
+        )),
         other => Err(member_error(
             id,
             "mode",
-            &format!("{other:?} is not a mode; use managed, attach or import"),
+            &format!("{other:?} is not a mode; use managed or import"),
         )),
     }
 }

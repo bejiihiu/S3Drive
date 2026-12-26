@@ -474,12 +474,14 @@ fn check_promise(
     let Some(pool) = ctx.pool() else {
         return Ok(());
     };
-    let resolved = pool.resolve_replication(None);
-    let expected_domains = resolved.copies.max(snapshot.object.copies_expected);
+    let expected_domains = pool
+        .resolve_protection(None)
+        .piece_count()
+        .max(snapshot.object.copies_expected);
     if expected_domains <= 1 {
         return Ok(());
     }
-    let scope = resolved.failure_domain;
+    let scope = s3drive_pool::DomainScope::Provider;
     let Some(dropped_domain) = domain_of(pool, scope, request.member.as_str()) else {
         return Ok(());
     };

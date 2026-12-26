@@ -30,7 +30,6 @@ use crate::errors::ChunkError;
 use crate::piece_write::derive::{member_endpoint_fingerprint, piece_key_digest};
 use crate::piece_write::error::PieceWriteError;
 use crate::piece_write::types::ChunkWrite;
-use crate::policy::protection_to_capacity;
 
 /// Map the adapter's conditional-write answer to the placement vocabulary.
 fn pool_writes(
@@ -176,7 +175,7 @@ pub(super) fn place_pieces(
     pool: &s3drive_pool::Pool,
 ) -> Result<Vec<PlannedPiece>, PieceWriteError> {
     let len = chunk.content.len() as u64;
-    let measured = footprint(len, protection_to_capacity(protection))?;
+    let measured = footprint(len, protection)?;
     let sizes = measured.piece_sizes();
     let shapes: Vec<(u8, PieceRole, Option<u8>, u64)> = match protection {
         Protection::Single => vec![(0, PieceRole::Primary, None, len)],

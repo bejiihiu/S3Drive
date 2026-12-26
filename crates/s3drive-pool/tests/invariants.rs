@@ -2,8 +2,7 @@
 //!
 //! Each test here is a sentence about all values of some type: the endpoint
 //! policy is a total function, a member set cannot hold two members in one place,
-//! admission never says yes past a ceiling, a replication policy never loads a
-//! promise the members cannot keep, the longest matching rule wins, control keys
+//! admission never says yes past a ceiling, the longest matching rule wins, control keys
 //! never follow policy, the lifecycle only moves one step and never comes back,
 //! the epoch only grows, and sustained faults never leave a member healthy.
 //!
@@ -28,7 +27,6 @@ use s3drive_pool::capacity::{
 };
 use s3drive_pool::endpoint::{Endpoint, EndpointError, HostPolicy};
 use s3drive_pool::error::{EpochError, PoolError};
-use s3drive_pool::failure_domain::{DomainScope, FailureDomain};
 use s3drive_pool::health::{ErrorKind, HealthOutcome, HealthTracker, MemberHealth};
 use s3drive_pool::ids::{MemberId, PoolId};
 use s3drive_pool::lifecycle::MemberLifecycle;
@@ -43,9 +41,6 @@ use s3drive_pool::placement::{
 };
 use s3drive_pool::pool::Pool;
 use s3drive_pool::provider::ProviderKind;
-use s3drive_pool::replication::{
-    OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule,
-};
 use s3drive_pool::runtime::MemberRuntime;
 
 // ---------------------------------------------------------------------------
@@ -87,7 +82,6 @@ const BUCKETS: &[&str] = &["one", "two", "three"];
 const PREFIXES: &[&str] = &["", "a/", "b/", "workspace/"];
 const SEGMENTS: &[&str] = &["a", "b", "ab", "x-y", "projects", "2024"];
 const RESERVED: &[&str] = &[".s3drive/", ".ctl/", ".a_b/"];
-const LABELS: &[&str] = &["eu-west", "us-east", "dc1"];
 
 const WRITES: &[ConditionalWriteSupport] = &[
     ConditionalWriteSupport::Confirmed,
@@ -112,12 +106,6 @@ const LIFECYCLES: &[MemberLifecycle] = &[
     MemberLifecycle::Migrating,
     MemberLifecycle::Verifying,
     MemberLifecycle::Detached,
-];
-
-const SCOPES: &[DomainScope] = &[
-    DomainScope::Provider,
-    DomainScope::Bucket,
-    DomainScope::Named,
 ];
 
 const MODES: &[CapacityMode] = &[
@@ -916,231 +904,6 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// 4. replication never promises more copies than the members can keep apart
-// ---------------------------------------------------------------------------
-
-/// Distinct places only -- deduplicated on the *normalized* location, because two
-/// host spellings are one place -- and ids assigned by position, so the set
-/// always loads and the property is about copies.
-fn member_set_case() -> impl Strategy<Value = MemberSet> {
-    let member = (
-        0..ProviderKind::ALL.len(),
-        0..HOSTS.len(),
-        0..BUCKETS.len(),
-        any::<bool>(),
-        prop::option::of(0..LABELS.len()),
-    );
-    prop::collection::vec(member, 1..=4).prop_map(|items| {
-        let mut places: Vec<(String, String)> = Vec::new();
-        let mut members: Vec<MemberSpec> = Vec::new();
-        for (position, (provider, host, bucket, writes, label)) in items.into_iter().enumerate() {
-            let mut spec = MemberSpec::new(
-                MemberId::new(format!("m{position}")).expect("fixture id"),
-                ProviderKind::ALL[provider],
-                endpoint_of(HOSTS[host]),
-                "auto",
-                BUCKETS[bucket],
-            )
-            .expect("fixture member");
-            let place = (spec.endpoint.as_str().to_owned(), spec.bucket.clone());
-            if places.contains(&place) {
-                continue;
-            }
-            places.push(place);
-            spec.conditional_writes = if writes {
-                ConditionalWriteSupport::Confirmed
-            } else {
-                ConditionalWriteSupport::Unavailable
-            };
-            spec.failure_domain = label.map(|index| FailureDomain::Named(LABELS[index].to_owned()));
-            members.push(spec);
-        }
-        MemberSet::new(members).expect("one member per place loads")
-    })
-}
-
-#[derive(Debug, Clone)]
-struct ReplCase {
-    members: MemberSet,
-    default_copies: u8,
-    default_domain: DomainScope,
-    rules: Vec<(String, u8, Option<DomainScope>)>,
-}
-
-/// A structurally sound policy: paths normalized and unique, `copies >= 1`, a
-/// stated domain once `copies > 1`, `on_replica_failure = degrade`. The only
-/// thing left for `validate` to refuse is a copy count the domains cannot meet.
-fn repl_case() -> impl Strategy<Value = ReplCase> {
-    let rule = (rule_path(), 1u8..=4, prop::option::of(0..SCOPES.len()));
-    (
-        member_set_case(),
-        1u8..=4,
-        0..SCOPES.len(),
-        prop::collection::vec(rule, 0..=3),
-    )
-        .prop_map(|(members, default_copies, default_domain, rules)| {
-            let default_domain = SCOPES[default_domain];
-            let mut seen: Vec<String> = Vec::new();
-            let rules = rules
-                .into_iter()
-                .filter_map(|(path, copies, scope)| {
-                    if seen.contains(&path) {
-                        return None;
-                    }
-                    seen.push(path.clone());
-                    let failure_domain = if copies > 1 {
-                        Some(scope.map_or(default_domain, |index| SCOPES[index]))
-                    } else {
-                        scope.map(|index| SCOPES[index])
-                    };
-                    Some((path, copies, failure_domain))
-                })
-                .collect();
-            ReplCase {
-                members,
-                default_copies,
-                default_domain,
-                rules,
-            }
-        })
-}
-
-impl ReplCase {
-    fn policy(&self) -> ReplicationPolicy {
-        ReplicationPolicy {
-            default_copies: self.default_copies,
-            failure_domain: self.default_domain,
-            on_replica_failure: OnReplicaFailure::Degrade,
-            rules: self
-                .rules
-                .iter()
-                .map(|(path, copies, failure_domain)| ReplicationRule {
-                    path: path.clone(),
-                    copies: *copies,
-                    failure_domain: *failure_domain,
-                })
-                .collect(),
-        }
-    }
-
-    /// Every copy count above one, with the scope it has to be met in.
-    fn multi_copy_claims(&self) -> Vec<(u8, DomainScope)> {
-        let mut claims: Vec<(u8, DomainScope)> = Vec::new();
-        if self.default_copies > 1 {
-            claims.push((self.default_copies, self.default_domain));
-        }
-        for (_, copies, failure_domain) in &self.rules {
-            if *copies > 1 {
-                claims.push((
-                    *copies,
-                    failure_domain.expect("a generated multi-copy rule states its domain"),
-                ));
-            }
-        }
-        claims
-    }
-}
-
-proptest! {
-    #![proptest_config(config())]
-
-    /// A policy loads exactly when every copy count above one fits inside the
-    /// distinct domains the pool offers under the scope that count names. A
-    /// mirror that cannot be mirrored must not load at all -- the alternative is
-    /// finding out at the first write, after the user already believes there are
-    /// two copies.
-    #[test]
-    fn a_replication_policy_loads_exactly_when_the_domains_can_meet_it(case in repl_case()) {
-        let offers = |scope: DomainScope| case.members.domain_count(scope);
-        let satisfiable = case
-            .multi_copy_claims()
-            .iter()
-            .all(|(copies, scope)| u32::from(*copies) <= offers(*scope));
-        match case.policy().validate(&case.members) {
-            Ok(()) => prop_assert!(
-                satisfiable,
-                "loaded a policy the members cannot honour: {:?}",
-                case
-            ),
-            Err(error) => {
-                prop_assert!(
-                    !satisfiable,
-                    "refused a policy the members can honour: {:?} -> {}",
-                    case,
-                    error
-                );
-                match error {
-                    ReplicationError::DefaultCopiesExceedDomains {
-                        copies,
-                        domain,
-                        available,
-                    } => {
-                        prop_assert_eq!(copies, case.default_copies);
-                        prop_assert_eq!(domain, case.default_domain);
-                        prop_assert_eq!(available, offers(domain));
-                        prop_assert!(u32::from(copies) > available);
-                    }
-                    ReplicationError::RuleCopiesExceedDomains {
-                        path,
-                        copies,
-                        domain,
-                        available,
-                    } => {
-                        prop_assert!(
-                            case.rules.iter().any(|(named, _, _)| *named == path),
-                            "the refusal names a rule that is not in the table: {:?}",
-                            path
-                        );
-                        prop_assert_eq!(available, offers(domain));
-                        prop_assert!(u32::from(copies) > available);
-                    }
-                    other => prop_assert!(
-                        false,
-                        "a structurally sound policy was refused for a different reason: {}",
-                        other
-                    ),
-                }
-            }
-        }
-    }
-
-    /// Whatever a caller asks about, a policy that loaded never answers with
-    /// more copies than the distinct domains it named -- including the default
-    /// answer for a path nobody can resolve.
-    #[test]
-    fn replication_never_answers_with_more_copies_than_it_can_place(
-        case in repl_case(),
-        key in key_path(),
-    ) {
-        let policy = case.policy();
-        if policy.validate(&case.members).is_err() {
-            return Ok(());
-        }
-        let mut probes: Vec<String> = vec![key.clone(), format!("{key}/inner.bin")];
-        for (path, _, _) in &case.rules {
-            probes.push(format!("{path}probe.bin"));
-            probes.push(path.clone());
-        }
-        let answers = std::iter::once(policy.resolve(None))
-            .chain(probes.iter().map(|probe| policy.resolve(Some(probe.as_str()))));
-        for answer in answers {
-            if answer.copies <= 1 {
-                continue;
-            }
-            let available = case.members.domain_count(answer.failure_domain);
-            prop_assert!(
-                u32::from(answer.copies) <= available,
-                "promised {} copies in {} but only {} domain(s) exist: {:?}",
-                answer.copies,
-                answer.failure_domain,
-                available,
-                case
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 5. rule precedence is the longest matching prefix, and it is total
 // ---------------------------------------------------------------------------
 
@@ -1265,67 +1028,6 @@ proptest! {
         );
     }
 
-    /// Replication rules go through the same precedence: the two resolvers are
-    /// separate copies of one loop, and a fix applied to one of them is exactly
-    /// the drift this pins.
-    #[test]
-    fn replication_rules_resolve_by_the_same_longest_prefix(
-        rules in rule_table(),
-        key in key_path(),
-    ) {
-        let policy = ReplicationPolicy {
-            default_copies: 1,
-            failure_domain: DomainScope::Provider,
-            on_replica_failure: OnReplicaFailure::Degrade,
-            rules: rules
-                .iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    let copies = (index % 3 + 1) as u8;
-                    ReplicationRule {
-                        path: path.clone(),
-                        copies,
-                        failure_domain: if copies > 1 {
-                            Some(DomainScope::Provider)
-                        } else {
-                            None
-                        },
-                    }
-                })
-                .collect(),
-        };
-        let matching: Vec<usize> = policy
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| path_is_under(&key, &rule.path))
-            .map(|(index, _)| index)
-            .collect();
-        let answer = policy.resolve(Some(&key));
-        match answer.rule {
-            RuleRef::Default => prop_assert!(
-                matching.is_empty(),
-                "{} matched {} replication rule(s) but answered the default",
-                key,
-                matching.len()
-            ),
-            RuleRef::Rule(index) => {
-                prop_assert!(matching.contains(&index));
-                let longest = matching
-                    .iter()
-                    .map(|candidate| policy.rules[*candidate].path.len())
-                    .max()
-                    .expect("the winning rule matches");
-                prop_assert_eq!(policy.rules[index].path.len(), longest);
-                prop_assert_eq!(answer.copies, policy.rules[index].copies);
-            }
-            RuleRef::Reserved => prop_assert!(
-                false,
-                "a replication policy answered Reserved; that decision needs the pool"
-            ),
-        }
-        prop_assert_eq!(policy.resolve(Some(&key)), answer);
-    }
 }
 
 const PARTIAL_BODIES: &[&str] = &["a/b", "archive", "projects/2024"];

@@ -4,9 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use s3drive_chunk::{
-    ChunkEncoding, ChunkError, ChunkPolicy, ChunkRule, Protection, encoding_from_capacity,
-    encoding_to_capacity, normalize_rule_path, protection_from_capacity, protection_from_config,
-    protection_to_capacity, validate_rule_path,
+    ChunkEncoding, ChunkError, ChunkPolicy, ChunkRule, Protection, normalize_rule_path,
+    validate_rule_path,
 };
 use s3drive_config::ByteSize;
 use s3drive_config::pool::{ChunkDedup, ChunkProtection, ChunksRuleSection, ChunksSection};
@@ -321,33 +320,41 @@ fn validate_on_matches_validate() {
 }
 
 #[test]
-fn protection_adapters_round_trip() {
-    for (config, manifest, capacity) in [
-        (
-            ChunkProtection::Single,
-            Protection::Single,
-            s3drive_capacity::Protection::Single,
-        ),
-        (
-            ChunkProtection::Mirror2,
-            Protection::Mirror2,
-            s3drive_capacity::Protection::Mirror2,
-        ),
-        (
-            ChunkProtection::Ec42,
-            Protection::Ec42,
-            s3drive_capacity::Protection::Ec42,
-        ),
+fn one_protection_vocabulary_across_config_capacity_and_manifest() {
+    assert_eq!(ChunkProtection::Mirror2, Protection::Mirror2);
+    assert_eq!(s3drive_capacity::Protection::Ec42, Protection::Ec42);
+    assert_eq!(s3drive_capacity::ChunkEncoding::Ec42, ChunkEncoding::Ec42);
+    // the wire labels are one set of strings across the whole tree
+    for (value, label) in [
+        (Protection::Single, "\"single\""),
+        (Protection::Mirror2, "\"mirror-2\""),
+        (Protection::Ec42, "\"ec-4-2\""),
     ] {
-        assert_eq!(protection_from_config(config), manifest);
-        assert_eq!(protection_from_capacity(capacity), manifest);
-        assert_eq!(protection_to_capacity(manifest), capacity);
+        assert_eq!(serde_json::to_string(&value).unwrap(), label);
+        assert_eq!(value.as_str(), label.trim_matches('"'));
     }
-    for (manifest, capacity) in [
-        (ChunkEncoding::Raw, s3drive_capacity::ChunkEncoding::Raw),
-        (ChunkEncoding::Ec42, s3drive_capacity::ChunkEncoding::Ec42),
+    for (value, label) in [
+        (ChunkEncoding::Raw, "\"raw\""),
+        (ChunkEncoding::Ec42, "\"ec-4-2\""),
     ] {
-        assert_eq!(encoding_from_capacity(capacity), manifest);
-        assert_eq!(encoding_to_capacity(manifest), capacity);
+        assert_eq!(serde_json::to_string(&value).unwrap(), label);
+        assert_eq!(value.as_str(), label.trim_matches('"'));
     }
+    let section = ChunksSection {
+        protection: ChunkProtection::Ec42,
+        rules: vec![ChunksRuleSection {
+            path: "media/".to_owned(),
+            protection: ChunkProtection::Mirror2,
+        }],
+        ..ChunksSection::default()
+    };
+    let policy = ChunkPolicy::from_section(&section);
+    assert_eq!(policy.protection, Protection::Ec42);
+    assert_eq!(policy.rules.len(), 1);
+    assert_eq!(policy.rules[0].protection, Protection::Mirror2);
+    assert_eq!(policy.encoding_for(None), ChunkEncoding::Ec42);
+    assert_eq!(
+        policy.encoding_for(Some("media/clip.mkv")),
+        ChunkEncoding::Raw
+    );
 }

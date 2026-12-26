@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 
 use s3drive_catalog::federation::{LocationRow, LocationState, ObjectRow};
-use s3drive_pool::{DomainScope, MemberId, PlacementCandidate, Pool};
+use s3drive_pool::{DomainScope, MemberId, PieceCandidate, Pool};
 
 use crate::copies::{Copy, copies_of, role_rank};
 use crate::error::ReplicationError;
@@ -46,12 +46,13 @@ pub struct RepairTask {
 
 /// Plan the copies an object is short of.
 ///
-/// The copy count and the failure domain come from `pool.resolve_replication`, the
-/// pool's own resolution — this function's job is to check the resolved promise
-/// against the rows that exist, not to re-decide the policy. The promise checked
-/// is `max(policy.copies, object.copies_expected)`: a repair adds bytes and never
-/// removes them, so a policy lowered after the last write takes effect on the next
-/// write, not by letting a copy rot.
+/// This is the legacy whole-object repair path (the piece engine has its own
+/// `pieces::repair_tasks`): the copy count is read from the pool's protection
+/// policy (`single` = 1, `mirror-2` = 2, `ec-4-2` = 6) and every path rule picks
+/// protection the same way, with the provider scope as its domain. The promise
+/// checked is `max(protection pieces, object.copies_expected)`: a repair adds
+/// bytes and never removes them, so a policy lowered after the last write takes
+/// effect on the next write, not by letting a copy rot.
 ///
 /// `candidates` is the caller's view of the members: every member that could hold
 /// a copy, with its health and free space. Members the caller has excluded for
@@ -72,21 +73,22 @@ pub fn repair_tasks(
     pool: &Pool,
     path: Option<&str>,
     health: &MemberHealthMap,
-    candidates: &[PlacementCandidate],
+    candidates: &[PieceCandidate],
 ) -> Result<Vec<RepairTask>, ReplicationError> {
     if obj.is_deleted() {
         // a tombstone keeps no promise; repairing it would resurrect the object.
         return Ok(Vec::new());
     }
-    let policy = pool.resolve_replication(path);
-    let expected = policy.copies.max(obj.copies_expected);
+    let failure_domain = DomainScope::Provider;
+    let copies = pool.resolve_protection(path).piece_count();
+    let expected = copies.max(obj.copies_expected);
     let copies = copies_of(locs, health)?;
 
     // two ledgers: copies that exist, and domains those copies occupy.
     let present: Vec<&Copy> = copies.iter().filter(|copy| copy.holds_bytes()).collect();
     let mut domains: BTreeSet<String> = BTreeSet::new();
     for copy in &present {
-        if let Some(domain) = domain_of(pool, policy.failure_domain, &copy.member) {
+        if let Some(domain) = domain_of(pool, failure_domain, &copy.member) {
             domains.insert(domain);
         }
     }
@@ -115,7 +117,7 @@ pub fn repair_tasks(
         let restore = lost.get(slot).map(|member| (*member).clone());
         let target = pick_target(
             pool,
-            policy.failure_domain,
+            failure_domain,
             candidates,
             &domains,
             &taken,
@@ -125,9 +127,9 @@ pub fn repair_tasks(
         .ok_or_else(|| ReplicationError::PolicyUnsatisfiable {
             key: obj.key.clone(),
             needed: clamp(needed),
-            domain: policy.failure_domain,
+            domain: failure_domain,
             used: clamp_u32(domains.len()),
-            available: unused_domains(pool, policy.failure_domain, candidates, &domains),
+            available: unused_domains(pool, failure_domain, candidates, &domains),
         })?;
         domains.insert(target.domain);
         taken.insert(target.member.clone());
@@ -187,13 +189,13 @@ fn readable_source(present: &[&Copy], health: &MemberHealthMap) -> Option<Member
 fn pick_target(
     pool: &Pool,
     scope: DomainScope,
-    candidates: &[PlacementCandidate],
+    candidates: &[PieceCandidate],
     used: &BTreeSet<String>,
     taken: &BTreeSet<MemberId>,
     bytes: u64,
     restore: Option<&MemberId>,
 ) -> Option<Pick> {
-    let mut eligible: Vec<(&PlacementCandidate, String)> = candidates
+    let mut eligible: Vec<(&PieceCandidate, String)> = candidates
         .iter()
         .filter(|candidate| candidate.health.accepts_placement())
         .filter(|candidate| !taken.contains(&candidate.id))
@@ -204,7 +206,7 @@ fn pick_target(
         })
         .collect();
     eligible.sort_by(|left, right| {
-        let in_place = |candidate: &PlacementCandidate| u8::from(restore != Some(&candidate.id));
+        let in_place = |candidate: &PieceCandidate| u8::from(restore != Some(&candidate.id));
         in_place(left.0)
             .cmp(&in_place(right.0))
             .then_with(|| right.0.free.cmp(&left.0.free))
@@ -220,7 +222,7 @@ fn pick_target(
 fn unused_domains(
     pool: &Pool,
     scope: DomainScope,
-    candidates: &[PlacementCandidate],
+    candidates: &[PieceCandidate],
     used: &BTreeSet<String>,
 ) -> u32 {
     let mut domains: BTreeSet<String> = BTreeSet::new();

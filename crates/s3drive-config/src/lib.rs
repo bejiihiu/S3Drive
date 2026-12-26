@@ -26,7 +26,7 @@ pub use mount::{
 };
 pub use pool::{
     CapacitySection, CostSection, MetadataSection, Micros, PlacementRuleSection, PlacementSection,
-    PoolConfig, PoolMember, ReplicationRuleSection, ReplicationSection, UsageSection, UsageSource,
+    PoolConfig, PoolMember, UsageSection, UsageSource,
 };
 pub use root::Config;
 pub use shape::VolumeShape;

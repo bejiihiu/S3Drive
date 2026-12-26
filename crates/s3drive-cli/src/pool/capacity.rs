@@ -25,7 +25,7 @@ use s3drive_capacity::{
     CapacityInfo, Confidence, MemberCapacity, PoolLimits, PoolMember as CapacityMember, PoolTotals,
     ReportedUsage, UsageSource, capacity_info, pool_totals,
 };
-use s3drive_chunk::{ChunkPolicy, protection_to_capacity};
+use s3drive_chunk::ChunkPolicy;
 use s3drive_config::PoolConfig;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
 use serde::Serialize;
@@ -110,7 +110,7 @@ pub(crate) fn limits(pool: &PoolConfig) -> PoolLimits {
 
 /// The default protection the allocation numbers are computed for.
 pub(crate) fn default_protection(pool: &PoolConfig) -> Protection {
-    protection_to_capacity(ChunkPolicy::from_section(&pool.chunks).protection)
+    ChunkPolicy::from_section(&pool.chunks).protection
 }
 
 /// A protection as the document spells it.

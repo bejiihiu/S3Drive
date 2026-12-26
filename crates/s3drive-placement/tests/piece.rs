@@ -1,18 +1,16 @@
-//! The piece chooser: same arithmetic as the object chooser, plus the failure
-//! domain guard that keeps mirror replicas and EC shards apart.
+//! The piece chooser: the pool's placement arithmetic over chunk pieces, plus
+//! the failure domain guard that keeps mirror replicas and EC shards apart.
 //!
 //! These tests drive the public API only: `choose_piece` and `apply_piece_filters`
 //! on `PlacementEngine`, with `PiecePlacementRequest` / `PieceCandidate`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use s3drive_core::ObjectKey;
 use s3drive_placement::{PlacementEngine, apply_piece_filters};
 use s3drive_pool::{
     ChunkKeyError, ConditionalWriteSupport, FailureDomain, Filter, FilterMask, MemberHealth,
     MemberId, MemberLifecycle, PathRule, PieceCandidate, PieceDecision, PiecePlacement,
-    PiecePlacementRequest, PieceRole, Placement, PlacementCandidate, PlacementError,
-    PlacementPolicy, PlacementRequest, Strategy,
+    PiecePlacementRequest, PieceRole, PlacementError, PlacementPolicy, Strategy,
 };
 
 fn pid(raw: &str) -> MemberId {
@@ -61,70 +59,13 @@ fn four() -> Vec<PieceCandidate> {
     vec![aaa, bbb, ccc, ddd]
 }
 
-fn as_object(candidate: &PieceCandidate) -> PlacementCandidate {
-    PlacementCandidate {
-        id: candidate.id.clone(),
-        health: candidate.health,
-        lifecycle: candidate.lifecycle,
-        free: candidate.free,
-        total: candidate.total,
-        weight: candidate.weight,
-        latency_ema_micros: candidate.latency_ema_micros,
-        cost_micros_per_gib_month: candidate.cost_micros_per_gib_month,
-        max_object_bytes: candidate.max_object_bytes,
-        multipart: candidate.multipart,
-        conditional_writes: candidate.conditional_writes,
-        current_copies: 0,
-    }
-}
-
 fn engine(strategy: Strategy) -> PlacementEngine {
     PlacementEngine::new(PlacementPolicy::new(strategy)).unwrap()
 }
 
 #[test]
-fn every_strategy_picks_the_same_member_as_the_object_chooser() {
-    let members = four();
-    let objects: Vec<PlacementCandidate> = members.iter().map(as_object).collect();
-    let chunk_id = chunk(0xab);
-    let piece = PiecePlacementRequest::new(&chunk_id, PieceRole::Primary, 0, 10);
-    let piece_key = piece.piece_key().unwrap();
-    let object_key = ObjectKey::new(piece_key.as_str().to_owned()).unwrap();
-
-    for strategy in [
-        Strategy::Balanced,
-        Strategy::Weighted,
-        Strategy::LeastUsed,
-        Strategy::RoundRobin,
-        Strategy::CostAware,
-        Strategy::LatencyAware,
-    ] {
-        let engine = engine(strategy);
-        let object_request = PlacementRequest::new_object(&object_key, 10).with_strategy(strategy);
-        let piece_request = piece.clone().with_strategy(strategy);
-        let object_decision = engine.choose(&object_request, &objects).unwrap();
-        let piece_decision = engine.choose_piece(&piece_request, &members).unwrap();
-        assert_eq!(piece_decision.member, object_decision.member, "{strategy}");
-        assert_eq!(
-            piece_decision.strategy, object_decision.strategy,
-            "{strategy}"
-        );
-        assert_eq!(piece_decision.rule, object_decision.rule, "{strategy}");
-        assert_eq!(
-            piece_decision.candidates, object_decision.candidates,
-            "{strategy}"
-        );
-        assert_eq!(
-            piece_decision.considered, object_decision.considered,
-            "{strategy}"
-        );
-    }
-}
-
-#[test]
 fn affinity_rules_apply_to_the_owning_files_path_on_pieces() {
     let members = four();
-    let objects: Vec<PlacementCandidate> = members.iter().map(as_object).collect();
     let policy = PlacementPolicy {
         default_strategy: Strategy::Balanced,
         spread: s3drive_pool::SpreadAxis::Capacity,
@@ -134,16 +75,8 @@ fn affinity_rules_apply_to_the_owning_files_path_on_pieces() {
     let chunk_id = chunk(0xab);
     let piece = PiecePlacementRequest::new(&chunk_id, PieceRole::Primary, 0, 10)
         .with_path("media/clip.mp4");
-    let key = ObjectKey::new(piece.piece_key().unwrap().as_str().to_owned()).unwrap();
-    let object_decision = engine
-        .choose(
-            &PlacementRequest::new_object(&key, 10).with_path("media/clip.mp4"),
-            &objects,
-        )
-        .unwrap();
     let piece_decision = engine.choose_piece(&piece, &members).unwrap();
     assert_eq!(piece_decision.member.as_str(), "ccc");
-    assert_eq!(piece_decision.member, object_decision.member);
     assert_eq!(piece_decision.strategy, Strategy::Affinity);
     assert_eq!(piece_decision.rule, s3drive_pool::RuleRef::Rule(0));
 

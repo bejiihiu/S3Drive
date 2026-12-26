@@ -11,13 +11,15 @@
 //! that failure domains are declared labels (or provider-derived), not verified
 //! facts.
 
-use s3drive_pool::{DomainScope, MemberSet, RuleListError, validate_rule_paths};
+use s3drive_pool::{MemberSet, ProtectionPolicy, ProtectionRule, default_reserved_prefix};
 use serde::{Deserialize, Serialize};
 
 use crate::byte_size::ByteSize;
 use crate::error::ConfigError;
 
 use super::check_rule_path;
+
+pub use s3drive_pool::Protection as ChunkProtection;
 
 /// Chunk size profiles accepted by the engine, in bytes.
 pub const ALLOWED_CHUNK_SIZES: [u64; 5] = [
@@ -67,41 +69,6 @@ fn default_gc_grace_hours() -> u32 {
 
 fn default_max_manifest_bytes() -> ByteSize {
     ByteSize(DEFAULT_MAX_MANIFEST_BYTES)
-}
-
-/// How many pieces one chunk is written as, and where they may sit.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ChunkProtection {
-    /// One raw piece; the default.
-    #[default]
-    #[serde(rename = "single")]
-    Single,
-    /// Two raw pieces in distinct failure domains.
-    #[serde(rename = "mirror-2")]
-    Mirror2,
-    /// Six systematic Reed-Solomon 4+2 shard pieces in six distinct domains.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl ChunkProtection {
-    /// The label used in the document.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ChunkProtection::Single => "single",
-            ChunkProtection::Mirror2 => "mirror-2",
-            ChunkProtection::Ec42 => "ec-4-2",
-        }
-    }
-
-    /// How many distinct failure domains a write of this protection needs.
-    pub fn required_domains(self) -> u32 {
-        match self {
-            ChunkProtection::Single => 1,
-            ChunkProtection::Mirror2 => 2,
-            ChunkProtection::Ec42 => 6,
-        }
-    }
 }
 
 /// Whether identical content inside one pool is stored once.
@@ -189,6 +156,20 @@ impl Default for ChunksSection {
 }
 
 impl ChunksSection {
+    /// The protection policy this section describes: the default plus the
+    /// per-directory rules, in document order. The pool crate validates it, so
+    /// the document and the engine never disagree about rules or domains.
+    pub fn protection_policy(&self) -> ProtectionPolicy {
+        ProtectionPolicy {
+            protection: self.protection,
+            rules: self
+                .rules
+                .iter()
+                .map(|rule| ProtectionRule::new(rule.path.clone(), rule.protection))
+                .collect(),
+        }
+    }
+
     /// Check every key; every refusal names the key it is about.
     pub fn validate(&self, members: &MemberSet) -> Result<(), ConfigError> {
         if !ALLOWED_CHUNK_SIZES.contains(&self.chunk_size.as_bytes()) {
@@ -248,71 +229,22 @@ impl ChunksSection {
                 ),
             ));
         }
-        self.check_protection("pool.chunks.protection", self.protection, members)?;
-
+        // rules are literal prefixes: a glob would never match, so it is refused
+        // here before the pool's own rule-table validation sees a valid prefix
         for (index, rule) in self.rules.iter().enumerate() {
             check_rule_path(&rule.path, format!("pool.chunks.rules.{index}.path"))?;
-            self.check_protection(
-                &format!("pool.chunks.rules.{index}.protection"),
-                rule.protection,
-                members,
-            )?;
         }
-        let paths: Vec<&str> = self.rules.iter().map(|rule| rule.path.as_str()).collect();
-        if let Err(error) = validate_rule_paths(paths.iter().copied()) {
-            let (field, message) = match &error {
-                RuleListError::Duplicate { path } => {
-                    let index = self
-                        .rules
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, rule)| rule.path == *path)
-                        .nth(1)
-                        .map_or(0, |(index, _)| index);
-                    (
-                        format!("pool.chunks.rules.{index}.path"),
-                        format!(
-                            "rule path {path:?} appears more than once; the longest-prefix \
-                             match would be ambiguous"
-                        ),
-                    )
-                }
-                RuleListError::Path(_) => ("pool.chunks.rules".to_owned(), error.to_string()),
-            };
-            return Err(ConfigError::invalid(field, message));
-        }
-        Ok(())
-    }
-
-    fn check_protection(
-        &self,
-        field: &str,
-        protection: ChunkProtection,
-        members: &MemberSet,
-    ) -> Result<(), ConfigError> {
-        let needed = protection.required_domains();
-        if needed <= 1 {
-            return Ok(());
-        }
-        // `DomainScope::Provider` distinct keys are exactly the derived failure
-        // domains: a member's declared `failure_domain` label wins, otherwise
-        // it falls back to its provider. Only write-eligible members count,
-        // because a member that refuses new pieces satisfies no protection.
-        let declared = members.domain_count(DomainScope::Provider);
-        if declared < needed {
-            return Err(ConfigError::invalid(
-                field,
-                format!(
-                    "`{}` needs at least {needed} distinct failure domains among write-eligible \
-                     members (members with `conditional_writes = \"confirmed\"`), but the pool \
-                     declares {declared}. Failure domains are a member's declared \
-                     `failure_domain`, or its provider when none is declared; these labels are \
-                     declared, not verified. Declare another domain or add a member in a \
-                     different domain",
-                    protection.as_str()
-                ),
-            ));
-        }
+        // one validator for rule paths, reserved-prefix rules and the declared
+        // domain count: the pool crate's protection policy, the same object the
+        // engine receives
+        self.protection_policy()
+            .validate(&default_reserved_prefix(), members)
+            .map_err(|error| {
+                ConfigError::invalid(
+                    super::error_path::protection_path(self, &error),
+                    error.to_string(),
+                )
+            })?;
         Ok(())
     }
 }

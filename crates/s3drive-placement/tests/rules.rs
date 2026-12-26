@@ -11,9 +11,9 @@
 
 mod common;
 
-use common::{candidate, id, key, request};
+use common::{candidate, chunk_id, id, request};
 use s3drive_pool::{
-    PathRule, Placement, PlacementError, PlacementPolicy, RuleRef, SpreadAxis, Strategy,
+    PathRule, PieceCandidate, PlacementError, PlacementPolicy, RuleRef, SpreadAxis, Strategy,
 };
 
 fn policy(rules: Vec<PathRule>) -> PlacementPolicy {
@@ -24,7 +24,7 @@ fn policy(rules: Vec<PathRule>) -> PlacementPolicy {
     }
 }
 
-fn members() -> Vec<s3drive_pool::PlacementCandidate> {
+fn members() -> Vec<PieceCandidate> {
     // Every strategy has a different answer on this pool, so the winner says
     // which rule was applied: `bbb` for the headroom, `ccc` for the weight,
     // `ddd` for the affinity.
@@ -45,7 +45,7 @@ fn the_longest_matching_prefix_wins() {
     ]))
     .expect("distinct paths are fine");
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
 
     let cases = [
         ("archive/2019/a.zip", "bbb"),    // least-used: 900 free wins
@@ -54,20 +54,25 @@ fn the_longest_matching_prefix_wins() {
         ("loose.txt", "bbb"),             // no rule: the policy default, balanced
     ];
     for (path, expected) in cases {
-        let request = request(&key, 10).with_path(path);
-        let decision = engine.choose(&request, &members).expect("a member fits");
+        let request = request(&chunk, 10).with_path(path);
+        let decision = engine
+            .choose_piece(&request, &members)
+            .expect("a member fits");
         assert_eq!(decision.member.as_str(), expected, "{path}");
     }
 
     let archive = engine
-        .choose(&request(&key, 10).with_path("archive/2019/a.zip"), &members)
+        .choose_piece(
+            &request(&chunk, 10).with_path("archive/2019/a.zip"),
+            &members,
+        )
         .expect("a member fits");
     assert_eq!(archive.rule, RuleRef::Rule(0));
     assert_eq!(archive.strategy, Strategy::LeastUsed);
 
     let q1 = engine
-        .choose(
-            &request(&key, 10).with_path("archive/2024/q1/a.zip"),
+        .choose_piece(
+            &request(&chunk, 10).with_path("archive/2024/q1/a.zip"),
             &members,
         )
         .expect("a member fits");
@@ -78,7 +83,7 @@ fn the_longest_matching_prefix_wins() {
     );
 
     let loose = engine
-        .choose(&request(&key, 10).with_path("loose.txt"), &members)
+        .choose_piece(&request(&chunk, 10).with_path("loose.txt"), &members)
         .expect("a member fits");
     assert_eq!(loose.rule, RuleRef::Default);
     assert_eq!(loose.strategy, Strategy::Balanced);
@@ -94,15 +99,15 @@ fn a_prefix_respects_the_segment_boundary() {
     )]))
     .expect("a valid rule");
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
 
     let inside = engine
-        .choose(&request(&key, 10).with_path("a/b/c.txt"), &members)
+        .choose_piece(&request(&chunk, 10).with_path("a/b/c.txt"), &members)
         .expect("a member fits");
     assert_eq!(inside.member.as_str(), "ddd");
 
     let neighbour = engine
-        .choose(&request(&key, 10).with_path("a/bc/c.txt"), &members)
+        .choose_piece(&request(&chunk, 10).with_path("a/bc/c.txt"), &members)
         .expect("a member fits");
     assert_eq!(neighbour.rule, RuleRef::Default);
     assert_eq!(
@@ -187,11 +192,11 @@ fn a_control_key_goes_to_the_pinned_control_member() {
     .expect("no rule claims it")
     .with_control_member(id("ddd"));
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
 
     let control = engine
-        .choose(
-            &request(&key, 10).with_path(".s3drive/catalog/entries/1.json"),
+        .choose_piece(
+            &request(&chunk, 10).with_path(".s3drive/catalog/entries/1.json"),
             &members,
         )
         .expect("the control member is healthy");
@@ -203,9 +208,9 @@ fn a_control_key_goes_to_the_pinned_control_member() {
         "a pinned member is not a strategy outcome"
     );
 
-    // and a normal key still follows the policy
+    // and a normal piece still follows the policy
     let normal = engine
-        .choose(&request(&key, 10).with_path("photos/a.jpg"), &members)
+        .choose_piece(&request(&chunk, 10).with_path("photos/a.jpg"), &members)
         .expect("a member fits");
     assert_eq!(normal.rule, RuleRef::Rule(0));
     assert_eq!(normal.member.as_str(), "ccc", "weight 9 wins the root rule");
@@ -218,10 +223,10 @@ fn a_control_key_without_a_control_member_is_refused_not_placed() {
         .with_reserved_prefix(".s3drive/")
         .expect("no rule claims it");
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let error = engine
-        .choose(
-            &request(&key, 10).with_path(".s3drive/locks/exclusive.json"),
+        .choose_piece(
+            &request(&chunk, 10).with_path(".s3drive/locks/exclusive.json"),
             &members,
         )
         .expect_err("nobody said where control keys live");
@@ -241,10 +246,10 @@ fn a_request_without_a_path_uses_the_strategy_it_carries() {
     )]))
     .expect("a valid rule");
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     let decision = engine
-        .choose(
-            &request(&key, 10).with_strategy(Strategy::Weighted),
+        .choose_piece(
+            &request(&chunk, 10).with_strategy(Strategy::Weighted),
             &members,
         )
         .expect("a member fits");
@@ -263,7 +268,7 @@ fn resolve_is_total_for_every_path_it_is_given() {
     )]))
     .expect("one rule");
     let members = members();
-    let key = key("objects/018f");
+    let chunk = chunk_id(1);
     for path in [
         "",
         "/",
@@ -275,9 +280,11 @@ fn resolve_is_total_for_every_path_it_is_given() {
         "🦀/файл.txt",
         "a/b/c/d/e",
     ] {
-        let request = request(&key, 10).with_path(path);
+        let request = request(&chunk, 10).with_path(path);
         // every path answers something; none of them panics
-        let decision = engine.choose(&request, &members).expect("a member fits");
+        let decision = engine
+            .choose_piece(&request, &members)
+            .expect("a member fits");
         assert!(!decision.member.as_str().is_empty(), "{path:?}");
         let expected = if path.starts_with("archive/") {
             RuleRef::Rule(0)

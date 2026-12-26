@@ -507,7 +507,7 @@ pub struct NewMember {
     /// Region label; `auto` is a real answer for R2.
     #[arg(long, default_value = "auto")]
     pub region: String,
-    /// `managed` (default), `attach` or `import`.
+    /// `managed` (default) or `import`.
     #[arg(long, default_value = "managed")]
     pub mode: String,
     /// The limit this pool will not exceed on this member, e.g. `500GB`.
@@ -574,7 +574,7 @@ pub struct UpdateArgs {
     /// Region label.
     #[arg(long)]
     pub region: Option<String>,
-    /// `managed`, `attach` or `import`.
+    /// `managed` or `import`.
     #[arg(long)]
     pub mode: Option<String>,
     /// The limit this pool will not exceed on this member.

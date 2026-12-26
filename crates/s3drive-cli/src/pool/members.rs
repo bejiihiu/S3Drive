@@ -36,7 +36,7 @@ pub struct MemberView {
     pub bucket: String,
     /// key prefix inside the bucket.
     pub prefix: String,
-    /// `managed`, `attach` or `import`.
+    /// `managed` or `import`.
     pub mode: String,
     /// placement weight.
     pub weight: u32,

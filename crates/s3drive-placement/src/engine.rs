@@ -6,15 +6,13 @@
 //! of them read from a clock, a counter or a bucket.
 
 use s3drive_pool::{
-    FilterMask, MemberId, Placement, PlacementCandidate, PlacementDecision, PlacementError,
-    PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, Strategy, path_is_under,
+    FilterMask, MemberId, PlacementError, PlacementPolicy, RuleRef, Strategy, path_is_under,
 };
 
-use crate::filter::apply_filters;
 use crate::score::{CandidateFacts, Norms, Ranked, ranked_order, score};
 use crate::spread::{pick, spread_hash};
 
-/// The one implementation of [`Placement`].
+/// The one implementation of [`PiecePlacement`](s3drive_pool::PiecePlacement).
 ///
 /// ```no_run
 /// # use s3drive_placement::PlacementEngine;
@@ -93,9 +91,7 @@ impl PlacementEngine {
     ///
     /// Total: every path answers something. The reserved prefix wins over every
     /// rule, a matching rule wins over the default, and a request with no path is
-    /// the default with the strategy the caller already resolved. Shared by the
-    /// object and the piece chooser: both read the same policy over the owning
-    /// file's logical path.
+    /// the default with the strategy the caller already resolved.
     pub(crate) fn resolve_path(
         &self,
         path: Option<&str>,
@@ -177,10 +173,9 @@ impl PlacementEngine {
         pick(&order, self.policy.spread, hash)
     }
 
-    /// The one decision path both choosers share: price skip, affinity,
-    /// rotation, score and tie-break. `key` is the object key for an object
-    /// request and the derived chunk key for a piece request; it is also what
-    /// the spread hash is taken over.
+    /// The one decision path: price skip, affinity, rotation, score and
+    /// tie-break. `key` is the derived chunk key for a piece request, and it is
+    /// also what the spread hash is taken over.
     pub(crate) fn select<'a, C: CandidateFacts>(
         &self,
         resolution: &Resolution,
@@ -235,80 +230,6 @@ impl PlacementEngine {
             });
         };
         Ok((winner, candidates_scored))
-    }
-
-    /// An overwrite is not a placement decision: it goes back to the
-    /// member that holds the object, and two members holding one object is
-    /// refused instead of guessed between, because the wrong guess forks the file.
-    fn overwrite<'a>(
-        &self,
-        survivors: &[&'a PlacementCandidate],
-        rule: RuleRef,
-        considered: u16,
-    ) -> Result<PlacementDecision, PlacementError> {
-        let holders: Vec<&'a PlacementCandidate> = survivors
-            .iter()
-            .copied()
-            .filter(|candidate| candidate.current_copies > 0)
-            .collect();
-        match holders.as_slice() {
-            [only] => Ok(PlacementDecision {
-                member: only.id.clone(),
-                strategy: Strategy::Affinity,
-                rule,
-                candidates: 1,
-                considered,
-            }),
-            // an empty mask is the pool crate's name for "a caller bug, not a
-            // full pool": nobody holds this object (or two members do) and only
-            // the catalog can say which copy is the primary
-            _ => Err(PlacementError::NoCandidate {
-                reason: FilterMask::EMPTY,
-                considered,
-            }),
-        }
-    }
-}
-
-impl Placement for PlacementEngine {
-    /// Choose one member for one object.
-    ///
-    /// `PlacementDecision::candidates` is how many members survived the hard filters and were
-    /// scored: `cost-aware` counts only the members whose price it knows, because
-    /// the others were skipped rather than scored.
-    fn choose(
-        &self,
-        request: &PlacementRequest<'_>,
-        candidates: &[PlacementCandidate],
-    ) -> Result<PlacementDecision, PlacementError> {
-        let considered = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
-        let resolution = self.resolve_path(request.path, request.strategy)?;
-        let (report, survivors) = apply_filters(request, resolution.affinity.as_ref(), candidates);
-        if survivors.is_empty() {
-            return Err(PlacementError::NoCandidate {
-                reason: report.mask(),
-                considered,
-            });
-        }
-
-        if request.reason == PlacementReason::Overwrite {
-            return self.overwrite(&survivors, resolution.rule, considered);
-        }
-
-        let (winner, candidates_scored) = self.select(
-            &resolution,
-            request.key.as_str(),
-            considered,
-            report.mask(),
-            &survivors,
-        )?;
-        Ok(PlacementDecision {
-            member: winner.id.clone(),
-            strategy: resolution.strategy,
-            rule: resolution.rule,
-            candidates: candidates_scored,
-            considered,
-        })
     }
 }
 

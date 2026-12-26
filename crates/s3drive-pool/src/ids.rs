@@ -2,9 +2,9 @@
 //!
 //! One shape for both: a short lower-case label that can be a map key, a
 //! directory name and part of a physical key without escaping. The member id is
-//! deliberately tight (`[a-z0-9._-]{1,32}`) because it travels inside a
-//! multipart upload id — `fed1:<member>:<raw>` — so a colon has to be
-//! impossible, not merely refused somewhere later.
+//! deliberately tight (`[a-z0-9._-]{1,32}`) because it travels inside catalog
+//! ids and physical keys — a colon in a member id has to be impossible, not
+//! merely refused somewhere later.
 //!
 //! A member id is also the name of that member's sealed credential file
 //! (`<id>.dpapi`, built by `s3drive-credentials`), so it carries one rule the
@@ -196,9 +196,9 @@ mod tests {
             Err(IdError::TooLong { len: 33, max: 32 })
         );
         assert_eq!(
-            member("fed1:aws"),
+            member("aws:primary"),
             Err(IdError::Char {
-                raw: "fed1:aws".into()
+                raw: "aws:primary".into()
             })
         );
         assert_eq!(member("AWS"), Err(IdError::Char { raw: "AWS".into() }));

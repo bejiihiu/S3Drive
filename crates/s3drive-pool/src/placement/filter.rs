@@ -20,29 +20,23 @@ pub enum Filter {
     ObjectSize,
     /// the write needs a condition the member never confirmed.
     Condition,
-    /// the member's failure domain already holds a copy.
-    Domain,
     /// the member's failure domain is in the request's excluded domains: a
     /// mirror replica or an EC shard must not share a domain with its siblings.
     DomainExcluded,
     /// an affinity rule names another member.
     Affinity,
-    /// the member's mode takes no new objects.
-    Mode,
 }
 
 impl Filter {
     /// Every filter, in a stable order.
-    pub const ALL: [Filter; 9] = [
+    pub const ALL: [Filter; 7] = [
         Filter::Health,
         Filter::Lifecycle,
         Filter::Capacity,
         Filter::ObjectSize,
         Filter::Condition,
-        Filter::Domain,
         Filter::DomainExcluded,
         Filter::Affinity,
-        Filter::Mode,
     ];
 
     fn bit(self) -> u16 {
@@ -57,10 +51,8 @@ impl Filter {
             Filter::Capacity => "capacity",
             Filter::ObjectSize => "object size",
             Filter::Condition => "condition",
-            Filter::Domain => "failure domain",
             Filter::DomainExcluded => "domain excluded",
             Filter::Affinity => "affinity",
-            Filter::Mode => "mode",
         }
     }
 }
@@ -133,23 +125,23 @@ mod tests {
     fn a_mask_remembers_what_fired() {
         let mask = FilterMask::of(Filter::Health)
             .with(Filter::Capacity)
-            .union(FilterMask::of(Filter::Domain));
+            .union(FilterMask::of(Filter::DomainExcluded));
         assert!(mask.contains(Filter::Health));
         assert!(mask.contains(Filter::Capacity));
-        assert!(mask.contains(Filter::Domain));
+        assert!(mask.contains(Filter::DomainExcluded));
         assert!(!mask.contains(Filter::Affinity));
         assert!(!mask.is_empty());
-        assert_eq!(mask.to_string(), "health, capacity, failure domain");
+        assert_eq!(mask.to_string(), "health, capacity, domain excluded");
         assert_eq!(FilterMask::EMPTY.to_string(), "none");
         assert_eq!(mask.iter().count(), 3);
     }
 
     #[test]
     fn an_excluded_domain_is_its_own_named_filter() {
-        let mask = FilterMask::of(Filter::DomainExcluded).with(Filter::Domain);
+        let mask = FilterMask::of(Filter::DomainExcluded).with(Filter::Condition);
         assert!(mask.contains(Filter::DomainExcluded));
-        assert!(mask.contains(Filter::Domain));
-        assert_eq!(mask.to_string(), "failure domain, domain excluded");
+        assert!(mask.contains(Filter::Condition));
+        assert_eq!(mask.to_string(), "condition, domain excluded");
         assert_eq!(
             Filter::DomainExcluded.as_str(),
             "domain excluded",

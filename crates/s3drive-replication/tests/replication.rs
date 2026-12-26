@@ -11,9 +11,9 @@ use s3drive_catalog::federation::{
     LocationRole, LocationRow, LocationState, ObjectOrigin, ObjectRow, ObjectState,
 };
 use s3drive_pool::{
-    ConditionalWriteSupport, DomainScope, Endpoint, HostPolicy, MemberHealth, MemberId,
-    MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, PlacementCandidate, Pool, PoolId,
-    ProviderKind, ReplicationPolicy, ReplicationRule,
+    ConditionalWriteSupport, DomainScope, Endpoint, FailureDomain, HostPolicy, MemberHealth,
+    MemberId, MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, PieceCandidate, Pool, PoolId,
+    Protection, ProtectionPolicy, ProtectionRule, ProviderKind,
 };
 use s3drive_replication::{
     MemberHealthMap, ReplicationError, UnderReplicationReport, read_order, repair_tasks, status_of,
@@ -55,7 +55,10 @@ fn set() -> MemberSet {
     MemberSet::new(members()).unwrap()
 }
 
-/// A pool whose default is `copies` copies, each in a different provider domain.
+/// A pool whose default protection stores `copies` pieces per chunk: the legacy
+/// object repair reads the copy count from protection, so 2 means `mirror-2`
+/// and everything else keeps the single-copy default (the object's own
+/// `copies_expected` carries any higher promise).
 fn pool(copies: u8) -> Pool {
     let mut pool = Pool::new(
         PoolId::new("prod").unwrap(),
@@ -63,11 +66,11 @@ fn pool(copies: u8) -> Pool {
         MetadataPolicy::new(id("aws-a")),
     )
     .unwrap();
-    pool.replication = ReplicationPolicy {
-        default_copies: copies,
-        failure_domain: DomainScope::Provider,
-        ..ReplicationPolicy::single_copy()
-    };
+    pool.protection = ProtectionPolicy::new(if copies == 2 {
+        Protection::Mirror2
+    } else {
+        Protection::Single
+    });
     pool.validate().unwrap();
     pool
 }
@@ -75,20 +78,17 @@ fn pool(copies: u8) -> Pool {
 /// The single-copy default, plus one rule that mirrors `important/`.
 fn pool_with_a_rule() -> Pool {
     let mut pool = pool(1);
-    pool.replication.rules = vec![ReplicationRule {
-        path: "important/".to_owned(),
-        copies: 2,
-        failure_domain: Some(DomainScope::Provider),
-    }];
+    pool.protection.rules = vec![ProtectionRule::new("important/", Protection::Mirror2)];
     pool.validate().unwrap();
     pool
 }
 
-fn candidate(member: &str, health: MemberHealth, free: u64) -> PlacementCandidate {
-    PlacementCandidate {
+fn candidate(member: &str, health: MemberHealth, free: u64) -> PieceCandidate {
+    PieceCandidate {
         id: id(member),
         health,
         lifecycle: MemberLifecycle::Attached,
+        failure_domain: FailureDomain::Named(format!("test-{member}")),
         free,
         total: Some(free),
         weight: 1,
@@ -97,12 +97,11 @@ fn candidate(member: &str, health: MemberHealth, free: u64) -> PlacementCandidat
         max_object_bytes: u64::MAX,
         multipart: true,
         conditional_writes: ConditionalWriteSupport::Confirmed,
-        current_copies: 0,
     }
 }
 
 /// Every member of the fixture, healthy and with `free` bytes each.
-fn candidates(free: u64) -> Vec<PlacementCandidate> {
+fn candidates(free: u64) -> Vec<PieceCandidate> {
     members()
         .iter()
         .map(|member| candidate(member.id.as_str(), MemberHealth::Healthy, free))
@@ -505,7 +504,7 @@ fn tasks(
     pool: &Pool,
     path: Option<&str>,
     health: &MemberHealthMap,
-    candidates: &[PlacementCandidate],
+    candidates: &[PieceCandidate],
 ) -> Vec<(Option<String>, String, String, u64)> {
     repair_tasks(obj, locs, pool, path, health, candidates)
         .unwrap()

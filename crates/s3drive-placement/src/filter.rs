@@ -2,21 +2,15 @@
 //! choice.
 //!
 //! A member is dropped for one of the reasons the pool's filter names describe,
-//! and eight of those nine names fire here (the ninth, `mode`, is the pool
-//! type's business). They run before any score is computed, and every one that
-//! fires is reported — including the count of members it removed — because
-//! "no member can take this object" is only actionable when it says "three were
-//! full and two would have ignored the condition".
+//! and every one of them fires here. They run before any score is computed, and
+//! every one that fires is reported — including the count of members it removed —
+//! because "no member can take this piece" is only actionable when it says "three
+//! were full and two would have ignored the condition".
 //!
-//! Object requests and piece requests share the common pass (health, lifecycle,
-//! capacity, ceiling, condition, affinity). The two differ in the last filter:
-//! an object request excludes member ids that already hold a copy
-//! ([`Filter::Domain`]), a piece request excludes failure domains held by
-//! sibling pieces ([`Filter::DomainExcluded`]).
-//!
-//! `mode` cannot fire here, which is a property of the pool type rather than a
-//! gap: the candidate carries no member mode, so an `attach` member that must
-//! not grow is left out by the caller when it builds the candidate list.
+//! The pass is the common one (health, lifecycle, capacity, ceiling, condition,
+//! affinity) plus `DomainExcluded`: a candidate whose failure domain holds a
+//! sibling piece (a mirror replica or an EC shard of this chunk) is refused so
+//! mirror copies and shards never share a domain.
 //!
 //! The multipart and part-ceiling refusals are not separate names either, because
 //! `max_object_bytes` already folds them (`multipart ? part_size * max_parts
@@ -26,10 +20,7 @@
 
 use std::fmt;
 
-use s3drive_pool::{
-    Filter, FilterMask, MemberId, PieceCandidate, PiecePlacementRequest, PlacementCandidate,
-    PlacementRequest,
-};
+use s3drive_pool::{Filter, FilterMask, MemberId, PieceCandidate, PiecePlacementRequest};
 
 use crate::score::CandidateFacts;
 
@@ -95,7 +86,7 @@ fn position(filter: Filter) -> Option<usize> {
     Filter::ALL.iter().position(|known| *known == filter)
 }
 
-/// The filters every request shares, whichever candidate shape it carries.
+/// The common hard filters a candidate can fail.
 ///
 /// `affinity` is the member the resolved rule names, when it names one: every
 /// other member fails on `affinity`, which is how "this directory lives on that
@@ -128,23 +119,35 @@ fn common_refusal<C: CandidateFacts>(
     mask
 }
 
-/// The shared filter pass: common refusals plus whatever the caller's request
-/// kind adds (`Domain` for objects, `DomainExcluded` for pieces).
-fn run_filters<'a, C: CandidateFacts>(
-    size: u64,
-    require_condition: bool,
+/// Split a candidate list into the members that survive the hard filters and
+/// the tally of who was refused and why.
+///
+/// This is the same pass [`PlacementEngine`](crate::PlacementEngine) runs, so a
+/// caller that needs the per-filter counts (a `pool status --verbose`, an error
+/// with more than a bitset in it) gets the real numbers instead of a second
+/// implementation of the filters. `DomainExcluded` fires when the candidate's
+/// failure domain is in `request.exclude_domains`.
+pub fn apply_piece_filters<'a>(
+    request: &PiecePlacementRequest<'_>,
     affinity: Option<&MemberId>,
-    candidates: &'a [C],
-    extra: impl Fn(&C) -> FilterMask,
-) -> (FilterReport, Vec<&'a C>) {
+    candidates: &'a [PieceCandidate],
+) -> (FilterReport, Vec<&'a PieceCandidate>) {
     let mut counts = [0u16; Filter::ALL.len()];
     let mut mask = FilterMask::EMPTY;
     let mut survivors = Vec::with_capacity(candidates.len());
     let considered = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
 
     for candidate in candidates {
-        let refused =
-            common_refusal(size, require_condition, affinity, candidate).union(extra(candidate));
+        let base = common_refusal(request.size, request.require_condition, affinity, candidate);
+        let excluded = request
+            .exclude_domains
+            .iter()
+            .any(|domain| domain.same_domain(&candidate.failure_domain));
+        let refused = if excluded {
+            base.with(Filter::DomainExcluded)
+        } else {
+            base
+        };
         if refused.is_empty() {
             survivors.push(candidate);
             continue;
@@ -167,77 +170,22 @@ fn run_filters<'a, C: CandidateFacts>(
     )
 }
 
-/// Split an object candidate list into the members that survive the hard
-/// filters and the tally of who was refused and why.
-///
-/// This is the same pass [`PlacementEngine`](crate::PlacementEngine) runs, so a
-/// caller that needs the per-filter counts (a `pool status --verbose`, an error
-/// with more than a bitset in it) gets the real numbers instead of a second
-/// implementation of the filters.
-pub fn apply_filters<'a>(
-    request: &PlacementRequest<'_>,
-    affinity: Option<&MemberId>,
-    candidates: &'a [PlacementCandidate],
-) -> (FilterReport, Vec<&'a PlacementCandidate>) {
-    run_filters(
-        request.size,
-        request.require_condition,
-        affinity,
-        candidates,
-        |candidate| {
-            if request.exclude.contains(&candidate.id) {
-                FilterMask::of(Filter::Domain)
-            } else {
-                FilterMask::EMPTY
-            }
-        },
-    )
-}
-
-/// The piece version of [`apply_filters`]: same common pass, with
-/// [`Filter::DomainExcluded`] firing when the candidate's failure domain is in
-/// `request.exclude_domains`.
-pub fn apply_piece_filters<'a>(
-    request: &PiecePlacementRequest<'_>,
-    affinity: Option<&MemberId>,
-    candidates: &'a [PieceCandidate],
-) -> (FilterReport, Vec<&'a PieceCandidate>) {
-    run_filters(
-        request.size,
-        request.require_condition,
-        affinity,
-        candidates,
-        |candidate| {
-            if request
-                .exclude_domains
-                .iter()
-                .any(|excluded| excluded.same_domain(&candidate.failure_domain))
-            {
-                FilterMask::of(Filter::DomainExcluded)
-            } else {
-                FilterMask::EMPTY
-            }
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use s3drive_pool::{
-        ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PlacementReason, Strategy,
+        ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, Strategy,
     };
 
     use super::*;
-    use crate::tests_support::{candidate, key, request};
+    use crate::tests_support::{candidate, domain, request};
 
     #[test]
     fn a_healthy_member_survives_everything() {
-        let key = key("objects/a");
-        let request = request(&key, 10);
+        let request = request(10);
         let members = [candidate("aaa", 100)];
-        let (report, survivors) = apply_filters(&request, None, &members);
+        let (report, survivors) = apply_piece_filters(&request, None, &members);
         assert_eq!(survivors.len(), 1);
         assert!(report.is_empty());
         assert_eq!(report.considered(), 1);
@@ -246,13 +194,8 @@ mod tests {
 
     #[test]
     fn every_filter_has_a_name_and_a_count() {
-        let key = key("objects/a");
-        let excluded = MemberId::new("fff").unwrap();
         let target = MemberId::new("zzz").unwrap();
-        let request = PlacementRequest {
-            exclude: vec![excluded],
-            ..request(&key, 500)
-        };
+        let request = request(500).excluding_domain(domain("named:fff"));
 
         let mut offline = candidate("aaa", 100_000);
         offline.health = MemberHealth::Offline;
@@ -273,7 +216,7 @@ mod tests {
             candidate("ggg", 100_000),
         ];
 
-        let (report, survivors) = apply_filters(&request, Some(&target), &members);
+        let (report, survivors) = apply_piece_filters(&request, Some(&target), &members);
         assert!(survivors.is_empty());
         assert_eq!(report.considered(), 7);
         assert_eq!(report.count(Filter::Health), 1);
@@ -281,16 +224,11 @@ mod tests {
         assert_eq!(report.count(Filter::Capacity), 1);
         assert_eq!(report.count(Filter::ObjectSize), 1);
         assert_eq!(report.count(Filter::Condition), 1);
-        assert_eq!(report.count(Filter::Domain), 1);
+        assert_eq!(report.count(Filter::DomainExcluded), 1);
         assert_eq!(
             report.count(Filter::Affinity),
             7,
             "an affinity target nobody is fails on every member"
-        );
-        assert_eq!(
-            report.count(Filter::Mode),
-            0,
-            "the pool type carries no mode"
         );
         let named: Vec<String> = report
             .refusals()
@@ -304,7 +242,7 @@ mod tests {
                 "capacity 1",
                 "object size 1",
                 "condition 1",
-                "failure domain 1",
+                "domain excluded 1",
                 "affinity 7",
             ]
         );
@@ -312,12 +250,11 @@ mod tests {
 
     #[test]
     fn one_member_can_fail_several_filters_and_is_counted_in_each() {
-        let key = key("objects/a");
-        let request = request(&key, 500);
+        let request = request(500);
         let mut offline_full = candidate("aaa", 10);
         offline_full.health = MemberHealth::Full;
         let members = [offline_full];
-        let (report, survivors) = apply_filters(&request, None, &members);
+        let (report, survivors) = apply_piece_filters(&request, None, &members);
         assert!(survivors.is_empty());
         assert_eq!(report.count(Filter::Health), 1);
         assert_eq!(report.count(Filter::Capacity), 1);
@@ -329,7 +266,6 @@ mod tests {
 
     #[test]
     fn the_strategy_does_not_change_which_filters_run() {
-        let key = key("objects/a");
         let members = [candidate("aaa", 1)];
         for strategy in [
             Strategy::Balanced,
@@ -340,12 +276,9 @@ mod tests {
             Strategy::LatencyAware,
             Strategy::Affinity,
         ] {
-            let request = PlacementRequest {
-                strategy,
-                reason: PlacementReason::NewObject,
-                ..request(&key, 10)
-            };
-            let (report, survivors) = apply_filters(&request, None, &members);
+            let mut request = request(10);
+            request.strategy = strategy;
+            let (report, survivors) = apply_piece_filters(&request, None, &members);
             assert!(
                 survivors.is_empty(),
                 "{strategy} kept a member with no room"

@@ -284,7 +284,7 @@ pub fn block(pool: &PoolConfig, facts: &Facts, now_ms: u64) -> PoolBlock {
         consistency: consistency_label(pool).to_owned(),
         enabled: pool.enabled,
         control_member: pool.metadata.member.clone(),
-        copies: pool.replication.default_copies,
+        copies: pool.chunks.protection.piece_count(),
         state,
         reasons,
         catalog: CatalogLine {

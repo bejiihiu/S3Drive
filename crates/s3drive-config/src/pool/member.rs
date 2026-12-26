@@ -214,8 +214,8 @@ pub struct PoolMember {
     /// normalized key prefix inside the bucket; empty is the bucket root.
     #[serde(default)]
     pub prefix: String,
-    /// `managed` (default), `attach` or `import`.
-    #[serde(default)]
+    /// `managed` (default) or `import`.
+    #[serde(default, deserialize_with = "deserialize_member_mode")]
     pub mode: MemberMode,
     /// relative weight for the weighted strategy.
     #[serde(default = "default_weight")]
@@ -267,8 +267,7 @@ impl PoolMember {
             return Err(ConfigError::invalid(
                 self.field("mode"),
                 "`mode = \"import\"` with an empty prefix would adopt a whole foreign bucket into \
-                 the pool layout; name the prefix to import. `attach` is the mode that mirrors a \
-                 bucket where it already is",
+                 the pool layout; name the prefix to import",
             ));
         }
         let expected = UsageSource::for_provider(self.provider);
@@ -336,6 +335,27 @@ impl PoolMember {
         builder.build().map_err(|error| {
             ConfigError::invalid(self.field(member_error_field(&error)), error.to_string())
         })
+    }
+}
+
+/// Parse `mode` with the removal hint for `attach`: `managed` and `import` are
+/// the only two modes left, and the old word names what to do instead.
+fn deserialize_member_mode<'de, D>(deserializer: D) -> Result<MemberMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.as_str() {
+        "managed" => Ok(MemberMode::Managed),
+        "import" => Ok(MemberMode::Import),
+        "attach" => Err(serde::de::Error::custom(
+            "`mode = \"attach\"` is removed: chunks are the only storage model; use \
+             `mode = \"import\"` and `s3drive pool import` to ingest foreign objects as chunked \
+             files",
+        )),
+        other => Err(serde::de::Error::custom(format!(
+            "`{other:?}` is not a member mode; use \"managed\" or \"import\""
+        ))),
     }
 }
 

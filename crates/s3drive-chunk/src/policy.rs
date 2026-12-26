@@ -7,13 +7,11 @@
 //! both accept.
 //!
 //! Protection and encoding speak the manifest vocabulary
-//! ([`s3drive_manifest::Protection`], [`s3drive_manifest::ChunkEncoding`]).
-//! The capacity and config crates still carry their own copies until the
-//! cutover; the small adapters at the bottom translate between them without
-//! editing those crates.
+//! ([`s3drive_manifest::Protection`], [`s3drive_manifest::ChunkEncoding`]); the
+//! config and capacity crates use the same two types, so no translation step
+//! sits between the document and the writer.
 
-use s3drive_capacity::{ChunkEncoding as CapacityEncoding, Protection as CapacityProtection};
-use s3drive_config::pool::{ChunkDedup, ChunkProtection, ChunksSection};
+use s3drive_config::pool::{ChunkDedup, ChunksSection};
 use s3drive_manifest::{ALLOWED_CHUNK_SIZES, ChunkEncoding, Protection};
 
 use crate::errors::ChunkError;
@@ -121,13 +119,13 @@ impl ChunkPolicy {
     pub fn from_section(section: &ChunksSection) -> Self {
         Self {
             chunk_size: section.chunk_size.as_bytes(),
-            protection: protection_from_config(section.protection),
+            protection: section.protection,
             rules: section
                 .rules
                 .iter()
                 .map(|rule| ChunkRule {
                     path: rule.path.clone(),
-                    protection: protection_from_config(rule.protection),
+                    protection: rule.protection,
                 })
                 .collect(),
             dedup: section.dedup == ChunkDedup::Pool,
@@ -334,48 +332,4 @@ fn normalize_logical_path(raw: &str) -> Option<String> {
         }
     }
     Some(raw.to_owned())
-}
-
-/// Map the config crate's protection enum into the manifest vocabulary.
-pub fn protection_from_config(protection: ChunkProtection) -> Protection {
-    match protection {
-        ChunkProtection::Single => Protection::Single,
-        ChunkProtection::Mirror2 => Protection::Mirror2,
-        ChunkProtection::Ec42 => Protection::Ec42,
-    }
-}
-
-/// Map the capacity crate's protection enum into the manifest vocabulary.
-pub fn protection_from_capacity(protection: CapacityProtection) -> Protection {
-    match protection {
-        CapacityProtection::Single => Protection::Single,
-        CapacityProtection::Mirror2 => Protection::Mirror2,
-        CapacityProtection::Ec42 => Protection::Ec42,
-    }
-}
-
-/// Map the manifest protection into the capacity crate's vocabulary (the
-/// capacity functions T24 calls still take their local enum until cutover).
-pub fn protection_to_capacity(protection: Protection) -> CapacityProtection {
-    match protection {
-        Protection::Single => CapacityProtection::Single,
-        Protection::Mirror2 => CapacityProtection::Mirror2,
-        Protection::Ec42 => CapacityProtection::Ec42,
-    }
-}
-
-/// Map the capacity crate's encoding into the manifest vocabulary.
-pub fn encoding_from_capacity(encoding: CapacityEncoding) -> ChunkEncoding {
-    match encoding {
-        CapacityEncoding::Raw => ChunkEncoding::Raw,
-        CapacityEncoding::Ec42 => ChunkEncoding::Ec42,
-    }
-}
-
-/// Map the manifest encoding into the capacity crate's vocabulary.
-pub fn encoding_to_capacity(encoding: ChunkEncoding) -> CapacityEncoding {
-    match encoding {
-        ChunkEncoding::Raw => CapacityEncoding::Raw,
-        ChunkEncoding::Ec42 => CapacityEncoding::Ec42,
-    }
 }

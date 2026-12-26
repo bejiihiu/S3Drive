@@ -14,7 +14,7 @@ use s3drive_capacity::footprint;
 use s3drive_catalog::legacy_v2::{LegacyLocation, LegacyObject};
 use s3drive_manifest::Protection;
 
-use crate::policy::{ChunkPolicy, protection_to_capacity};
+use crate::policy::ChunkPolicy;
 
 use super::{MigrateEstimate, MigratePaths};
 
@@ -68,8 +68,7 @@ fn pieces_per_chunk(protection: Protection) -> u64 {
 /// (`s3drive_capacity::footprint`; a legal chunk never errors, hostile sizes
 /// fall back to zero instead of panicking).
 fn stored_bytes(len: u64, protection: Protection) -> u64 {
-    let capacity = protection_to_capacity(protection);
-    footprint(len, capacity).map_or(0, |footprint| footprint.stored)
+    footprint(len, protection).map_or(0, |footprint| footprint.stored)
 }
 
 /// Estimate every live object for `--dry-run`, grouped by protection.

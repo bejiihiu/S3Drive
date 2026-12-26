@@ -1,10 +1,10 @@
 //! What a storage pool is, as data.
 //!
 //! A pool is a set of S3-compatible members described once and then spoken
-//! about by every federation crate: which members exist, what each one can
-//! honestly do, where a new object may go, how many copies a path keeps and
-//! which member holds the control objects. This crate owns that vocabulary and
-//! every rule that decides whether a description is honest.
+//! about by every pool crate: which members exist, what each one can honestly
+//! do, where a piece may go, which protection a path keeps and which member
+//! holds the control objects. This crate owns that vocabulary and every rule
+//! that decides whether a description is honest.
 //!
 //! It does no I/O: no database, no network, no clock. Anything that needs to
 //! know the time takes an `Instant` argument, and anything that needs to know
@@ -36,7 +36,6 @@ pub mod pool;
 pub mod protection;
 pub mod provenance;
 pub mod provider;
-pub mod replication;
 pub mod runtime;
 
 pub use capacity::{
@@ -65,8 +64,7 @@ pub use path::{
 };
 pub use placement::{
     Filter, FilterMask, PathRule, PieceCandidate, PieceDecision, PiecePlacement,
-    PiecePlacementRequest, PieceRole, Placement, PlacementCandidate, PlacementDecision,
-    PlacementError, PlacementPolicy, PlacementReason, PlacementRequest, RuleRef, SpreadAxis,
+    PiecePlacementRequest, PieceRole, PlacementError, PlacementPolicy, RuleRef, SpreadAxis,
     Strategy,
 };
 pub use pool::{Pool, default_reserved_prefix};
@@ -75,7 +73,4 @@ pub use provenance::{
     PIECE_ENDPOINT_DOMAIN, PIECE_KEY_DIGEST_DOMAIN, member_endpoint_fingerprint, piece_key_digest,
 };
 pub use provider::ProviderKind;
-pub use replication::{
-    OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,
-};
 pub use runtime::MemberRuntime;

@@ -33,7 +33,7 @@
 //! ```
 //!
 //! `balanced`'s 250-point "load" term is the complement of `free_norm`, because
-//! `PlacementCandidate` carries no used-bytes field: headroom is the only load
+//! `PieceCandidate` carries no used-bytes field: headroom is the only load
 //! signal the pool type allows, so the two terms weigh the same fact twice, at
 //! 85 % against 15 % for speed. That is what "spread by free space, avoid slow
 //! members" can honestly mean over these inputs.
@@ -55,15 +55,13 @@
 use std::cmp::Ordering;
 
 use s3drive_pool::{
-    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PieceCandidate,
-    PlacementCandidate, Strategy,
+    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PieceCandidate, Strategy,
 };
 
 /// One millionth: the scale every norm is expressed in.
 pub const SCORE_SCALE: u64 = 1_000_000;
 
-/// The facts the filters, the score and the tie-break read, shared by the
-/// object and the piece candidate shapes so the arithmetic has one home.
+/// The facts the filters, the score and the tie-break read.
 pub(crate) trait CandidateFacts {
     fn member_id(&self) -> &MemberId;
     fn health(&self) -> MemberHealth;
@@ -74,36 +72,6 @@ pub(crate) trait CandidateFacts {
     fn weight(&self) -> u32;
     fn latency_ema_micros(&self) -> Option<u32>;
     fn cost_micros_per_gib_month(&self) -> Option<u64>;
-}
-
-impl CandidateFacts for PlacementCandidate {
-    fn member_id(&self) -> &MemberId {
-        &self.id
-    }
-    fn health(&self) -> MemberHealth {
-        self.health
-    }
-    fn lifecycle(&self) -> MemberLifecycle {
-        self.lifecycle
-    }
-    fn free(&self) -> u64 {
-        self.free
-    }
-    fn max_object_bytes(&self) -> u64 {
-        self.max_object_bytes
-    }
-    fn conditional_writes(&self) -> ConditionalWriteSupport {
-        self.conditional_writes
-    }
-    fn weight(&self) -> u32 {
-        self.weight
-    }
-    fn latency_ema_micros(&self) -> Option<u32> {
-        self.latency_ema_micros
-    }
-    fn cost_micros_per_gib_month(&self) -> Option<u64> {
-        self.cost_micros_per_gib_month
-    }
 }
 
 impl CandidateFacts for PieceCandidate {
