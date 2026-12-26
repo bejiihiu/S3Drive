@@ -61,7 +61,7 @@ use super::schema::FORMAT_VERSION;
 /// control record carry the same rows, so they spell them the same way.
 pub(crate) use self::wire::JournalWire;
 
-pub use restore::snapshot_restore;
+pub use restore::{snapshot_check, snapshot_restore};
 
 /// How many journal rows the tail of a snapshot holds.
 ///

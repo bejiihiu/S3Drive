@@ -850,6 +850,145 @@ async fn a_snapshot_round_trips_through_the_control_area() {
     );
 }
 
+/// The reader a restore uses: the newest snapshot plus the verified records past its
+/// watermark, and the two ways a bucket can make it refuse.
+#[tokio::test]
+async fn read_for_restore_returns_the_snapshot_and_the_records_above_it() {
+    let bucket = FakeBucket::new();
+    let area = area(&bucket, "epoch-1");
+    let doc = SnapshotDoc {
+        format_version: 1,
+        epoch: "epoch-1".to_owned(),
+        pool: "test-pool".to_owned(),
+        membership_epoch: 1,
+        seq: 2,
+        members: Vec::new(),
+        objects: Vec::new(),
+        journal: vec![row(2, "a.txt", JournalOp::Place, JournalState::Committed)],
+    };
+    area.write_snapshot(&doc, CancellationToken::new())
+        .await
+        .unwrap();
+    for seq in 3..=4u64 {
+        let record = ControlRecord::new(
+            seq,
+            vec![row(seq, "a.txt", JournalOp::Place, JournalState::Committed)],
+        );
+        area.write_record(seq, &record, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    let reading = ControlArea::read_for_restore(
+        bucket.clone(),
+        "pool/.s3drive",
+        MacKey::new([7u8; 32]),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .expect("the bucket holds a snapshot");
+    assert_eq!(reading.snapshot, doc);
+    assert_eq!(
+        reading
+            .records
+            .iter()
+            .map(|record| record.seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4],
+        "only the records past the snapshot's watermark are read"
+    );
+
+    // the wrong key fails at the first record, not at the end of a partial restore
+    let error = ControlArea::read_for_restore(
+        bucket.clone(),
+        "pool/.s3drive",
+        MacKey::new([8u8; 32]),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, ControlError::ChainBroken { seq: 3 }),
+        "{error:?}"
+    );
+
+    // somebody without the key edits the last record: the reader names that seq
+    let key = area.record_key(4);
+    let stored = bucket.object(&key).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    body["rows"][0]["state"] = serde_json::Value::String("abandoned".to_owned());
+    bucket.put_external(&key, &serde_json::to_vec(&body).unwrap());
+    let error = ControlArea::read_for_restore(
+        bucket.clone(),
+        "pool/.s3drive",
+        MacKey::new([7u8; 32]),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, ControlError::ChainBroken { seq: 4 }),
+        "{error:?}"
+    );
+}
+
+/// No snapshot is an answer, not an empty restore: records carry journal rows, not
+/// the objects and copies a catalog is made of. A snapshot with nothing above it is
+/// the other half: the reader returns it with no records.
+#[tokio::test]
+async fn read_for_restore_needs_a_snapshot_and_tolerates_no_newer_records() {
+    let bucket = FakeBucket::new();
+    let area = area(&bucket, "epoch-1");
+    let record = ControlRecord::new(
+        1,
+        vec![row(1, "a.txt", JournalOp::Place, JournalState::Committed)],
+    );
+    area.write_record(1, &record, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        ControlArea::read_for_restore(
+            bucket.clone(),
+            "pool/.s3drive",
+            MacKey::new([7u8; 32]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "records without a snapshot cannot rebuild a catalog"
+    );
+
+    let doc = SnapshotDoc {
+        format_version: 1,
+        epoch: "epoch-1".to_owned(),
+        pool: "test-pool".to_owned(),
+        membership_epoch: 1,
+        seq: 5,
+        members: Vec::new(),
+        objects: Vec::new(),
+        journal: Vec::new(),
+    };
+    area.write_snapshot(&doc, CancellationToken::new())
+        .await
+        .unwrap();
+    let reading = ControlArea::read_for_restore(
+        bucket.clone(),
+        "pool/.s3drive",
+        MacKey::new([7u8; 32]),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .expect("the snapshot is there");
+    assert_eq!(reading.snapshot.seq, 5);
+    assert!(
+        reading.records.is_empty(),
+        "record 1 is below the watermark"
+    );
+}
+
 #[tokio::test]
 async fn a_cancelled_area_does_not_reach_the_member() {
     let bucket = FakeBucket::new();

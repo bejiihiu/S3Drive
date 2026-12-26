@@ -278,6 +278,18 @@ the pass makes is aborting a multipart upload the catalog owns and the
 member has already forgotten, because that upload cannot be completed and
 its parts are ours.
 
+The same decision table is what a restore from the bucket replays onto a
+rebuilt catalog. A mount writes one signed control record per committed
+operation to the control member's reserved prefix, chain-keyed from that
+member's sealed secret, and a snapshot on the configured interval and on a
+clean close. `pool catalog restore` reads the newest snapshot, checks its
+format, epoch and watermark against the verified records above it, rebuilds
+a fresh file, and settles each replayed row as the recovery pass would: a
+copy whose digest matches is adopted or committed, a digest that disagrees
+or a missing copy is refused (never adopted), and a record whose MAC or
+link fails stops the replay at its seq. A control member signed by the SDK
+chain has no sealed secret, so no key exists and no records were written.
+
 ## Bringing a bucket in: the three attach modes
 
 A pool assumes its members are empty, or hold nothing but the pool's own

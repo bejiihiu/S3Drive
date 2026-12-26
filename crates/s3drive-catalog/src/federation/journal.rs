@@ -693,6 +693,94 @@ pub fn rows_by_seq(conn: &Connection, seqs: &[u64]) -> Result<Vec<JournalRow>> {
     Ok(out)
 }
 
+/// One journal row at `seq`, when the catalog holds it.
+///
+/// # Errors
+///
+/// sqlite failures and [`FederationError::CorruptRow`] (wrapped) for a row whose op,
+/// state or counter is not readable.
+pub fn row_at(conn: &Connection, seq: u64) -> Result<Option<JournalRow>> {
+    let seq = fits_i64("seq", seq)?;
+    let mut statement = conn.prepare("SELECT * FROM journal WHERE seq = ?1")?;
+    let mut rows = statement.query(params![seq])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(JournalRow::from_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Stage a control record's journal row in a restored catalog at the row's own seq,
+/// as a fresh `pending` intent for the recovery pass's own settle decision to act on.
+///
+/// A snapshot a restore starts from stops at its watermark, so a row a control record
+/// above it carries is not in the file yet. The record says the operation committed on
+/// the machine that wrote it; the restored catalog has to prove the bytes are on their
+/// member before it may say the same, which is exactly what an open intent plus a
+/// settle is for. A seq that is already there (the snapshot tail caught the same
+/// intent) is left alone and answers `false`.
+///
+/// # Errors
+///
+/// the catalog's value refusals for a key or member id it cannot hold, and sqlite
+/// failures.
+pub fn stage_replay_row(tx: &Transaction<'_>, row: &JournalRow, now_ms: u64) -> Result<bool> {
+    let seq = fits_i64("seq", row.seq)?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM journal WHERE seq = ?1",
+            params![seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(false);
+    }
+    validate_key("object key", &row.object_key)?;
+    for member in [row.src_member.as_deref(), row.dst_member.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        validate_member_id(member)?;
+    }
+    for physical in [row.src_physical.as_deref(), row.dst_physical.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        validate_key("physical key", physical)?;
+    }
+    let expected = optional_fits("expected_version", row.expected_version)?;
+    let bytes = optional_fits("bytes", row.bytes)?;
+    let created = fits_i64("created_at_ms", row.created_at_ms)?;
+    let touched = fits_i64("touched_at_ms", now_ms)?;
+    tx.execute(
+        "INSERT INTO journal(seq, op, object_key, src_member, dst_member, src_physical,
+             dst_physical, expected_version, bytes, checksum, state, attempts,
+             created_at_ms, touched_at_ms, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
+        params![
+            seq,
+            row.op.as_str(),
+            row.object_key,
+            row.src_member,
+            row.dst_member,
+            row.src_physical,
+            row.dst_physical,
+            expected,
+            bytes,
+            row.checksum.as_ref().map(ToString::to_string),
+            JournalState::Pending.as_str(),
+            created,
+            touched,
+            row.detail,
+        ],
+    )?;
+    Ok(true)
+}
+
+fn optional_fits(field: &'static str, value: Option<u64>) -> Result<Option<i64>> {
+    value.map(|inner| fits_i64(field, inner)).transpose()
+}
+
 /// The intents still open for one object key, oldest first.
 ///
 /// This is the query a store asks before placing a second copy: two rows in the

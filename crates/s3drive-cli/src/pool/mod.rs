@@ -48,6 +48,7 @@ mod members;
 mod rebalance;
 mod rebuild;
 mod repair;
+mod restore;
 mod snapshot;
 mod status;
 mod store;
@@ -182,7 +183,7 @@ pub(crate) fn run_report_with(
             analytics::run(context, name.as_deref(), days, json)
         }
         PoolCommand::Member(command) => member::run(context, command, adapters),
-        PoolCommand::Catalog(command) => snapshot::run(context, command),
+        PoolCommand::Catalog(command) => snapshot::run(context, command, adapters),
         PoolCommand::Rebalance(args) => rebalance::run(context, &args, adapters),
         PoolCommand::Repair(args) => repair::run(context, &args, adapters),
         PoolCommand::Verify(args) => verify::run(context, &args, adapters),

@@ -53,10 +53,7 @@ pub fn snapshot_restore(
         });
     }
     let doc = snapshot_read(reader)?;
-    doc.check_format()?;
-    check_epoch(&doc, check)?;
-    check_against_records(&doc, check.records)?;
-    validate_doc(&doc)?;
+    snapshot_check(&doc, check)?;
 
     let mut catalog = PoolCatalog::open(path, PoolMeta::new(doc.pool.clone()), now_ms)?;
     match insert_doc(&mut catalog, &doc, now_ms) {
@@ -70,6 +67,25 @@ pub fn snapshot_restore(
             Err(error)
         }
     }
+}
+
+/// Every check [`snapshot_restore`] runs on a parsed document, without creating a
+/// file: the format, the epoch the caller expects, agreement with the control
+/// records, and every row rule.
+///
+/// A dry run calls this so "what would be restored" is the verdict the real restore
+/// would give, not a second opinion: a refused document leaves nothing behind because
+/// nothing was made yet.
+///
+/// # Errors
+///
+/// as [`snapshot_restore`], minus [`SnapshotError::TargetExists`] and
+/// [`SnapshotError::Malformed`].
+pub fn snapshot_check(doc: &SnapshotDoc, check: &RestoreCheck<'_>) -> Result<()> {
+    doc.check_format()?;
+    check_epoch(doc, check)?;
+    check_against_records(doc, check.records)?;
+    validate_doc(doc)
 }
 
 /// Every witness the caller has must name the document's epoch.

@@ -108,8 +108,11 @@
 //! - **a dead member costs the remote half, not the mount**: an unreachable member leaves
 //!   its intents open (and its bytes and claims intact) rather than failing the pass.
 
+mod replay;
 mod settle;
 mod sweep;
+
+pub use replay::{ReplayReport, replay};
 
 use std::collections::BTreeSet;
 

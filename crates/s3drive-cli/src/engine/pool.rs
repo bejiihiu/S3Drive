@@ -633,6 +633,100 @@ impl std::fmt::Display for AssemblyError {
 
 impl std::error::Error for AssemblyError {}
 
+/// The pool model, one adapter per member, and the chain key the control area
+/// needs — everything a pool is made of before its catalog file exists.
+///
+/// [`open`] builds it and then opens the catalog; a restore from the bucket builds
+/// it first so the control member's adapter can read the snapshot and records
+/// before the restored file exists, and hands the same fleet to [`assemble`]
+/// afterwards. One construction, two callers: a second builder would be a second
+/// way to read a member's keys.
+pub(crate) struct Fleet {
+    /// The pool's own model of the document.
+    pub(crate) pool: Pool,
+    /// One adapter per member, in document order.
+    pub(crate) members: Vec<Member>,
+    /// The chain key derived from the control member's sealed secret, when it has
+    /// one. `None` is the SDK-chain case the writer also keeps no records for.
+    pub(crate) chain_key: Option<MacKey>,
+}
+
+/// Build the fleet a pool's document describes: the pool model, one adapter per
+/// member and the control chain key.
+///
+/// # Errors
+///
+/// [`AssemblyError::Document`] when the document does not resolve into a pool,
+/// [`AssemblyError::Unavailable`] for a member adapter that will not configure or
+/// a control key file that will not open.
+pub(crate) fn fleet(
+    document: &PoolConfig,
+    config: &Config,
+    layout: &crate::engine::Layout,
+    adapters: &dyn Adapters,
+) -> Result<Fleet, AssemblyError> {
+    let pool = document
+        .to_pool()
+        .map_err(|error| AssemblyError::Document(error.to_string()))?;
+    let members = members(document, &pool, config, layout.root(), adapters)
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    let chain_key = control_chain_key(document, &pool, layout.root())
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    Ok(Fleet {
+        pool,
+        members,
+        chain_key,
+    })
+}
+
+/// Assemble the store over the catalog at `catalog_path`, from a fleet the caller
+/// already built.
+///
+/// # Errors
+///
+/// [`AssemblyError::Unavailable`] for a catalog that will not open, a placement
+/// policy the engine will not take, a store the builder refuses, or a namespace
+/// prefix this build refuses.
+pub(crate) fn assemble(
+    name: &str,
+    document: &PoolConfig,
+    catalog_path: PathBuf,
+    fleet: Fleet,
+    now_ms: u64,
+) -> Result<Assembly, AssemblyError> {
+    let managed =
+        pool_namespace().map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    let catalog = open_catalog(&catalog_path, name, now_ms)
+        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+    let capacity = Arc::new(Capacity::new(
+        Arc::clone(&catalog),
+        &fleet.pool,
+        limits_of(document),
+    ));
+    let paths = Arc::new(IndexPaths::new(&managed));
+    let store = build(
+        fleet.pool.clone(),
+        Arc::clone(&catalog),
+        Arc::clone(&capacity),
+        &fleet.members,
+        Arc::clone(&paths),
+        fleet.chain_key,
+        now_ms,
+    )
+    .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
+
+    Ok(Assembly {
+        catalog_path,
+        catalog,
+        limits: CapacitySource::limits(capacity.as_ref()),
+        pool: fleet.pool,
+        members: fleet.members,
+        capacity,
+        paths,
+        store: Arc::new(store),
+    })
+}
+
 /// Assemble a pool's store: the catalog, one adapter per member, the capacity
 /// view, the index resolver and the federated store over them.
 ///
@@ -656,49 +750,8 @@ pub(crate) fn open(
     now_ms: u64,
     adapters: &dyn Adapters,
 ) -> Result<Assembly, AssemblyError> {
-    let managed =
-        pool_namespace().map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
-    let pool = document
-        .to_pool()
-        .map_err(|error| AssemblyError::Document(error.to_string()))?;
-
-    let catalog_path = layout.pool_catalog(name);
-    let catalog = open_catalog(&catalog_path, name, now_ms)
-        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
-    let fleet = members(document, &pool, config, layout.root(), adapters)
-        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
-
-    let capacity = Arc::new(Capacity::new(
-        Arc::clone(&catalog),
-        &pool,
-        limits_of(document),
-    ));
-    let paths = Arc::new(IndexPaths::new(&managed));
-    // the off-machine copy needs a key only the operator has: derived from the control
-    // member's sealed secret, or absent when that member is signed by the SDK chain
-    let chain_key = control_chain_key(document, &pool, layout.root())
-        .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
-    let store = build(
-        pool.clone(),
-        Arc::clone(&catalog),
-        Arc::clone(&capacity),
-        &fleet,
-        Arc::clone(&paths),
-        chain_key,
-        now_ms,
-    )
-    .map_err(|error| AssemblyError::Unavailable(error.to_string()))?;
-
-    Ok(Assembly {
-        catalog_path,
-        catalog,
-        limits: CapacitySource::limits(capacity.as_ref()),
-        pool,
-        members: fleet,
-        capacity,
-        paths,
-        store: Arc::new(store),
-    })
+    let fleet = fleet(document, config, layout, adapters)?;
+    assemble(name, document, layout.pool_catalog(name), fleet, now_ms)
 }
 
 /// Build the store: one `ObjectStore` over the fleet, with the pool's own

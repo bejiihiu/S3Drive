@@ -477,8 +477,11 @@ fn a_snapshot_is_a_document_and_a_restore_rebuilds_the_catalog() {
         &context,
         PoolCommand::Catalog(CatalogCommand::Restore {
             name: "prod".to_owned(),
-            from: out,
+            from: Some(out),
+            from_bucket: false,
             into: Some(fresh.clone()),
+            dry_run: false,
+            force: false,
         }),
     )
     .unwrap();
@@ -522,8 +525,11 @@ fn a_restore_onto_a_diverged_journal_is_exit_24() {
         &context,
         PoolCommand::Catalog(CatalogCommand::Restore {
             name: "prod".to_owned(),
-            from: out,
+            from: Some(out),
+            from_bucket: false,
             into: None,
+            dry_run: false,
+            force: false,
         }),
     )
     .unwrap_err();
@@ -552,8 +558,11 @@ fn a_restore_onto_an_agreeing_catalog_is_refused_without_destroying_it() {
         &context,
         PoolCommand::Catalog(CatalogCommand::Restore {
             name: "prod".to_owned(),
-            from: out,
+            from: Some(out),
+            from_bucket: false,
             into: None,
+            dry_run: false,
+            force: false,
         }),
     )
     .unwrap_err();
