@@ -1,0 +1,18 @@
+[package]
+name = "s3drive-erasure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Systematic Reed-Solomon 4+2 erasure coding over six equal shards"
+
+[lints]
+workspace = true
+
+[dependencies]
+reed-solomon-simd = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+sha2 = { workspace = true }
