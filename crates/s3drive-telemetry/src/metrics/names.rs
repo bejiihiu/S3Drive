@@ -104,6 +104,45 @@ pub mod cli {
     pub const SCRAPES: &str = "s3drive_cli_scrapes_total";
 }
 
+/// Counters and one gauge from the chunk storage engine and its GC/mover.
+pub mod chunks {
+    /// Chunk writes that reached the members and came back.
+    pub const WRITES: &str = "s3drive_chunks_writes_total";
+    /// Chunk reads served to the caller.
+    pub const READS: &str = "s3drive_chunks_reads_total";
+    /// Payload bytes written as pieces.
+    pub const BYTES_WRITTEN: &str = "s3drive_chunks_bytes_written_total";
+    /// Payload bytes read back from pieces.
+    pub const BYTES_READ: &str = "s3drive_chunks_bytes_read_total";
+    /// Chunk writes that reused an existing chunk by checksum instead of uploading.
+    pub const REUSED: &str = "s3drive_chunks_reused_total";
+    /// 1 MiB block cache hits.
+    pub const BLOCK_CACHE_HITS: &str = "s3drive_chunks_block_cache_hits_total";
+    /// 1 MiB block cache misses that went to a piece.
+    pub const BLOCK_CACHE_MISSES: &str = "s3drive_chunks_block_cache_misses_total";
+    /// Erasure encodes (4+2 shard sets produced).
+    pub const ERASURE_ENCODES: &str = "s3drive_chunks_erasure_encodes_total";
+    /// Erasure reconstructions (degraded reads rebuilt from shards).
+    pub const ERASURE_RECONSTRUCTS: &str = "s3drive_chunks_erasure_reconstructs_total";
+    /// Digest or size mismatches caught on read/write.
+    pub const INTEGRITY_FAILURES: &str = "s3drive_chunks_integrity_failures_total";
+    /// Chunk transactions settled, by `outcome` label (`labels::OUTCOME`).
+    pub const TRANSACTIONS: &str = "s3drive_chunks_transactions_total";
+    /// Chunks deleted by a GC sweep.
+    pub const GC_DELETED: &str = "s3drive_chunks_gc_deleted_total";
+    /// Piece bytes freed by GC.
+    pub const GC_BYTES_FREED: &str = "s3drive_chunks_gc_bytes_freed_total";
+    /// Chunks currently marked as GC candidates. A gauge: the candidate set
+    /// grows and shrinks, so the honest reading is "how many right now".
+    pub const GC_CANDIDATES: &str = "s3drive_chunks_gc_candidates";
+    /// Piece bytes moved by the rebalancer.
+    pub const REBALANCE_BYTES_MOVED: &str = "s3drive_chunks_rebalance_bytes_moved_total";
+    /// Manifest fetches from the control member.
+    pub const MANIFEST_FETCHES: &str = "s3drive_chunks_manifest_fetches_total";
+    /// Manifest failures (decode, hash mismatch, control-plane refusal).
+    pub const MANIFEST_ERRORS: &str = "s3drive_chunks_manifest_errors_total";
+}
+
 /// Label keys. Values are documented on the enums that produce them.
 pub mod labels {
     /// Kind of failure, see `ErrorClass`.
@@ -152,6 +191,23 @@ mod tests {
             updater::APPLIED,
             updater::ROLLBACKS,
             cli::SCRAPES,
+            chunks::WRITES,
+            chunks::READS,
+            chunks::BYTES_WRITTEN,
+            chunks::BYTES_READ,
+            chunks::REUSED,
+            chunks::BLOCK_CACHE_HITS,
+            chunks::BLOCK_CACHE_MISSES,
+            chunks::ERASURE_ENCODES,
+            chunks::ERASURE_RECONSTRUCTS,
+            chunks::INTEGRITY_FAILURES,
+            chunks::TRANSACTIONS,
+            chunks::GC_DELETED,
+            chunks::GC_BYTES_FREED,
+            chunks::GC_CANDIDATES,
+            chunks::REBALANCE_BYTES_MOVED,
+            chunks::MANIFEST_FETCHES,
+            chunks::MANIFEST_ERRORS,
         ]
     }
 
@@ -178,6 +234,7 @@ mod tests {
             fs::METADATA_SECONDS,
             fs::UPLOAD_QUEUE_DEPTH,
             fs::UPLOADS_ACTIVE,
+            chunks::GC_CANDIDATES,
         ]
     }
 
@@ -204,6 +261,38 @@ mod tests {
             all_names().contains(&cache::WRITE_FAILURES),
             "{} is declared but not listed in all_names()",
             cache::WRITE_FAILURES
+        );
+    }
+
+    /// The chunk names are one closed family under `s3drive_chunks_`. Every
+    /// name in §5.15 has its own constant, the gauges are here by identity,
+    /// and no constant borrows another family's prefix.
+    #[test]
+    fn chunk_names_are_one_family_with_listed_gauges() {
+        let chunk_names: Vec<&'static str> = all_names()
+            .into_iter()
+            .filter(|name| name.starts_with("s3drive_chunks_"))
+            .collect();
+        assert_eq!(
+            chunk_names.len(),
+            17,
+            "the chunk family has 17 names: {chunk_names:?}"
+        );
+        for name in &chunk_names {
+            let gauge = *name == chunks::GC_CANDIDATES;
+            assert_eq!(
+                name.ends_with("_total"),
+                !gauge,
+                "{name} is listed with the wrong counter/gauge shape"
+            );
+        }
+        assert_eq!(
+            chunk_names
+                .iter()
+                .filter(|name| !name.ends_with("_total"))
+                .count(),
+            1,
+            "GC_CANDIDATES is the one gauge in the chunk family"
         );
     }
 }
