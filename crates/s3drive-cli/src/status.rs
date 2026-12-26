@@ -5,6 +5,10 @@
 //! configuration document, the service, the cache directory. The `engine`
 //! block is what a mount leaves on disk -- journal, staging, conflicts, cache
 //! shard -- read without opening an engine (see [`crate::engine_state`]). The
+//! `pool` block is the chunk-aware pool report from [`crate::pool::status`]:
+//! the members, Logical/Unique/Physical/Allocation, chunks/pieces/generations,
+//! open transactions, GC candidates and declared domains, all read from the
+//! local pool catalog without a mount (see [`pool`]).
 //! Everything a probe cannot learn is printed as unknown rather than guessed
 //! at, and every failure of the engine block is reported in place: only an
 //! invalid configuration document or an unusable name argument makes `status`
@@ -25,6 +29,8 @@ use crate::engine_state::{self, STATUS_SCHEMA};
 use crate::error::CliError;
 use crate::presence::Presence;
 
+pub mod pool;
+
 /// The whole document `status --json` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
@@ -38,6 +44,9 @@ pub struct StatusReport {
     pub cache: CacheLine,
     /// One block per mount, sorted by name.
     pub engine: Vec<engine_state::MountState>,
+    /// The pool the document describes, when it describes one and the name
+    /// asked for it; `null` otherwise.
+    pub pool: Option<crate::pool::status::StatusReport>,
 }
 
 /// How the configuration document read.
@@ -91,8 +100,10 @@ pub struct CacheLine {
 /// Build the report. Fails on an invalid configuration document and on a name
 /// no mount (and no pool) answers to; everything else is reported inline.
 ///
-/// `data_dir` and `now_ms` are kept on the signature for the pool block, which the
-/// chunk-aware status rebuild reads from the catalog.
+/// `data_dir` is where `pools/<pool>/catalog.db` lives -- the pool block reads
+/// it there, the same file a mount would open. `now_ms` is an argument because
+/// the age of a provider figure and which intents count as stale are part of
+/// the report and a test cannot wait for a clock.
 ///
 /// # Errors
 ///
@@ -101,10 +112,10 @@ pub struct CacheLine {
 pub fn collect(
     config_path: &Path,
     layout: &Layout,
-    _data_dir: &Path,
+    data_dir: &Path,
     service: &ServiceManager,
     only: Option<&str>,
-    _now_ms: u64,
+    now_ms: u64,
 ) -> Result<StatusReport, CliError> {
     let config = match config::load(config_path) {
         Ok(config) => config,
@@ -120,6 +131,7 @@ pub fn collect(
                 service: service_line(service),
                 cache: cache_line(&resolve_root(None, None)),
                 engine: Vec::new(),
+                pool: None,
             });
         }
         Err(error) => return Err(error),
@@ -132,6 +144,7 @@ pub fn collect(
         service: service_line(service),
         cache: cache_line(&resolve_root(None, Some(&config.cache.directory))),
         engine: engine_states(&config, layout, &names),
+        pool: pool_block(&config, data_dir, only, now_ms),
     })
 }
 
@@ -205,6 +218,22 @@ fn mount_names(config: &Config, only: Option<&str>) -> Result<Vec<String>, CliEr
         ),
         None => format!("no mount named {name:?}; configured: {mounts}"),
     }))
+}
+
+/// The pool block, when the document has a pool and the name asked for it.
+/// Reading a pool catalog costs a pass over the chunk tables, so a `status`
+/// for one mount by name does not do it.
+fn pool_block(
+    config: &Config,
+    data_dir: &Path,
+    only: Option<&str>,
+    now_ms: u64,
+) -> Option<crate::pool::status::StatusReport> {
+    let pool = config.pool.as_ref()?;
+    if only.is_some_and(|name| name != pool.name) {
+        return None;
+    }
+    Some(pool::collect(pool, data_dir, now_ms))
 }
 
 fn engine_states(
@@ -331,6 +360,10 @@ pub fn render(report: &StatusReport) -> String {
     }
 
     out.push_str(&format!("cache:    {}\n", cache_text(&report.cache)));
+
+    if let Some(pool) = &report.pool {
+        out.push_str(&crate::pool::status::text(pool, false));
+    }
 
     for state in &report.engine {
         out.push_str(&format!("engine:   {}\n", state.mount));

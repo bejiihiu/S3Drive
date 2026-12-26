@@ -82,7 +82,8 @@ fn status_reports_chunk_numbers_domains_and_rules() {
 
     let text = status(&world.context, true, false);
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["schema"], 2);
+    assert_eq!(json["schema"], 3);
+    assert_eq!(json["state"], "healthy");
     assert_eq!(json["pool"]["name"], "prod");
     assert_eq!(json["pool"]["chunk_size"], 4 << 20);
     assert_eq!(json["pool"]["default_protection"], "single");

@@ -286,7 +286,11 @@ fn the_json_document_parses_and_carries_the_same_fields() {
     assert!(text.ends_with("}\n"), "{text}");
 
     let document: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(document["schema"], serde_json::json!(1));
+    assert_eq!(document["schema"], serde_json::json!(2));
+    assert!(
+        document["pool"].is_null(),
+        "a document with no [pool] prints null, not an empty block: {document}"
+    );
     assert_eq!(document["config"]["state"], serde_json::json!("ok"));
     assert_eq!(
         document["config"]["mounts"][0]["name"],
@@ -387,6 +391,7 @@ fn a_degraded_cache_and_stale_staging_read_the_way_the_doctor_says_them() {
             problem: None,
         },
         engine: vec![state],
+        pool: None,
     };
 
     let text = render(&report);
@@ -444,4 +449,232 @@ fn a_cache_directory_that_cannot_be_read_is_unknown_and_not_fatal() {
     std::fs::write(root.join("cache"), b"not a directory").unwrap();
     let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
     assert!(text.contains("engine:   production"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// the chunk-aware pool block
+// ---------------------------------------------------------------------------
+
+use crate::pool::fixtures::{World, chunk_document};
+
+fn pool_status_at(world: &World, only: Option<&str>) -> (String, serde_json::Value) {
+    let layout = Layout::under(world.context.data_dir.clone());
+    let text = report(
+        &world.context.config_path,
+        &layout,
+        &world.context.data_dir,
+        &running(),
+        only,
+        NOW,
+    )
+    .unwrap();
+    let json_text = report_json(
+        &world.context.config_path,
+        &layout,
+        &world.context.data_dir,
+        &running(),
+        only,
+        NOW,
+    )
+    .unwrap();
+    assert!(json_text.ends_with("}\n"), "{json_text}");
+    (text, serde_json::from_str(&json_text).unwrap())
+}
+
+#[test]
+fn status_carries_the_chunk_pool_block_in_text_and_json() {
+    let mut world = World::new(
+        "status-pool",
+        &chunk_document("mirror-2", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    let (text, json) = pool_status_at(&world, None);
+    assert!(text.contains("pool:     prod"), "{text}");
+    assert!(text.contains("state:    healthy"), "{text}");
+    assert!(
+        text.contains(
+            "usage:    logical 1.0 MiB, unique 1.0 MiB, data 2.0 MiB, parity 0 B, physical 2.0 MiB"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 file, 1 chunks, 2 pieces, 1 generations"),
+        "{text}"
+    );
+    assert!(text.contains("alloc:"), "{text}");
+    assert!(
+        text.contains("domains:  provider:aws (aws); provider:r2 (r2)"),
+        "{text}"
+    );
+    assert!(text.contains("healthy/attached"), "{text}");
+    assert!(text.contains("journal_behind not measured"), "{text}");
+    assert!(
+        text.contains("engine:   work"),
+        "the mount block of the same document still runs: {text}"
+    );
+
+    assert_eq!(json["schema"], 2);
+    let pool = &json["pool"];
+    assert_eq!(pool["schema"], 3);
+    assert_eq!(pool["state"], "healthy");
+    assert_eq!(pool["reasons"].as_array().unwrap().len(), 0);
+    assert_eq!(pool["pool"]["name"], "prod");
+    assert_eq!(pool["pool"]["chunk_size"], 4 << 20);
+    assert_eq!(pool["pool"]["default_protection"], "mirror-2");
+    assert_eq!(pool["catalog"]["schema_version"], 3);
+    assert_eq!(pool["catalog"]["format_version"], 3);
+    assert!(pool["catalog"]["problem"].is_null());
+    assert_eq!(pool["usage"]["logical"], 1 << 20);
+    assert_eq!(pool["usage"]["unique"], 1 << 20);
+    assert_eq!(pool["usage"]["data_stored"], 2 << 20);
+    assert_eq!(pool["usage"]["parity_stored"], 0);
+    assert_eq!(pool["usage"]["physical"], 2 << 20);
+    assert_eq!(pool["usage"]["files"], 1);
+    assert_eq!(pool["usage"]["chunks"], 1);
+    assert_eq!(pool["usage"]["pieces"], 2);
+    assert_eq!(pool["usage"]["generations"], 1);
+    assert_eq!(pool["usage"]["open_transactions"], 0);
+    assert_eq!(pool["usage"]["open_piece_intents"], 0);
+    assert_eq!(pool["usage"]["stale_piece_intents"], 0);
+    assert_eq!(pool["usage"]["stale_transactions"], 0);
+    assert_eq!(pool["usage"]["gc_candidates"], 0);
+    assert!(pool["usage"]["journal_behind"].is_null());
+    assert_eq!(pool["allocation"]["protection"], "mirror-2");
+    assert_eq!(pool["allocation"]["declared_domains"], 2);
+    assert_eq!(pool["allocation"]["total"], 100 * (1_u64 << 30));
+    assert_eq!(pool["domains"].as_array().unwrap().len(), 2);
+    assert_eq!(pool["members"][0]["health"], "healthy");
+    assert_eq!(pool["members"][0]["lifecycle"], "attached");
+    world.close_and_drop();
+}
+
+#[test]
+fn a_pool_without_a_catalog_is_not_measured_and_never_zero() {
+    let root = tree("pool-absent");
+    let path = config_with(&root, &crate::pool::fixtures::pool_document());
+    let layout = Layout::under(&root);
+    let text = report(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
+    assert!(text.contains("pool:     prod"), "{text}");
+    assert!(text.contains("state:    not measured"), "{text}");
+    assert!(text.contains("never mounted the pool"), "{text}");
+    assert!(text.contains("not created yet"), "{text}");
+    assert!(text.contains("usage:    not measured"), "{text}");
+    assert!(!text.contains("0 B"), "no invented zero: {text}");
+
+    let json_text = report_json(&path, &layout, &data_dir(&root), &running(), None, NOW).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(json["schema"], 2);
+    assert_eq!(json["pool"]["state"], "not measured");
+    assert_eq!(json["pool"]["catalog"]["present"], false);
+    assert!(json["pool"]["usage"].is_null());
+    assert!(json["pool"]["allocation"]["free"].is_null());
+}
+
+#[test]
+fn a_v2_catalog_is_a_problem_on_the_block_not_a_failed_status() {
+    let root = tree("pool-v2");
+    let path = config_with(&root, &crate::pool::fixtures::pool_document());
+    let data = data_dir(&root);
+    let catalog = data.join("pools/prod/catalog.db");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&catalog).unwrap();
+    conn.pragma_update(None, "user_version", 2i64).unwrap();
+    drop(conn);
+    let layout = Layout::under(&root);
+    let text = report(&path, &layout, &data, &running(), None, NOW).unwrap();
+    assert!(text.contains("state:    not measured"), "{text}");
+    assert!(text.contains("pool migrate"), "{text}");
+    assert!(text.contains("unreadable"), "{text}");
+
+    let json_text = report_json(&path, &layout, &data, &running(), None, NOW).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(json["pool"]["catalog"]["present"], true);
+    let problem = json["pool"]["catalog"]["problem"].as_str().unwrap();
+    assert!(problem.contains("pool migrate"), "{problem}");
+    assert!(json["pool"]["usage"].is_null());
+}
+
+#[test]
+fn the_pool_name_shows_the_pool_and_a_mount_name_omits_it() {
+    let mut world = World::new(
+        "status-pool-name",
+        &chunk_document("single", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    let layout = Layout::under(world.context.data_dir.clone());
+    let text = report(
+        &world.context.config_path,
+        &layout,
+        &world.context.data_dir,
+        &running(),
+        Some("prod"),
+        NOW,
+    )
+    .unwrap();
+    assert!(text.contains("pool:     prod"), "{text}");
+    assert!(!text.contains("engine:   work"), "{text}");
+
+    let json_text = report_json(
+        &world.context.config_path,
+        &layout,
+        &world.context.data_dir,
+        &running(),
+        Some("work"),
+        NOW,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert!(
+        json["pool"].is_null(),
+        "a mount named does not read the pool: {json}"
+    );
+    assert_eq!(json["engine"][0]["mount"], "work");
+    world.close_and_drop();
+}
+
+#[test]
+fn a_degraded_member_and_stale_open_work_show_up_as_state_and_reasons() {
+    let mut world = World::new(
+        "status-pool-degraded",
+        &chunk_document("single", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute("UPDATE members SET health = 'degraded' WHERE id = 'r2'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO piece_journal
+             (op, chunk_id, piece_index, bytes, checksum, state, attempts, created_at_ms, touched_at_ms)
+             VALUES ('write_piece', 'deadbeef', 0, 10, 'sha256:x', 'pending', 0, ?1, ?1)",
+            [i64::try_from(NOW - 3_600_000).unwrap()],
+        )
+        .unwrap();
+    }
+    let (text, json) = pool_status_at(&world, None);
+    assert!(text.contains("state:    degraded"), "{text}");
+    assert!(text.contains("member r2: degraded/attached"), "{text}");
+    assert!(
+        text.contains("1 open piece intent is untouched for over 1m"),
+        "{text}"
+    );
+    assert!(text.contains("1 stale (> 1m)"), "{text}");
+    assert!(text.contains("oldest open 1h 0m"), "{text}");
+    assert_eq!(json["pool"]["state"], "degraded");
+    let reasons = json["pool"]["reasons"].as_array().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("member r2")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("piece intent")),
+        "{reasons:?}"
+    );
+    assert_eq!(json["pool"]["usage"]["stale_piece_intents"], 1);
+    assert_eq!(json["pool"]["usage"]["open_piece_intents"], 1);
+    world.close_and_drop();
 }

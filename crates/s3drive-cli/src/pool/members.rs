@@ -84,7 +84,7 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
     let pool = pool_of_document(context, name)?;
     let path = context.catalog_path(&pool.name);
     let facts = match Catalog::open(&path)? {
-        Some(catalog) => Some(catalog.facts()?),
+        Some(catalog) => Some(catalog.facts(context.now_ms)?),
         None => None,
     };
     let numbers: BTreeMap<String, MemberNumbers> =

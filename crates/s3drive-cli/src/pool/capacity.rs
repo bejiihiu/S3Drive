@@ -302,7 +302,7 @@ pub(crate) fn run(
     let pool = pool_of_document(context, name)?;
     let path = context.catalog_path(&pool.name);
     let facts = match catalog::Catalog::open(&path)? {
-        Some(catalog) => Some(catalog.facts()?),
+        Some(catalog) => Some(catalog.facts(context.now_ms)?),
         None => None,
     };
     let lines = lines(&pool, facts.as_ref(), context.now_ms)?;

@@ -32,9 +32,17 @@ use super::catalog::{Catalog, Facts};
 use super::{Context, Report, bytes_of, pool_of_document, shown};
 use crate::error::CliError;
 
-/// The schema version `--json` prints. Two: the chunk model replaced the
-/// whole-object numbers.
-pub const STATUS_SCHEMA: u32 = 2;
+/// The schema version `--json` prints. Three: the chunk model replaced the
+/// whole-object numbers, and this report carries the degraded state and the
+/// stale-journal counts beside them.
+pub const STATUS_SCHEMA: u32 = 3;
+
+/// The healthy state word, shared by both status screens.
+pub(crate) const HEALTHY: &str = "healthy";
+/// Something in the pool wants a look; [`StatusReport::reasons`] says what.
+pub(crate) const DEGRADED: &str = "degraded";
+/// There is no catalog, or it could not be read: no figure was measured.
+pub(crate) const UNMEASURED: &str = "not measured";
 
 /// The pool as the document states it, plus its chunk policy.
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +82,8 @@ pub struct CatalogLine {
     pub epoch: Option<String>,
     /// the highest committed journal seq.
     pub seq: Option<u64>,
+    /// why the catalog could not be read, when it is there and unusable.
+    pub problem: Option<String>,
 }
 
 /// The chunk catalog's own numbers.
@@ -101,6 +111,10 @@ pub struct ChunkBlock {
     pub open_transactions: u64,
     /// non-terminal piece journal intents (all four ops).
     pub open_piece_intents: u64,
+    /// open piece intents untouched for longer than a minute.
+    pub stale_piece_intents: u64,
+    /// open chunk transactions untouched for longer than a minute.
+    pub stale_transactions: u64,
     /// open chunk multipart uploads.
     pub pending_uploads: u64,
     /// open `move_piece` intents.
@@ -111,6 +125,14 @@ pub struct ChunkBlock {
     pub gc_candidate_bytes: u64,
     /// members whose health is not `healthy`.
     pub degraded_members: u16,
+    /// age of the oldest open piece intent or chunk transaction, ms.
+    pub oldest_open_age_ms: Option<u64>,
+    /// age of the oldest marked GC candidate, ms.
+    pub gc_oldest_marked_age_ms: Option<u64>,
+    /// how far the control journal is behind; an in-process counter of the
+    /// store (`ChunkStore::close`), not observable by a one-shot report, so
+    /// always `null` here rather than a fabricated zero.
+    pub journal_behind: Option<u32>,
 }
 
 /// The pool's four numbers, and the sentences that keep them honest.
@@ -167,6 +189,10 @@ pub struct RuleLine {
 pub struct StatusReport {
     /// version of this schema.
     pub schema: u32,
+    /// `healthy`, `degraded` or `not measured`.
+    pub state: String,
+    /// why the state is not `healthy`, one reason per line.
+    pub reasons: Vec<String>,
     /// the pool.
     pub pool: PoolLine,
     /// the catalog file.
@@ -195,10 +221,10 @@ pub(crate) fn run(
     let pool = pool_of_document(context, name)?;
     let path = context.catalog_path(&pool.name);
     let facts = match Catalog::open(&path)? {
-        Some(catalog) => Some(catalog.facts()?),
+        Some(catalog) => Some(catalog.facts(context.now_ms)?),
         None => None,
     };
-    let report = build(context, &pool, facts.as_ref(), &path)?;
+    let report = build(context, &pool, facts.as_ref(), None, &path)?;
 
     if json {
         return Ok(Report::done(super::json(&report)?));
@@ -206,10 +232,30 @@ pub(crate) fn run(
     Ok(Report::done(text(&report, verbose)))
 }
 
+/// The report from already-read facts (or the reason there are none).
+///
+/// Shared by `pool status` and the pool block of `s3drive status`, so the two
+/// screens cannot disagree about a number, a state or a reason.
+pub(crate) fn report(
+    pool: &PoolConfig,
+    facts: Option<&Facts>,
+    catalog_problem: Option<String>,
+    path: &std::path::Path,
+    now_ms: u64,
+) -> Result<StatusReport, CliError> {
+    let context = Context {
+        config_path: std::path::PathBuf::new(),
+        data_dir: std::path::PathBuf::new(),
+        now_ms,
+    };
+    build(&context, pool, facts, catalog_problem, path)
+}
+
 fn build(
     context: &Context,
     pool: &PoolConfig,
     facts: Option<&Facts>,
+    catalog_problem: Option<String>,
     path: &std::path::Path,
 ) -> Result<StatusReport, CliError> {
     let lines = capacity::lines(pool, facts, context.now_ms)?;
@@ -239,9 +285,13 @@ fn build(
     let allocation = capacity::allocation_of(pool, totals.as_ref(), pool_total);
     let policy = ChunkPolicy::from_section(&pool.chunks);
     let protection = capacity::protection_label(policy.protection);
+    let (state, reasons) = state_of(facts, catalog_problem.as_deref());
+    let present = facts.is_some() || catalog_problem.is_some();
 
     Ok(StatusReport {
         schema: STATUS_SCHEMA,
+        state,
+        reasons,
         pool: PoolLine {
             name: pool.name.clone(),
             drive_letter: pool.normalized_drive_letter(),
@@ -255,11 +305,12 @@ fn build(
         },
         catalog: CatalogLine {
             path: shown(path),
-            present: facts.is_some(),
+            present,
             schema_version: facts.map(|facts| facts.schema_version),
             format_version: facts.map(|facts| facts.format_version),
             epoch: facts.map(|facts| facts.epoch.clone()),
             seq: facts.map(|facts| facts.seq),
+            problem: catalog_problem,
         },
         usage: facts.map(usage_block),
         capacity: CapacityBlock {
@@ -314,11 +365,68 @@ fn usage_block(facts: &Facts) -> ChunkBlock {
         generations: facts.generations,
         open_transactions: facts.open_transactions,
         open_piece_intents: facts.open_piece_intents,
+        stale_piece_intents: facts.stale_intents,
+        stale_transactions: facts.stale_transactions,
         pending_uploads: analytics.pending_uploads,
         pending_migrations: analytics.pending_migrations,
         gc_candidates: facts.gc_candidates,
         gc_candidate_bytes: facts.gc_candidate_bytes,
         degraded_members: analytics.degraded_members,
+        oldest_open_age_ms: facts.oldest_open_age_ms,
+        gc_oldest_marked_age_ms: facts.gc_oldest_marked_age_ms,
+        // the store's in-process counter; a one-shot report cannot read it
+        journal_behind: None,
+    }
+}
+
+/// `healthy`, `degraded` or `not measured`, with the reasons beside it.
+///
+/// Nothing here invents a state: a pool with no catalog is `not measured`
+/// (the reason says why), a member whose recorded health is not `healthy` or
+/// an open piece intent/transaction older than the recovery grace is
+/// `degraded`, and everything else that measured clean is `healthy`.
+fn state_of(facts: Option<&Facts>, catalog_problem: Option<&str>) -> (String, Vec<String>) {
+    let Some(facts) = facts else {
+        let reason = catalog_problem.map_or_else(
+            || "this machine has never mounted the pool, so nothing was measured".to_owned(),
+            |problem| problem.to_owned(),
+        );
+        return (UNMEASURED.to_owned(), vec![reason]);
+    };
+    let mut reasons = Vec::new();
+    for row in &facts.members {
+        if row.health != HEALTHY {
+            reasons.push(format!(
+                "member {}: {}/{}",
+                row.id, row.health, row.lifecycle
+            ));
+        }
+    }
+    let grace = crate::engine_state::human_age(crate::pool::catalog::INTENT_GRACE_MS / 1_000);
+    if facts.stale_intents > 0 {
+        reasons.push(if facts.stale_intents == 1 {
+            format!("1 open piece intent is untouched for over {grace}")
+        } else {
+            format!(
+                "{} open piece intents are untouched for over {grace}",
+                facts.stale_intents
+            )
+        });
+    }
+    if facts.stale_transactions > 0 {
+        reasons.push(if facts.stale_transactions == 1 {
+            format!("1 open chunk transaction is untouched for over {grace}")
+        } else {
+            format!(
+                "{} open chunk transactions are untouched for over {grace}",
+                facts.stale_transactions
+            )
+        });
+    }
+    if reasons.is_empty() {
+        (HEALTHY.to_owned(), Vec::new())
+    } else {
+        (DEGRADED.to_owned(), reasons)
     }
 }
 
@@ -361,7 +469,7 @@ fn domains_of(pool: &PoolConfig) -> Vec<DomainLine> {
         .collect()
 }
 
-fn text(report: &StatusReport, verbose: bool) -> String {
+pub(crate) fn text(report: &StatusReport, verbose: bool) -> String {
     let member_word = if report.pool.members == 1 {
         "member"
     } else {
@@ -381,6 +489,14 @@ fn text(report: &StatusReport, verbose: bool) -> String {
         report.pool.consistency,
         enabled_word
     );
+    if report.state == HEALTHY {
+        out.push_str("state:    healthy\n");
+    } else {
+        out.push_str(&format!("state:    {}\n", report.state));
+        for reason in &report.reasons {
+            out.push_str(&format!("          {reason}\n"));
+        }
+    }
     out.push_str(&format!(
         "chunks:   {} chunks, {} protection, dedup {}; {} rule(s)\n",
         crate::cache::human_bytes(report.pool.chunk_size),
@@ -389,18 +505,25 @@ fn text(report: &StatusReport, verbose: bool) -> String {
         report.rules.len()
     ));
 
-    match (report.catalog.present, report.catalog.seq) {
-        (false, _) => out.push_str(&format!(
-            "catalog:  {} (not created yet: this machine has never mounted the pool)\n",
+    if let Some(problem) = &report.catalog.problem {
+        out.push_str(&format!(
+            "catalog:  {} (unreadable: {problem})\n",
             report.catalog.path
-        )),
-        (true, seq) => out.push_str(&format!(
-            "catalog:  {} (schema v{}, format {}, seq {})\n",
-            report.catalog.path,
-            report.catalog.schema_version.unwrap_or(0),
-            report.catalog.format_version.unwrap_or(0),
-            seq.unwrap_or(0)
-        )),
+        ));
+    } else {
+        match (report.catalog.present, report.catalog.seq) {
+            (false, _) => out.push_str(&format!(
+                "catalog:  {} (not created yet: this machine has never mounted the pool)\n",
+                report.catalog.path
+            )),
+            (true, seq) => out.push_str(&format!(
+                "catalog:  {} (schema v{}, format {}, seq {})\n",
+                report.catalog.path,
+                report.catalog.schema_version.unwrap_or(0),
+                report.catalog.format_version.unwrap_or(0),
+                seq.unwrap_or(0)
+            )),
+        }
     }
 
     match &report.usage {
@@ -422,12 +545,36 @@ fn text(report: &StatusReport, verbose: bool) -> String {
                 usage.pieces,
                 usage.generations,
             ));
+            let stale = usage.stale_piece_intents + usage.stale_transactions;
+            let mut tail = String::new();
+            if stale > 0 {
+                tail.push_str(&format!(
+                    ", {stale} stale (> {})",
+                    crate::engine_state::human_age(crate::pool::catalog::INTENT_GRACE_MS / 1_000)
+                ));
+            }
+            if let Some(age) = usage.oldest_open_age_ms {
+                tail.push_str(&format!(
+                    ", oldest open {}",
+                    crate::engine_state::human_age(age / 1_000)
+                ));
+            }
             out.push_str(&format!(
-                "journal:  {} open transaction(s), {} open piece intent(s), {} pending migration(s)\n",
-                usage.open_transactions, usage.open_piece_intents, usage.pending_migrations,
+                "journal:  {} open transaction(s), {} open piece intent(s), {} pending migration(s){tail}; \
+                 journal_behind not measured (in-process counter of a running mount)\n",
+                usage.open_transactions,
+                usage.open_piece_intents,
+                usage.pending_migrations,
             ));
+            let mut gc_tail = String::new();
+            if let Some(age) = usage.gc_oldest_marked_age_ms {
+                gc_tail.push_str(&format!(
+                    ", oldest marked {}",
+                    crate::engine_state::human_age(age / 1_000)
+                ));
+            }
             out.push_str(&format!(
-                "gc:       {} candidate(s) ({} estimated), {} pending upload(s), {} degraded member(s)\n",
+                "gc:       {} candidate(s) ({} estimated{gc_tail}), {} pending upload(s), {} degraded member(s)\n",
                 usage.gc_candidates,
                 crate::cache::human_bytes(usage.gc_candidate_bytes),
                 usage.pending_uploads,

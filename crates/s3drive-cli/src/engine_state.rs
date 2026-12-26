@@ -38,7 +38,10 @@ use crate::engine::{self, Layout};
 
 /// Version of the JSON document `s3drive status --json` prints. Bumped when a
 /// field changes meaning, never for a new optional field.
-pub const STATUS_SCHEMA: u32 = 1;
+///
+/// Two: the `pool` block came back on the chunk model (chunk numbers, state
+/// and reasons, degradation from members and stale open work).
+pub const STATUS_SCHEMA: u32 = 2;
 
 /// Staged bytes untouched for this long count as abandoned, not in flight.
 pub const STALE_STAGING: Duration = Duration::from_secs(24 * 60 * 60);
