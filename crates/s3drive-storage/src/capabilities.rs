@@ -27,6 +27,14 @@ impl ConditionalWriteSupport {
 /// Provider capabilities for one endpoint/bucket pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
+    /// Conditional-write support (`If-Match` / `If-None-Match`) on
+    /// `PutObject` / `CompleteMultipartUpload`.
+    ///
+    /// This says nothing about guarded deletes: `DeleteObject` with
+    /// `If-Match` is a separate axis, answered by
+    /// [`ObjectStore::conditional_delete`](crate::ObjectStore::conditional_delete)
+    /// (default `Unknown`). Treating the write answer as a delete answer
+    /// would send a looking-guarded delete to an endpoint that may ignore it.
     pub conditional_writes: ConditionalWriteSupport,
     /// Whether `CompleteMultipartUpload` honours the same condition headers a
     /// plain put does. Some endpoints accept `If-None-Match` on `PutObject`
