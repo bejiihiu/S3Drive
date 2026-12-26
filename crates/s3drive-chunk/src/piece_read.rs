@@ -319,7 +319,7 @@ impl PieceReader {
     async fn block_cached(
         &self,
         shape: &shape::ChunkShape,
-        _chunk: &ChunkRow,
+        chunk: &ChunkRow,
         ordered: &[PieceRow],
         block_index: usize,
         cancel: &CancellationToken,
@@ -342,7 +342,7 @@ impl PieceReader {
                 fetch::fetch_raw_block(self, shape, ordered, block_index, cancel).await?
             }
             RowEncoding::Ec42 => {
-                ec::fetch_ec_block(self, shape, ordered, block_index, cancel).await?
+                ec::fetch_ec_block(self, shape, chunk, ordered, block_index, cancel).await?
             }
         };
         if let Some(digest) = shape.block_digest(block_index) {

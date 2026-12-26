@@ -17,7 +17,6 @@ use crate::digests::block_count;
 use crate::errors::ChunkError;
 
 /// Amount of data shards in ec-4-2.
-#[allow(dead_code)]
 const DATA_SHARDS: u64 = 4;
 
 /// A chunk row parsed into what the read path needs.
@@ -35,7 +34,6 @@ pub(crate) struct ChunkShape {
 
 /// One slice of a content block that lives in a data shard of an EC chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct EcSlice {
     /// Data shard index `0..=3`.
     pub(crate) shard: u8,
@@ -146,7 +144,6 @@ impl ChunkShape {
 
     /// Shard size of an EC chunk (`ceil(size / 4)` rounded up to even, at
     /// least 2 bytes), as one owner `s3drive-erasure` defines it.
-    #[allow(dead_code)]
     pub(crate) fn shard_size(&self) -> Result<u32, ChunkError> {
         Ok(s3drive_erasure::shard_size_for(u64::from(self.size))?)
     }
@@ -163,7 +160,6 @@ impl ChunkShape {
     ///
     /// [`ChunkError::Integrity`] when the block index is out of range or the
     /// slices do not cover the block exactly.
-    #[allow(dead_code)]
     pub(crate) fn ec_slices(&self, block_index: usize) -> Result<Vec<EcSlice>, ChunkError> {
         let Some((block_start, block_len)) = self.block_range(block_index) else {
             return Err(ChunkError::Integrity {

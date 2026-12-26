@@ -47,25 +47,6 @@ pub(super) enum AttemptError {
     Unavailable(String),
 }
 
-impl AttemptError {
-    /// Turn the integrity half into a [`ChunkError`].
-    #[allow(dead_code)]
-    pub(super) fn into_integrity(self) -> Option<ChunkError> {
-        match self {
-            Self::Integrity {
-                what,
-                expected,
-                actual,
-            } => Some(ChunkError::Integrity {
-                what,
-                expected,
-                actual,
-            }),
-            Self::Cancelled | Self::Unavailable(_) => None,
-        }
-    }
-}
-
 /// A piece row resolved to a live member adapter and a validated object key.
 pub(super) struct Target {
     /// Adapter of the member that holds the piece.
