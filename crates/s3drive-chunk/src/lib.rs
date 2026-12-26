@@ -28,12 +28,14 @@
 
 #![warn(missing_docs)]
 
+pub mod cache;
 pub mod chunking;
 pub mod digests;
 pub mod errors;
 pub mod plan;
 pub mod policy;
 
+pub use cache::{BlockCache, CacheStats, ChunkBlockCache};
 pub use chunking::{
     ChunkPlan, ChunkSpan, ChunkSpans, ChunkSplitter, plan_chunks, split_bytes, split_slice,
 };
