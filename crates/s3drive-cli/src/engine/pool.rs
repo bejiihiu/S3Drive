@@ -33,7 +33,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use s3drive_capacity::{CapacityError, CapacityPolicy, PoolLimits, PoolMember, PoolTotals};
 use s3drive_catalog::federation::control::{ControlArea, MacKey};
@@ -43,11 +43,14 @@ use s3drive_config::{Config, PoolConfig, RetryConfig};
 use s3drive_core::ObjectKey;
 use s3drive_federation::{
     CapacitySource, CatalogHandle, FederatedStore, FederatedStoreBuilder, ObjectPathResolver,
+    PlacementFactory, PoolDocument, PoolReloader,
 };
 use s3drive_fs::SharedIndex;
 use s3drive_namespace::{EntryId, ManagedConfig};
 use s3drive_placement::PlacementEngine;
-use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle, MemberSpec, PlacementError, Pool};
+use s3drive_pool::{
+    MemberHealth, MemberId, MemberLifecycle, MemberSpec, Placement, PlacementError, Pool,
+};
 use s3drive_storage::ObjectStore;
 use s3drive_winfsp::volume::{POOL_VOLUME_INFO_TIMEOUT_MS, VolumeCapacity};
 
@@ -297,10 +300,10 @@ pub(crate) fn members(
 ///    the operator about a pool with no total.
 pub(crate) struct Capacity {
     catalog: Arc<Mutex<PoolCatalog>>,
-    limits: PoolLimits,
-    /// `capacity_limit` per member: the ledger knows what was used, only the
-    /// document knows what was promised.
-    limits_by_member: Vec<(MemberId, Option<u64>)>,
+    /// The knobs the document states: pool-wide limits and each member's own
+    /// ceiling. Behind a lock because a reload moves them without restarting
+    /// anything, and the adapter holds this same object for the volume numbers.
+    knobs: RwLock<CapacityKnobs>,
     total: AtomicU64,
     free: AtomicU64,
     stamped_ms: AtomicU64,
@@ -311,6 +314,13 @@ pub(crate) struct Capacity {
     /// stale ledger is still the truth about what this pool promised, and a
     /// failed read is not a licence to admit a write.
     last: Mutex<Vec<PoolMember>>,
+}
+
+struct CapacityKnobs {
+    limits: PoolLimits,
+    /// `capacity_limit` per member: the ledger knows what was used, only the
+    /// document knows what was promised.
+    limits_by_member: Vec<(MemberId, Option<u64>)>,
 }
 
 impl Capacity {
@@ -327,8 +337,10 @@ impl Capacity {
             .collect();
         Self {
             catalog,
-            limits,
-            limits_by_member,
+            knobs: RwLock::new(CapacityKnobs {
+                limits,
+                limits_by_member,
+            }),
             total: AtomicU64::new(0),
             free: AtomicU64::new(0),
             stamped_ms: AtomicU64::new(0),
@@ -339,10 +351,44 @@ impl Capacity {
 
     /// The limit the document states for a member, if any.
     fn limit_of(&self, id: &MemberId) -> Option<u64> {
-        self.limits_by_member
+        let knobs = self
+            .knobs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        knobs
+            .limits_by_member
             .iter()
             .find(|(member, _)| member == id)
             .and_then(|(_, limit)| *limit)
+    }
+
+    fn knobs(&self) -> CapacityKnobs {
+        let knobs = self
+            .knobs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CapacityKnobs {
+            limits: knobs.limits.clone(),
+            limits_by_member: knobs.limits_by_member.clone(),
+        }
+    }
+
+    /// Take what a reloaded document says: the pool-wide knobs and each member's
+    /// own ceiling. The cached numbers are stamped stale so the next volume query
+    /// (and any view the store asks for) reads the ledger under the new limits.
+    pub fn apply_limits(&self, pool: &Pool, limits: &PoolLimits) {
+        let limits_by_member = pool
+            .members
+            .iter()
+            .map(|spec| (spec.id.clone(), spec.capacity_limit))
+            .collect();
+        let mut knobs = self
+            .knobs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        knobs.limits = limits.clone();
+        knobs.limits_by_member = limits_by_member;
+        self.stamped_ms.store(0, Ordering::Relaxed);
     }
 
     /// One read of the ledger, or nothing when it refuses.
@@ -431,7 +477,11 @@ impl Capacity {
 
 impl CapacitySource for Capacity {
     fn limits(&self) -> PoolLimits {
-        self.limits.clone()
+        self.knobs().limits
+    }
+
+    fn reconfigure(&self, pool: &Pool, limits: &PoolLimits) {
+        self.apply_limits(pool, limits);
     }
 
     fn members(&self, _now_ms: u64) -> Result<Vec<PoolMember>, CapacityError> {
@@ -764,7 +814,7 @@ pub(crate) fn open(
 /// for a member the document dropped, or a catalog that will not take the member
 /// set.
 fn build(
-    pool: Pool,
+    mut pool: Pool,
     catalog: Arc<Mutex<PoolCatalog>>,
     capacity: Arc<Capacity>,
     fleet: &[Member],
@@ -772,22 +822,32 @@ fn build(
     chain_key: Option<MacKey>,
     now_ms: u64,
 ) -> Result<FederatedStore, CliError> {
-    let placement = PlacementEngine::new(pool.placement.clone())
-        .and_then(|engine| engine.with_reserved_prefix(&pool.reserved_prefix))
-        .map_err(|error: PlacementError| {
-            CliError::PoolMount(format!(
-                "the pool's placement rules cannot be used: {error}"
-            ))
-        })?
-        .with_control_member(pool.metadata.control_member.clone())
-        .with_epoch(pool.epoch);
+    // the placement epoch is the catalog's membership counter, not a number the
+    // document carries: the document has none, the catalog has one that outlives
+    // the mount. Every decision recorded under it can be checked against it.
+    let epoch = {
+        let guard = catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .pool_state()
+            .map(|state| state.membership_epoch)
+            .unwrap_or(pool.epoch)
+    };
+    pool.epoch = epoch;
+    let placement: Arc<dyn Placement> = Arc::new(placement_of(&pool).map_err(|error| {
+        CliError::PoolMount(format!(
+            "the pool's placement rules cannot be used: {error}"
+        ))
+    })?);
 
     let mut builder = FederatedStoreBuilder::new(
         pool.clone(),
         CatalogHandle::from_shared(catalog.clone()),
         capacity,
-        Arc::new(placement),
+        placement,
     )
+    .placement_factory(Arc::new(PoolPlacement))
     .paths(paths);
     if let Some(key) = chain_key {
         builder = builder.control(Arc::new(control_area(&pool, &catalog, fleet, key)?));
@@ -798,6 +858,129 @@ fn build(
     builder
         .build(now_ms)
         .map_err(|error| CliError::PoolMount(format!("the pool store could not be built: {error}")))
+}
+
+/// The placement engine for one pool description: the policy, the reserved
+/// prefix, the pinned control member and the epoch, in one place.
+fn placement_of(pool: &Pool) -> Result<PlacementEngine, PlacementError> {
+    Ok(PlacementEngine::new(pool.placement.clone())?
+        .with_reserved_prefix(&pool.reserved_prefix)?
+        .with_control_member(pool.metadata.control_member.clone())
+        .with_epoch(pool.epoch))
+}
+
+/// The chooser a reload rebuilds for the new document: the same engine a fresh
+/// store is built with.
+struct PoolPlacement;
+
+impl PlacementFactory for PoolPlacement {
+    fn build(&self, pool: &Pool) -> Result<Arc<dyn Placement>, String> {
+        placement_of(pool)
+            .map(|engine| Arc::new(engine) as Arc<dyn Placement>)
+            .map_err(|error| format!("the pool's placement rules cannot be used: {error}"))
+    }
+}
+
+/// The reloader a running mount attaches to its store.
+///
+/// It reads the configuration document off disk when the store's window opens,
+/// and only when the text differs from the last look: parsing and building a
+/// fleet of clients costs, and a mount should pay that only when somebody edited
+/// the file. The fleet comes through the same [`fleet`] a mount opens with — a
+/// member whose keys are missing fails here, naming the member, and the store
+/// keeps what it has.
+pub(crate) struct DocumentReloader {
+    config_path: PathBuf,
+    pool_name: String,
+    layout: crate::engine::Layout,
+    adapters: Arc<dyn Adapters>,
+    last_text: Mutex<Option<String>>,
+}
+
+impl DocumentReloader {
+    /// A reloader for one pool in one document.
+    pub(crate) fn new(
+        config_path: PathBuf,
+        pool_name: &str,
+        layout: crate::engine::Layout,
+        adapters: Arc<dyn Adapters>,
+    ) -> Self {
+        // the text the mount was opened from: the first window compares against it
+        let last_text = std::fs::read_to_string(&config_path).ok();
+        Self {
+            config_path,
+            pool_name: pool_name.to_owned(),
+            layout,
+            adapters,
+            last_text: Mutex::new(last_text),
+        }
+    }
+}
+
+impl PoolReloader for DocumentReloader {
+    fn reload(&self) -> Result<Option<PoolDocument>, String> {
+        let raw = std::fs::read_to_string(&self.config_path).map_err(|error| {
+            format!(
+                "the configuration at {} could not be read: {error}",
+                self.config_path.display()
+            )
+        })?;
+        {
+            let last = self
+                .last_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.as_deref() == Some(raw.as_str()) {
+                return Ok(None);
+            }
+        }
+        let config = Config::from_toml_str(&raw).map_err(|error| {
+            format!(
+                "the document at {} is not a valid configuration: {error}",
+                self.config_path.display()
+            )
+        })?;
+        let Some(pool_document) = config.pool.as_ref() else {
+            return Err(format!(
+                "the document at {} no longer has a [pool] table; this mount serves pool {:?} \
+                 and needs a remount",
+                self.config_path.display(),
+                self.pool_name
+            ));
+        };
+        if pool_document.name != self.pool_name {
+            return Err(format!(
+                "the document now describes pool {:?}, and this mount serves {:?}; a rename \
+                 needs a remount",
+                pool_document.name, self.pool_name
+            ));
+        }
+        let fleet = fleet(pool_document, &config, &self.layout, self.adapters.as_ref())
+            .map_err(|error| error.to_string())?;
+        let limits = limits_of(pool_document);
+        let members = fleet
+            .members
+            .into_iter()
+            .map(|member| (member.spec, member.store))
+            .collect();
+        // only a document that turned into a fleet counts as "seen": a broken one
+        // is tried again on the next window (a missing key file may appear)
+        *self
+            .last_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(raw);
+        Ok(Some(PoolDocument {
+            pool: fleet.pool,
+            members,
+            limits,
+        }))
+    }
+
+    fn announce(&self, note: &str) {
+        use std::io::Write as _;
+        print!("{note}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 /// The off-machine control area: one pinned member, the pool's reserved prefix and the
