@@ -18,6 +18,8 @@ mod lifecycle_tests;
 // one file per verb group: the harness above is shared, the cases are not
 #[path = "store_tests/move.rs"]
 mod move_tests;
+#[path = "store_tests/restore.rs"]
+mod restore_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -112,11 +114,83 @@ pub(super) struct World {
     pub(super) fleet: Arc<Fleet>,
 }
 
+/// The same pool, with the control member signing through its sealed key file so
+/// the writer derives a chain key and the control area exists.
+const CONTROL_DOCUMENT: &str = "\
+[global]
+log_level = \"info\"
+
+[pool]
+name = \"prod\"
+drive_letter = \"S:\"
+consistency = \"exclusive\"
+capacity = { mode = \"quota\" }
+
+[pool.metadata]
+member = \"aws\"
+
+[pool.replication]
+default_copies = 2
+
+[[pool.members]]
+id = \"aws\"
+provider = \"s3\"
+endpoint = \"https://aws.example.com\"
+bucket = \"aws-bucket\"
+capacity_limit = \"100GiB\"
+use_installer_credentials = true
+
+[pool.members.capabilities]
+conditional_writes = \"confirmed\"
+multipart = \"confirmed\"
+
+[[pool.members]]
+id = \"r2\"
+provider = \"r2\"
+endpoint = \"https://r2.example.com\"
+bucket = \"r2-bucket\"
+prefix = \"cold\"
+capacity_limit = \"100GiB\"
+mode = \"managed\"
+use_installer_credentials = false
+
+[pool.members.capabilities]
+conditional_writes = \"confirmed\"
+multipart = \"confirmed\"
+";
+
+/// The secret behind [`CONTROL_DOCUMENT`]'s sealed key file.
+pub(super) const CONTROL_SECRET: &str = "s3cr3t-with/slash+==";
+
 impl World {
     pub(super) fn new(tag: &str) -> Self {
         let dir = s3drive_testkit::TestDir::new(&format!("cli-pool-store-{tag}"));
         let fleet = Arc::new(Fleet::builder(7).extend(profiles()).build());
         std::fs::write(dir.join("config.toml"), DOCUMENT).unwrap();
+        let world = Self { dir, fleet };
+        world.catalog();
+        world
+    }
+
+    /// A world whose control area is live: the aws member's sealed key file is on
+    /// disk, so the writer's chain key and a restore's chain key are the same one.
+    pub(super) fn with_control(tag: &str) -> Self {
+        let dir = s3drive_testkit::TestDir::new(&format!("cli-pool-control-{tag}"));
+        let fleet = Arc::new(Fleet::builder(7).extend(profiles()).build());
+        std::fs::write(dir.join("config.toml"), CONTROL_DOCUMENT).unwrap();
+        let keys = s3drive_credentials::Keys::new("AKIAEXAMPLE", CONTROL_SECRET);
+        let blob = s3drive_credentials::encrypt_for_member(
+            &keys,
+            "aws",
+            "https://aws.example.com",
+            s3drive_credentials::Scope::CurrentUser,
+        )
+        .unwrap();
+        let path = s3drive_credentials::member_file_path(&dir.join("data"), "aws").unwrap();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, blob).unwrap();
         let world = Self { dir, fleet };
         world.catalog();
         world
