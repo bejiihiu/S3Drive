@@ -54,7 +54,19 @@ version bump and the tag ship together — see
   compares it with the catalog — copies that are gone, copies that changed,
   calls that got no answer, keys the member holds that the catalog does
   not know. It writes nothing, and only a full pass may be the basis of a
-  detach decision.
+  detach decision. With `--deep` the pass also reads every copy whole and
+  compares it with the digest the catalog recorded — the only check that
+  speaks about content, and the only depth a detach may rest on; a copy
+  the catalog holds no digest for is reported as such instead of counted
+  as verified. `member drain` runs that full, content pass itself before
+  it stops, so its `detach` step rests on real bytes.
+- A member's health is written down. Every write feeds the member's health
+  tracker, a run of unreachable or throttled calls degrades it, and a
+  member that refuses a write for space is marked full — the one health
+  state no error rate can infer, so it is set from the refusal itself. The
+  value lands in the catalog's members table, so a pool opened later starts
+  from what was observed instead of calling every member `healthy`. `pool
+  status` prints it and `pool member probe` records it.
 - `s3drive pool member drain|detach` retire a member: `drain` moves
   everything off it and verifies, `detach` lets an emptied, verified
   member go and is refused while any copy remains.
@@ -62,11 +74,15 @@ version bump and the tag ship together — see
   pool, with a policy for the paths two members both hold: keep the later
   member's tree visible under its own prefix, rename the later copy, or
   hand the loser to the conflict area. Every adopted key is bound into the
-  volume's index, so it appears in `S:\` at its own path without a byte
-  moving. `s3drive pool rebuild-index <pool>` adopts what the catalog already
-  holds (attached, restored or written from another host) into that index:
-  bounded, idempotent, and it never replaces a path the index binds to a
-  different key.
+  volume's index as the pass commits it, so it appears in `S:\` at its own
+  path without a byte moving; a key the index cannot take is counted and
+  reported, never renamed or overwritten.
+- `s3drive pool rebuild-index <pool>` adopts into that index what the
+  catalog already holds — keys imported before the binding existed, an
+  attached bucket, a snapshot restored on another host. It is bounded,
+  local (no member is asked) and idempotent, it never replaces a path the
+  index binds to a different key, and an interrupted run leaves what
+  landed in place for the next run to finish.
 - `s3drive pool catalog snapshot|restore` write the pool catalog as a
   snapshot document and rebuild a catalog file from one — a fresh file
   only, refused when the snapshot and the journal disagree.

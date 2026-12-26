@@ -673,7 +673,7 @@ s3drive pool catalog snapshot <name> [--out PATH]
 s3drive pool catalog restore <name> --from PATH [--into PATH]
 s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N]
 s3drive pool repair <name> [--dry-run] [--object KEY] [--max-bytes B] [--max-moves N]
-s3drive pool verify <name> [--member ID] [--sample N | --full] [--json]
+s3drive pool verify <name> [--member ID] [--sample N | --full] [--deep] [--json]
 s3drive pool import <pool> <member> [--adopt] [--copy] [--policy P] [--dry-run] [--write-config]
 s3drive pool rebuild-index <name>
 ```
@@ -686,7 +686,9 @@ matters for a script or a careful operator:
   file and nothing else.
 - **reading** — `status`, `members`, `capacity`, `analytics`,
   `catalog snapshot`. These open the catalog read-side and print what it
-  holds. They write no catalog row and touch no bucket.
+  holds. They touch no bucket, and one of them still writes to the
+  catalog: before `analytics` reads, it takes the pool's daily sample and
+  prunes the history window (its row below says exactly what).
 - **moving bytes** — `rebalance`, `repair`, `member drain`, `import
   --copy`, and `catalog restore` (a local file, see below). These are the
   verbs that spend network and time.
@@ -737,7 +739,7 @@ both screens, and they are the reason the output looks the way it does:
 | `pool status` | the document and the catalog | nothing |
 | `pool members` | the member set as the document and the catalog each have it | nothing |
 | `pool capacity` | the four numbers per member and for the pool; `--refresh` re-reads the *stored* provider figures — this build has no provider usage API wired in, so nothing is fetched, and the age of each figure says how old it is | nothing |
-| `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | nothing |
+| `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | today's sample — per member, the three figures a day is kept for (objects, logical bytes, physical bytes) — and nothing else; rows older than the 90-day retention window are pruned on the way in. Nothing runs on a timer: a mount samples nothing and prunes nothing, so history only exists where this command is run |
 | `pool catalog snapshot` | the whole catalog | one local snapshot document (default `snapshot-<seq>.json` next to the catalog) |
 
 `s3drive pool catalog restore <name> --from PATH` rebuilds a catalog file
@@ -747,15 +749,18 @@ journal the file would adopt disagree.
 
 ### Moving bytes
 
-Four verbs spend network. All four take a byte budget (`--max-bytes`,
-human sizes: `50GiB`) and an operation budget (`--max-moves`), and a run
-stops when either is spent — the next run continues.
+Three verbs move bytes over the network — `rebalance`, `repair` and
+`member drain` — and each takes a byte budget (`--max-bytes`, human
+sizes: `50GiB`) and an operation budget (`--max-moves`); a run stops when
+either is spent, and the next run continues. `pool import` touches the
+network too (its scan always, its bytes with `--copy`), but it takes no
+budget: it walks one member once.
 
 | Verb | What it does | Writes |
 | --- | --- | --- |
-| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the moves under a byte throttle | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
+| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the moves under a byte throttle; drops of redundant copies are planned and printed too, but not executed — this build has no executor for them | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
 | `pool repair` | finds the objects holding fewer copies than promised and replicates a missing copy from a verified one in a different failure domain, through the same mover a rebalance uses | the missing copy, and its catalog row; `--object KEY` narrows the run to one object |
-| `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
+| `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full content verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
 | `pool member detach` | lets an emptied, verified member go — refused with exit `23` while any location remains | the member's lifecycle state in the catalog |
 | `pool import` | takes an existing bucket into the pool's layout: scans the member, creates the catalog rows, binds each adopted key into the volume's index (`mounts/<pool>/index.db`) so it appears in `S:\` at its key's path, and reports every path two members both hold. Without `--copy` the bytes stay where they lie and are adopted in place; with `--copy` they move once | catalog rows, the volume's index, and the member's mode in the document — but only with `--write-config` |
 
@@ -769,10 +774,22 @@ would be written, and asks no member for anything beyond a listing.
 members what they really hold and compares the answers with the catalog,
 reporting copies that are gone, copies that changed, calls that got no
 answer and keys the member holds that the catalog does not know. It writes
-nothing. A sampled pass (`--sample N`) is a spot check; the default
-(`--full`) walks the member's whole bucket, and **only a full pass may be
-the basis of a detach decision** — a clean sample does not make a member
-empty.
+nothing. Two knobs decide how much a pass may claim:
+
+- **scope** — a sampled pass (`--sample N`) is a spot check; the default
+  (`--full`) walks the member's whole bucket, including the keys the
+  catalog does not know;
+- **depth** — the default compares size and etag only, which says where a
+  copy is, not what it holds; `--deep` reads every copy whole and compares
+  it with the digest the catalog recorded. Copies the catalog holds no
+  digest for (a multipart object, an import) are reported as such rather
+  than counted as verified.
+
+A member is **detach-ready** only when one pass was full *and* deep: a
+clean sample does not make a member empty, and size and etag are not the
+bytes. The member's report says whether a detach may rest on it — and
+`member drain` runs that same full, content pass itself at the end, when
+the member is empty, because its `detach` step rests on that verdict.
 
 ### The volume's index
 
