@@ -30,9 +30,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/mod.rs"]
-mod support;
-
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use s3drive_core::ObjectKey;
 use s3drive_placement::PlacementEngine;
