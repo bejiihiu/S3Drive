@@ -345,7 +345,7 @@ async fn commit(
                     .optional()?;
                 let Some(pool_name) = pool_name else {
                     return Err(MoveError::Catalog(
-                        s3drive_catalog::pool::FederationError::CorruptRow {
+                        s3drive_catalog::pool::CatalogError::CorruptRow {
                             table: "pool_state",
                             id: "1".to_owned(),
                             reason: "the row is missing".to_owned(),

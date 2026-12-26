@@ -47,7 +47,7 @@ async fn hostile_upload_ids_never_become_paths() {
         "chk1:0190A5B2-0000-7000-8000-000000000000", // uppercase
         "chk1:0190a5b2-0000-7000-8000-00000000000g", // not hex
         "chk1:0190a5b2-0000-7000-8000-0000000000000", // too long
-        "fed1:0190a5b2-0000-7000-8000-000000000000", // wrong prefix
+        "chk0:0190a5b2-0000-7000-8000-000000000000", // wrong prefix
         "chk1:",
     ];
     for raw in hostile {

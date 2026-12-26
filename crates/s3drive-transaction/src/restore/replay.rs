@@ -73,21 +73,9 @@ pub(crate) fn stamp_state(
     seq: u64,
     now_ms: u64,
 ) -> Result<(), TxnError> {
-    let seq = to_i64("seq", seq)?;
-    let now = to_i64("now_ms", now_ms)?;
-    catalog.write_immediate(|tx| -> Result<(), TxnError> {
-        let changed = tx.execute(
-            "UPDATE pool_state SET epoch = ?1, seq = ?2, updated_at_ms = ?3 WHERE id = 1",
-            params![epoch, seq, now],
-        )?;
-        if changed != 1 {
-            return Err(TxnError::SnapshotDisagrees {
-                what: "pool_state".to_owned(),
-                detail: "the fresh catalog has no pool_state row".to_owned(),
-            });
-        }
-        Ok(())
-    })
+    catalog
+        .set_restore_state(epoch, seq, now_ms)
+        .map_err(TxnError::from)
 }
 
 /// Insert every row of the snapshot body.
@@ -529,8 +517,4 @@ fn nonneg(field: &'static str, value: i64) -> Result<u64, TxnError> {
         what: "snapshot body".to_owned(),
         detail: format!("{field} {value} is negative"),
     })
-}
-
-fn to_i64(field: &'static str, value: u64) -> Result<i64, TxnError> {
-    i64::try_from(value).map_err(|_| TxnError::OutOfRange { field, value })
 }

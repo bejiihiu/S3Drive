@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use s3drive_capacity::{CapacityPolicy, PoolLimits};
-use s3drive_catalog::federation::control::MacKey;
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::control::MacKey;
+use s3drive_catalog::pool::{PoolCatalog, PoolMeta};
 use s3drive_chunk::{ChunkPolicy, ChunkStore, ChunkStoreBuilder, LogicalPathResolver};
 use s3drive_config::pool::PoolMember as MemberEntry;
 use s3drive_config::{Config, PoolConfig, RetryConfig};
@@ -72,13 +72,10 @@ const REFRESH_MS: u64 = s3drive_winfsp::volume::POOL_VOLUME_INFO_TIMEOUT_MS as u
 /// land on one member.
 pub(crate) const POOL_SERVICE_PREFIX: &str = "s3drive";
 
-/// The `pool_state.format_version` a chunk catalog carries.
-///
-/// The catalog crate still stamps fresh files with its older `FORMAT_VERSION`
-/// (1) because the whole-object tests read that number; the chunk door opens a
-/// pool at format 3 and accepts an existing file stamped 1 or 3, which is what
-/// a migrated T32 catalog and a fresh create both need.
-pub(crate) const CHUNK_FORMAT_VERSION: u32 = 3;
+/// The `pool_state.format_version` a chunk catalog carries: the catalog crate's
+/// own [`FORMAT_VERSION`](s3drive_catalog::pool::FORMAT_VERSION), aliased here so
+/// fresh creates and migrated pools agree on one number.
+pub(crate) const CHUNK_FORMAT_VERSION: u32 = s3drive_catalog::pool::FORMAT_VERSION;
 
 /// The meta a chunk-model catalog is opened with.
 pub(crate) fn catalog_meta(name: &str) -> PoolMeta {
@@ -317,8 +314,10 @@ impl std::error::Error for AssemblyError {}
 /// The pool catalog on disk: `pools/<name>/catalog.db`.
 ///
 /// A chunk pool needs schema v3. A v2 (whole-object) catalog is refused here
-/// with the `pool migrate` hint instead of being silently upgraded; a fresh
-/// path is created straight at v3 with the chunk format stamp.
+/// The catalog's own open refuses a whole-object (v1/v2) file with
+/// [`CatalogError::NeedsChunkMigration`] and a newer schema with
+/// [`CatalogError::SchemaTooNew`]; a fresh path is created straight at v3 with the
+/// chunk format stamp.
 ///
 /// # Errors
 ///
@@ -337,32 +336,28 @@ pub(crate) fn open_catalog(
             ))
         })?;
     }
-    if path.is_file()
-        && let Some(version) = existing_schema_version(path)
-        && (1..CHUNK_FORMAT_VERSION as i64).contains(&version)
-    {
-        return Err(AssemblyError::Refused(migration_hint(path, name, version)));
-    }
-    let catalog = PoolCatalog::open(path, catalog_meta(name), now_ms).map_err(|error| {
-        AssemblyError::Unavailable(format!(
-            "the pool catalog at {} could not be opened: {error}. `s3drive pool status` reads the \
-             same file without a mount, and `s3drive pool catalog restore` is how a damaged one \
-             comes back from a snapshot",
-            path.display()
-        ))
-    })?;
+    let catalog = match PoolCatalog::open(path, catalog_meta(name), now_ms) {
+        Ok(catalog) => catalog,
+        Err(s3drive_catalog::pool::CatalogError::NeedsChunkMigration { found }) => {
+            return Err(AssemblyError::Refused(migration_hint(path, name, found)));
+        }
+        Err(s3drive_catalog::pool::CatalogError::SchemaTooNew { found, supported }) => {
+            return Err(AssemblyError::Refused(format!(
+                "the pool catalog at {} is schema v{found}, newer than the chunk schema v{supported} \
+                 this build reads; upgrade S3Drive to open it",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(AssemblyError::Unavailable(format!(
+                "the pool catalog at {} could not be opened: {error}. `s3drive pool status` reads \
+                 the same file without a mount, and `s3drive pool catalog restore` is how a \
+                 damaged one comes back from a snapshot",
+                path.display()
+            )));
+        }
+    };
     Ok(Arc::new(Mutex::new(catalog)))
-}
-
-/// The whole-object schema version an existing catalog carries, when the file
-/// is readable sqlite. A non-sqlite file is left for the catalog's own open to
-/// refuse with its canonical message.
-fn existing_schema_version(path: &Path) -> Option<i64> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .ok()?;
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .ok()
 }
 
 /// The refusal a v1/v2 catalog gets: chunks need v3, and `pool migrate` is the
@@ -422,7 +417,7 @@ pub(crate) fn open_intents(path: &Path) -> Result<usize, CliError> {
                 path.display()
             ))
         })?;
-    if schema < i64::from(CHUNK_FORMAT_VERSION) {
+    if schema < i64::from(s3drive_catalog::pool::SCHEMA_VERSION) {
         // the open that follows refuses a v1/v2 catalog with the migrate hint;
         // there is no chunk journal to count here
         return Ok(0);

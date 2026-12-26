@@ -233,7 +233,7 @@ impl Fixture {
                     )?;
                     domains.insert((*member).to_owned(), domain(dom));
                 }
-                Ok::<_, s3drive_catalog::pool::FederationError>(())
+                Ok::<_, s3drive_catalog::pool::CatalogError>(())
             })
             .unwrap();
 

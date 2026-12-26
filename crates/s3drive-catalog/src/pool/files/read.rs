@@ -3,11 +3,11 @@
 
 use rusqlite::{Connection, params};
 
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::model::shown;
 use crate::pool::model::{
     ChunkId, ChunkRefRow, ChunkRow, FileRow, GenerationRow, validate_file_key,
 };
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// The row of `chunk_files` for `file_key`, tombstone included.
 ///
@@ -16,8 +16,8 @@ use crate::pool::model::{
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] for a key this catalog cannot hold,
-/// sqlite failures, or [`FederationError::CorruptRow`] for a row this build
+/// [`CatalogError::InvalidKey`] for a key this catalog cannot hold,
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a row this build
 /// cannot interpret.
 pub fn file_get(conn: &Connection, file_key: &str) -> CatalogResult<Option<FileRow>> {
     validate_file_key(file_key)?;
@@ -38,8 +38,8 @@ pub fn file_get(conn: &Connection, file_key: &str) -> CatalogResult<Option<FileR
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] for an unusable file key, sqlite failures,
-/// or [`FederationError::CorruptRow`] for a row this build cannot interpret.
+/// [`CatalogError::InvalidKey`] for an unusable file key, sqlite failures,
+/// or [`CatalogError::CorruptRow`] for a row this build cannot interpret.
 pub fn generation_get(
     conn: &Connection,
     file_key: &str,
@@ -67,8 +67,8 @@ pub fn generation_get(
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] for an unusable file key, sqlite failures,
-/// or [`FederationError::CorruptRow`] for a row this build cannot interpret.
+/// [`CatalogError::InvalidKey`] for an unusable file key, sqlite failures,
+/// or [`CatalogError::CorruptRow`] for a row this build cannot interpret.
 pub fn refs_of_generation(
     conn: &Connection,
     file_key: &str,
@@ -102,7 +102,7 @@ pub fn refs_of_generation(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a chunk id that is
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a chunk id that is
 /// not 64 lowercase hex.
 pub fn reachable_chunks(conn: &Connection) -> CatalogResult<std::collections::HashSet<ChunkId>> {
     let mut reachable = std::collections::HashSet::new();
@@ -158,7 +158,7 @@ fn collect_chunk_ids(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let raw: String = row.get(0)?;
-        let id = ChunkId::parse(&raw).map_err(|error| FederationError::CorruptRow {
+        let id = ChunkId::parse(&raw).map_err(|error| CatalogError::CorruptRow {
             table,
             id: shown(&raw),
             reason: error.to_string(),

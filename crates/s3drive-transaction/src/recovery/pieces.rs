@@ -916,7 +916,7 @@ fn derived_provenance(
         .optional()?;
     let Some(name) = name else {
         return Err(TxnError::Catalog(
-            s3drive_catalog::pool::FederationError::CorruptRow {
+            s3drive_catalog::pool::CatalogError::CorruptRow {
                 table: "pool_state",
                 id: "1".to_owned(),
                 reason: "the row is missing".to_owned(),

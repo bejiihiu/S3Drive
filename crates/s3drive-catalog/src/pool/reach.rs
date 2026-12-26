@@ -21,15 +21,15 @@ use rusqlite::Connection;
 
 use super::files::reachable_chunks;
 use super::model::ChunkId;
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::model::shown;
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// Every chunk id GC must keep: the four §5.8 sources plus chunks with an open
 /// `write_piece`/`move_piece`/`repair_piece` intent.
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a chunk id that is
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a chunk id that is
 /// not 64 lowercase hex.
 pub fn gc_reachable(conn: &Connection) -> CatalogResult<HashSet<ChunkId>> {
     let mut reachable = reachable_chunks(conn)?;
@@ -42,7 +42,7 @@ pub fn gc_reachable(conn: &Connection) -> CatalogResult<HashSet<ChunkId>> {
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let raw: String = row.get(0)?;
-        let id = ChunkId::parse(&raw).map_err(|error| FederationError::CorruptRow {
+        let id = ChunkId::parse(&raw).map_err(|error| CatalogError::CorruptRow {
             table: "piece_journal",
             id: shown(&raw),
             reason: error.to_string(),

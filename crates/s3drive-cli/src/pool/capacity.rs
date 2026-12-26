@@ -264,7 +264,7 @@ pub(crate) fn totals(
 
 #[allow(dead_code)]
 pub(crate) fn reported_of(
-    row: &s3drive_catalog::federation::model::CapacityRow,
+    row: &s3drive_catalog::pool::model::CapacityRow,
 ) -> Option<ReportedUsage> {
     row.reported_used.map(|value| ReportedUsage {
         value,

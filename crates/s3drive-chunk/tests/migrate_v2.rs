@@ -131,7 +131,7 @@ async fn happy_path_migrates_managed_and_foreign_objects_and_deletes_old_copies(
     assert_eq!(
         fixture.count(
             &catalog,
-            "SELECT COUNT(*) FROM placement_counters WHERE pieces = 0 AND objects = 0"
+            "SELECT COUNT(*) FROM placement_counters WHERE pieces = 0"
         ),
         2
     );

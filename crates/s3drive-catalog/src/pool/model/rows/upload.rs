@@ -8,7 +8,7 @@ use super::super::vocabulary::{
     validate_file_key, validate_key,
 };
 use super::common::{checksum_of, corrupt, opt_key, u8_of, u32_of, u64_of};
-use crate::federation::Result;
+use crate::pool::Result;
 /// One row of `chunk_uploads`: a multipart upload of a file into chunks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkUploadRow {
@@ -47,7 +47,7 @@ impl ChunkUploadRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable upload_id/file_ref, an
+    /// [`CatalogError::CorruptRow`] for an unparseable upload_id/file_ref, an
     /// unknown protection or state, a `new_generation` that is not `base + 1`,
     /// a zero chunk size, an unusable path/key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -162,7 +162,7 @@ impl UploadPartRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable upload_id/checksum/
+    /// [`CatalogError::CorruptRow`] for an unparseable upload_id/checksum/
     /// etag, a part number outside `1..=10000`, a zero size, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let upload_id: String = row.get("upload_id")?;
@@ -227,7 +227,7 @@ impl UploadChunkRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// zero size, copies outside 1..=2, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let upload_id: String = row.get("upload_id")?;

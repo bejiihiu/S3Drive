@@ -8,8 +8,8 @@ use super::super::model::{
 use super::ops::upload_get;
 use super::plumbing::{check_page_size, ms_to_i64, require_open, stored_u64};
 use super::types::{NewFinalizedChunk, NewUploadPart, PartPage, PartRecorded, UploadError};
-use crate::federation::FederationError;
-use crate::federation::Result as CatalogResult;
+use crate::pool::CatalogError;
+use crate::pool::Result as CatalogResult;
 
 // ---------------------------------------------------------------------------
 // parts
@@ -114,7 +114,7 @@ pub fn part_upsert(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn part_get(
     conn: &Connection,
     upload_id: &str,
@@ -133,7 +133,7 @@ pub fn part_get(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn parts_of_upload(conn: &Connection, upload_id: &str) -> CatalogResult<Vec<UploadPartRow>> {
     let mut statement = conn.prepare(
         "SELECT * FROM chunk_upload_parts WHERE upload_id = ?1 ORDER BY part_number ASC",
@@ -155,7 +155,7 @@ pub fn parts_of_upload(conn: &Connection, upload_id: &str) -> CatalogResult<Vec<
 ///
 /// [`UploadError::UnknownUpload`] for an upload the catalog does not hold,
 /// [`UploadError::InvalidPageSize`], sqlite failures, or
-/// [`FederationError::CorruptRow`].
+/// [`CatalogError::CorruptRow`].
 pub fn part_page(
     conn: &Connection,
     upload_id: &str,
@@ -301,13 +301,13 @@ pub fn record_finalized_chunk(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn finalized_chunk_get(
     conn: &Connection,
     upload_id: &str,
     chunk_index: u64,
 ) -> CatalogResult<Option<UploadChunkRow>> {
-    let index = i64::try_from(chunk_index).map_err(|_| FederationError::CounterOutOfRange {
+    let index = i64::try_from(chunk_index).map_err(|_| CatalogError::CounterOutOfRange {
         column: "chunk_upload_chunks.chunk_index",
         value: chunk_index,
     })?;
@@ -324,7 +324,7 @@ pub fn finalized_chunk_get(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn upload_chunks(conn: &Connection, upload_id: &str) -> CatalogResult<Vec<UploadChunkRow>> {
     let mut statement = conn.prepare(
         "SELECT * FROM chunk_upload_chunks WHERE upload_id = ?1 ORDER BY chunk_index ASC",

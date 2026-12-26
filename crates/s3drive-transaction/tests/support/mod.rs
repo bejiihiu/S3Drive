@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_core::{Etag, ObjectKey, Revision, WriteCondition};
 use s3drive_storage::{
     AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,

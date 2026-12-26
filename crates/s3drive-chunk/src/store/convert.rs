@@ -83,7 +83,7 @@ pub(crate) fn control(error: ControlError) -> StorageError {
 }
 
 /// Map a catalog error on its own.
-pub(crate) fn catalog(error: s3drive_catalog::pool::FederationError) -> StorageError {
+pub(crate) fn catalog(error: s3drive_catalog::pool::CatalogError) -> StorageError {
     storage_error(ChunkError::Catalog(error))
 }
 

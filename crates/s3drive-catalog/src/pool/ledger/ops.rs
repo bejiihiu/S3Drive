@@ -12,8 +12,8 @@ use super::types::{
     CatalogResult, LedgerError, LedgerResult, MemberCapacityRow, MemberLimit, MemberReconciliation,
     NewReservation, RESERVATION_TTL_MS, ReconcileReport, ReservationId,
 };
-use crate::federation::FederationError;
-use crate::federation::model::shown;
+use crate::pool::CatalogError;
+use crate::pool::model::shown;
 
 // ---------------------------------------------------------------------------
 // the operations
@@ -30,7 +30,7 @@ use crate::federation::model::shown;
 ///
 /// [`LedgerError::NoRoom`], [`LedgerError::UnknownMember`],
 /// [`LedgerError::ZeroBytes`], [`LedgerError::InvalidPieceIndex`],
-/// [`FederationError::InvalidMemberId`], [`LedgerError::OutOfRange`], sqlite
+/// [`CatalogError::InvalidMemberId`], [`LedgerError::OutOfRange`], sqlite
 /// failures ([`LedgerError::is_transient`] says which are worth retrying).
 pub fn reserve(
     tx: &Transaction<'_>,
@@ -67,9 +67,9 @@ pub fn reserve(
     };
     let id = ReservationId::generate();
     tx.execute(
-        "INSERT INTO reservations(id, member_id, object_key, chunk_id, piece_index, seq, bytes,
+        "INSERT INTO reservations(id, member_id, chunk_id, piece_index, seq, bytes,
              created_at_ms, touched_at_ms)
-         VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
         params![
             id.as_str(),
             new.member_id,
@@ -136,10 +136,10 @@ pub fn release_for_piece(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CounterOutOfRange`] for a seq past the
+/// sqlite failures, or [`CatalogError::CounterOutOfRange`] for a seq past the
 /// storable range.
 pub fn link_reservation(conn: &Connection, id: &ReservationId, seq: u64) -> CatalogResult<bool> {
-    let owner = i64::try_from(seq).map_err(|_| FederationError::CounterOutOfRange {
+    let owner = i64::try_from(seq).map_err(|_| CatalogError::CounterOutOfRange {
         column: "reservation owner",
         value: seq,
     })?;
@@ -154,7 +154,7 @@ pub fn link_reservation(conn: &Connection, id: &ReservationId, seq: u64) -> Cata
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a row this build
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a row this build
 /// cannot interpret.
 pub fn reservation_get(
     conn: &Connection,
@@ -176,7 +176,7 @@ pub fn reservation_get(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::TimestampOutOfRange`].
+/// sqlite failures, or [`CatalogError::TimestampOutOfRange`].
 pub fn touch(conn: &Connection, id: &ReservationId, now_ms: u64) -> CatalogResult<bool> {
     let now_ms = ms_of(now_ms)?;
     let touched = conn.execute(
@@ -193,7 +193,7 @@ pub fn touch(conn: &Connection, id: &ReservationId, now_ms: u64) -> CatalogResul
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::TimestampOutOfRange`].
+/// sqlite failures, or [`CatalogError::TimestampOutOfRange`].
 pub fn expire(conn: &Connection, now_ms: u64) -> CatalogResult<u32> {
     let cutoff = i128::from(ms_of(now_ms)?) - i128::from(RESERVATION_TTL_MS);
     match u64::try_from(cutoff) {
@@ -206,7 +206,7 @@ pub fn expire(conn: &Connection, now_ms: u64) -> CatalogResult<u32> {
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::TimestampOutOfRange`].
+/// sqlite failures, or [`CatalogError::TimestampOutOfRange`].
 pub fn expire_older_than(conn: &Connection, cutoff_ms: u64) -> CatalogResult<u32> {
     let released = conn.execute(
         "DELETE FROM reservations WHERE touched_at_ms < ?1",
@@ -220,14 +220,14 @@ pub fn expire_older_than(conn: &Connection, cutoff_ms: u64) -> CatalogResult<u32
 ///
 /// Call this in the same transaction that inserts or deletes a `chunk_pieces`
 /// row, with the piece bytes as the delta. A negative result is refused as
-/// [`FederationError::CorruptRow`] (table `capacity`) instead of clamped: a clamp
+/// [`CatalogError::CorruptRow`] (table `capacity`) instead of clamped: a clamp
 /// turns a double release into a number nobody can explain, and [`reconcile`]
 /// exists to find that drift.
 ///
 /// # Errors
 ///
-/// [`FederationError::CorruptRow`] when the number would go negative,
-/// [`FederationError::UnknownMember`], [`FederationError::InvalidMemberId`],
+/// [`CatalogError::CorruptRow`] when the number would go negative,
+/// [`CatalogError::UnknownMember`], [`CatalogError::InvalidMemberId`],
 /// sqlite failures.
 pub fn adjust_indexed(conn: &Connection, member_id: &str, delta: i64) -> CatalogResult<u64> {
     validate_member_id(member_id)?;
@@ -242,7 +242,7 @@ pub fn adjust_indexed(conn: &Connection, member_id: &str, delta: i64) -> Catalog
     let current = current.unwrap_or(0);
     let next = i128::from(current) + i128::from(delta);
     if next < 0 {
-        return Err(FederationError::CorruptRow {
+        return Err(CatalogError::CorruptRow {
             table: "capacity",
             id: member_id.to_owned(),
             reason: format!("indexed_used would go negative: {current} {delta:+}"),
@@ -262,7 +262,7 @@ pub fn adjust_indexed(conn: &Connection, member_id: &str, delta: i64) -> Catalog
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a negative number in
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a negative number in
 /// a column that cannot be one.
 pub fn member_capacities(conn: &Connection) -> CatalogResult<Vec<MemberCapacityRow>> {
     let mut statement = conn.prepare(&format!("SELECT {ROW_COLUMNS} {ROW_FROM} ORDER BY m.id"))?;
@@ -284,7 +284,7 @@ pub fn member_capacities(conn: &Connection) -> CatalogResult<Vec<MemberCapacityR
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a negative number.
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a negative number.
 pub fn reconcile(conn: &Connection) -> CatalogResult<ReconcileReport> {
     let stored = stored_indexed(conn)?;
     let derived = derived_indexed(conn)?;
@@ -373,7 +373,7 @@ fn facts_of(conn: &Connection, member_id: &str) -> CatalogResult<Option<MemberCa
     };
     let facts = row
         .as_capacity()
-        .ok_or_else(|| FederationError::InvalidMemberId {
+        .ok_or_else(|| CatalogError::InvalidMemberId {
             value: shown(member_id),
             reason: "the stored member id is not one the pool crate accepts",
         })?;
@@ -416,7 +416,7 @@ fn require_member(conn: &Connection, member_id: &str) -> CatalogResult<()> {
         .optional()?;
     match known {
         Some(_) => Ok(()),
-        None => Err(FederationError::UnknownMember {
+        None => Err(CatalogError::UnknownMember {
             member: member_id.to_owned(),
         }),
     }
@@ -464,7 +464,7 @@ fn derived_indexed(conn: &Connection) -> CatalogResult<BTreeMap<String, u64>> {
 }
 
 fn non_negative(value: i64, member_id: &str, column: &'static str) -> CatalogResult<u64> {
-    u64::try_from(value).map_err(|_| FederationError::CorruptRow {
+    u64::try_from(value).map_err(|_| CatalogError::CorruptRow {
         table: "capacity",
         id: member_id.to_owned(),
         reason: format!("negative {column}: {value}"),
@@ -472,7 +472,7 @@ fn non_negative(value: i64, member_id: &str, column: &'static str) -> CatalogRes
 }
 
 fn ms_of(now_ms: u64) -> CatalogResult<i64> {
-    i64::try_from(now_ms).map_err(|_| FederationError::TimestampOutOfRange { value: now_ms })
+    i64::try_from(now_ms).map_err(|_| CatalogError::TimestampOutOfRange { value: now_ms })
 }
 
 fn quantity_of(value: u64, field: &'static str) -> LedgerResult<i64> {

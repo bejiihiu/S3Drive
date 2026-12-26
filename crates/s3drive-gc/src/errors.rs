@@ -8,7 +8,7 @@
 use s3drive_catalog::pool::gc::GcError as CandidateError;
 use s3drive_catalog::pool::journal::JournalError;
 use s3drive_catalog::pool::snapshots::SnapshotError;
-use s3drive_catalog::pool::{ChunksError, FederationError, FilesError};
+use s3drive_catalog::pool::{CatalogError, ChunksError, FilesError};
 use s3drive_storage::StorageError;
 use s3drive_transaction::ControlError;
 
@@ -17,7 +17,7 @@ use s3drive_transaction::ControlError;
 pub enum GcError {
     /// The catalog itself refused: sqlite trouble, a broken row, a key it cannot hold.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// A candidate-table statement refused (`mark_candidate`, `due_candidates`, ...).
     #[error(transparent)]
     Candidates(#[from] CandidateError),
@@ -53,6 +53,6 @@ pub enum GcError {
 
 impl From<rusqlite::Error> for GcError {
     fn from(error: rusqlite::Error) -> Self {
-        FederationError::from(error).into()
+        CatalogError::from(error).into()
     }
 }

@@ -12,9 +12,9 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use s3drive_analytics::{
-    ChunkDailyRow, ChunkDaySummary, ChunkGcSummary, CostModel, Day, Figure, FigureSource, Money,
-    Traffic, ViewRequest, chunk_gc_candidates, chunk_generations, chunk_history,
-    chunk_open_transactions, chunk_rollup, chunk_view, view,
+    ChunkDailyRow, ChunkDaySummary, ChunkGcSummary, CostModel, Day, FigureSource, Money, Traffic,
+    chunk_gc_candidates, chunk_generations, chunk_history, chunk_open_transactions, chunk_rollup,
+    chunk_view,
 };
 use s3drive_catalog::pool::gc::mark_candidate;
 use s3drive_catalog::pool::journal::{
@@ -26,7 +26,7 @@ use s3drive_catalog::pool::snapshots::{
 };
 use s3drive_catalog::pool::uploads::{NewUpload, create_upload, set_upload_state};
 use s3drive_catalog::pool::{
-    Checksum, ChunkEncoding, ChunkId, CommitOutcome, FederationError, FileRef, FileTombstone,
+    CatalogError, Checksum, ChunkEncoding, ChunkId, CommitOutcome, FileRef, FileTombstone,
     GenerationCommit, NewChunk, NewChunkRef, NewPiece, PieceOp, PieceRole, PieceState, PoolCatalog,
     PoolMeta, Protection, UploadState, chunk_insert, commit_generation, piece_upsert,
     tombstone_file,
@@ -96,7 +96,7 @@ impl Fixture {
                              'healthy', 'attached', NULL, ?5, NULL)",
                         rusqlite::params![id, endpoint, prefix, domain, added],
                     )?;
-                    Ok::<_, FederationError>(())
+                    Ok::<_, CatalogError>(())
                 })
                 .unwrap();
         }
@@ -312,7 +312,7 @@ impl Fixture {
                     "UPDATE members SET health = ?2 WHERE id = ?1",
                     rusqlite::params![member, health],
                 )?;
-                Ok::<_, FederationError>(())
+                Ok::<_, CatalogError>(())
             })
             .unwrap();
     }
@@ -740,23 +740,22 @@ fn day_traffic_and_cost_come_from_the_files_counters() {
     let fixture = Fixture::new("chunk-analytics-days", 2);
     let today = day("2026-12-25");
     let yesterday = day("2026-12-24");
-    // `objects` is the v2 whole-object counter; chunk history must read `files`
     fixture.exec(
         "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-             bytes_read, logical_bytes, objects, files, physical_sampled)
-         VALUES (?1, 'm0', 1000, 0, 1, 100, 0, ?2, 777, 2, ?3)",
+             bytes_read, logical_bytes, files, physical_sampled)
+         VALUES (?1, 'm0', 1000, 0, 1, 100, 0, ?2, 2, ?3)",
         rusqlite::params![today.to_string(), slot(4 * GIB), slot(GIB)],
     );
     fixture.exec(
         "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-             bytes_read, logical_bytes, objects, files, physical_sampled)
-         VALUES (?1, 'm1', 0, 2000, 2, 0, ?2, ?3, 888, 1, ?4)",
+             bytes_read, logical_bytes, files, physical_sampled)
+         VALUES (?1, 'm1', 0, 2000, 2, 0, ?2, ?3, 1, ?4)",
         rusqlite::params![today.to_string(), slot(GIB), slot(8 * GIB), slot(2 * GIB),],
     );
     fixture.exec(
         "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-             bytes_read, logical_bytes, objects, files, physical_sampled)
-         VALUES (?1, 'm0', 9, 9, 9, 9, 9, 0, 0, 9, 0)",
+             bytes_read, logical_bytes, files, physical_sampled)
+         VALUES (?1, 'm0', 9, 9, 9, 9, 9, 0, 9, 0)",
         rusqlite::params![yesterday.to_string()],
     );
 
@@ -766,7 +765,7 @@ fn day_traffic_and_cost_come_from_the_files_counters() {
     assert_eq!(days.len(), 1, "yesterday is outside the window");
     let summary: &ChunkDaySummary = &days[0];
     assert_eq!(summary.day, today);
-    assert_eq!(summary.files, 3, "row.files summed, row.objects ignored");
+    assert_eq!(summary.files, 3, "row.files summed");
     assert_eq!(summary.logical_bytes.value, 12 * GIB);
     assert_eq!(summary.logical_bytes.source, FigureSource::Catalog);
     assert_eq!(summary.logical_bytes.at_ms, today.start_ms());
@@ -822,8 +821,8 @@ fn chunk_rollup_samples_the_chunk_tables_and_keeps_the_stores_traffic() {
     let today = day("2026-12-25");
     fixture.exec(
         "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-             bytes_read, objects)
-         VALUES (?1, 'm0', 2, 1, 0, 10, 20, 42)",
+             bytes_read)
+         VALUES (?1, 'm0', 2, 1, 0, 10, 20)",
         rusqlite::params![today.to_string()],
     );
 
@@ -856,28 +855,19 @@ fn chunk_rollup_samples_the_chunk_tables_and_keeps_the_stores_traffic() {
     assert_eq!(m1.cost.as_ref().unwrap().micros, 0);
     assert_eq!(row.cost.as_ref().unwrap().micros, 10);
 
-    // only the three sample columns moved; traffic and the v2 objects column stayed
-    let stored: (i64, i64, i64, i64, i64, i64) = conn
+    // only the three sample columns moved; the traffic columns stayed
+    let stored: (i64, i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT files, logical_bytes, physical_sampled, objects, puts, gets
+            "SELECT files, logical_bytes, physical_sampled, puts, gets
                FROM counters_daily WHERE day = ?1 AND member_id = 'm0'",
             rusqlite::params![today.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap();
     assert_eq!(
         stored,
-        (1, 8192, 4096, 42, 2, 1),
-        "chunk rollup writes files and keeps objects/puts/gets intact"
+        (1, 8192, 4096, 2, 1),
+        "chunk rollup writes files and keeps puts/gets intact"
     );
 
     // and history reads that sample back per member, summing across members
@@ -1042,43 +1032,4 @@ fn a_chunk_sample_the_column_cannot_hold_is_refused_rather_than_clamped() {
         .query_row("SELECT COUNT(*) FROM counters_daily", [], |r| r.get(0))
         .unwrap();
     assert_eq!(stored, 0, "a refused rollup leaves no half-sample behind");
-}
-
-#[test]
-fn the_old_object_view_does_not_see_chunk_rows() {
-    let mut fixture = Fixture::new("chunk-analytics-old-separate", 1);
-    let id = chunk_id(1);
-    fixture.raw_chunk(&id, 4096, "m0");
-    fixture.commit(
-        "s3drive/data/one",
-        1,
-        0,
-        1,
-        4096,
-        &[(&id, 4096, ChunkEncoding::Raw)],
-    );
-
-    let conn = fixture.conn();
-    let old = view(&conn, ViewRequest::new(1, NOW, &CostModel::new())).unwrap();
-    assert_eq!(
-        old.objects, 0,
-        "old object queries stay on objects/locations"
-    );
-    assert_eq!(old.logical.value, 0);
-    assert_eq!(old.physical_indexed.value, 0);
-
-    let chunk = chunk_view(&conn, None).unwrap();
-    assert_eq!(chunk.files, 1);
-    assert_eq!(chunk.logical, 4096);
-    assert_eq!(chunk.physical, 4096);
-
-    // the figure type still labels them differently
-    assert_eq!(
-        Figure::catalog(chunk.logical, NOW).source,
-        FigureSource::Catalog
-    );
-    assert_eq!(
-        Figure::indexed(chunk.physical, NOW).source,
-        FigureSource::Indexed
-    );
 }

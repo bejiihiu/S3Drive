@@ -20,10 +20,9 @@
 //! that one case the file and its WAL are copied to a private temp directory
 //! and the copy is opened instead (the original directory is still untouched).
 //!
-//! The v1 DDL stayed frozen in the old schema module only until the cutover;
-//! after it this module is the one place that still knows what a v2 catalog
-//! looks like. The row shapes are our own (not `federation::model`): the
-//! `federation` module is scheduled for deletion, this reader is not.
+//! This module is the one place that still knows what a v2 catalog looks like;
+//! the v2 DDL survives only as a fixture in its tests. The row shapes are our
+//! own and the shared validators come from `pool::model`.
 
 mod counters;
 mod rows;

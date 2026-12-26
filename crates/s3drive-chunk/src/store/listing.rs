@@ -5,7 +5,7 @@
 //! refused with `InvalidRequest` (a cursor is resumed or refused, never read as
 //! "start over").
 
-use s3drive_catalog::pool::{FederationError, FileListQuery, MAX_KEY_BYTES, list_live_files};
+use s3drive_catalog::pool::{CatalogError, FileListQuery, MAX_KEY_BYTES, list_live_files};
 use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_storage::{ListPageOutcome, ListRequest, StorageError, ensure_not_cancelled};
 use tokio_util::sync::CancellationToken;
@@ -86,9 +86,9 @@ fn decode_token(raw: Option<&str>) -> Result<Option<String>, StorageError> {
 
 /// A listing request the catalog refuses for its shape is the caller's bad
 /// request; anything else is the catalog's own trouble.
-fn catalog_failed(error: FederationError) -> StorageError {
+fn catalog_failed(error: CatalogError) -> StorageError {
     match error {
-        FederationError::InvalidKey { .. } => StorageError::InvalidRequest(error.to_string()),
+        CatalogError::InvalidKey { .. } => StorageError::InvalidRequest(error.to_string()),
         other => convert::catalog(other),
     }
 }

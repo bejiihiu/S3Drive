@@ -16,7 +16,7 @@ use s3drive_catalog::pool::uploads::{
     record_finalized_chunk, set_upload_state, stale_uploads, synthetic_part_etag, upload_chunks,
     upload_get, upload_page, upload_touch,
 };
-use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::{CatalogError, PoolCatalog, PoolMeta};
 use s3drive_testkit::TestDir;
 
 const NOW: u64 = 1_700_000_000_000;
@@ -198,7 +198,7 @@ fn create_refuses_bad_shape_before_the_insert() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        UploadError::Catalog(FederationError::InvalidKey { .. })
+        UploadError::Catalog(CatalogError::InvalidKey { .. })
     ));
 
     let mut bad_etag = base;
@@ -210,7 +210,7 @@ fn create_refuses_bad_shape_before_the_insert() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        UploadError::Catalog(FederationError::InvalidKey { .. })
+        UploadError::Catalog(CatalogError::InvalidKey { .. })
     ));
 
     // nothing written, and a rolled-back transaction leaves nothing behind
@@ -777,7 +777,7 @@ fn upload_page_filters_pages_and_stamps_rfc3339_initiated() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        UploadError::Catalog(FederationError::InvalidKey { .. })
+        UploadError::Catalog(CatalogError::InvalidKey { .. })
     ));
 }
 

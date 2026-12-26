@@ -15,7 +15,7 @@ use s3drive_catalog::pool::snapshots::{
     new_snapshot_id, snapshot_add_ref, snapshot_delete, snapshot_drop_refs, snapshot_find_by_name,
     snapshot_get, snapshot_list, snapshot_mark_deleting, snapshot_ref_get, snapshot_refs,
 };
-use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::{CatalogError, PoolCatalog, PoolMeta};
 use s3drive_testkit::TestDir;
 
 const NOW: u64 = 1_700_000_000_000;
@@ -209,7 +209,7 @@ fn snapshots_create_get_list_and_refuse_duplicates() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        SnapshotError::Catalog(FederationError::InvalidKey { .. })
+        SnapshotError::Catalog(CatalogError::InvalidKey { .. })
     ));
     // the duplicate refusals wrote nothing
     assert!(
@@ -290,7 +290,7 @@ fn snapshot_refs_pin_only_verified_committed_generations() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        SnapshotError::Catalog(FederationError::InvalidKey { .. })
+        SnapshotError::Catalog(CatalogError::InvalidKey { .. })
     ));
     let refused = f
         .catalog
@@ -303,7 +303,7 @@ fn snapshot_refs_pin_only_verified_committed_generations() {
         .unwrap_err();
     assert!(matches!(
         refused,
-        SnapshotError::Catalog(FederationError::InvalidKey { .. })
+        SnapshotError::Catalog(CatalogError::InvalidKey { .. })
     ));
 
     let refs = f
@@ -555,7 +555,7 @@ fn gc_candidates_mark_refresh_unmark_and_summarise() {
     f.catalog
         .write(|tx| {
             tx.execute("DELETE FROM chunks WHERE id = ?1", params![CHUNK_B])?;
-            Ok::<(), FederationError>(())
+            Ok::<(), CatalogError>(())
         })
         .unwrap();
     assert!(f.catalog.read(gc_candidates).unwrap().is_empty());

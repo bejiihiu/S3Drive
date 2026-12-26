@@ -1,37 +1,25 @@
 //! The spellings the chunk catalog owns: closed ids, the 64-hex rule and the
 //! enums every schema v3 `CHECK` column is written in.
 //!
-//! Key, member-id and checksum validation stays the crate's one spelling
-//! (`federation::model`) and is re-exported here, so chunk code has a single
-//! import path while the cutover moves the definition under `pool`.
-//!
-//! `ChunkId` and `FileRef` are closed on purpose: a chunk id is 64 lowercase hex
-//! characters and nothing else. An id that arrives from a manifest, a bucket or
-//! the CLI has to pass this parser before it becomes a database key or a derived
-//! object key, and the refusal escapes the offending value instead of echoing a
-//! control character into a log line.
+//! Key, member-id and checksum validation lives in `primitives` and is
+//! re-exported here, so chunk code has a single import path.
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::federation::model::{
-    Checksum, MAX_KEY_BYTES, MAX_POOL_NAME_CHARS, validate_member_id,
-};
+use super::super::error::{CatalogError, Result};
 
 /// Refuse a key that is not one path-like spelling: non-empty, at most 1024
 /// bytes, no control characters, no backslash, and no empty, `.` or `..`
 /// segment (so no `..`, `\`, `//`, leading or trailing slash).
 ///
-/// This is the chunk catalog's stricter spelling; the whole-object tables keep
-/// their own `validate_key` in `federation::model` for the legacy rows.
-///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] naming the field and the escaped value.
-pub fn validate_key(field: &'static str, value: &str) -> crate::federation::Result<()> {
+/// [`CatalogError::InvalidKey`] naming the field and the escaped value.
+pub fn validate_key(field: &'static str, value: &str) -> Result<()> {
     let refuse = |reason: &'static str| {
-        Err(crate::federation::FederationError::InvalidKey {
+        Err(CatalogError::InvalidKey {
             field,
-            value: crate::federation::model::shown(value),
+            value: shown(value),
             reason,
         })
     };
@@ -71,9 +59,11 @@ pub const MAX_PIECE_INDEX: u8 = 5;
 pub const MAX_UPLOAD_PARTS: u32 = 10_000;
 
 mod ids;
+mod primitives;
 mod provenance;
 
 pub use ids::*;
+pub use primitives::*;
 pub use provenance::*;
 
 /// How a chunk's bytes are stored: one raw object per piece, or the six shards

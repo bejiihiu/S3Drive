@@ -1,59 +1,49 @@
-//! The chunk catalog module tree: the chunk half of the pool catalog (schema v3),
-//! built next to the whole-object one during the build waves.
+//! The chunk catalog: the whole pool catalog of schema v3 and the statements
+//! over every table.
 //!
-//! `model` holds the row types and the vocabulary of every chunk table
-//! (`chunk_files`, `chunk_generations`, `chunk_refs`, `chunks`, `chunk_pieces`,
-//! `piece_journal`, `chunk_transactions`, `chunk_uploads`, the snapshot and GC
-//! tables). The statement modules (`files`, `chunks`, `pieces`, `journal`,
-//! `ledger`, `uploads`, `snapshots`, `gc`) land on top of it in the following
-//! tasks and take a `&Connection`/`&Transaction` from the catalog doors.
+//! `db` owns the connection, the pragmas and `pool_state`; `schema` holds the
+//! only DDL this build writes; `model` holds the row types and vocabulary of
+//! every table; `files`, `chunks`, `journal`, `ledger`, `uploads`, `snapshots`,
+//! `gc`, `reach`, `registry`, `counters` and `txns` land the statements on top
+//! and take a `&Connection`/`&Transaction` from the catalog doors in `db`.
+//! `control` is the one keyed-hash recipe (`MacKey` + `chain_mac`) the chunk
+//! control plane signs its chains with.
 //!
-//! There is deliberately no second SQLite file or second open path: the chunk
-//! statements ride the existing [`PoolCatalog::read`], [`PoolCatalog::write`] and
-//! [`PoolCatalog::write_immediate`] doors, so one connection owns the pool's
-//! single-writer discipline. Both types are re-exported here so chunk code has
-//! one import path while the cutover moves the definition out of `federation`.
+//! There is deliberately no second SQLite file or second open path: one
+//! connection owns the pool's single-writer discipline, and both [`PoolCatalog`]
+//! and [`PoolMeta`] are defined in this module tree.
 
 pub mod chunks;
+pub mod control;
+pub mod counters;
+pub mod db;
+pub mod error;
 pub mod files;
 pub mod gc;
 pub mod journal;
 pub mod ledger;
 pub mod model;
 pub mod reach;
+pub mod registry;
+pub mod schema;
 mod snapshot_pin;
 pub mod snapshots;
+pub mod txns;
 pub mod uploads;
 
-pub use crate::federation::db::{PoolCatalog, PoolMeta};
-pub use crate::federation::error::{FederationError, Result};
 pub use chunks::{
     ChunksError, NewChunk, NewPiece, PieceStateMark, PieceSwap, chunk_get, chunk_insert,
     chunk_mark_ready, member_piece_bytes, piece_delete_confirmed, piece_mark_state,
     piece_swap_member, piece_upsert, pieces_of_chunk,
 };
+pub use db::{PoolCatalog, PoolMeta};
+pub use error::{CatalogError, Result};
 pub use files::{
     CommitOutcome, FileListPage, FileListQuery, FileTombstone, FilesError, GenerationCommit,
     LIST_PAGE_MAX_KEYS, NewChunkRef, TombstoneOutcome, commit_generation, file_get, file_revision,
     generation_get, list_live_files, reachable_chunks, refs_of_generation, tombstone_file,
 };
 pub use model::*;
-
-impl PoolCatalog {
-    /// Run one read and keep the caller's own error type.
-    ///
-    /// [`PoolCatalog::read`] fixes the error to [`FederationError`]; the chunk
-    /// statements answer typed refusals of their own (`UploadError`,
-    /// `JournalError`, ...), and a caller shouldn't have to flatten those just to
-    /// look a row up.
-    ///
-    /// # Errors
-    ///
-    /// whatever `f` answers; the connection itself hands out nothing new.
-    pub fn read_with<T, E>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        f(self.conn())
-    }
-}
+pub use registry::{HealthChange, MemberWork, ReloadSync, SyncReport};
+pub use schema::{FORMAT_VERSION, SCHEMA_VERSION};
+pub use txns::{NewTxnStart, TxnComplete, TxnTableError};

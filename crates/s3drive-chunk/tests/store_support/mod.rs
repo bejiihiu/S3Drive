@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use s3drive_capacity::PoolLimits;
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_catalog::pool::{
-    ChunkRefRow, FederationError, FileRow, PoolCatalog, PoolMeta, file_get, refs_of_generation,
+    CatalogError, ChunkRefRow, FileRow, PoolCatalog, PoolMeta, file_get, refs_of_generation,
 };
 use s3drive_chunk::{ChunkPolicy, ChunkStore, ChunkStoreBuilder, LogicalPathResolver};
 use s3drive_core::{ByteRange, Etag, ObjectKey, ReadCondition, Revision, WriteCondition};
@@ -481,7 +481,7 @@ impl StoreFixture {
             .unwrap()
             .read_with(|conn| {
                 conn.query_row(sql, [], |row| row.get(0))
-                    .map_err(FederationError::from)
+                    .map_err(CatalogError::from)
             })
             .unwrap()
     }
@@ -504,7 +504,7 @@ impl StoreFixture {
                 while let Some(row) = rows.next()? {
                     out.push(row.get::<_, String>(0)?);
                 }
-                Ok::<_, FederationError>(out)
+                Ok::<_, CatalogError>(out)
             })
             .unwrap()
     }
@@ -525,7 +525,7 @@ impl StoreFixture {
                     rusqlite::params![chunk_id, name],
                     |row| row.get::<_, String>(0),
                 )
-                .map_err(FederationError::from)
+                .map_err(CatalogError::from)
             })
             .unwrap()
     }
@@ -542,7 +542,7 @@ impl StoreFixture {
                     rusqlite::params![chunk_id],
                     |row| row.get::<_, String>(0),
                 )
-                .map_err(FederationError::from)
+                .map_err(CatalogError::from)
             })
             .unwrap()
     }

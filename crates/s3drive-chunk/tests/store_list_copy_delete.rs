@@ -117,7 +117,7 @@ async fn list_refuses_foreign_tokens_and_bad_requests() {
     fixture.put_new("k", content(1, 5)).await;
 
     let mut request = ListRequest::new("");
-    request.continuation_token = Some("fed1:k".to_owned());
+    request.continuation_token = Some("chk0:k".to_owned());
     assert!(matches!(
         fixture.list(request).await.unwrap_err(),
         StorageError::InvalidRequest(_)

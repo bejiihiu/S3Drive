@@ -3,7 +3,7 @@
 use rusqlite::{Connection, Transaction, params};
 
 use super::{ChunksError, MAX_CHUNK_SIZE, NewChunk, fits, read_chunk, read_pieces};
-use crate::federation::Result as CatalogResult;
+use crate::pool::Result as CatalogResult;
 use crate::pool::model::{
     CHUNK_BLOCK_SIZE, ChunkEncoding, ChunkId, ChunkRow, MAX_PIECE_INDEX, PieceRole, PieceRow,
     PieceState,
@@ -13,7 +13,7 @@ use crate::pool::model::{
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`crate::federation::FederationError::CorruptRow`] for a
+/// sqlite failures, or [`crate::pool::CatalogError::CorruptRow`] for a
 /// row this build cannot interpret.
 pub fn chunk_get(conn: &Connection, id: &ChunkId) -> CatalogResult<Option<ChunkRow>> {
     read_chunk(conn, id)

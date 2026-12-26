@@ -8,9 +8,9 @@ use super::plumbing::{
 };
 use super::types::{NewUpload, UploadError, UploadListPage, UploadListRequest, UploadSummary};
 use super::{initiated_rfc3339, new_upload_id};
-use crate::federation::FederationError;
-use crate::federation::Result as CatalogResult;
-use crate::federation::model::shown;
+use crate::pool::CatalogError;
+use crate::pool::Result as CatalogResult;
+use crate::pool::model::shown;
 
 // ---------------------------------------------------------------------------
 // opening and reading an upload
@@ -87,7 +87,7 @@ pub fn create_upload(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a row this build
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a row this build
 /// cannot interpret.
 pub fn upload_get(conn: &Connection, upload_id: &str) -> CatalogResult<Option<ChunkUploadRow>> {
     let mut statement = conn.prepare("SELECT * FROM chunk_uploads WHERE upload_id = ?1")?;
@@ -102,7 +102,7 @@ pub fn upload_get(conn: &Connection, upload_id: &str) -> CatalogResult<Option<Ch
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn open_uploads(conn: &Connection) -> CatalogResult<Vec<ChunkUploadRow>> {
     read_uploads(
         conn,
@@ -116,7 +116,7 @@ pub fn open_uploads(conn: &Connection) -> CatalogResult<Vec<ChunkUploadRow>> {
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn open_uploads_for_key(
     conn: &Connection,
     file_key: &str,
@@ -138,19 +138,19 @@ pub fn open_uploads_for_key(
 ///
 /// # Errors
 ///
-/// sqlite failures, [`FederationError::TimestampOutOfRange`] for a bound that
-/// does not fit the column, or [`FederationError::CorruptRow`].
+/// sqlite failures, [`CatalogError::TimestampOutOfRange`] for a bound that
+/// does not fit the column, or [`CatalogError::CorruptRow`].
 pub fn stale_uploads(
     conn: &Connection,
     stale_before_ms: u64,
     now_ms: u64,
 ) -> CatalogResult<Vec<ChunkUploadRow>> {
     let stale_before =
-        i64::try_from(stale_before_ms).map_err(|_| FederationError::TimestampOutOfRange {
+        i64::try_from(stale_before_ms).map_err(|_| CatalogError::TimestampOutOfRange {
             value: stale_before_ms,
         })?;
-    let now = i64::try_from(now_ms)
-        .map_err(|_| FederationError::TimestampOutOfRange { value: now_ms })?;
+    let now =
+        i64::try_from(now_ms).map_err(|_| CatalogError::TimestampOutOfRange { value: now_ms })?;
     read_uploads(
         conn,
         "SELECT * FROM chunk_uploads
@@ -253,7 +253,7 @@ pub fn delete_upload(conn: &Connection, upload_id: &str) -> CatalogResult<bool> 
 /// # Errors
 ///
 /// [`UploadError::InvalidPageSize`], the catalog's key refusal for a marker or
-/// prefix that is not one, sqlite failures, or [`FederationError::CorruptRow`].
+/// prefix that is not one, sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn upload_page(
     conn: &Connection,
     request: UploadListRequest<'_>,

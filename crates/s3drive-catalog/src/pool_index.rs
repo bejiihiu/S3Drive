@@ -1,34 +1,22 @@
-//! The pool's namespace index, rebuilt from the pool catalog.
+//! The pool's namespace index, rebuilt from the chunk catalog (`chunk_files`).
 //!
-//! ## why this exists
-//!
-//! A pool mount lists its tree from its own index (`mounts/<pool>/index.db`),
-//! and a managed entry names its data object by entry id
-//! (`<service prefix>/data/<entry id>`). The pool catalog, on the other hand,
-//! knows objects by their **key** — and an object that came from
-//! `pool import`, an attached bucket, another host's mount or a restored
-//! snapshot keeps the member's key (`photos/a.jpg`), not an id-shaped one.
-//! Without a bridge those objects are in the catalog, counted by the ledger and
-//! checked by `pool verify`, yet invisible in `S:\`.
-//!
-//! The bridge is adoption: an index entry created for a key that already exists,
-//! with `entries.object_key` holding that exact key instead of the id-derived
-//! one. It is the overlay the fs layer already expects — every read, write,
-//! rename, delete and revalidate resolves an entry through its stored
-//! `object_key`, so nothing above or below needed a second path-to-key rule.
-//! Creation through the mount is untouched: a file the volume writes still gets
-//! `.s3drive/data/<entry id>`, and a managed rename still rewrites names only.
+//! A pool mount lists its tree from its own index (`mounts/<pool>/index.db`).
+//! Managed files created through the mount already have an index entry whose
+//! data object is `s3drive/data/<entry id>`; the chunk catalog knows them by
+//! that same key, so a rebuild refreshes their size and revision
+//! (`c<generation>-<sha16>`). Foreign keys (`foreign/<member>/<key>`) are
+//! adopted at their logical path (`<key>`), with `entries.object_key` holding
+//! the full chunk file key so the fs resolves reads through `chunk_files`.
 //!
 //! ## What a pass may and may not do
 //!
-//! - **Idempotent.** A path already bound to the same key counts as known and
-//!   is left alone; a second pass over an unchanged catalog adopts nothing.
-//! - **Never overwrites.** A path the index already holds — bound to a different
-//!   key, or held by a file where the key wants a directory (or the reverse) —
-//!   is a counted conflict, not a replacement. Two objects cannot share one
-//!   Windows name; the operator picks.
-//! - **Bounded.** Live rows are read in keyset pages (`key > last`, `LIMIT
-//!   batch`), so memory is one page, never the whole catalog.
+//! - **Idempotent.** A path already bound to the same key is refreshed in place;
+//!   a second pass over an unchanged catalog changes nothing.
+//! - **Never overwrites.** A path the index already holds for a different key,
+//!   or held by a file where the key wants a directory (or the reverse), is a
+//!   counted conflict, not a replacement.
+//! - **Bounded.** Live rows are read in keyset pages (`file_key > last`,
+//!   `LIMIT batch`), so memory is one page, never the whole catalog.
 //! - **Cancellable.** The pass checks the token before each page and each row;
 //!   what it adopted stays, and the next pass continues from zero because every
 //!   adopted path is now known.
@@ -39,32 +27,29 @@
 
 use std::time::{Duration, SystemTime};
 
-use rusqlite::{Connection, params};
 use s3drive_core::ObjectKey;
 use s3drive_metadata::NamespaceStore;
 use s3drive_namespace::{EntryId, EntryKind, EntryState, LogicalPath, NamespaceMode, Revision};
 
 use crate::error::{CatalogError, Result};
-use crate::federation::{ObjectRow, PoolCatalog};
+use crate::pool::files::{FileListQuery, list_live_files};
+use crate::pool::{FileRow, FileState, PoolCatalog, file_revision};
 
 /// How many examples of a conflict or an unusable key a report keeps.
 const EXAMPLES: usize = 10;
 
-/// How many objects one catalog read returns when the caller states no batch.
+/// How many rows one catalog read returns when the caller states no batch.
 const DEFAULT_BATCH: usize = 500;
 
 /// One catalog object as the index needs it: its key, size, revision and times.
-///
-/// Built from an [`ObjectRow`] by a reload pass, or from an
-/// `ImportedEntry` by an import sink; the two callers hand the same facts.
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogObject<'a> {
-    /// The pool catalog's object key — what the fs layer addresses.
+    /// The pool catalog's file key — what the fs layer addresses.
     pub key: &'a str,
     /// Logical size in bytes.
     pub size: u64,
-    /// Pool revision; `"p<version>"` is the etag the index stores.
-    pub version: u64,
+    /// Pool revision: `c<generation>-<sha16>`.
+    pub revision: &'a str,
     /// Creation time, ms since the unix epoch.
     pub created_at_ms: u64,
     /// Last modification time, ms since the unix epoch.
@@ -72,13 +57,13 @@ pub struct CatalogObject<'a> {
 }
 
 impl<'a> CatalogObject<'a> {
-    /// The object a catalog row describes.
-    #[must_use]
-    pub fn of_row(row: &'a ObjectRow) -> Self {
+    /// The object a live chunk file row describes, when the row is a committed
+    /// generation (generation >= 1 with a manifest digest).
+    pub fn of_row(row: &'a FileRow, revision: &'a str) -> Self {
         Self {
-            key: &row.key,
+            key: &row.file_key,
             size: row.size,
-            version: row.version,
+            revision,
             created_at_ms: row.created_at_ms,
             modified_at_ms: row.modified_at_ms,
         }
@@ -90,8 +75,9 @@ impl<'a> CatalogObject<'a> {
 pub enum AdoptResult {
     /// A new entry was created at the key's logical path.
     Adopted,
-    /// The path already exists bound to the same key.
-    Known,
+    /// The path already exists bound to the same key; its size, revision and
+    /// mtime were refreshed from the catalog.
+    Refreshed,
     /// The key is under the managed service prefix: the pool's own layout, not
     /// a user file.
     Service,
@@ -105,6 +91,9 @@ pub enum AdoptResult {
         /// What holds the path, or why it cannot be used.
         reason: String,
     },
+    /// A managed key named an entry the index does not hold (the mount index is
+    /// behind; the entry id is in the key but the tree row is gone).
+    MissingEntry,
 }
 
 /// One adoption's result, plus how many directories it created on the way.
@@ -118,11 +107,12 @@ pub struct AdoptOutcome {
 
 /// Bind one catalog object into `index` at its logical path.
 ///
-/// The path is the key split on `/`: every parent segment must resolve to an
-/// active directory (created when missing), and the leaf becomes an adopted
-/// file entry whose `object_key` is the key itself. An existing entry at the
-/// path is never replaced: the same key is [`AdoptResult::Known`], anything
-/// else is [`AdoptResult::Conflict`].
+/// A foreign key `foreign/<member>/<key>` lands at `<key>`; any other key is
+/// split on `/`. Every parent segment must resolve to an active directory
+/// (created when missing), and the leaf becomes an adopted file entry whose
+/// `object_key` is the full chunk file key. An existing entry at the path is
+/// never replaced: the same key is [`AdoptResult::Refreshed`], anything else is
+/// [`AdoptResult::Conflict`].
 ///
 /// # Errors
 ///
@@ -148,8 +138,9 @@ pub fn adopt_object(
             0,
         ));
     }
-    let segments: Vec<String> = object.key.split('/').map(str::to_owned).collect();
-    let path = match LogicalPath::from_segments(segments.clone()) {
+    let path_text = logical_path_of(object.key);
+    let segments: Vec<String> = path_text.split('/').map(str::to_owned).collect();
+    let path = match LogicalPath::from_segments(segments) {
         Ok(path) => path,
         Err(error) => {
             return Ok(outcome(
@@ -202,9 +193,15 @@ pub fn adopt_object(
         }
     }
 
+    let revision = Revision {
+        etag: Some(object.revision.to_owned()),
+        version_id: None,
+    };
+    let modified = system_time(object.modified_at_ms).unwrap_or(now);
     match index.lookup_child(parent, name)? {
         Some(existing) if existing.kind == EntryKind::File && existing.object_key == object.key => {
-            return Ok(outcome(AdoptResult::Known, dirs_created));
+            index.update_file(existing.id, object.size, revision, modified)?;
+            return Ok(outcome(AdoptResult::Refreshed, dirs_created));
         }
         Some(existing) if existing.kind == EntryKind::File => {
             return Ok(outcome(
@@ -228,13 +225,8 @@ pub fn adopt_object(
         None => {}
     }
 
-    let revision = Revision {
-        etag: Some(format!("p{}", object.version)),
-        version_id: None,
-    };
     let entry = index.adopt_file(parent, name, object.size, revision, object.key, now)?;
     let created = system_time(object.created_at_ms).unwrap_or(now);
-    let modified = system_time(object.modified_at_ms).unwrap_or(now);
     index.set_times(entry.id, Some(created), Some(modified), Some(modified))?;
     Ok(outcome(AdoptResult::Adopted, dirs_created))
 }
@@ -248,6 +240,17 @@ fn outcome(result: AdoptResult, dirs_created: usize) -> AdoptOutcome {
 
 fn system_time(ms: u64) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+}
+
+/// `foreign/<member>/<key>` -> `<key>`; anything else keeps the key as is.
+fn logical_path_of(file_key: &str) -> &str {
+    if let Some(rest) = file_key.strip_prefix("foreign/")
+        && let Some((_, key)) = rest.split_once('/')
+        && !key.is_empty()
+    {
+        return key;
+    }
+    file_key
 }
 
 /// Where a reload sends its running numbers after each catalog page.
@@ -270,8 +273,8 @@ pub struct PoolRebuildProgress {
 
 /// Knobs for one reload pass.
 pub struct PoolRebuildOptions {
-    /// Live rows per catalog read (at least 1). Bounds memory, not a
-    /// transaction: every adopted entry commits on its own.
+    /// Live rows per catalog read (at least 1, at most the catalog's page cap).
+    /// Bounds memory, not a transaction: every adopted entry commits on its own.
     pub batch: usize,
     /// Called after each page, from the walking loop.
     pub progress: Option<PoolProgressSink>,
@@ -290,7 +293,7 @@ impl PoolRebuildOptions {
     /// Read this many catalog rows at a time (`0` is read as one).
     #[must_use]
     pub fn with_batch(mut self, batch: usize) -> Self {
-        self.batch = batch.max(1);
+        self.batch = batch.clamp(1, crate::pool::LIST_PAGE_MAX_KEYS);
         self
     }
 
@@ -314,13 +317,16 @@ impl Default for PoolRebuildOptions {
 /// What one reload pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolRebuildReport {
-    /// Live catalog objects seen.
+    /// Live catalog rows seen.
     pub objects: u64,
     /// Files adopted into the index.
     pub files: u64,
+    /// Managed entries or known foreign entries whose size, revision and mtime
+    /// were refreshed from the catalog.
+    pub refreshed: u64,
     /// Directories created for them.
     pub dirs: u64,
-    /// Paths already bound to the same key.
+    /// Paths already bound to the same key and already up to date.
     pub already_known: u64,
     /// Paths left alone because another entry holds them.
     pub conflicts: u64,
@@ -332,6 +338,13 @@ pub struct PoolRebuildReport {
     pub unsafe_names: u64,
     /// Up to ten of those keys, escaped and shortened.
     pub unsafe_examples: Vec<String>,
+    /// Managed keys whose entry id has no row in the mount index.
+    pub missing_entries: u64,
+    /// Live rows whose generation is not committed yet (generation 0 or no
+    /// manifest digest).
+    pub uncommitted: u64,
+    /// Sum of the sizes of the committed live rows seen.
+    pub bytes: u64,
     /// The pass stopped early because the token tripped.
     pub cancelled: bool,
 }
@@ -341,10 +354,11 @@ impl PoolRebuildReport {
     #[must_use]
     pub fn render(&self) -> String {
         let mut line = format!(
-            "indexed {} from the pool catalog: {} adopted, {} created, {} already bound, {} left \
-             alone",
+            "indexed {} from the pool catalog: {} adopted, {} refreshed, {} created, {} already \
+             bound, {} left alone",
             crate::count(self.objects, "object", "objects"),
             crate::count(self.files, "file", "files"),
+            self.refreshed,
             crate::count(self.dirs, "directory", "directories"),
             self.already_known,
             crate::count(self.conflicts, "conflict", "conflicts"),
@@ -366,6 +380,18 @@ impl PoolRebuildReport {
             if !self.unsafe_examples.is_empty() {
                 line.push_str(&format!(" (e.g. {})", self.unsafe_examples.join(", ")));
             }
+        }
+        if self.missing_entries > 0 {
+            line.push_str(&format!(
+                "; {} managed file(s) with no index entry",
+                self.missing_entries
+            ));
+        }
+        if self.uncommitted > 0 {
+            line.push_str(&format!(
+                "; {} uncommitted file(s) skipped",
+                self.uncommitted
+            ));
         }
         if self.cancelled {
             line.push_str("; stopped early on request, run it again to finish");
@@ -399,13 +425,12 @@ enum Example {
     Unsafe,
 }
 
-/// Rebuild a pool's namespace index from its catalog.
+/// Rebuild a pool's namespace index from its chunk catalog.
 ///
-/// Walks the catalog's live objects in key order, one bounded page at a time,
-/// and calls [`adopt_object`] for each — so an object the pool adopted, attached
-/// or restored becomes a file the mounted volume lists, without moving a byte.
-/// A path the index already holds for something else is never overwritten; it
-/// is a counted conflict.
+/// Walks `chunk_files` live rows in key order, one bounded page at a time:
+/// managed keys refresh their existing entry by entry id, foreign keys are
+/// adopted at their logical path. A path the index already holds for something
+/// else is never overwritten; it is a counted conflict.
 ///
 /// `mode` has to be the managed namespace the pool mount uses; a native mode
 /// has no catalog-addressed keys and is refused with [`CatalogError::NotManaged`].
@@ -423,44 +448,53 @@ pub fn rebuild_pool_index(
     now: SystemTime,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<PoolRebuildReport> {
-    if !mode.is_managed() {
+    let NamespaceMode::Managed(managed) = mode else {
         return Err(CatalogError::NotManaged);
-    }
-    let batch = options.batch.max(1);
+    };
+    let batch = options.batch.clamp(1, crate::pool::LIST_PAGE_MAX_KEYS);
+    let data_prefix = managed.data_prefix();
     let mut report = PoolRebuildReport::default();
-    let mut last = String::new();
+    let mut after: Option<String> = None;
 
     loop {
         if cancel.is_cancelled() {
             report.cancelled = true;
             break;
         }
-        let page = catalog.read(|conn| live_rows_after(conn, &last, batch))?;
-        if page.is_empty() {
+        let page = catalog.read(|conn| {
+            list_live_files(
+                conn,
+                &FileListQuery {
+                    prefix: "",
+                    delimiter: None,
+                    after_key: after.as_deref(),
+                    max_keys: batch,
+                },
+            )
+        })?;
+        if page.entries.is_empty() {
             break;
         }
-        for row in &page {
+        for row in &page.entries {
             if cancel.is_cancelled() {
                 report.cancelled = true;
                 break;
             }
-            let adopted = adopt_object(index, mode, &CatalogObject::of_row(row), now)?;
-            report.objects += 1;
-            report.dirs += adopted.dirs_created as u64;
-            match adopted.result {
-                AdoptResult::Adopted => report.files += 1,
-                AdoptResult::Known => report.already_known += 1,
-                AdoptResult::Service => report.service += 1,
-                AdoptResult::Unsafe { .. } => {
-                    report.unsafe_names += 1;
-                    report.note_example(Example::Unsafe, &row.key);
-                }
-                AdoptResult::Conflict { .. } => {
-                    report.conflicts += 1;
-                    report.note_example(Example::Conflict, &row.key);
-                }
+            if row.state != FileState::Live {
+                continue;
             }
-            last = row.key.clone();
+            report.objects += 1;
+            let Some(sha) = row
+                .manifest_sha256
+                .as_deref()
+                .filter(|_| row.generation >= 1)
+            else {
+                report.uncommitted += 1;
+                continue;
+            };
+            let revision = file_revision(row.generation, sha).map_err(CatalogError::Pool)?;
+            report.bytes = report.bytes.saturating_add(row.size);
+            adopt_row(index, mode, &data_prefix, row, &revision, now, &mut report)?;
         }
         if report.cancelled {
             break;
@@ -468,31 +502,69 @@ pub fn rebuild_pool_index(
         if let Some(sink) = options.progress.as_ref() {
             sink(&report.progress());
         }
-        if page.len() < batch {
+        if !page.is_truncated {
             break;
         }
+        after = page.next_after;
     }
     Ok(report)
 }
 
-/// One keyset page of live rows, after `after`.
-fn live_rows_after(
-    conn: &Connection,
-    after: &str,
-    batch: usize,
-) -> crate::federation::Result<Vec<ObjectRow>> {
-    let limit = i64::try_from(batch).unwrap_or(i64::MAX);
-    let mut statement = conn.prepare(
-        "SELECT key, size, version, checksum, content_type, created_at_ms, modified_at_ms, \
-                state, deleted_at_ms, copies_expected, origin \
-           FROM objects WHERE state = 'live' AND key > ?1 ORDER BY key LIMIT ?2",
-    )?;
-    let mut rows = statement.query(params![after, limit])?;
-    let mut out = Vec::with_capacity(batch.min(1024));
-    while let Some(row) = rows.next()? {
-        out.push(ObjectRow::from_row(row)?);
+fn adopt_row(
+    index: &mut dyn NamespaceStore,
+    mode: &NamespaceMode,
+    data_prefix: &str,
+    row: &FileRow,
+    revision: &str,
+    now: SystemTime,
+    report: &mut PoolRebuildReport,
+) -> Result<()> {
+    // managed key: s3drive/data/<entry id> refreshes the entry that already
+    // exists; the entry id is the bridge, not the path text
+    if let Some(raw_id) = row.file_key.strip_prefix(data_prefix)
+        && let Ok(id) = raw_id.parse::<EntryId>()
+    {
+        return match index.get_entry(id)? {
+            Some(_) => {
+                let modified = system_time(row.modified_at_ms).unwrap_or(now);
+                let rev = Revision {
+                    etag: Some(revision.to_owned()),
+                    version_id: None,
+                };
+                index.update_file(id, row.size, rev, modified)?;
+                report.refreshed += 1;
+                Ok(())
+            }
+            None => {
+                report.missing_entries += 1;
+                Ok(())
+            }
+        };
     }
-    Ok(out)
+    let object = CatalogObject {
+        key: &row.file_key,
+        size: row.size,
+        revision,
+        created_at_ms: row.created_at_ms,
+        modified_at_ms: row.modified_at_ms,
+    };
+    let adopted = adopt_object(index, mode, &object, now)?;
+    report.dirs += adopted.dirs_created as u64;
+    match adopted.result {
+        AdoptResult::Adopted => report.files += 1,
+        AdoptResult::Refreshed => report.refreshed += 1,
+        AdoptResult::MissingEntry => report.missing_entries += 1,
+        AdoptResult::Service => report.service += 1,
+        AdoptResult::Unsafe { .. } => {
+            report.unsafe_names += 1;
+            report.note_example(Example::Unsafe, &row.file_key);
+        }
+        AdoptResult::Conflict { .. } => {
+            report.conflicts += 1;
+            report.note_example(Example::Conflict, &row.file_key);
+        }
+    }
+    Ok(())
 }
 
 /// A key from the catalog, safe for a report line: control characters escaped,

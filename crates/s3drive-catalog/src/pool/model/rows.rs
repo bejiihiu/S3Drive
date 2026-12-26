@@ -3,7 +3,7 @@
 //!
 //! `from_row` returns this crate's error rather than `rusqlite::Error`: a row
 //! holding a value this build cannot interpret is a
-//! [`FederationError::CorruptRow`](crate::federation::FederationError::CorruptRow)
+//! [`CatalogError::CorruptRow`](crate::pool::CatalogError::CorruptRow)
 //! naming the table and the id, which is what a `doctor` pass prints instead of
 //! "sqlite error: invalid column value".
 //!

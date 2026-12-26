@@ -14,9 +14,9 @@ pub enum CatalogError {
     /// The bucket refused a call (a listing, a catalog write, a read).
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// The pool catalog refused a read (a broken row, a closed connection).
+    /// The pool catalog refused a read or a write (a broken row, a bad key).
     #[error(transparent)]
-    Federation(#[from] crate::federation::FederationError),
+    Pool(#[from] crate::pool::CatalogError),
     /// The local index refused a write, or sqlite failed.
     #[error(transparent)]
     Metadata(#[from] MetadataError),

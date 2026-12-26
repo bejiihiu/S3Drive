@@ -7,7 +7,7 @@ use super::super::vocabulary::{
     ChunkId, SnapshotState, validate_file_key, validate_hex64, validate_key,
 };
 use super::common::{corrupt, opt_u64_of, u32_of, u64_of};
-use crate::federation::Result;
+use crate::pool::Result;
 /// One row of `chunk_snapshots`: a named pin over committed generations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotRow {
@@ -28,7 +28,7 @@ impl SnapshotRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unusable id/name/record key, an
+    /// [`CatalogError::CorruptRow`] for an unusable id/name/record key, an
     /// unknown state, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let id: String = row.get("id")?;
@@ -76,7 +76,7 @@ impl SnapshotRefRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unusable snapshot id/file key, a
+    /// [`CatalogError::CorruptRow`] for an unusable snapshot id/file key, a
     /// generation below 1, a manifest digest that is not 64 lowercase hex, or a
     /// sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -128,7 +128,7 @@ impl GcCandidateRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable chunk id or a sign
+    /// [`CatalogError::CorruptRow`] for an unparseable chunk id or a sign
     /// error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let raw_chunk: String = row.get("chunk_id")?;

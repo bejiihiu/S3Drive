@@ -48,15 +48,15 @@ pub use read::{file_get, generation_get, reachable_chunks, refs_of_generation};
 pub use write::{commit_generation, tombstone_file};
 
 use super::model::{Checksum, ChunkEncoding, ChunkId, FileRef};
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::model::shown;
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// Everything a file statement can refuse on top of the catalog's own errors.
 #[derive(Debug, thiserror::Error)]
 pub enum FilesError {
     /// The catalog itself refused: sqlite trouble, a bad key, a broken row.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// The tombstone named a file this catalog does not hold.
     #[error("file {file_key} does not exist")]
     FileNotFound {
@@ -140,7 +140,7 @@ pub enum FilesError {
 // cheaper than a second `#[from]` variant that would say the same thing
 impl From<rusqlite::Error> for FilesError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::from(error))
+        Self::Catalog(CatalogError::from(error))
     }
 }
 
@@ -265,11 +265,11 @@ pub struct TombstoneOutcome {
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] for a malformed digest or generation 0.
+/// [`CatalogError::InvalidKey`] for a malformed digest or generation 0.
 pub fn file_revision(generation: u64, manifest_sha256: &str) -> CatalogResult<String> {
     super::model::validate_hex64("manifest_sha256", manifest_sha256)?;
     if generation == 0 {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "generation",
             value: "0".to_owned(),
             reason: "a revision names a committed generation (at least 1)",
@@ -277,7 +277,7 @@ pub fn file_revision(generation: u64, manifest_sha256: &str) -> CatalogResult<St
     }
     let sha16 = manifest_sha256
         .get(..16)
-        .ok_or_else(|| FederationError::InvalidKey {
+        .ok_or_else(|| CatalogError::InvalidKey {
             field: "manifest_sha256",
             value: shown(manifest_sha256),
             reason: "it must be 64 lowercase hex characters",

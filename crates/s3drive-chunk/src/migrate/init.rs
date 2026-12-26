@@ -39,18 +39,17 @@ pub(super) fn open_or_create(
     pool_name: &str,
     now_ms: u64,
 ) -> Result<(PoolCatalog, bool), MigrateError> {
-    let existed = v3_path.exists();
-    let meta = if existed {
-        // a resumed file already carries format 3; PoolMeta must accept it
-        PoolMeta {
-            name: pool_name.to_owned(),
-            format_version: MIGRATE_FORMAT_VERSION,
-        }
-    } else {
-        PoolMeta::new(pool_name)
+    let meta = PoolMeta {
+        name: pool_name.to_owned(),
+        format_version: MIGRATE_FORMAT_VERSION,
     };
     let catalog = PoolCatalog::open(v3_path, meta, now_ms)?;
-    let needs_init = catalog.pool_state()?.format_version != MIGRATE_FORMAT_VERSION;
+    // a fresh (or crashed-before-populate) v3 file has no member rows yet;
+    // populate inserts them together with the pool_state stamp
+    let needs_init = catalog.read_with(|conn| -> Result<bool, MigrateError> {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM members", [], |row| row.get(0))?;
+        Ok(count == 0)
+    })?;
     Ok((catalog, needs_init))
 }
 
@@ -141,17 +140,16 @@ pub(super) fn populate(
         }
         for member in members {
             tx.execute(
-                "INSERT INTO placement_counters(member_id, objects, pieces, last_placed_ms) \
-                 VALUES (?1, 0, 0, NULL)",
+                "INSERT INTO placement_counters(member_id, pieces, last_placed_ms) \
+                 VALUES (?1, 0, NULL)",
                 params![member.id],
             )?;
         }
         for row in counters {
             tx.execute(
                 "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, \
-                        bytes_written, bytes_read, physical_sampled, logical_bytes, objects, \
-                        files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                        bytes_written, bytes_read, physical_sampled, logical_bytes, files) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
                 params![
                     row.day,
                     row.member_id,
@@ -162,7 +160,6 @@ pub(super) fn populate(
                     to_i64(row.bytes_read, "bytes_read")?,
                     to_i64(row.physical_sampled, "physical_sampled")?,
                     to_i64(row.logical_bytes, "logical_bytes")?,
-                    to_i64(row.objects, "objects")?,
                 ],
             )?;
         }
@@ -184,12 +181,10 @@ fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
 
 /// Flush the v3 WAL into the main file before the connection goes away.
 pub(super) fn checkpoint(catalog: &PoolCatalog) -> Result<(), MigrateError> {
-    catalog.read_with(
-        |conn| -> Result<(), s3drive_catalog::pool::FederationError> {
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-            Ok(())
-        },
-    )?;
+    catalog.read_with(|conn| -> Result<(), s3drive_catalog::pool::CatalogError> {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    })?;
     Ok(())
 }
 

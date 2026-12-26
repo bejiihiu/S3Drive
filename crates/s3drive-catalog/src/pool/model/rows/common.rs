@@ -2,14 +2,14 @@
 //! `TEXT`, the rows speak `u64`, enums and escaped errors.
 
 use super::super::vocabulary::{Checksum, validate_key, validate_member_id};
-use crate::federation::{FederationError, Result};
+use crate::pool::{CatalogError, Result};
 // ---------------------------------------------------------------------------
 // mapping helpers: a value sqlite handed back that the row cannot interpret is
 // always the typed CorruptRow, never a bare sqlite type error or a panic
 // ---------------------------------------------------------------------------
 
-pub(super) fn corrupt(table: &'static str, id: &str, reason: String) -> FederationError {
-    FederationError::CorruptRow {
+pub(super) fn corrupt(table: &'static str, id: &str, reason: String) -> CatalogError {
+    CatalogError::CorruptRow {
         table,
         id: id.to_owned(),
         reason,

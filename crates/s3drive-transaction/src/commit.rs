@@ -532,7 +532,7 @@ fn parse_state(txn_id: &str, text: &str) -> Result<TxnState, TxnError> {
         .into_iter()
         .find(|state| state.as_str() == text)
         .ok_or_else(|| {
-            TxnError::Catalog(s3drive_catalog::pool::FederationError::CorruptRow {
+            TxnError::Catalog(s3drive_catalog::pool::CatalogError::CorruptRow {
                 table: "chunk_transactions",
                 id: txn_id.to_owned(),
                 reason: format!("unknown transaction state {text:?}"),

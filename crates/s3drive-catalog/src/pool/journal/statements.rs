@@ -7,7 +7,7 @@ use super::super::model::{ChunkId, PieceIntentRow, PieceIntentState};
 use super::types::{
     IntentOutcome, JournalError, NewPieceIntent, PieceIntentDetail, Result, allowed,
 };
-use crate::federation::FederationError;
+use crate::pool::CatalogError;
 
 // ---------------------------------------------------------------------------
 // writing an intent
@@ -154,17 +154,17 @@ pub fn bump_piece_intent_attempts(tx: &Transaction<'_>, seq: u64, now_ms: u64) -
 ///
 /// # Errors
 ///
-/// sqlite failures, [`FederationError::TimestampOutOfRange`], or
-/// [`FederationError::CorruptRow`] for a missing/negative watermark row.
-pub fn bump_seq(conn: &Connection, now_ms: u64) -> std::result::Result<u64, FederationError> {
-    let now = i64::try_from(now_ms)
-        .map_err(|_| FederationError::TimestampOutOfRange { value: now_ms })?;
+/// sqlite failures, [`CatalogError::TimestampOutOfRange`], or
+/// [`CatalogError::CorruptRow`] for a missing/negative watermark row.
+pub fn bump_seq(conn: &Connection, now_ms: u64) -> std::result::Result<u64, CatalogError> {
+    let now =
+        i64::try_from(now_ms).map_err(|_| CatalogError::TimestampOutOfRange { value: now_ms })?;
     let changed = conn.execute(
         "UPDATE pool_state SET seq = seq + 1, updated_at_ms = ?1 WHERE id = 1",
         params![now],
     )?;
     if changed == 0 {
-        return Err(FederationError::CorruptRow {
+        return Err(CatalogError::CorruptRow {
             table: "pool_state",
             id: "1".to_owned(),
             reason: "the row is missing".to_owned(),
@@ -173,7 +173,7 @@ pub fn bump_seq(conn: &Connection, now_ms: u64) -> std::result::Result<u64, Fede
     let stored: i64 = conn.query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
         row.get(0)
     })?;
-    u64::try_from(stored).map_err(|_| FederationError::CorruptRow {
+    u64::try_from(stored).map_err(|_| CatalogError::CorruptRow {
         table: "pool_state",
         id: "1".to_owned(),
         reason: format!("negative seq: {stored}"),
@@ -193,19 +193,19 @@ pub fn bump_seq(conn: &Connection, now_ms: u64) -> std::result::Result<u64, Fede
 ///
 /// # Errors
 ///
-/// sqlite failures and [`FederationError::CorruptRow`] for a row whose op, state
+/// sqlite failures and [`CatalogError::CorruptRow`] for a row whose op, state
 /// or counter is not readable.
 pub fn open_piece_intents(
     conn: &Connection,
     stale_before_ms: u64,
     now_ms: u64,
-) -> std::result::Result<Vec<PieceIntentRow>, FederationError> {
+) -> std::result::Result<Vec<PieceIntentRow>, CatalogError> {
     let stale_before =
-        i64::try_from(stale_before_ms).map_err(|_| FederationError::TimestampOutOfRange {
+        i64::try_from(stale_before_ms).map_err(|_| CatalogError::TimestampOutOfRange {
             value: stale_before_ms,
         })?;
-    let now = i64::try_from(now_ms)
-        .map_err(|_| FederationError::TimestampOutOfRange { value: now_ms })?;
+    let now =
+        i64::try_from(now_ms).map_err(|_| CatalogError::TimestampOutOfRange { value: now_ms })?;
     read_rows(
         conn,
         "SELECT * FROM piece_journal
@@ -220,11 +220,11 @@ pub fn open_piece_intents(
 ///
 /// # Errors
 ///
-/// sqlite failures and [`FederationError::CorruptRow`].
+/// sqlite failures and [`CatalogError::CorruptRow`].
 pub fn open_piece_intents_for_chunk(
     conn: &Connection,
     chunk_id: &ChunkId,
-) -> std::result::Result<Vec<PieceIntentRow>, FederationError> {
+) -> std::result::Result<Vec<PieceIntentRow>, CatalogError> {
     read_rows(
         conn,
         "SELECT * FROM piece_journal
@@ -238,12 +238,12 @@ pub fn open_piece_intents_for_chunk(
 ///
 /// # Errors
 ///
-/// sqlite failures and [`FederationError::CorruptRow`].
+/// sqlite failures and [`CatalogError::CorruptRow`].
 pub fn piece_intent_at(
     conn: &Connection,
     seq: u64,
-) -> std::result::Result<Option<PieceIntentRow>, FederationError> {
-    let seq = i64::try_from(seq).map_err(|_| FederationError::CounterOutOfRange {
+) -> std::result::Result<Option<PieceIntentRow>, CatalogError> {
+    let seq = i64::try_from(seq).map_err(|_| CatalogError::CounterOutOfRange {
         column: "piece_journal.seq",
         value: seq,
     })?;
@@ -263,7 +263,7 @@ fn read_rows(
     conn: &Connection,
     sql: &str,
     params: &[&dyn rusqlite::ToSql],
-) -> std::result::Result<Vec<PieceIntentRow>, FederationError> {
+) -> std::result::Result<Vec<PieceIntentRow>, CatalogError> {
     let mut statement = conn.prepare(sql)?;
     let mut rows = statement.query(params)?;
     let mut out = Vec::new();
@@ -286,7 +286,7 @@ fn read_state(conn: &Connection, seq: u64) -> Result<Option<PieceIntentState>> {
     let Some(stored) = stored else {
         return Ok(None);
     };
-    let state = PieceIntentState::from_db(&stored).ok_or_else(|| FederationError::CorruptRow {
+    let state = PieceIntentState::from_db(&stored).ok_or_else(|| CatalogError::CorruptRow {
         table: "piece_journal",
         id: seq.to_string(),
         reason: format!("unknown state {stored:?}"),

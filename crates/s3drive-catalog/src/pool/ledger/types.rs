@@ -7,8 +7,8 @@ use s3drive_capacity::{MemberCapacity, MemberId, ReportedUsage, UsageSource};
 use uuid::Uuid;
 
 use super::super::model::ChunkId;
-use crate::federation::FederationError;
-use crate::federation::model::shown;
+use crate::pool::CatalogError;
+use crate::pool::model::shown;
 
 /// How long a reservation may sit untouched before the sweep takes it back.
 ///
@@ -23,7 +23,7 @@ pub type LedgerResult<T> = std::result::Result<T, LedgerError>;
 
 /// The catalog's own error alias, for the statements that only fail on sqlite
 /// or a corrupt row.
-pub type CatalogResult<T> = std::result::Result<T, FederationError>;
+pub type CatalogResult<T> = std::result::Result<T, CatalogError>;
 
 /// Everything the chunk ledger refuses on its own, on top of the catalog's
 /// refusals.
@@ -67,12 +67,12 @@ pub enum LedgerError {
     /// The catalog itself refused: sqlite, a corrupt row, a key the pool cannot
     /// hold.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
 }
 
 impl From<rusqlite::Error> for LedgerError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::from(error))
+        Self::Catalog(CatalogError::from(error))
     }
 }
 
@@ -101,13 +101,13 @@ impl ReservationId {
     ///
     /// # Errors
     ///
-    /// [`LedgerError::Catalog`] carrying [`FederationError::InvalidKey`] for
+    /// [`LedgerError::Catalog`] carrying [`CatalogError::InvalidKey`] for
     /// anything that is not a uuid4.
     pub fn parse(raw: impl Into<String>) -> LedgerResult<Self> {
         let raw = raw.into();
         match Uuid::parse_str(&raw) {
             Ok(uuid) if uuid.get_version_num() == 4 => Ok(Self(uuid.to_string())),
-            _ => Err(FederationError::InvalidKey {
+            _ => Err(CatalogError::InvalidKey {
                 field: "reservation id",
                 value: shown(&raw),
                 reason: "it is not a uuid4",

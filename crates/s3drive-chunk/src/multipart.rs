@@ -47,7 +47,7 @@ pub(crate) use part::upload_part;
 
 use s3drive_catalog::pool::uploads::{UploadError, upload_get};
 use s3drive_catalog::pool::{
-    ChunkUploadRow, FederationError, Protection as CatalogProtection, validate_file_key,
+    CatalogError, ChunkUploadRow, Protection as CatalogProtection, validate_file_key,
 };
 use s3drive_core::{Etag, ObjectKey};
 use s3drive_manifest::Protection;
@@ -101,9 +101,9 @@ pub(crate) fn upload_error(error: UploadError) -> StorageError {
 
 /// Map a catalog refusal: bad keys/checksums are the caller's request, the
 /// rest keeps the store's usual catalog mapping.
-pub(crate) fn catalog_error(error: FederationError) -> StorageError {
+pub(crate) fn catalog_error(error: CatalogError) -> StorageError {
     match &error {
-        FederationError::InvalidKey { .. } | FederationError::InvalidChecksum { .. } => {
+        CatalogError::InvalidKey { .. } | CatalogError::InvalidChecksum { .. } => {
             StorageError::InvalidRequest(error.to_string())
         }
         _ => convert::catalog(error),
@@ -150,7 +150,7 @@ pub(crate) fn txn_for_upload(
 ) -> Result<Option<String>, StorageError> {
     use rusqlite::OptionalExtension;
     store
-        .catalog_read(|conn| -> Result<Option<String>, FederationError> {
+        .catalog_read(|conn| -> Result<Option<String>, CatalogError> {
             let mut statement = conn.prepare(
                 "SELECT id FROM chunk_transactions
                   WHERE upload_id = ?1 AND kind = 'multipart'

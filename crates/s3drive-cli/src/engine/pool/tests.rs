@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use s3drive_capacity::{CapacityMode, Protection};
-use s3drive_catalog::federation::PoolMeta;
 use s3drive_catalog::pool::PoolCatalog;
+use s3drive_catalog::pool::PoolMeta;
 use s3drive_config::pool::PoolMember as MemberEntry;
 use s3drive_config::{ByteSize, Config, PoolConfig};
 use s3drive_core::{ObjectKey, WriteCondition};

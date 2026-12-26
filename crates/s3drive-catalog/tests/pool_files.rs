@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use rusqlite::params;
 use s3drive_catalog::pool::{
-    Checksum, ChunkEncoding, ChunkId, CommitOutcome, FederationError, FileListPage, FileListQuery,
+    CatalogError, Checksum, ChunkEncoding, ChunkId, CommitOutcome, FileListPage, FileListQuery,
     FileRef, FileState, FileTombstone, FilesError, GenerationCommit, NewChunkRef, PoolCatalog,
     PoolMeta, TombstoneOutcome, commit_generation, file_get, file_revision, generation_get,
     list_live_files, reachable_chunks, refs_of_generation, tombstone_file,
@@ -65,7 +65,7 @@ impl Fixture {
                              'healthy', 'attached', NULL, ?5, NULL)",
                         params![id, endpoint, prefix, domain, 10 + index as i64],
                     )?;
-                    Ok::<_, FederationError>(())
+                    Ok::<_, CatalogError>(())
                 })
                 .unwrap();
         }
@@ -97,7 +97,7 @@ impl Fixture {
                         digests
                     ],
                 )?;
-                Ok::<_, FederationError>(())
+                Ok::<_, CatalogError>(())
             })
             .unwrap();
     }
@@ -227,19 +227,6 @@ fn first_commit_writes_file_generation_refs_and_seq_atomically() {
     let state = f.catalog.pool_state().unwrap();
     assert_eq!(state.seq, 1);
     assert_eq!(state.updated_at_ms, 5_000);
-
-    // the old whole-object tables stay untouched by a chunk commit
-    let legacy: i64 = f
-        .catalog
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM objects) + (SELECT COUNT(*) FROM locations)",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(legacy, 0);
 
     let reachable = f.catalog.read(reachable_chunks).unwrap();
     assert_eq!(reachable.len(), 2);
@@ -624,7 +611,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
     bad_sha.manifest_sha256 = "zz".to_owned();
     assert!(matches!(
         f.commit(bad_sha).unwrap_err(),
-        FilesError::Catalog(FederationError::InvalidKey {
+        FilesError::Catalog(CatalogError::InvalidKey {
             field: "manifest_sha256",
             ..
         })
@@ -639,7 +626,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
     bad_key.file_key = "bad\nkey".to_owned();
     assert!(matches!(
         f.commit(bad_key).unwrap_err(),
-        FilesError::Catalog(FederationError::InvalidKey {
+        FilesError::Catalog(CatalogError::InvalidKey {
             field: "file key",
             ..
         })
@@ -651,7 +638,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
         key.file_key = reserved.to_owned();
         assert!(matches!(
             f.commit(key).unwrap_err(),
-            FilesError::Catalog(FederationError::InvalidKey {
+            FilesError::Catalog(CatalogError::InvalidKey {
                 field: "file key",
                 ..
             })
@@ -665,7 +652,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
             now_ms: 5_000,
         })
         .unwrap_err(),
-        FilesError::Catalog(FederationError::InvalidKey {
+        FilesError::Catalog(CatalogError::InvalidKey {
             field: "file key",
             ..
         })
@@ -674,7 +661,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
         f.catalog
             .read(|conn| file_get(conn, "s3drive/chunks/r/aa/x"))
             .unwrap_err(),
-        FederationError::InvalidKey {
+        CatalogError::InvalidKey {
             field: "file key",
             ..
         }
@@ -951,7 +938,7 @@ fn reachability_counts_snapshots_open_txns_and_open_uploads() {
                  VALUES ('chk1:open', 0, ?1, 100, 'sha256:AAAA', 'raw', 1)",
                 params![chunk_id(5)],
             )?;
-            Ok::<_, FederationError>(())
+            Ok::<_, CatalogError>(())
         })
         .unwrap();
 

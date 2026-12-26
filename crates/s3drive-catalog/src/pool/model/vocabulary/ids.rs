@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result};
+use crate::pool::model::shown;
+use crate::pool::{CatalogError, Result};
 
 use super::validate_key;
 
@@ -19,14 +19,14 @@ use super::validate_key;
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] naming the field and the escaped value.
+/// [`CatalogError::InvalidKey`] naming the field and the escaped value.
 pub fn validate_hex64(field: &'static str, value: &str) -> Result<()> {
     if value.len() != 64
         || !value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field,
             value: shown(value),
             reason: "it must be 64 lowercase hex characters",
@@ -45,18 +45,18 @@ pub fn validate_hex64(field: &'static str, value: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] naming `file key` and the escaped value.
+/// [`CatalogError::InvalidKey`] naming `file key` and the escaped value.
 pub fn validate_file_key(value: &str) -> Result<()> {
     validate_key("file key", value)?;
     if value == ".s3drive" || value.starts_with(".s3drive/") || value.starts_with(".s3drive\\") {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "file key",
             value: shown(value),
             reason: "the reserved control prefix is not a logical file",
         });
     }
     if value.starts_with("s3drive/chunks/") {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "file key",
             value: shown(value),
             reason: "the chunk data prefix is not a logical file",
@@ -76,7 +76,7 @@ pub fn validate_file_key(value: &str) -> Result<()> {
 pub struct ChunkId(String);
 
 impl TryFrom<String> for ChunkId {
-    type Error = FederationError;
+    type Error = CatalogError;
 
     fn try_from(value: String) -> Result<Self> {
         Self::parse(&value)
@@ -94,7 +94,7 @@ impl ChunkId {
     ///
     /// # Errors
     ///
-    /// [`FederationError::InvalidKey`] naming `chunk id`.
+    /// [`CatalogError::InvalidKey`] naming `chunk id`.
     pub fn parse(value: &str) -> Result<Self> {
         validate_hex64("chunk id", value)?;
         Ok(Self(value.to_owned()))
@@ -114,7 +114,7 @@ impl fmt::Display for ChunkId {
 }
 
 impl FromStr for ChunkId {
-    type Err = FederationError;
+    type Err = CatalogError;
 
     fn from_str(value: &str) -> Result<Self> {
         Self::parse(value)
@@ -132,7 +132,7 @@ impl FromStr for ChunkId {
 pub struct FileRef(String);
 
 impl TryFrom<String> for FileRef {
-    type Error = FederationError;
+    type Error = CatalogError;
 
     fn try_from(value: String) -> Result<Self> {
         Self::parse(&value)
@@ -150,7 +150,7 @@ impl FileRef {
     ///
     /// # Errors
     ///
-    /// [`FederationError::InvalidKey`] naming `file ref`.
+    /// [`CatalogError::InvalidKey`] naming `file ref`.
     pub fn parse(value: &str) -> Result<Self> {
         validate_hex64("file ref", value)?;
         Ok(Self(value.to_owned()))
@@ -185,7 +185,7 @@ impl fmt::Display for FileRef {
 }
 
 impl FromStr for FileRef {
-    type Err = FederationError;
+    type Err = CatalogError;
 
     fn from_str(value: &str) -> Result<Self> {
         Self::parse(value)

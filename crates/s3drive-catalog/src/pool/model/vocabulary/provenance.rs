@@ -10,8 +10,8 @@
 use s3drive_pool::{ChunkId as PoolChunkId, chunk_object_key, parse_chunk_object_key};
 
 use super::{ChunkId, PieceRole, validate_key};
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result};
+use crate::pool::model::shown;
+use crate::pool::{CatalogError, Result};
 
 /// Spelling prefix of `chunk_pieces.key_digest`.
 pub const KEY_DIGEST_PREFIX: &str = "blake3:";
@@ -23,7 +23,7 @@ pub const ENDPOINT_FINGERPRINT_PREFIX: &str = "sha256:";
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] naming the field and the escaped value.
+/// [`CatalogError::InvalidKey`] naming the field and the escaped value.
 pub fn validate_digest_spelling(
     field: &'static str,
     value: &str,
@@ -37,7 +37,7 @@ pub fn validate_digest_spelling(
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     });
     if !well_formed {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field,
             value: shown(value),
             reason: "it must be the prefix followed by 64 lowercase hex characters",
@@ -61,19 +61,18 @@ pub const fn piece_shard(role: PieceRole, piece_index: u8) -> Option<u8> {
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] when the chunk id cannot be parsed or the
+/// [`CatalogError::InvalidKey`] when the chunk id cannot be parsed or the
 /// shard cannot derive an object key (the chunk id is already closed, so this
 /// is a last guard).
 pub fn canonical_piece_key(chunk_id: &ChunkId, shard: Option<u8>) -> Result<String> {
-    let pool_id =
-        PoolChunkId::parse(chunk_id.as_str()).map_err(|_| FederationError::InvalidKey {
-            field: "chunk id",
-            value: shown(chunk_id.as_str()),
-            reason: "it is not a chunk id",
-        })?;
+    let pool_id = PoolChunkId::parse(chunk_id.as_str()).map_err(|_| CatalogError::InvalidKey {
+        field: "chunk id",
+        value: shown(chunk_id.as_str()),
+        reason: "it is not a chunk id",
+    })?;
     chunk_object_key(&pool_id, shard)
         .map(|key| key.as_str().to_owned())
-        .map_err(|_| FederationError::InvalidKey {
+        .map_err(|_| CatalogError::InvalidKey {
             field: "physical key",
             value: shown(chunk_id.as_str()),
             reason: "the shard cannot derive a chunk key",
@@ -87,7 +86,7 @@ pub fn canonical_piece_key(chunk_id: &ChunkId, shard: Option<u8>) -> Result<Stri
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] naming `physical key` and the escaped value.
+/// [`CatalogError::InvalidKey`] naming `physical key` and the escaped value.
 pub fn validate_canonical_piece_key(
     chunk_id: &ChunkId,
     shard: Option<u8>,
@@ -95,7 +94,7 @@ pub fn validate_canonical_piece_key(
 ) -> Result<()> {
     let expected = canonical_piece_key(chunk_id, shard)?;
     if physical_key != expected {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "physical key",
             value: shown(physical_key),
             reason: "it is not the canonical chunk key derived from the chunk id and shard",

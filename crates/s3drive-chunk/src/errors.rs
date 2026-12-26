@@ -163,7 +163,7 @@ pub enum ChunkError {
 
     /// The pool catalog itself refused (sqlite, a corrupt row, a bad key).
     #[error(transparent)]
-    Catalog(#[from] s3drive_catalog::pool::FederationError),
+    Catalog(#[from] s3drive_catalog::pool::CatalogError),
 
     /// A chunk or piece statement refused.
     #[error(transparent)]
@@ -212,7 +212,7 @@ pub enum ChunkError {
 
 impl From<rusqlite::Error> for ChunkError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(s3drive_catalog::pool::FederationError::from(error))
+        Self::Catalog(s3drive_catalog::pool::CatalogError::from(error))
     }
 }
 

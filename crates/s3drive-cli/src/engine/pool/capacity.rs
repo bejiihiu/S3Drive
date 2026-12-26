@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use s3drive_capacity::{
     CapacityError, PoolLimits, PoolMember, PoolTotals, Protection, pool_totals,
 };
-use s3drive_catalog::federation::PoolCatalog;
+use s3drive_catalog::pool::PoolCatalog;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle, Pool};
 use s3drive_winfsp::volume::VolumeCapacity;
 
