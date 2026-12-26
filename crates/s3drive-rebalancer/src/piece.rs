@@ -25,6 +25,7 @@ use s3drive_catalog::pool::{Checksum, ChunkId, ChunkRow, PieceRow};
 use s3drive_core::Etag;
 use s3drive_pool::{FailureDomain, MemberHealth, MemberId};
 
+pub use crate::piece_move::{PieceMoveOutcome, execute_move};
 pub use crate::piece_plan::plan_balance;
 pub use crate::plan::{BalancePolicy, MemberFill, RunLimit};
 

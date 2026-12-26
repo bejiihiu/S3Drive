@@ -36,6 +36,7 @@ mod drain;
 mod error;
 mod r#move;
 mod observer;
+mod piece_move;
 mod piece_plan;
 mod plan;
 mod throttle;
@@ -51,8 +52,9 @@ pub use r#move::{
 };
 pub use observer::{CallObserver, CallOutcome};
 pub use piece::{
-    BalancePlan as PieceBalancePlan, MoveRequest as PieceMoveRequest, PieceMemberFacts, PieceScan,
-    SkipReason as PieceSkipReason, plan_balance as piece_plan_balance,
+    BalancePlan as PieceBalancePlan, MoveRequest as PieceMoveRequest, PieceMemberFacts,
+    PieceMoveOutcome, PieceScan, SkipReason as PieceSkipReason, execute_move as piece_execute_move,
+    plan_balance as piece_plan_balance,
 };
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,

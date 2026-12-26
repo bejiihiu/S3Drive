@@ -218,42 +218,82 @@ impl Throttle {
             });
         }
 
-        let semaphore = Arc::clone(&self.permits);
-        let permit = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ThrottleError::Cancelled),
-            acquired = semaphore.acquire_owned() => acquired.map_err(|_| ThrottleError::Closed)?,
-        };
+        let permit = self.take_slot(cancel).await?;
+        self.wait_bytes(bytes, cancel).await?;
+        Ok(Permit { _permit: permit })
+    }
 
-        if bytes > 0 {
-            let cells = NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).ok_or(
-                ThrottleError::Unfillable {
-                    bytes,
-                    burst: self.burst,
-                },
-            )?;
-            loop {
-                match self.limiter.check_n(cells) {
-                    Ok(Ok(())) => break,
-                    Ok(Err(not_until)) => {
-                        let wait = not_until.wait_time_from(TokioClock.now());
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return Err(ThrottleError::Cancelled),
-                            () = tokio::time::sleep(wait) => {}
-                        }
+    /// Take one concurrency slot and charge `bytes` in burst-sized steps, so an
+    /// operation bigger than the burst (a whole piece, a read-back) can still be
+    /// admitted. The slot is held across the whole charge; dropping the permit
+    /// frees it.
+    ///
+    /// # Errors
+    ///
+    /// as [`Throttle::acquire`].
+    pub async fn acquire_bytes(
+        &self,
+        bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Permit, ThrottleError> {
+        if cancel.is_cancelled() {
+            return Err(ThrottleError::Cancelled);
+        }
+        let permit = self.take_slot(cancel).await?;
+        let mut left = bytes;
+        while left > 0 {
+            let step = left.min(self.burst);
+            self.wait_bytes(step, cancel).await?;
+            left -= step;
+        }
+        Ok(Permit { _permit: permit })
+    }
+
+    async fn take_slot(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, ThrottleError> {
+        let semaphore = Arc::clone(&self.permits);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ThrottleError::Cancelled),
+            acquired = semaphore.acquire_owned() => acquired.map_err(|_| ThrottleError::Closed),
+        }
+    }
+
+    async fn wait_bytes(
+        &self,
+        bytes: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), ThrottleError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let cells = NonZeroU32::new(u32::try_from(bytes).unwrap_or(u32::MAX)).ok_or(
+            ThrottleError::Unfillable {
+                bytes,
+                burst: self.burst,
+            },
+        )?;
+        loop {
+            match self.limiter.check_n(cells) {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(not_until)) => {
+                    let wait = not_until.wait_time_from(TokioClock.now());
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(ThrottleError::Cancelled),
+                        () = tokio::time::sleep(wait) => {}
                     }
-                    Err(_) => {
-                        return Err(ThrottleError::Unfillable {
-                            bytes,
-                            burst: self.burst,
-                        });
-                    }
+                }
+                Err(_) => {
+                    return Err(ThrottleError::Unfillable {
+                        bytes,
+                        burst: self.burst,
+                    });
                 }
             }
         }
-
-        Ok(Permit { _permit: permit })
     }
 
     /// Take one operation from the run's op budget, if there is one.
