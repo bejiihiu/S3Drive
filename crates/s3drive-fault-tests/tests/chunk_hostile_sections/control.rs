@@ -155,7 +155,6 @@ fn err_is_refusal(error: &s3drive_storage::StorageError) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "bug: publish can leave a head pointing at a generation whose refs name a missing chunk"]
 async fn forged_base_manifest_with_a_foreign_chunk_cannot_publish_an_unreadable_head() {
     let fx = Fixture::new("chunk-hostile-control-forged-base", &[("only", "d1")]);
     let data = content(2, 300);

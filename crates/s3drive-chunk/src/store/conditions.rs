@@ -112,18 +112,26 @@ pub(crate) fn covers_whole_object(size: u64, range: ByteRange) -> bool {
     range.start() == 0 && range.len().is_none_or(|len| len >= size)
 }
 
-/// Verify the bytes against the caller's `expected_checksum` (design §5.2
-/// step 6): only called when the range covers the whole file.
-pub(crate) fn verify_expected_checksum(
-    expected: &Checksum,
-    data: &[u8],
-) -> Result<(), StorageError> {
+/// Refuse an expected checksum the store cannot verify (only SHA-256): called
+/// before any member bytes are fetched, so a bad algorithm is `InvalidRequest`
+/// without a single network call.
+pub(crate) fn validate_expected_checksum(expected: &Checksum) -> Result<(), StorageError> {
     if expected.clone().algorithm() != ChecksumAlgorithm::Sha256 {
         return Err(StorageError::InvalidRequest(format!(
             "the expected checksum algorithm {} is not supported by the chunk store (only SHA-256)",
             expected.clone().algorithm()
         )));
     }
+    Ok(())
+}
+
+/// Verify the bytes against the caller's `expected_checksum` (design §5.2
+/// step 6): only called when the range covers the whole file.
+pub(crate) fn verify_expected_checksum(
+    expected: &Checksum,
+    data: &[u8],
+) -> Result<(), StorageError> {
+    validate_expected_checksum(expected)?;
     let digest: [u8; 32] = Sha256::digest(data).into();
     let actual = Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest)
         .map_err(|error| storage_error(ChunkError::Core(error)))?;

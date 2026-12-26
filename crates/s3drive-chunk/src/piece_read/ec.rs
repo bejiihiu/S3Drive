@@ -153,6 +153,7 @@ async fn direct_read(
                     expected,
                     actual,
                 }) => {
+                    reader.note_corrupt(row);
                     last_integrity = Some(ChunkError::Integrity {
                         what,
                         expected,
@@ -168,6 +169,7 @@ async fn direct_read(
             match verify_block(shape.size, block_index, &bytes, &shape.digests) {
                 Ok(()) => return Ok(bytes),
                 Err(error) => {
+                    reader.note_corrupt(row);
                     crate::observe::integrity_failure();
                     last_integrity = Some(error);
                 }
@@ -245,6 +247,7 @@ async fn direct_read(
                     expected,
                     actual,
                 }) => {
+                    reader.note_corrupt(row);
                     last_integrity = Some(ChunkError::Integrity {
                         what,
                         expected,
@@ -362,6 +365,7 @@ async fn reconstruct_block(
                 expected,
                 actual,
             }) => {
+                reader.note_corrupt(row);
                 last_integrity = Some(ChunkError::Integrity {
                     what,
                     expected,
@@ -395,7 +399,10 @@ async fn reconstruct_block(
                 verified.push((row.piece_index, bytes.to_vec()));
                 done[slot] = true;
             }
-            Err(error) => last_integrity = Some(error),
+            Err(error) => {
+                reader.note_corrupt(row);
+                last_integrity = Some(error);
+            }
         }
     }
 

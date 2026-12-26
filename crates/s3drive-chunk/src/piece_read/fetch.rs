@@ -200,6 +200,7 @@ pub(super) async fn fetch_raw_block(
                 expected,
                 actual,
             }) => {
+                reader.note_corrupt(row);
                 last_integrity = Some(ChunkError::Integrity {
                     what: format!("{what} (member {})", row.member_id),
                     expected,
@@ -215,6 +216,7 @@ pub(super) async fn fetch_raw_block(
         match verify_block(shape.size, block_index, &bytes, &shape.digests) {
             Ok(()) => return Ok(bytes),
             Err(error) => {
+                reader.note_corrupt(row);
                 crate::observe::integrity_failure();
                 last_integrity = Some(error);
             }

@@ -1434,9 +1434,9 @@ impl ChunkWorld {
                     CatalogEncoding::Raw => chunk.size,
                 };
                 for piece in &pieces {
-                    if piece.state != PieceState::Present {
+                    if !matches!(piece.state, PieceState::Present | PieceState::Stale) {
                         problems.push(format!(
-                            "chunk {} piece {} on {} is {:?}, not Present",
+                            "chunk {} piece {} on {} is {:?}, neither Present nor Stale",
                             chunk_ref.chunk_id, piece.piece_index, piece.member_id, piece.state
                         ));
                     }

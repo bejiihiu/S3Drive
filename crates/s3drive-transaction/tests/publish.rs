@@ -853,24 +853,15 @@ async fn manifest_already_stored_with_the_same_bytes_is_adopted() {
 #[tokio::test]
 async fn catalog_commit_and_txn_complete_are_one_transaction() {
     let mut world = World::new();
-    let prepared = world.prepare(key(), 0, true).await;
     let content = b"chunk one";
     let id_hex = "ab".repeat(32);
-    let (chunk_id, checksum, anchor) = {
-        // build the manifest first from a theoretical chunk, but do NOT insert
-        // the chunk row yet: commit_generation must refuse and roll back
-        use sha2::{Digest as _, Sha256};
-        let digest: [u8; 32] = Sha256::digest(content).into();
-        let chunk_id = ChunkId::parse(&id_hex).unwrap();
-        (
-            chunk_id,
-            Digest32::sha256(digest),
-            blocks_digest_anchor(&[digest]),
-        )
-    };
-    let manifest = Manifest {
+    let (chunk_id, checksum, anchor) = world.insert_chunk(content, &id_hex);
+
+    // generation 1 publishes for real against the ready chunk
+    let first = world.prepare(key(), 0, true).await;
+    let manifest1 = Manifest {
         format: 1,
-        file_ref: prepared.file_ref.clone(),
+        file_ref: first.file_ref.clone(),
         generation: 1,
         parent_generation: None,
         size: content.len() as u64,
@@ -887,24 +878,85 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
         created_at_ms: NOW as i64,
         enc: None,
     };
-    let (bytes, sha) = encode(&manifest);
-    let request = req(
-        &prepared.id,
-        key(),
-        &prepared.file_ref,
-        0,
-        None,
-        &bytes,
-        NOW,
-    );
+    let (bytes1, _) = encode(&manifest1);
+    let first_outcome = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(&first.id, key(), &first.file_ref, 0, None, &bytes1, NOW),
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_outcome.generation, 1);
+    assert_eq!(world.seq(), 1);
 
-    let error = publish(&mut world.catalog, &world.plane, &request, token())
-        .await
-        .unwrap_err();
+    // a stray generation row at 2 makes the local generation INSERT fail after
+    // the head is out: the txn-complete write must roll back with it
+    world
+        .catalog
+        .write_immediate(|tx| -> Result<(), TxnError> {
+            tx.execute(
+                "INSERT INTO chunk_generations(file_key, generation, manifest_key,
+                        manifest_sha256, size, chunk_size, chunk_count, parent_generation,
+                        created_at_ms)
+                 VALUES (?1, 2, ?2, ?3, ?4, ?5, 1, 1, ?6)",
+                rusqlite::params![
+                    key(),
+                    ".s3drive/chunks/manifests/dummy/00000000000000000002.cbor",
+                    "aa".repeat(32),
+                    content.len() as i64,
+                    CHUNK_SIZE as i64,
+                    NOW as i64
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let prepared = world.prepare(key(), 1, true).await;
+    let manifest2 = Manifest {
+        format: 1,
+        file_ref: prepared.file_ref.clone(),
+        generation: 2,
+        parent_generation: Some(1),
+        size: content.len() as u64,
+        chunk_size: CHUNK_SIZE,
+        block_size: BLOCK_SIZE,
+        chunks: vec![ManifestChunk {
+            index: 0,
+            id: chunk_id,
+            size: content.len() as u32,
+            checksum,
+            encoding: ChunkEncoding::Raw,
+            blocks_digest: anchor,
+        }],
+        created_at_ms: NOW as i64 + 1,
+        enc: None,
+    };
+    let (bytes2, sha2) = encode(&manifest2);
+    let prev = etag(&first_outcome.head_etag);
+
+    let error = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            1,
+            Some(&prev),
+            &bytes2,
+            NOW + 2,
+        ),
+        token(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(
             error,
-            TxnError::Files(s3drive_catalog::pool::FilesError::ChunkNotFound(_))
+            TxnError::Files(s3drive_catalog::pool::FilesError::Catalog(
+                s3drive_catalog::pool::CatalogError::Sqlite(_)
+            ))
         ),
         "{error:?}"
     );
@@ -913,12 +965,14 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
     world
         .catalog
         .read(|conn| {
-            assert!(file_get(conn, key()).unwrap().is_none());
-            assert!(generation_get(conn, key(), 1).unwrap().is_none());
+            let file = file_get(conn, key()).unwrap().unwrap();
+            assert_eq!(file.generation, 1);
+            let stray = generation_get(conn, key(), 2).unwrap().unwrap();
+            assert_eq!(stray.manifest_sha256, "aa".repeat(32));
             Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
-    assert_eq!(world.seq(), 0);
+    assert_eq!(world.seq(), 1);
     // the head was already published (head-first): it is what recovery rolls
     // forward from
     let (head, _) = world
@@ -927,34 +981,206 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(head.manifest_sha256, sha);
+    assert_eq!(head.generation, 2);
+    assert_eq!(head.manifest_sha256, sha2);
     let (control, _) = world.control_record(&prepared.id).await;
     assert_eq!(control.state, TxnState::Commit);
+}
 
-    // upload the chunk row (the piece writer's half) and retry: roll forward
+#[tokio::test]
+async fn publish_refuses_missing_unready_or_mismatched_chunks_before_the_head() {
+    let mut world = World::new();
+    let content = b"chunk one";
+    let id_hex = "cd".repeat(32);
+    let chunk_id = ChunkId::parse(&id_hex).unwrap();
+    let digest: [u8; 32] = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(content).into()
+    };
+    let checksum = Digest32::sha256(digest);
+    let anchor = blocks_digest_anchor(&[digest]);
+    let build = |file_ref: &FileRef, checksum: Digest32| Manifest {
+        format: 1,
+        file_ref: file_ref.clone(),
+        generation: 1,
+        parent_generation: None,
+        size: content.len() as u64,
+        chunk_size: CHUNK_SIZE,
+        block_size: BLOCK_SIZE,
+        chunks: vec![ManifestChunk {
+            index: 0,
+            id: chunk_id,
+            size: content.len() as u32,
+            checksum,
+            encoding: ChunkEncoding::Raw,
+            blocks_digest: anchor,
+        }],
+        created_at_ms: NOW as i64,
+        enc: None,
+    };
+
+    // 1. the chunk row is missing: refused before any control write
+    let prepared = world.prepare(key(), 0, true).await;
+    let manifest = build(&prepared.file_ref, checksum);
+    let (bytes, _) = encode(&manifest);
+    let manifest_key = world.plane.manifest_key(&prepared.file_ref, 1);
+    let error = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW,
+        ),
+        token(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TxnError::Files(s3drive_catalog::pool::FilesError::ChunkNotFound(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(world.txn_state(&prepared.id), Some(TxnState::Aborted));
+    assert!(
+        world
+            .plane
+            .read_head(&prepared.file_ref, token())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(world.bucket.object(&manifest_key).is_none());
+    assert_eq!(world.seq(), 0);
+    let (control, _) = world.control_record(&prepared.id).await;
+    assert_eq!(control.state, TxnState::Aborted);
+
+    // 2. the chunk row exists but is not ready yet
     world.insert_chunk(content, &id_hex);
-    let outcome = publish(&mut world.catalog, &world.plane, &request, token())
-        .await
-        .unwrap();
-    assert_eq!(outcome.generation, 1);
-    assert_eq!(outcome.seq, 1);
-    assert_eq!(outcome.journal, JournalSync::Appended);
-    assert_eq!(world.txn_state(&prepared.id), Some(TxnState::Complete));
     world
         .catalog
-        .read(|conn| {
-            let file = file_get(conn, key()).unwrap().unwrap();
-            assert_eq!(file.generation, 1);
-            assert_eq!(file.size, content.len() as u64);
-            let refs = refs_of_generation(conn, key(), 1).unwrap();
-            assert_eq!(refs.len(), 1);
-            assert_eq!(refs[0].chunk_id.as_str(), id_hex);
-            assert_eq!(refs[0].size, content.len() as u64);
-            assert_eq!(refs[0].encoding, CatalogEncoding::Raw);
-            assert_eq!(refs[0].blocks_digest, anchor.to_hex());
-            Ok::<_, s3drive_catalog::pool::CatalogError>(())
+        .write_immediate(|tx| -> Result<(), TxnError> {
+            tx.execute(
+                "UPDATE chunks SET ready = 0 WHERE id = ?1",
+                rusqlite::params![id_hex],
+            )?;
+            Ok(())
         })
         .unwrap();
+    let prepared = world.prepare(key(), 0, true).await;
+    let manifest = build(&prepared.file_ref, checksum);
+    let (bytes, _) = encode(&manifest);
+    let error = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW,
+        ),
+        token(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TxnError::Files(s3drive_catalog::pool::FilesError::InvalidRef { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(world.txn_state(&prepared.id), Some(TxnState::Aborted));
+    assert!(
+        world
+            .plane
+            .read_head(&prepared.file_ref, token())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(world.seq(), 0);
+
+    // 3. the chunk is ready but its checksum disagrees with the manifest ref
+    world
+        .catalog
+        .write_immediate(|tx| -> Result<(), TxnError> {
+            tx.execute(
+                "UPDATE chunks SET ready = 1 WHERE id = ?1",
+                rusqlite::params![id_hex],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let prepared = world.prepare(key(), 0, true).await;
+    let manifest = build(&prepared.file_ref, Digest32::sha256([0_u8; 32]));
+    let (bytes, _) = encode(&manifest);
+    let error = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW,
+        ),
+        token(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TxnError::Files(s3drive_catalog::pool::FilesError::InvalidRef { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(
+        world
+            .plane
+            .read_head(&prepared.file_ref, token())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(world.seq(), 0);
+
+    // 4. a ready chunk that matches the ref publishes normally
+    let prepared = world.prepare(key(), 0, true).await;
+    let manifest = build(&prepared.file_ref, checksum);
+    let (bytes, sha) = encode(&manifest);
+    let outcome = publish(
+        &mut world.catalog,
+        &world.plane,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW,
+        ),
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.generation, 1);
+    assert_eq!(outcome.manifest_sha256, sha);
+    assert_eq!(world.seq(), 1);
+    assert_eq!(world.txn_state(&prepared.id), Some(TxnState::Complete));
 }
 
 #[tokio::test]

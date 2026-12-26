@@ -56,10 +56,14 @@ pub(super) async fn get_range(
     let range = request.range;
     let start = range.start();
     let expected = request.expected_checksum;
-    if expected.is_some() && !conditions::covers_whole_object(size, range) {
-        return Err(StorageError::InvalidRequest(
-            "expected_checksum is only verifiable on a range that covers the whole file".to_owned(),
-        ));
+    if let Some(expected) = &expected {
+        if !conditions::covers_whole_object(size, range) {
+            return Err(StorageError::InvalidRequest(
+                "expected_checksum is only verifiable on a range that covers the whole file"
+                    .to_owned(),
+            ));
+        }
+        conditions::validate_expected_checksum(expected)?;
     }
     let end = match range.end_inclusive() {
         None => size,
