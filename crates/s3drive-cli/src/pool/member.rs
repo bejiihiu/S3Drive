@@ -22,9 +22,9 @@ use super::catalog::Catalog;
 use super::command::{MemberArgs, MemberCommand, NewMember, ProbeArgs, UpdateArgs};
 use super::document;
 use super::error::PoolError;
-use super::{Context, Report, load_document, pool_of, shown};
+use super::{Adapters, Context, Report, load_document, pool_of, shown};
 use crate::error::{CliError, Outcome};
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_catalog::federation::PoolCatalog;
 use s3drive_config::pool::{MetadataSection, PoolMember};
 use s3drive_config::{Config, PoolConfig};
 use s3drive_credentials::{Keys, Scope};
@@ -344,7 +344,10 @@ pub(crate) fn probe(
         };
         match prober(&request) {
             Ok(report) => {
-                let profile = crate::probe::profile(&report);
+                let mut profile = crate::probe::profile(&report);
+                // the probe has nothing to say about conditional deletes; keep
+                // whatever the operator already confirmed (or denied) there
+                profile.conditional_delete = pool.members[index].capabilities.conditional_delete;
                 lines.push_str(&format!("{id}: measured {}\n", verdict(&report)));
                 pool.members[index].capabilities = profile;
                 measured += 1;
@@ -457,7 +460,7 @@ fn record_probe_health(
     }
     let mut catalog = match PoolCatalog::open(
         &path,
-        PoolMeta::new(pool.name.clone()),
+        crate::engine::pool::catalog_meta(&pool.name),
         context.now_ms,
     ) {
         Ok(catalog) => catalog,
@@ -485,19 +488,16 @@ fn record_probe_health(
 pub(crate) fn run(
     context: &Context,
     command: MemberCommand,
-    adapters: &dyn super::store::Adapters,
+    adapters: &dyn Adapters,
 ) -> Result<Report, CliError> {
+    let _ = adapters;
     match command {
         MemberCommand::Add(args) => add(context, &args, keys_from_env()?),
         MemberCommand::Update(args) => update(context, &args),
         MemberCommand::Remove { pool, id } => remove(context, &pool, &id),
         MemberCommand::Probe(args) => probe(context, &args, &measured_endpoint),
-        MemberCommand::Drain(args) => {
-            super::runtime()?.block_on(super::drain::drain(context, &args, adapters))
-        }
-        MemberCommand::Detach(args) => {
-            super::runtime()?.block_on(super::drain::detach(context, &args, adapters))
-        }
+        MemberCommand::Drain(_) => super::pending("member drain"),
+        MemberCommand::Detach(_) => super::pending("member detach"),
     }
 }
 

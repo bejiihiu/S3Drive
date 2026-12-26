@@ -18,32 +18,35 @@ name = "s3drive"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 rusqlite = { workspace = true }
-s3drive-analytics = { path = "../s3drive-analytics" }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-chunk = { path = "../s3drive-chunk" }
 s3drive-config = { path = "../s3drive-config" }
 s3drive-consistency = { path = "../s3drive-consistency" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-credentials = { path = "../s3drive-credentials" }
-s3drive-federation = { path = "../s3drive-federation" }
+s3drive-fleet = { path = "../s3drive-fleet" }
 s3drive-fs = { path = "../s3drive-fs" }
 s3drive-installer = { path = "../s3drive-installer", optional = true }
+s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-provider-s3 = { path = "../s3drive-provider-s3" }
-s3drive-rebalancer = { path = "../s3drive-rebalancer" }
 s3drive-replication = { path = "../s3drive-replication" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-telemetry = { path = "../s3drive-telemetry" }
+s3drive-transaction = { path = "../s3drive-transaction" }
 s3drive-updater = { path = "../s3drive-updater", optional = true }
 s3drive-utils = { path = "../s3drive-utils" }
 # Not optional: the volume values a mount advertises (`VolumeShape`,
@@ -100,6 +103,3 @@ metrics = [
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-# a pool verify test plants the digest a write would have recorded, so it has to
-# produce the same sha256 the write path does
-sha2 = { workspace = true }

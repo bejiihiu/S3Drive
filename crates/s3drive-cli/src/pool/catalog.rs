@@ -51,6 +51,7 @@ pub struct Facts {
     pub journal_rows: u64,
     /// The object keys an unfinished journal row names: a placement, move or
     /// replicate is in flight for each, so a plan leaves them alone.
+    #[allow(dead_code)]
     pub open_keys: BTreeSet<String>,
     /// The highest committed seq.
     pub seq: u64,
@@ -114,6 +115,7 @@ impl Catalog {
 
     /// The connection, for the crates that read it directly (`analytics`, the
     /// snapshot writer).
+    #[allow(dead_code)]
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -208,6 +210,7 @@ impl Catalog {
     ///
     /// A drain counts these before it calls the member empty: a move mid-flight is
     /// a byte that is neither here nor gone yet.
+    #[allow(dead_code)]
     pub fn open_intents_for(&self, member: &str) -> Result<u64, CliError> {
         let committed = JournalState::Committed.as_str();
         let abandoned = JournalState::Abandoned.as_str();
@@ -228,6 +231,7 @@ impl Catalog {
     /// `--resume` continues these instead of planning from scratch: the journal row
     /// is the authority on what was in flight, and re-planning would lose the
     /// upload id and the parts a streamed move already landed.
+    #[allow(dead_code)]
     pub fn open_moves(&self) -> Result<Vec<JournalRow>, CliError> {
         let pending = JournalState::Pending.as_str();
         let applied = JournalState::Applied.as_str();
@@ -265,6 +269,7 @@ impl Catalog {
     /// This is the journal side of "snapshot and journal disagree": a restore
     /// compares every row its document carries against the row this machine's
     /// journal holds at the same seq.
+    #[allow(dead_code)]
     pub fn journal_upto(&self, seq: u64) -> Result<Vec<JournalRow>, CliError> {
         let seq = i64::try_from(seq)
             .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;

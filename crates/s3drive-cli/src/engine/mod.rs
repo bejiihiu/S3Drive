@@ -15,17 +15,18 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use s3drive_cache::{CacheConfig, CacheEngine, CacheMode as EngineCacheMode};
+use s3drive_chunk::{ChunkStore, StaleUploadSweep};
 use s3drive_config::{
     CacheMode, Config, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, OnConflict,
     PoolConfig, VolumeShape,
 };
 use s3drive_consistency::conflict::ConflictPolicy;
-use s3drive_federation::FederatedStore;
 use s3drive_fs::{EngineConfig, FileEngine, SharedIndex, block_fetcher, shared_index};
 use s3drive_metadata::MetadataDb;
 use s3drive_namespace::{EntryId, ManagedConfig, NamespaceMode, NativeConfig};
 use s3drive_provider_s3::S3StoreConfig;
 use s3drive_storage::ObjectStore;
+use s3drive_transaction::RecoveryReport;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
@@ -148,14 +149,18 @@ pub struct PoolOpening {
     /// nothing to build the settings for.
     #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
     pub(crate) capacity: Arc<pool::Capacity>,
-    /// The federated store itself: the clean close asks it for the control snapshot
-    /// (and, later, to flush the day's counters).
+    /// The chunk store itself: the clean close asks it for the signed chunk
+    /// catalog snapshot, and the unmount reports how much journal is behind.
     #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
-    pub(crate) store: Arc<FederatedStore>,
+    pub(crate) store: Arc<ChunkStore>,
+    /// The mount's cancellation token, so the close can stop an unreachable
+    /// control member instead of parking the unmount.
+    #[cfg_attr(not(feature = "winfsp-host"), allow(dead_code))]
+    pub(crate) cancel: CancellationToken,
     /// The adapter-facing values of the volume: read-only, serial, and the
     /// configured claim the ledger replaces once it has reported.
     pub shape: VolumeShape,
-    /// The pool journal pass, rendered. `None` when the mount settles nothing
+    /// The chunk recovery pass, rendered. `None` when the mount settles nothing
     /// (`--no-recover`, or a read-only mount).
     pub recovery: Option<String>,
 }
@@ -291,14 +296,16 @@ enum Volume<'a> {
     Pool(PoolVolume),
 }
 
-/// One volume's object plane: the bucket client, or the pool's federated store.
+/// One volume's object plane: the bucket client, or the pool's chunk store.
 enum Stores {
     /// One `[mounts.<name>]`: a single bucket client.
     Mount(Arc<dyn ObjectStore>),
-    /// The pool: the federated store, with the numbers it admits against.
+    /// The pool: the chunk store, with the numbers it admits against and the
+    /// control member's adapter (the pool lock is taken there).
     Pool {
-        store: Arc<FederatedStore>,
+        store: Arc<ChunkStore>,
         capacity: Arc<pool::Capacity>,
+        control: Arc<dyn ObjectStore>,
     },
 }
 
@@ -307,9 +314,18 @@ impl Stores {
         match self {
             Self::Mount(store) => Arc::clone(store),
             Self::Pool { store, .. } => {
-                let store: Arc<FederatedStore> = Arc::clone(store);
+                let concrete: Arc<ChunkStore> = Arc::clone(store);
+                let store: Arc<dyn ObjectStore> = concrete;
                 store
             }
+        }
+    }
+
+    /// The pinned control member's adapter, for a pool's exclusive lock.
+    fn control_store(&self) -> Option<Arc<dyn ObjectStore>> {
+        match self {
+            Self::Mount(_) => None,
+            Self::Pool { control, .. } => Some(Arc::clone(control)),
         }
     }
 }
@@ -369,20 +385,20 @@ impl Prepared {
             }
         }
 
-        // the same assembly a `pool` verb opens: catalog, members, capacity, index
-        // resolver and store, built by one function so a volume and a verb cannot
-        // end up with two ideas of what the pool is
+        // the same assembly a `pool` verb opens: catalog, members, fleet, capacity,
+        // index resolver and chunk store, built by one function so a volume and a verb
+        // cannot end up with two ideas of what the pool is
         let assembly = pool::open(name, document, config, layout, now_ms, &pool::Providers)
             .map_err(|error| CliError::PoolMount(error.to_string()))?;
-        // a running mount re-reads the document on the store's own window: a
-        // `pool member add`/`update`/`remove` reaches the volume without a remount
+        // a running mount re-reads the document on the fleet's own window: a
+        // `pool member add`/`update`/`remove` can reach the volume without a remount
         let reloader = Arc::new(pool::DocumentReloader::new(
             config_path.to_path_buf(),
             name,
             layout.clone(),
             Arc::new(pool::Providers),
         ));
-        assembly.store().set_reloader(reloader);
+        assembly.fleet().set_reloader(reloader);
 
         let mut shape = document.shape();
         shape.read_only |= readonly;
@@ -395,12 +411,14 @@ impl Prepared {
             stores: Stores::Pool {
                 store: Arc::clone(assembly.store()),
                 capacity: Arc::clone(assembly.capacity()),
+                control: assembly.control_store(),
             },
         })
     }
 }
 
-/// The document-facing knobs of a volume, when it has a document of its own.
+/// The adapter-facing shape of the volume: what it advertises before the
+/// live numbers have reported.
 impl Volume<'_> {
     fn mount_table(&self) -> Option<&MountConfig> {
         match self {
@@ -475,7 +493,7 @@ async fn open_volume(
 
     // `consistency = "exclusive"` is a claim about the whole namespace, so it
     // is checked before a single journal row is read
-    let taken = take_lock(&volume, name, Arc::clone(&store)).await?;
+    let taken = take_lock(&volume, name, &stores).await?;
 
     let wiring = Wiring {
         name,
@@ -510,20 +528,27 @@ async fn open_volume(
 
 /// The lock the volume's document asks for, if it asks for one.
 ///
-/// A pool locks its own root: the key is the one the pool reserves for control
-/// objects, which its placement rules route to the control member.
+/// A pool locks its own root on the pinned control member's adapter: the key is
+/// the one the pool reserves for control objects, written straight to the
+/// member that holds them -- the chunk store is not in the path of the lock.
 async fn take_lock(
     volume: &Volume<'_>,
     name: &str,
-    store: Arc<dyn ObjectStore>,
+    stores: &Stores,
 ) -> Result<Option<exclusive::Taken>, CliError> {
     match volume {
-        Volume::Mount(mount) => exclusive::take_for(name, mount, store).await,
+        Volume::Mount(mount) => exclusive::take_for(name, mount, stores.object_store()).await,
         Volume::Pool(pool) => {
             if pool.readonly {
                 return Ok(None);
             }
-            exclusive::take_at(name, "", store)
+            let control = stores.control_store().ok_or_else(|| {
+                CliError::PoolMount(format!(
+                    "pool {name:?} has no usable control member adapter to take its exclusive \
+                     lock on"
+                ))
+            })?;
+            exclusive::take_at(name, "", control)
                 .await
                 .map_err(|error| CliError::PoolMount(format!("pool {name:?}: {error}")))
         }
@@ -581,11 +606,14 @@ async fn build(
         }
     }
 
-    // a pool's own journal is the object plane this mount is about to read, so
-    // it settles first and before the fs journal: an intent that never landed
-    // describes bytes the fs side would otherwise ask for
+    // a pool's chunk journal is the object plane this mount is about to read, so
+    // it settles first and before the fs journal: a piece intent or transaction
+    // that never landed describes bytes the fs side would otherwise ask for.
+    // `--sweep` also clears stale chunk uploads and spool directories.
     let pool_recovery = match (stores, recovery.settles()) {
-        (Stores::Pool { store, .. }, true) => Some(pool_settle(store, now_ms, &cancel).await?),
+        (Stores::Pool { store, .. }, true) => {
+            Some(pool_settle(store, now_ms, recovery.sweeps(), &cancel).await?)
+        }
         _ => None,
     };
 
@@ -657,21 +685,18 @@ async fn build(
 
     // what a pool owes the operator before the letter exists: the capacity
     // mode's own refusals (a provider pool with a member that states no total
-    // cannot answer at all), and the warning about a total nobody stated
+    // cannot answer at all), the allocation numbers under the default
+    // protection, the declared domain count, and the warning about a total
+    // nobody stated
     let pool = match stores {
-        Stores::Pool { store, capacity } => {
+        Stores::Pool {
+            store, capacity, ..
+        } => {
             notices.extend(pool_notices(name, capacity, volume.readonly(), now_ms)?);
-            if store.control_area().is_none() {
-                notices.push(format!(
-                    "  note: pool {name} keeps no control records: the off-machine copy of the \
-                     journal needs a chain key, and the control member signs with the SDK's own \
-                     chain, so there is no sealed secret to derive one from. The local catalog is \
-                     the only record of what commits\n"
-                ));
-            }
             Some(PoolOpening {
                 capacity: Arc::clone(capacity),
                 store: Arc::clone(store),
+                cancel: cancel.clone(),
                 shape: volume.shape(),
                 recovery: pool_recovery,
             })
@@ -696,62 +721,71 @@ async fn build(
     })
 }
 
-/// Settle the pool's own journal, before the fs journal is read.
+/// Settle the pool's chunk journal, before the fs journal is read.
 ///
-/// The pass never deletes a member's bytes: it finishes intents, rolls back
-/// what never landed, ends uploads the member has forgotten and reports the
-/// rest. `--sweep` does not reach in here either -- purging an orphan is a
-/// decision with a verb of its own.
+/// One pass over the piece intents and chunk transactions an earlier process
+/// left behind, with the stale-upload sweep first (T27). The pass never
+/// deletes a member's bytes: it finishes intents, rolls back what never landed,
+/// ends uploads nobody can resume and reports the rest.
 async fn pool_settle(
-    store: &FederatedStore,
+    store: &ChunkStore,
     now_ms: u64,
+    sweep: bool,
     cancel: &CancellationToken,
 ) -> Result<String, CliError> {
     // an intent older than a minute is one nobody is still working on, which is
     // the same grace the fs journal pass uses
     let stale_before = now_ms.saturating_sub(60_000);
-    let report = s3drive_federation::recovery::recover(store, stale_before, now_ms, cancel.clone())
+    let swept = if sweep {
+        // `--sweep` names the stale chunk uploads and spool directories to
+        // remove; recovery sweeps stale uploads itself, so this is the explicit
+        // pass whose counts the operator asked to see
+        Some(
+            store
+                .sweep_stale_uploads(now_ms, stale_before, cancel.clone())
+                .await
+                .map_err(|error| {
+                    CliError::PoolMount(format!(
+                        "the stale chunk uploads could not be swept ({error}); nothing was mounted"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+    let report = store
+        .recover(now_ms, stale_before, cancel.clone())
         .await
         .map_err(|error| {
             CliError::PoolMount(format!(
-                "the pool journal could not be settled ({error}); nothing was mounted, because a \
-             volume on top of an unsettled journal shows sizes no bytes back up"
+                "the pool chunk journal could not be settled ({error}); nothing was mounted, \
+                 because a volume on top of an unsettled journal shows sizes no bytes back up"
             ))
         })?;
-    Ok(render_pool_recovery(&report))
+    Ok(render_pool_recovery(&report, swept.as_ref()))
 }
 
-/// The pool journal pass in one line, plus the parts a person has to look at.
-fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -> String {
+/// The chunk recovery pass in one line, plus the parts a person has to look at.
+fn render_pool_recovery(report: &RecoveryReport, swept: Option<&StaleUploadSweep>) -> String {
     let mut line = format!(
-        "pool recovery: {} intent(s) seen, {} committed, {} adopted, {} abandoned, {} left \
-         pending, {} failed",
-        report.intents_seen,
-        report.committed,
+        "pool chunk recovery: {} intent(s), {} transaction(s) seen; {} rolled forward, {} rolled \
+         back, {} adopted, {} flagged, {} left pending, {} left for fs, {} conflict(s) lost; \
+         journal behind {}",
+        report.intents.len(),
+        report.txns.len(),
+        report.rolled_forward,
+        report.rolled_back,
         report.adopted,
-        report.abandoned,
+        report.flagged,
         report.left_pending,
-        report.failed
+        report.left_for_fs,
+        report.conflicts_lost,
+        report.journal_behind
     );
-    if report.cancelled {
-        line.push_str(" (cancelled; what was settled is settled)");
-    }
-    if report.orphans > 0 {
+    if let Some(swept) = swept {
         line.push_str(&format!(
-            "; {} orphan key(s) on the members, left in place (`pool verify` names them)",
-            report.orphans
-        ));
-    }
-    if report.uploads_ended > 0 || report.uploads_reported > 0 {
-        line.push_str(&format!(
-            "; uploads: {} ended, {} left for a person",
-            report.uploads_ended, report.uploads_reported
-        ));
-    }
-    if report.reservations_expired > 0 {
-        line.push_str(&format!(
-            "; {} stale reservation(s) released (room the ledger was holding for nobody)",
-            report.reservations_expired
+            "; stale upload sweep: {} examined, {} aborted, {} spool dir(s) removed",
+            swept.examined, swept.aborted, swept.spool_removed
         ));
     }
     line.push('\n');
@@ -760,19 +794,18 @@ fn render_pool_recovery(report: &s3drive_federation::recovery::RecoveryReport) -
 
 /// What a pool mount has to say before the driver gets the letter.
 ///
-/// Three answers, and each is a refusal or a warning rather than a number:
-/// a capacity mode that cannot state a total is a mount error naming the
-/// members (a provider pool is never degraded into a quota one);
-/// a pool that states no total mounts with 0 free and says so once; and a
-/// read-only mount says that nothing was settled.
+/// Three answers, and each is a refusal or a warning rather than a number: a
+/// capacity mode that cannot state a total is a mount error naming the members
+/// (a provider pool is never degraded into a quota one); the allocation
+/// numbers Windows will show are printed with the protection and the declared
+/// domain count that produced them; a pool that states no total mounts with 0
+/// free and says so once; and a read-only mount says that nothing was settled.
 fn pool_notices(
     name: &str,
     capacity: &pool::Capacity,
     readonly: bool,
     now_ms: u64,
 ) -> Result<Vec<String>, CliError> {
-    use s3drive_federation::CapacitySource as _;
-
     let limits = capacity.limits();
     let view = capacity.view(now_ms).map_err(|error| {
         CliError::PoolMount(format!(
@@ -789,6 +822,18 @@ fn pool_notices(
                 .to_owned(),
         );
     }
+    let protection = match view.protection {
+        s3drive_capacity::Protection::Single => "single",
+        s3drive_capacity::Protection::Mirror2 => "mirror-2",
+        s3drive_capacity::Protection::Ec42 => "ec-4-2",
+    };
+    notices.push(format!(
+        "  pool {name}: usable under {protection} protection: total {}, free {} ({} declared failure \
+         domain(s); Windows shows these allocated numbers)\n",
+        crate::cache::human_bytes(view.total_alloc),
+        crate::cache::human_bytes(view.free_alloc),
+        view.declared_domains
+    ));
     if view.totals.total.is_none() {
         notices.push(format!(
             "  warning: no member of pool {name} states a capacity_limit, so the pool has no total \
@@ -805,7 +850,7 @@ fn pool_notices(
             .collect();
         notices.push(format!(
             "  warning: {} member(s) of pool {name} state no capacity_limit ({}), so they take no \
-             new objects\n        until one is set; the pool's total is the sum of the others\n",
+             new pieces\n        until one is set; the pool's total is the sum of the others\n",
             names.len(),
             names.join(", ")
         ));

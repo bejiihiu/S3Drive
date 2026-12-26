@@ -31,37 +31,26 @@
 //! once, and the verb adds only its mover context. One seam (`store::Adapters`)
 //! lets a test replace the member adapters with a fake fleet.
 
-mod analytics;
 mod capacity;
 mod catalog;
 mod command;
 mod document;
-mod drain;
 #[cfg(test)]
 mod edit_tests;
 mod error;
 #[cfg(test)]
 mod fixtures;
-mod import;
 mod member;
 mod members;
-mod rebalance;
-mod rebuild;
-mod repair;
-mod restore;
-mod snapshot;
 mod status;
-mod store;
-#[cfg(test)]
-mod store_tests;
 #[cfg(test)]
 mod tests;
-mod transfer;
-mod verify;
 
 pub use command::{CatalogCommand, MemberCommand, PoolCommand};
 pub use error::PoolError;
 pub use status::STATUS_SCHEMA;
+
+pub(crate) use crate::engine::pool::{Adapters, Providers};
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,6 +119,7 @@ impl Context {
 /// # Errors
 ///
 /// the runtime could not start.
+#[allow(dead_code)]
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -154,17 +144,17 @@ pub fn run(context: &Context, command: PoolCommand) -> Result<Outcome, CliError>
 
 /// The same, without printing: what the tests read.
 pub(crate) fn run_report(context: &Context, command: PoolCommand) -> Result<Report, CliError> {
-    run_report_with(context, command, &store::Providers)
+    run_report_with(context, command, &Providers)
 }
 
 /// The same, over member adapters the caller supplies.
 ///
-/// Production passes [`store::Providers`]; a test passes a fake fleet, which is
-/// the only way to exercise a member that lost a copy without a network.
+/// Production passes [`Providers`]; a test passes a fake fleet, which is the
+/// only way to exercise a member that lost a piece without a network.
 pub(crate) fn run_report_with(
     context: &Context,
     command: PoolCommand,
-    adapters: &dyn store::Adapters,
+    adapters: &dyn Adapters,
 ) -> Result<Report, CliError> {
     match command {
         PoolCommand::Create(args) => member::create(context, &args),
@@ -179,17 +169,28 @@ pub(crate) fn run_report_with(
             refresh,
             json,
         } => capacity::run(context, name.as_deref(), refresh, json),
-        PoolCommand::Analytics { name, days, json } => {
-            analytics::run(context, name.as_deref(), days, json)
-        }
+        PoolCommand::Analytics { .. } => pending("analytics"),
         PoolCommand::Member(command) => member::run(context, command, adapters),
-        PoolCommand::Catalog(command) => snapshot::run(context, command, adapters),
-        PoolCommand::Rebalance(args) => rebalance::run(context, &args, adapters),
-        PoolCommand::Repair(args) => repair::run(context, &args, adapters),
-        PoolCommand::Verify(args) => verify::run(context, &args, adapters),
-        PoolCommand::Import(args) => import::run(context, &args, adapters),
-        PoolCommand::RebuildIndex(args) => rebuild::run(context, &args),
+        PoolCommand::Catalog(_) => pending("catalog snapshot|restore"),
+        PoolCommand::Rebalance(_) => pending("rebalance"),
+        PoolCommand::Repair(_) => pending("repair"),
+        PoolCommand::Verify(_) => pending("verify"),
+        PoolCommand::Import(_) => pending("import"),
+        PoolCommand::RebuildIndex(_) => pending("rebuild-index"),
     }
+}
+
+/// A verb whose store half still talks the removed whole-object model.
+///
+/// It is refused with the chunk-refusal code (exit 26) and says what it did
+/// not do: a silent success or a quiet fall back to the old path would be a
+/// lie about what the pool holds. The chunk-model verbs replace these in the
+/// next cutover step.
+pub(crate) fn pending(verb: &str) -> Result<Report, CliError> {
+    Err(CliError::Pool(PoolError::ChunkRefusal(format!(
+        "`s3drive pool {verb}` has not been converted to the chunk storage model yet; it is \
+         refused instead of running the removed whole-object path, and nothing was changed"
+    ))))
 }
 
 /// Load the document. Missing and unreadable are the two errors a person can

@@ -206,6 +206,7 @@ part_size = \"128MiB\"
         CapabilitiesConfig {
             conditional_writes: CapabilityState::Confirmed,
             conditional_complete: CapabilityState::Unavailable,
+            conditional_delete: CapabilityState::Unknown,
             multipart: CapabilityState::Confirmed,
             checksums: vec![ChecksumAlgorithm::Sha256, ChecksumAlgorithm::Crc32],
             addressing: Addressing::Path,
