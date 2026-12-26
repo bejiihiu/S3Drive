@@ -227,6 +227,21 @@ impl ControlRecord {
     }
 }
 
+/// What a restore reads from one control area: the newest snapshot, and the records
+/// that continue it past its watermark.
+///
+/// The snapshot is the base a catalog file is rebuilt from; the records are the
+/// operations that committed after it and were never folded into it. Both came out
+/// of the same bucket and were verified together: every record's MAC and link, and
+/// every record's epoch against the snapshot's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReading {
+    /// The snapshot document the restored file is built from.
+    pub snapshot: SnapshotDoc,
+    /// Control records past `snapshot.seq`, oldest first, verified.
+    pub records: Vec<ControlRecord>,
+}
+
 /// The journal and the snapshots of one pool, in one member's bucket.
 pub struct ControlArea {
     store: Arc<dyn ObjectStore>,
@@ -477,12 +492,58 @@ impl ControlArea {
     pub async fn latest_snapshot(&self, cancel: CancellationToken) -> Result<Option<SnapshotDoc>> {
         ensure_not_cancelled(&cancel)?;
         let key = self.snapshot_key();
-        let Some(body) = self.read_object(&key, &cancel).await? else {
+        let Some(body) = read_whole(&self.store, &key, &cancel).await? else {
             return Ok(None);
         };
         let doc = snapshot_read(&body[..])?;
         doc.check_format()?;
         Ok(Some(doc))
+    }
+
+    /// Read what a restore needs from a control area whose catalog epoch is not known
+    /// yet: the newest snapshot and the records past its watermark.
+    ///
+    /// [`Self::new`] wants an epoch because a writer must know which catalog it writes
+    /// for; a machine rebuilding a lost catalog learns the epoch from the snapshot
+    /// itself. So the snapshot is read first and its epoch becomes the area's: a
+    /// record from another catalog is [`ControlError::StaleEpoch`], and a record whose
+    /// MAC or link fails is [`ControlError::ChainBroken`] naming its seq.
+    ///
+    /// `Ok(None)` means the bucket holds no snapshot. Records alone cannot rebuild a
+    /// catalog — they carry journal rows, not objects — so there is nothing to restore
+    /// from.
+    ///
+    /// Records at or below the snapshot's watermark are not read: the snapshot already
+    /// carries their state, and the restore compares any row at or below the watermark
+    /// that a newer record still names against it.
+    ///
+    /// # Errors
+    ///
+    /// as [`Self::records_since`] and [`Self::latest_snapshot`], plus
+    /// [`ControlError::Inconsistent`] for a snapshot that names no epoch.
+    pub async fn read_for_restore(
+        store: Arc<dyn ObjectStore>,
+        prefix: impl Into<String>,
+        key: MacKey,
+        cancel: CancellationToken,
+    ) -> Result<Option<RestoreReading>> {
+        ensure_not_cancelled(&cancel)?;
+        let prefix = prefix.into();
+        validate_key("control prefix", &prefix)?;
+        let snapshot_key = format!("{prefix}/snapshot.json");
+        let Some(body) = read_whole(&store, &snapshot_key, &cancel).await? else {
+            return Ok(None);
+        };
+        let snapshot = snapshot_read(&body[..])?;
+        snapshot.check_format()?;
+        if snapshot.epoch.is_empty() {
+            return Err(ControlError::Inconsistent {
+                reason: "the snapshot names no catalog epoch".to_owned(),
+            });
+        }
+        let area = Self::new(store, prefix, snapshot.epoch.clone(), key)?;
+        let records = area.records_since(snapshot.seq, cancel).await?;
+        Ok(Some(RestoreReading { snapshot, records }))
     }
 
     /// Delete every record below `seq`, and only those. Returns how many went.
@@ -613,12 +674,21 @@ impl ControlArea {
 
     /// One whole object, or `None` when it is not there.
     async fn read_object(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Bytes>> {
-        let request = GetRangeRequest::new(ObjectKey::new(key)?, ByteRange::open_ended(0));
-        match self.store.get_range(request, cancel.clone()).await {
-            Ok(outcome) => Ok(Some(outcome.data)),
-            Err(StorageError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        read_whole(&self.store, key, cancel).await
+    }
+}
+
+/// One whole object of a member's bucket, or `None` when it is not there.
+async fn read_whole(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<Bytes>> {
+    let request = GetRangeRequest::new(ObjectKey::new(key)?, ByteRange::open_ended(0));
+    match store.get_range(request, cancel.clone()).await {
+        Ok(outcome) => Ok(Some(outcome.data)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
