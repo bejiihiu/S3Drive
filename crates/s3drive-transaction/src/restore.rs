@@ -31,7 +31,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::control::ChunkControlPlane;
 use crate::errors::{ControlError, TxnError};
-use crate::publish::{FileCommitPayload, FileDeletePayload, refs_from_manifest};
+use crate::publish::{
+    FileCommitPayload, FileDeletePayload, SnapshotCreatedPayload, SnapshotDeletedPayload,
+    refs_from_manifest,
+};
 use crate::records::{JournalKind, JournalRecord};
 use crate::snapshot_types::CatalogSnapshot;
 
@@ -378,10 +381,24 @@ async fn prepare_records(
                     payload,
                 });
             }
-            JournalKind::SnapshotCreated | JournalKind::SnapshotDeleted => {
-                return Err(TxnError::UnsupportedJournalRecord {
+            JournalKind::SnapshotCreated => {
+                let payload = SnapshotCreatedPayload::from_json(&record.payload)?;
+                for reference in &payload.refs {
+                    check_payload_ref(
+                        &reference.file_key,
+                        ManifestFileRef::of_key(&reference.file_key).as_str(),
+                    )?;
+                }
+                prepared.push(replay::PreparedRecord::SnapshotCreated {
                     seq: record.seq,
-                    kind: record.kind.as_str().to_owned(),
+                    payload,
+                });
+            }
+            JournalKind::SnapshotDeleted => {
+                let payload = SnapshotDeletedPayload::from_json(&record.payload)?;
+                prepared.push(replay::PreparedRecord::SnapshotDeleted {
+                    seq: record.seq,
+                    payload,
                 });
             }
         }

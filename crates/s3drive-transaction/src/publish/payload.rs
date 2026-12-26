@@ -257,6 +257,196 @@ impl FileDeletePayload {
     }
 }
 
+/// The payload format a `snapshot-created` journal record carries.
+pub const SNAPSHOT_CREATED_PAYLOAD_FORMAT: u32 = 1;
+
+/// The payload format a `snapshot-deleted` journal record carries.
+pub const SNAPSHOT_DELETED_PAYLOAD_FORMAT: u32 = 1;
+
+/// One generation a snapshot pins, as the journal payload spells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreatedRef {
+    /// Logical file key the generation belongs to.
+    pub file_key: String,
+    /// Pinned generation (at least 1).
+    pub generation: u64,
+    /// SHA-256 of that generation's manifest.
+    pub manifest_sha256: String,
+}
+
+/// The compact payload of a `snapshot-created` journal record: the snapshot row
+/// and all of its refs, so a restore replays the pin without the catalog
+/// snapshot having seen it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreatedPayload {
+    /// Payload format; this build reads [`SNAPSHOT_CREATED_PAYLOAD_FORMAT`].
+    pub format: u32,
+    /// Snapshot id (also the control record's key).
+    pub id: String,
+    /// Operator-visible name.
+    pub name: String,
+    /// Control-plane key of the immutable snapshot record.
+    pub record_key: String,
+    /// When the snapshot was created, ms since the Unix epoch.
+    pub created_at_ms: u64,
+    /// Pinned generations, one per file.
+    pub refs: Vec<SnapshotCreatedRef>,
+}
+
+impl SnapshotCreatedPayload {
+    /// Check the payload's own invariants.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::FormatTooNew`] for a newer format,
+    /// [`TxnError::InvalidRequest`] for a bad field.
+    pub fn validate(&self) -> Result<(), TxnError> {
+        check_format(
+            "snapshot created payload",
+            self.format,
+            SNAPSHOT_CREATED_PAYLOAD_FORMAT,
+        )?;
+        s3drive_catalog::pool::validate_key("snapshot id", &self.id)?;
+        s3drive_catalog::pool::validate_key("snapshot name", &self.name)?;
+        s3drive_catalog::pool::validate_key("record key", &self.record_key)?;
+        for reference in &self.refs {
+            s3drive_catalog::pool::validate_file_key(&reference.file_key)?;
+            s3drive_catalog::pool::validate_hex64("manifest_sha256", &reference.manifest_sha256)?;
+            if reference.generation == 0 {
+                return Err(TxnError::InvalidRequest {
+                    reason: "a snapshot ref names generation 0".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] when encoding fails or the payload is over
+    /// the journal payload cap.
+    pub fn to_json(&self) -> Result<Vec<u8>, TxnError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|error| TxnError::InvalidRequest {
+            reason: format!("cannot encode the snapshot created payload: {error}"),
+        })?;
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the snapshot created payload is {} bytes, over the \
+                     {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Strict parse of a `snapshot-created` journal payload.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] over the payload cap or for a bad shape,
+    /// plus whatever [`SnapshotCreatedPayload::validate`] refuses.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, TxnError> {
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the snapshot created payload is {} bytes, over the \
+                     {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        let payload: Self =
+            serde_json::from_slice(bytes).map_err(|error| TxnError::InvalidRequest {
+                reason: format!("cannot parse the snapshot created payload: {error}"),
+            })?;
+        payload.validate()?;
+        Ok(payload)
+    }
+}
+
+/// The compact payload of a `snapshot-deleted` journal record: the snapshot id
+/// whose pin was dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotDeletedPayload {
+    /// Payload format; this build reads [`SNAPSHOT_DELETED_PAYLOAD_FORMAT`].
+    pub format: u32,
+    /// Snapshot id that was dropped.
+    pub id: String,
+}
+
+impl SnapshotDeletedPayload {
+    /// Check the payload's own invariants.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::FormatTooNew`] for a newer format,
+    /// [`TxnError::InvalidRequest`] for a bad field.
+    pub fn validate(&self) -> Result<(), TxnError> {
+        check_format(
+            "snapshot deleted payload",
+            self.format,
+            SNAPSHOT_DELETED_PAYLOAD_FORMAT,
+        )?;
+        s3drive_catalog::pool::validate_key("snapshot id", &self.id)?;
+        Ok(())
+    }
+
+    /// Encode as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] when encoding fails or the payload is over
+    /// the journal payload cap.
+    pub fn to_json(&self) -> Result<Vec<u8>, TxnError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|error| TxnError::InvalidRequest {
+            reason: format!("cannot encode the snapshot deleted payload: {error}"),
+        })?;
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the snapshot deleted payload is {} bytes, over the \
+                     {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Strict parse of a `snapshot-deleted` journal payload.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] over the payload cap or for a bad shape,
+    /// plus whatever [`SnapshotDeletedPayload::validate`] refuses.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, TxnError> {
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the snapshot deleted payload is {} bytes, over the \
+                     {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        let payload: Self =
+            serde_json::from_slice(bytes).map_err(|error| TxnError::InvalidRequest {
+                reason: format!("cannot parse the snapshot deleted payload: {error}"),
+            })?;
+        payload.validate()?;
+        Ok(payload)
+    }
+}
+
 /// Build the catalog refs of a manifest: closed ids re-parsed as the
 /// catalog's own, SHA-256 digests in the catalog's wire form, the block-digest
 /// anchor in hex.

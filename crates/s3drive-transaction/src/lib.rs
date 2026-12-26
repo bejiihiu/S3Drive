@@ -69,7 +69,9 @@ pub use errors::{ControlError, Result, TxnError};
 pub use intent::{IntentOutcome, PieceEndpoint, PieceIntent, PieceIntentState, PieceOp};
 pub use publish::{
     FILE_COMMIT_PAYLOAD_FORMAT, FILE_DELETE_PAYLOAD_FORMAT, FileCommitPayload, FileDeletePayload,
-    JournalSync, PublishOutcome, PublishRequest, publish, refs_from_manifest,
+    JournalSync, PublishOutcome, PublishRequest, SNAPSHOT_CREATED_PAYLOAD_FORMAT,
+    SNAPSHOT_DELETED_PAYLOAD_FORMAT, SnapshotCreatedPayload, SnapshotCreatedRef,
+    SnapshotDeletedPayload, publish, refs_from_manifest,
 };
 pub use records::{
     JOURNAL_RECORD_FORMAT_VERSION, JournalKind, JournalRecord, TXN_FORMAT_VERSION, TxnKind,

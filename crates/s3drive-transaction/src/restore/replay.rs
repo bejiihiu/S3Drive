@@ -8,6 +8,11 @@
 //! refused as a disagreement.
 
 use rusqlite::{Transaction, params};
+use s3drive_catalog::pool::journal::bump_seq;
+use s3drive_catalog::pool::snapshots::{
+    NewSnapshot, NewSnapshotRef, create_snapshot, snapshot_add_ref, snapshot_delete,
+    snapshot_drop_refs, snapshot_get, snapshot_mark_deleting,
+};
 use s3drive_catalog::pool::{
     Checksum as CatalogChecksum, ChunkEncoding as CatalogEncoding, ChunkId as CatalogChunkId,
     FileRef as CatalogFileRef, FileState, FileTombstone, FilesError, GenerationCommit, NewChunk,
@@ -20,7 +25,9 @@ use super::wire::{
     SnapshotRefWire, SnapshotRowWire,
 };
 use crate::errors::TxnError;
-use crate::publish::{FileCommitPayload, FileDeletePayload};
+use crate::publish::{
+    FileCommitPayload, FileDeletePayload, SnapshotCreatedPayload, SnapshotDeletedPayload,
+};
 
 /// One journal record prepared for replay: its manifest was fetched and
 /// sha-verified and its refs were derived from the manifest bytes.
@@ -34,6 +41,14 @@ pub(crate) enum PreparedRecord {
     Delete {
         seq: u64,
         payload: FileDeletePayload,
+    },
+    SnapshotCreated {
+        seq: u64,
+        payload: SnapshotCreatedPayload,
+    },
+    SnapshotDeleted {
+        seq: u64,
+        payload: SnapshotDeletedPayload,
     },
 }
 
@@ -139,6 +154,12 @@ pub(crate) fn apply_records(
                     apply_commit(tx, *seq, payload, refs)
                 }
                 PreparedRecord::Delete { seq, payload } => apply_delete(tx, *seq, payload),
+                PreparedRecord::SnapshotCreated { seq, payload } => {
+                    apply_snapshot_created(tx, *seq, payload)
+                }
+                PreparedRecord::SnapshotDeleted { seq, payload } => {
+                    apply_snapshot_deleted(tx, *seq, payload)
+                }
             }
         })?;
         applied += 1;
@@ -241,6 +262,71 @@ fn apply_delete(
             "the tombstone landed on seq {}, not {seq}",
             outcome.seq
         )));
+    }
+    Ok(())
+}
+
+fn apply_snapshot_created(
+    tx: &mut Transaction<'_>,
+    seq: u64,
+    payload: &SnapshotCreatedPayload,
+) -> Result<(), TxnError> {
+    let disagree = |detail: String| TxnError::SnapshotDisagrees {
+        what: format!("journal record {seq}"),
+        detail,
+    };
+    if snapshot_get(tx, &payload.id)?.is_some() {
+        return Err(disagree(format!(
+            "snapshot {} already exists in the snapshot",
+            payload.id
+        )));
+    }
+    create_snapshot(
+        tx,
+        NewSnapshot {
+            id: payload.id.clone(),
+            name: Some(payload.name.clone()),
+            record_key: payload.record_key.clone(),
+        },
+        payload.created_at_ms,
+    )?;
+    for reference in &payload.refs {
+        snapshot_add_ref(
+            tx,
+            &payload.id,
+            NewSnapshotRef {
+                file_key: reference.file_key.clone(),
+                generation: reference.generation,
+                manifest_sha256: reference.manifest_sha256.clone(),
+            },
+        )
+        .map_err(|error| disagree(format!("snapshot ref refused: {error}")))?;
+    }
+    let landed = bump_seq(tx, payload.created_at_ms)?;
+    if landed != seq {
+        return Err(disagree(format!(
+            "the snapshot created landed on seq {landed}, not {seq}"
+        )));
+    }
+    Ok(())
+}
+
+fn apply_snapshot_deleted(
+    tx: &mut Transaction<'_>,
+    seq: u64,
+    payload: &SnapshotDeletedPayload,
+) -> Result<(), TxnError> {
+    if snapshot_get(tx, &payload.id)?.is_some() {
+        snapshot_mark_deleting(tx, &payload.id)?;
+        snapshot_drop_refs(tx, &payload.id)?;
+        snapshot_delete(tx, &payload.id)?;
+    }
+    let landed = bump_seq(tx, 0)?;
+    if landed != seq {
+        return Err(TxnError::SnapshotDisagrees {
+            what: format!("journal record {seq}"),
+            detail: format!("the snapshot delete landed on seq {landed}, not {seq}"),
+        });
     }
     Ok(())
 }
