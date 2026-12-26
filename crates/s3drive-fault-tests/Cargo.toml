@@ -29,6 +29,17 @@ tokio-util = { workspace = true }
 # recovery over the mount path (recovery manager, staged policy) and sqlite
 # surgery on rows no public API can reach: both are test-only shapes.
 s3drive-consistency = { path = "../s3drive-consistency" }
+# chunk engine crash/soak harness: the real catalog, fleet, control plane, store and gc
+# over the fake members this crate already carries
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-chunk = { path = "../s3drive-chunk" }
+s3drive-fleet = { path = "../s3drive-fleet" }
+s3drive-gc = { path = "../s3drive-gc" }
+s3drive-manifest = { path = "../s3drive-manifest" }
+s3drive-placement = { path = "../s3drive-placement" }
+s3drive-pool = { path = "../s3drive-pool" }
+s3drive-transaction = { path = "../s3drive-transaction" }
 # corrupting a database row that no public API can reach is exactly the point
 # of the corruption tests; sqlite is already in the build through the
 # metadata crate, so this costs a link, not a compile.
