@@ -274,16 +274,26 @@ pub enum CatalogCommand {
         out: Option<PathBuf>,
     },
     /// Rebuild a catalog file from a snapshot document. Writes a fresh file
-    /// only: an existing catalog is never overwritten.
+    /// only; an existing catalog is replaced only with `--force`.
     Restore {
         /// Pool the catalog belongs to.
         name: String,
-        /// The snapshot document to read.
-        #[arg(long, value_name = "PATH")]
-        from: PathBuf,
+        /// A snapshot document on this machine to read, instead of the bucket.
+        #[arg(long, value_name = "PATH", conflicts_with = "from_bucket")]
+        from: Option<PathBuf>,
+        /// Read the snapshot and the records past it from the control area in
+        /// the bucket. This is the default when `--from` is not given.
+        #[arg(long, conflicts_with = "from")]
+        from_bucket: bool,
         /// Where the catalog file goes; defaults to the one `mount` uses.
         #[arg(long, value_name = "PATH")]
         into: Option<PathBuf>,
+        /// Report what would be restored and replayed, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace an existing catalog; the old file is kept as `catalog.db.bak`.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -577,13 +587,68 @@ mod tests {
             other => panic!("expected catalog snapshot, got {other:?}"),
         }
         match pool(&["catalog", "restore", "prod", "--from", "d:/snap.json"]) {
-            PoolCommand::Catalog(CatalogCommand::Restore { name, from, into }) => {
+            PoolCommand::Catalog(CatalogCommand::Restore {
+                name,
+                from,
+                from_bucket,
+                into,
+                dry_run,
+                force,
+            }) => {
                 assert_eq!(name, "prod");
-                assert_eq!(from, std::path::PathBuf::from("d:/snap.json"));
+                assert_eq!(from.as_deref(), Some(std::path::Path::new("d:/snap.json")));
+                assert!(!from_bucket);
                 assert!(into.is_none(), "the mount's catalog path is the default");
+                assert!(!dry_run && !force);
             }
             other => panic!("expected catalog restore, got {other:?}"),
         }
+        match pool(&["catalog", "restore", "prod", "--from-bucket", "--dry-run"]) {
+            PoolCommand::Catalog(CatalogCommand::Restore {
+                name,
+                from,
+                from_bucket,
+                dry_run,
+                force,
+                ..
+            }) => {
+                assert_eq!(name, "prod");
+                assert!(from.is_none());
+                assert!(from_bucket);
+                assert!(dry_run && !force);
+            }
+            other => panic!("expected catalog restore, got {other:?}"),
+        }
+        // no --from is the bucket: the restore reads the control area by default
+        match pool(&["catalog", "restore", "prod", "--force"]) {
+            PoolCommand::Catalog(CatalogCommand::Restore {
+                from,
+                from_bucket,
+                force,
+                ..
+            }) => {
+                assert!(from.is_none());
+                assert!(!from_bucket);
+                assert!(force);
+            }
+            other => panic!("expected catalog restore, got {other:?}"),
+        }
+        assert_eq!(
+            Cli::try_parse_from([
+                "s3drive",
+                "pool",
+                "catalog",
+                "restore",
+                "prod",
+                "--from",
+                "d:/snap.json",
+                "--from-bucket",
+            ])
+            .unwrap_err()
+            .kind(),
+            ErrorKind::ArgumentConflict,
+            "a restore has one source, not two"
+        );
         assert_eq!(
             Cli::try_parse_from(["s3drive", "pool", "catalog", "snapshot"])
                 .unwrap_err()
