@@ -7,12 +7,11 @@
 
 use s3drive_pool::{
     MemberId, PlacementCandidate, PlacementError, PlacementReason, PlacementRequest, RuleRef,
-    Strategy,
 };
 
 use super::{capacity_error, corrupt_member, object_row, storage_from_store};
-use crate::FederatedStore;
 use crate::router::{self, Route};
+use crate::{FederatedStore, StoreState};
 use s3drive_catalog::federation::LocationRole;
 use s3drive_core::ObjectKey;
 use s3drive_storage::StorageError;
@@ -21,6 +20,8 @@ use s3drive_storage::StorageError;
 pub(super) struct Target {
     /// The member the upload lives on.
     pub(super) member: MemberId,
+    /// The member's store from the snapshot the decision was taken under.
+    pub(super) member_store: std::sync::Arc<crate::MemberStore>,
     /// The key that member stores the object at.
     pub(super) physical_key: String,
     /// The revision the upload expects to produce over, when the object has one.
@@ -30,7 +31,8 @@ pub(super) struct Target {
 /// Decide the member and the physical key for a new upload.
 ///
 /// `now` is the instant `create_multipart` read once and passes down; nothing here asks the
-/// host what time it is.
+/// host what time it is. Every decision is taken against `state`, one snapshot of the
+/// swappable pool.
 ///
 /// # Errors
 ///
@@ -39,6 +41,7 @@ pub(super) struct Target {
 /// object, or `catalog`/`capacity` when the numbers behind the decision cannot be read.
 pub(super) async fn place(
     store: &FederatedStore,
+    state: &StoreState,
     key: &ObjectKey,
     now: u64,
 ) -> Result<Target, StorageError> {
@@ -59,9 +62,17 @@ pub(super) async fn place(
                         key.as_str()
                     ))
                 })?;
+            let member = MemberId::new(primary.member_id.clone())
+                .map_err(|error| corrupt_member(&primary.member_id, error))?;
+            let member_store = state
+                .member(&member)
+                .ok_or_else(|| StorageError::Unavailable {
+                    member: member.as_str().to_owned(),
+                    reason: "the pool has no store for this member".to_owned(),
+                })?;
             Ok(Target {
-                member: MemberId::new(primary.member_id.clone())
-                    .map_err(|error| corrupt_member(&primary.member_id, error))?,
+                member,
+                member_store,
                 physical_key: primary.physical_key.clone(),
                 expected_version: Some(object.object.version),
             })
@@ -72,13 +83,18 @@ pub(super) async fn place(
             control.member.as_str()
         ))),
         Route::Unknown => {
-            let candidates = candidates(store, now).await?;
+            let pool = &state.pool;
+            let candidates = candidates(store, state, now)?;
             let path = store.path_of(key);
             let rule = path
                 .as_deref()
-                .map(|path| store.pool().resolve_rule(path))
+                .map(|path| pool.resolve_rule(path))
                 .unwrap_or(RuleRef::Default);
-            let replication = store.pool().resolve_replication(path.as_deref());
+            let replication = pool.resolve_replication(path.as_deref());
+            let policy = &pool.placement;
+            let strategy = policy
+                .rule(rule)
+                .map_or(policy.default_strategy, |rule| rule.strategy);
             let request = PlacementRequest {
                 key,
                 // "not known yet" in the pool crate's own words: a file still being written
@@ -86,24 +102,32 @@ pub(super) async fn place(
                 // number nobody measured
                 size: 0,
                 path: path.as_deref(),
-                strategy: strategy_of(store, rule),
+                strategy,
                 copies: replication.copies,
                 domain: replication.failure_domain,
                 require_condition: true,
                 exclude: Vec::new(),
                 reason: PlacementReason::NewObject,
             };
-            let decision = store.placement().choose(&request, &candidates).map_err(
+            let decision = state.placement.choose(&request, &candidates).map_err(
                 |error: PlacementError| StorageError::Provider {
                     code: Some("placement".to_owned()),
                     message: error.to_string(),
                 },
             )?;
+            let member_store =
+                state
+                    .member(&decision.member)
+                    .ok_or_else(|| StorageError::Unavailable {
+                        member: decision.member.as_str().to_owned(),
+                        reason: "the pool has no store for this member".to_owned(),
+                    })?;
             // a tombstone keeps the version it was deleted at and a create after it has to
             // move forward, so the expectation is the row's number, not "nothing"
             let expected_version = object_row(store, key).await?.map(|row| row.version);
             Ok(Target {
                 member: decision.member,
+                member_store,
                 physical_key: key.as_str().to_owned(),
                 expected_version,
             })
@@ -111,21 +135,14 @@ pub(super) async fn place(
     }
 }
 
-/// The strategy a rule resolves to, or the policy's default.
-fn strategy_of(store: &FederatedStore, rule: RuleRef) -> Strategy {
-    let policy = &store.pool().placement;
-    policy
-        .rule(rule)
-        .map_or(policy.default_strategy, |rule| rule.strategy)
-}
-
 /// Every member the pool holds, as the placement chooser wants them.
 ///
 /// The list is [`crate::candidates::of`]'s — the same builder the whole-object put uses —
 /// over the store's capacity source, so the two write paths cannot disagree about a
 /// member's free space, its price or its object ceiling.
-async fn candidates(
+fn candidates(
     store: &FederatedStore,
+    state: &StoreState,
     now: u64,
 ) -> Result<Vec<PlacementCandidate>, StorageError> {
     let limits = store.capacity().limits();
@@ -133,5 +150,5 @@ async fn candidates(
         .capacity()
         .view(now)
         .map_err(|error| capacity_error(&error))?;
-    Ok(crate::candidates::of(store, &view, &limits))
+    Ok(crate::candidates::of(&state.pool, &view, &limits))
 }

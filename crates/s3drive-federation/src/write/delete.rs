@@ -5,8 +5,6 @@
 //! instead of a surprising half-deleted object. The parent module documents what happens
 //! to a copy the pool cannot ask about.
 
-use std::sync::Arc;
-
 use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::objects;
 use s3drive_catalog::federation::{JournalOp, JournalState, LocationRow, counters};
@@ -173,7 +171,7 @@ async fn object_delete(
         let member = MemberId::new(copy.member_id.clone())
             .ok()
             .and_then(|member| store.member(&member));
-        let Some(member) = member else {
+        let Some(member) = member.as_deref() else {
             tracing::warn!(
                 key = %key,
                 member = %copy.member_id,
@@ -261,7 +259,7 @@ fn reachable(store: &FederatedStore, copy: &LocationRow) -> bool {
 
 /// Delete one copy at its own member, with the etag the catalog recorded for it.
 async fn delete_at_member(
-    member: &Arc<MemberStore>,
+    member: &MemberStore,
     copy: &LocationRow,
     cancel: &CancellationToken,
 ) -> Result<(), StorageError> {

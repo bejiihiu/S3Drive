@@ -90,7 +90,7 @@ pub async fn import_member(
             member: options.member.as_str().to_owned(),
         })?
         .clone();
-    let member = Arc::clone(store.member_or_err(&options.member)?);
+    let member = store.member_or_err(&options.member)?;
     if member.lifecycle() == MemberLifecycle::Detached {
         return Err(ImportError::Detached {
             member: options.member.as_str().to_owned(),

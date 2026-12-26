@@ -47,7 +47,7 @@ pub(super) async fn sweep_orphans(
         let member_id = member.id().as_str().to_owned();
         let named = named_physical(store, &member_id).await?;
         let prefix = member.spec().prefix.clone();
-        let listed = match list_keys(store, member, &prefix, now_ms, cancel).await {
+        let listed = match list_keys(store, &member, &prefix, now_ms, cancel).await {
             Ok(listed) => listed,
             Err(SweepStop::Cancelled) => {
                 report.cancelled = true;
@@ -198,7 +198,7 @@ pub(super) async fn sweep_uploads(
                 // object behind, so ending the row without looking is how a user's
                 // finished file becomes an orphan that only a report names. Ask the
                 // destination first.
-                match settle_forgotten(store, &row, member, now_ms, cancel).await? {
+                match settle_forgotten(store, &row, member.as_ref(), now_ms, cancel).await? {
                     Forgotten::Landed => {
                         report.uploads_ended += 1;
                         report.uploads.push(UploadItem {
@@ -257,7 +257,7 @@ pub(super) async fn sweep_uploads(
         let member_id = member.id().as_str().to_owned();
         let known = known_uploads(store, &member_id).await?;
         let prefix = member.spec().prefix.clone();
-        let uploads = match list_uploads(store, member, &prefix, now_ms, cancel).await {
+        let uploads = match list_uploads(store, &member, &prefix, now_ms, cancel).await {
             Ok(uploads) => uploads,
             Err(SweepStop::Cancelled) => {
                 report.cancelled = true;

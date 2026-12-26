@@ -3,6 +3,12 @@
 //! Steps 1 to 3 of the write order the parent module documents. Nothing here writes: the
 //! two planners read the pool, the capacity view and the routing table and hand back a
 //! [`Plan`] the landing half executes.
+//!
+//! Both planners take the store state snapshot they decide against, and every copy
+//! target keeps the member store that was current in that snapshot: a reload that
+//! swaps the store mid-write does not change where this write lands.
+
+use std::sync::Arc;
 
 use s3drive_capacity::{AdmissionRequest, PoolLimits, admit, member_total};
 use s3drive_catalog::federation::journal::IntentDetail;
@@ -10,18 +16,21 @@ use s3drive_catalog::federation::ledger::MemberLimit;
 use s3drive_catalog::federation::{LocationRole, ObjectOrigin};
 use s3drive_core::ObjectKey;
 use s3drive_pool::{
-    Filter, MemberId, PlacementCandidate, PlacementDecision, PlacementError, PlacementReason,
-    PlacementRequest, ResolvedReplication,
+    Filter, MemberId, Placement, PlacementCandidate, PlacementDecision, PlacementError,
+    PlacementReason, PlacementRequest, Pool, ResolvedReplication,
 };
 use s3drive_storage::StorageError;
 
-use crate::{CapacityView, FederatedStore, router::ObjectRoute};
+use crate::{CapacityView, FederatedStore, MemberStore, StoreState, router::ObjectRoute};
 
 use super::admission_refused;
 
 /// One planned copy.
 pub(super) struct CopyTarget {
     pub(super) member: MemberId,
+    /// the member's store from the snapshot this plan was decided against: the write
+    /// lands on this adapter even if a reload swaps the store while it runs
+    pub(super) member_store: Arc<MemberStore>,
     /// the key the member really stores
     pub(super) physical_key: String,
     pub(super) role: LocationRole,
@@ -34,6 +43,8 @@ pub(super) struct CopyTarget {
 pub(super) struct Plan {
     /// the federation key every copy belongs to
     pub(super) key: String,
+    /// the pool description the plan was decided under (policy, epoch)
+    pub(super) pool: Arc<Pool>,
     pub(super) targets: Vec<CopyTarget>,
     /// the members that already hold a copy of this key, whether or not this write can
     /// reach them. An overwrite rewrites every copy it can, and a copy it cannot reach
@@ -54,13 +65,15 @@ pub(super) struct Plan {
 /// A new key: admission, then placement, one decision per copy.
 pub(super) fn create_plan(
     store: &FederatedStore,
+    state: &StoreState,
     key: &ObjectKey,
     size: u64,
     view: &CapacityView,
     limits: &PoolLimits,
 ) -> Result<Plan, StorageError> {
+    let pool = Arc::clone(&state.pool);
     let path = store.path_of(key);
-    let copies = store.pool().resolve_replication(path.as_deref());
+    let copies = pool.resolve_replication(path.as_deref());
 
     // step 2, the pool-wide question: "is there room for these bytes anywhere at all".
     // The per-copy admission in `write_copy` asks the member that was chosen; this one
@@ -76,12 +89,13 @@ pub(super) fn create_plan(
     // step 3: placement, once per copy, excluding the members already taken so two
     // copies cannot land on one member — the table would collapse them into one row and
     // the copy promise would be a lie
-    let candidates = crate::candidates::of(store, view, limits);
+    let candidates = crate::candidates::of(&pool, view, limits);
     let mut targets = Vec::with_capacity(usize::from(copies.copies.max(1)));
     let mut taken: Vec<MemberId> = Vec::new();
     let mut detail = IntentDetail {
         copies: Some(copies.copies),
         failure_domain: Some(copies.failure_domain.as_str().to_owned()),
+        epoch: Some(pool.epoch),
         ..IntentDetail::default()
     };
 
@@ -92,7 +106,8 @@ pub(super) fn create_plan(
             PlacementReason::Replica
         };
         let decision = choose(
-            store,
+            &pool,
+            state.placement.as_ref(),
             key,
             size,
             path.as_deref(),
@@ -108,9 +123,17 @@ pub(super) fn create_plan(
             detail.candidates = Some(decision.candidates);
             detail.considered = Some(decision.considered);
         }
+        let member_store =
+            state
+                .member(&decision.member)
+                .ok_or_else(|| StorageError::Unavailable {
+                    member: decision.member.as_str().to_owned(),
+                    reason: "the pool has no store for this member".to_owned(),
+                })?;
         taken.push(decision.member.clone());
         targets.push(CopyTarget {
             member: decision.member,
+            member_store,
             // the pool key is the physical key: a member's own prefix is the adapter's
             // business, and the digest derivation the schema mentions has no owner yet
             physical_key: key.as_str().to_owned(),
@@ -125,6 +148,7 @@ pub(super) fn create_plan(
 
     Ok(Plan {
         key: key.as_str().to_owned(),
+        pool,
         targets,
         previous_copies: Vec::new(),
         version: 0,
@@ -137,7 +161,7 @@ pub(super) fn create_plan(
 
 /// A live object: its own copies decide, and placement is not asked.
 pub(super) fn overwrite_plan(
-    store: &FederatedStore,
+    state: &StoreState,
     object: &ObjectRoute,
 ) -> Result<Plan, StorageError> {
     if object.copies.is_empty() {
@@ -172,7 +196,7 @@ pub(super) fn overwrite_plan(
             );
             continue;
         };
-        if store.member(&member).is_none() {
+        let Some(member_store) = state.member(&member) else {
             tracing::warn!(
                 key = %object.object.key,
                 member = %copy.member_id,
@@ -180,9 +204,10 @@ pub(super) fn overwrite_plan(
                  this overwrite leaves it stale"
             );
             continue;
-        }
+        };
         targets.push(CopyTarget {
             member,
+            member_store,
             physical_key: copy.physical_key.clone(),
             role: copy.role,
             recorded_etag: copy.member_etag.clone(),
@@ -200,6 +225,7 @@ pub(super) fn overwrite_plan(
 
     Ok(Plan {
         key: object.object.key.clone(),
+        pool: Arc::clone(&state.pool),
         targets,
         // every copy the object had, including the ones this write has no adapter for:
         // a copy nobody rewrote is not a copy of the revision this put publishes
@@ -215,6 +241,7 @@ pub(super) fn overwrite_plan(
         detail: IntentDetail {
             strategy: Some("in-place".to_owned()),
             copies: Some(object.object.copies_expected),
+            epoch: Some(state.pool.epoch),
             ..IntentDetail::default()
         },
     })
@@ -223,7 +250,8 @@ pub(super) fn overwrite_plan(
 /// One placement question.
 #[allow(clippy::too_many_arguments)]
 fn choose(
-    store: &FederatedStore,
+    pool: &Pool,
+    placement: &dyn Placement,
     key: &ObjectKey,
     size: u64,
     path: Option<&str>,
@@ -233,8 +261,8 @@ fn choose(
     candidates: &[PlacementCandidate],
     view: &CapacityView,
 ) -> Result<PlacementDecision, StorageError> {
-    let mut request = PlacementRequest::new_object(key, size)
-        .with_strategy(store.pool().placement.default_strategy);
+    let mut request =
+        PlacementRequest::new_object(key, size).with_strategy(pool.placement.default_strategy);
     request.path = path;
     request.copies = copies.copies;
     request.domain = copies.failure_domain;
@@ -246,8 +274,7 @@ fn choose(
     request.exclude = taken.to_vec();
     request.reason = reason;
 
-    store
-        .placement()
+    placement
         .choose(&request, candidates)
         .map_err(|error| placement_refused(key, size, error, view.totals.free))
 }

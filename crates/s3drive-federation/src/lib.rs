@@ -66,21 +66,26 @@ pub mod listing;
 pub mod multipart;
 pub mod read;
 pub mod recovery;
+mod reload;
 pub mod revision;
 pub mod router;
 pub mod write;
 
+pub use reload::{
+    PlacementFactory, PoolDocument, PoolReloader, RELOAD_EVERY_MS, ReloadError, ReloadReport,
+};
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
 use s3drive_catalog::federation::control::{ControlArea, ControlRecord};
 use s3drive_catalog::federation::{
-    FederationError, MemberRow, PoolCatalog, Result as CatalogResult, SyncReport, counters,
-    journal, objects::ObjectError, snapshot,
+    FederationError, MemberRow, MemberWork, PoolCatalog, ReloadSync, Result as CatalogResult,
+    SyncReport, counters, journal, objects::ObjectError, snapshot,
 };
 use s3drive_core::{ObjectKey, ObjectMetadata};
 use s3drive_pool::{
@@ -195,6 +200,13 @@ impl CapacityView {
 pub trait CapacitySource: Send + Sync {
     /// The pool's mode and knobs.
     fn limits(&self) -> PoolLimits;
+
+    /// Apply what a reloaded document now says about capacity: the pool-wide
+    /// knobs (the reserve included) and each member's own ceiling, which is part
+    /// of its spec in `pool`. Called once per applied reload, before the new
+    /// state is published. The default does nothing: a source that computes its
+    /// limits on its own has nothing to update.
+    fn reconfigure(&self, _pool: &Pool, _limits: &PoolLimits) {}
 
     /// One row per member, with the health the caller observed.
     ///
@@ -399,6 +411,52 @@ impl CatalogHandle {
         let catalog = lock(&self.inner);
         catalog.members().map_err(StoreError::Catalog)
     }
+
+    /// Sync the member rows and, when `bump` is true, the membership epoch, in one
+    /// catalog transaction — the reload door.
+    ///
+    /// Synchronous for the same reason as [`Self::sync_members`]: a reload already
+    /// runs on a blocking thread (the store never calls it from a runtime worker).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] when the catalog refuses the set: a dropped member
+    /// that still holds copies, an id in flight, or two members at one place.
+    pub fn sync_reload(
+        &self,
+        members: &MemberSet,
+        now_ms: u64,
+        bump: bool,
+    ) -> Result<ReloadSync, StoreError> {
+        let mut catalog = lock(&self.inner);
+        catalog
+            .sync_members_bumping(members, now_ms, bump)
+            .map_err(StoreError::Catalog)
+    }
+
+    /// What still depends on one member (copies, open intents, claims, uploads).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] for an id the pool cannot spell, or sqlite failures.
+    pub fn member_work(&self, member: &str) -> Result<MemberWork, StoreError> {
+        let catalog = lock(&self.inner);
+        catalog.member_work(member).map_err(StoreError::Catalog)
+    }
+
+    /// The catalog's durable membership epoch: the counter a placement decision
+    /// records.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Catalog`] when the state row cannot be read.
+    pub fn membership_epoch(&self) -> Result<u64, StoreError> {
+        let catalog = lock(&self.inner);
+        catalog
+            .pool_state()
+            .map(|state| state.membership_epoch)
+            .map_err(StoreError::Catalog)
+    }
 }
 
 /// A poisoned catalog lock is not a reason to refuse the next caller: the panic
@@ -595,7 +653,7 @@ fn lock_runtime(runtime: &Mutex<MemberRuntime>) -> MutexGuard<'_, MemberRuntime>
 /// The `members.health` column as the pool crate spells it, for seeding the in-memory
 /// mirror at open. A word this build does not know is left alone (`None`): the read path
 /// then treats the member by its last observation instead of a guess.
-fn health_from_row(raw: &str) -> Option<MemberHealth> {
+pub(crate) fn health_from_row(raw: &str) -> Option<MemberHealth> {
     match raw {
         "healthy" => Some(MemberHealth::Healthy),
         "degraded" => Some(MemberHealth::Degraded),
@@ -606,18 +664,65 @@ fn health_from_row(raw: &str) -> Option<MemberHealth> {
     }
 }
 
+/// The swappable half of a running store: the pool description, one member store
+/// per member and the placement chooser rebuilt from that description.
+///
+/// One `Arc` of this is what an operation reads. A reload builds a new one and
+/// swaps the pointer; an operation that already cloned the old `Arc` finishes
+/// against the member set it started with.
+pub(crate) struct StoreState {
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) members: BTreeMap<MemberId, Arc<MemberStore>>,
+    pub(crate) placement: Arc<dyn Placement>,
+}
+
+impl StoreState {
+    /// One member's store from this snapshot, when the pool has it.
+    pub(crate) fn member(&self, id: &MemberId) -> Option<Arc<MemberStore>> {
+        self.members.get(id).cloned()
+    }
+}
+
+/// What outlives a reload: the pointer to the current [`StoreState`], the
+/// catalog, the capacity source and the factory that builds a chooser for a new
+/// description. Kept in one `Arc` so a blocking reload task can own it without
+/// borrowing the store.
+pub(crate) struct Shared {
+    state: RwLock<Arc<StoreState>>,
+    pub(crate) catalog: CatalogHandle,
+    pub(crate) capacity: Arc<dyn CapacitySource>,
+    pub(crate) placement_factory: Option<Arc<dyn PlacementFactory>>,
+    pub(crate) apply_lock: Mutex<()>,
+    pub(crate) last_reload: Mutex<Option<ReloadReport>>,
+    pub(crate) last_note: Mutex<Option<String>>,
+}
+
+impl Shared {
+    pub(crate) fn snapshot(&self) -> Arc<StoreState> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn swap(&self, state: StoreState) {
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
+    }
+}
+
 /// The federated store: a pool of members behind the [`ObjectStore`] seam.
 ///
 /// Built by the composition root (the CLI) from the pool document, the catalog and
 /// the member adapters. Construction refuses a pool it cannot honour: a described
 /// member with no store, a store for a member the pool does not describe, or a
 /// control member nobody pinned a store to.
+///
+/// The member set, the pool description and the placement chooser live behind an
+/// `RwLock<Arc<StoreState>>`; [`FederatedStore::apply_reload`] replaces them with
+/// a new snapshot from an edited document while reads and writes run. The lock is
+/// only taken for the pointer lookup and never held across an `.await`.
 pub struct FederatedStore {
-    pool: Arc<Pool>,
-    members: BTreeMap<MemberId, Arc<MemberStore>>,
-    catalog: CatalogHandle,
-    capacity: Arc<dyn CapacitySource>,
-    placement: Arc<dyn Placement>,
+    shared: Arc<Shared>,
     paths: Option<Arc<dyn ObjectPathResolver>>,
     caps: Capabilities,
     /// The off-machine copy of the journal: records per commit and the snapshots
@@ -634,20 +739,39 @@ pub struct FederatedStore {
     /// row (a second process held the write lock past the busy timeout). Best effort:
     /// the observation stays in memory and the clean close tries the row once more.
     pending_health: Mutex<BTreeMap<MemberId, (MemberHealth, u64)>>,
+    /// Where a reload comes from, when one was attached. The federation crate never
+    /// reads a file: the composition root hands in this reader.
+    reloader: RwLock<Option<Arc<dyn PoolReloader>>>,
+    /// One reload at a time: an operation that finds a reload already running does
+    /// not start a second one, it just carries on.
+    reloading: AtomicBool,
+    /// The last instant an operation looked at the document. No timer: the check
+    /// rides the next store call.
+    last_reload_check_ms: AtomicU64,
+    /// How old that check may get before it is worth a look. The same window the
+    /// capacity view is cached for.
+    reload_every_ms: AtomicU64,
 }
 
 impl FederatedStore {
-    /// The pool as it was described, including the pinned control member and the
-    /// reserved prefix.
+    /// One consistent read of the swappable state: the pool description, the
+    /// member stores and the placement chooser used by this call.
+    pub(crate) fn snapshot(&self) -> Arc<StoreState> {
+        self.shared.snapshot()
+    }
+
+    /// The pool as it is now described, including the pinned control member and
+    /// the reserved prefix. An `Arc` clone: a reload swaps the store's pointer,
+    /// never what this clone holds.
     #[must_use]
-    pub fn pool(&self) -> &Arc<Pool> {
-        &self.pool
+    pub fn pool(&self) -> Arc<Pool> {
+        Arc::clone(&self.shared.snapshot().pool)
     }
 
     /// One member, when the pool has it.
     #[must_use]
-    pub fn member(&self, id: &MemberId) -> Option<&Arc<MemberStore>> {
-        self.members.get(id)
+    pub fn member(&self, id: &MemberId) -> Option<Arc<MemberStore>> {
+        self.shared.snapshot().members.get(id).cloned()
     }
 
     /// The member a key resolves to by name, or the typed refusal.
@@ -657,35 +781,39 @@ impl FederatedStore {
     /// [`StoreError::MissingStore`] when the pool names a member this store was not
     /// built with: the alternative is a stale catalog row quietly pointing at a
     /// bucket nobody can reach.
-    pub fn member_or_err(&self, id: &MemberId) -> Result<&Arc<MemberStore>, StoreError> {
-        self.members
-            .get(id)
-            .ok_or_else(|| StoreError::MissingStore {
-                member: id.as_str().to_owned(),
-            })
+    pub fn member_or_err(&self, id: &MemberId) -> Result<Arc<MemberStore>, StoreError> {
+        self.member(id).ok_or_else(|| StoreError::MissingStore {
+            member: id.as_str().to_owned(),
+        })
     }
 
     /// Every member, in id order.
-    pub fn members(&self) -> impl Iterator<Item = &Arc<MemberStore>> {
-        self.members.values()
+    pub fn members(&self) -> impl Iterator<Item = Arc<MemberStore>> {
+        self.shared
+            .snapshot()
+            .members
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     /// The catalog, for a module that has to read or commit.
     #[must_use]
     pub fn catalog(&self) -> &CatalogHandle {
-        &self.catalog
+        &self.shared.catalog
     }
 
     /// Where the capacity numbers come from.
     #[must_use]
     pub fn capacity(&self) -> &Arc<dyn CapacitySource> {
-        &self.capacity
+        &self.shared.capacity
     }
 
-    /// The placement engine, as the write path uses it.
+    /// The placement engine, as the write path uses it. Rebuilt by a reload.
     #[must_use]
-    pub fn placement(&self) -> &Arc<dyn Placement> {
-        &self.placement
+    pub fn placement(&self) -> Arc<dyn Placement> {
+        Arc::clone(&self.shared.snapshot().placement)
     }
 
     /// The logical path of a key, when the composition root could resolve one.
@@ -696,8 +824,34 @@ impl FederatedStore {
 
     /// The member every control object lives on.
     #[must_use]
-    pub fn control_member(&self) -> &MemberId {
-        &self.pool.metadata.control_member
+    pub fn control_member(&self) -> MemberId {
+        self.pool().metadata.control_member.clone()
+    }
+
+    /// Attach the document reader a running mount re-reads on the reload window.
+    ///
+    /// Without one the store never reloads: a pool verb has one document and no
+    /// reason to look again.
+    pub fn set_reloader(&self, reloader: Arc<dyn PoolReloader>) {
+        *self
+            .reloader
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reloader);
+    }
+
+    /// How old a document check may get before an operation re-reads it.
+    pub fn set_reload_every_ms(&self, every_ms: u64) {
+        self.reload_every_ms.store(every_ms, Ordering::Relaxed);
+    }
+
+    /// The last reload that changed anything, or the last no-change answer.
+    #[must_use]
+    pub fn last_reload(&self) -> Option<ReloadReport> {
+        self.shared
+            .last_reload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The observed health of every member, in the shape the replication crate
@@ -707,7 +861,9 @@ impl FederatedStore {
     /// mentions counts as unreachable.
     #[must_use]
     pub fn health_map(&self) -> MemberHealthMap {
-        self.members
+        self.shared
+            .snapshot()
+            .members
             .values()
             .map(|member| (member.id().clone(), member.health()))
             .collect()
@@ -743,6 +899,7 @@ impl FederatedStore {
         }
         let wanted = seqs.to_vec();
         let rows = match self
+            .shared
             .catalog
             .read(move |catalog| {
                 catalog.read(|conn| {
@@ -780,7 +937,7 @@ impl FederatedStore {
             return;
         }
         let done = self.since_snapshot.fetch_add(1, Ordering::Relaxed) + 1;
-        if done >= u64::from(self.pool.metadata.snapshot_every_ops) {
+        if done >= u64::from(self.pool().metadata.snapshot_every_ops) {
             self.since_snapshot.store(0, Ordering::Relaxed);
             if let Err(note) = self.write_control_snapshot().await {
                 tracing::warn!(%note, "the control snapshot did not land");
@@ -804,6 +961,7 @@ impl FederatedStore {
             return Err("this store has no control area (no chain key was available)".to_owned());
         };
         let body = self
+            .shared
             .catalog
             .read(|catalog| {
                 catalog.read(|conn| {
@@ -883,6 +1041,7 @@ impl FederatedStore {
             return;
         }
         let answer = self
+            .shared
             .catalog
             .write(move |tx| {
                 for ((day, member), traffic) in &pending {
@@ -1001,6 +1160,7 @@ impl FederatedStore {
     ) -> Result<bool, String> {
         let id = member.as_str().to_owned();
         let answer = self
+            .shared
             .catalog
             .with_pool(move |catalog| catalog.set_health(&id, health, now_ms))
             .await;
@@ -1080,6 +1240,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<GetRangeOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             read::get_range(self, request, cancel).await
         })
     }
@@ -1091,6 +1252,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<PutOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             write::put(self, request, cancel).await
         })
     }
@@ -1102,6 +1264,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             read::head(self, request, cancel).await
         })
     }
@@ -1113,6 +1276,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             listing::list_page(self, request, cancel).await
         })
     }
@@ -1124,6 +1288,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             write::delete(self, request, cancel).await
         })
     }
@@ -1135,6 +1300,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<CopyOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             listing::copy(self, request, cancel).await
         })
     }
@@ -1146,6 +1312,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<CreateMultipartOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::create_multipart(self, request, cancel).await
         })
     }
@@ -1157,6 +1324,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<UploadPartOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::upload_part(self, request, cancel).await
         })
     }
@@ -1168,6 +1336,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<CompleteMultipartOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::complete_multipart(self, request, cancel).await
         })
     }
@@ -1179,6 +1348,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::abort_multipart(self, request, cancel).await
         })
     }
@@ -1190,6 +1360,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<ListPartsOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::list_parts(self, request, cancel).await
         })
     }
@@ -1203,6 +1374,7 @@ impl ObjectStore for FederatedStore {
     ) -> BoxFuture<'a, Result<ListUploadsOutcome, StorageError>> {
         Box::pin(async move {
             ensure_not_cancelled(&cancel)?;
+            self.maintain().await;
             multipart::list_uploads(self, request, cancel).await
         })
     }
@@ -1221,6 +1393,7 @@ pub struct FederatedStoreBuilder {
     catalog: CatalogHandle,
     capacity: Arc<dyn CapacitySource>,
     placement: Arc<dyn Placement>,
+    placement_factory: Option<Arc<dyn PlacementFactory>>,
     paths: Option<Arc<dyn ObjectPathResolver>>,
     control: Option<Arc<ControlArea>>,
 }
@@ -1240,9 +1413,21 @@ impl FederatedStoreBuilder {
             catalog,
             capacity,
             placement,
+            placement_factory: None,
             paths: None,
             control: None,
         }
+    }
+
+    /// How a reload rebuilds the placement chooser for a new pool description.
+    ///
+    /// The store grew the chooser through this trait only once a document reload
+    /// needs a new one; a store without a factory still runs, it just refuses to
+    /// reload a changed document.
+    #[must_use]
+    pub fn placement_factory(mut self, factory: Arc<dyn PlacementFactory>) -> Self {
+        self.placement_factory = Some(factory);
+        self
     }
 
     /// Give the store the adapter for one member.
@@ -1313,6 +1498,11 @@ impl FederatedStoreBuilder {
         // opening a store is the one place a pool document reaches the catalog
         self.catalog.sync_members(&self.pool.members, now_ms)?;
 
+        // the transaction's `membership_epoch` is the counter every placement
+        // decision records: the document does not carry one, the catalog does.
+        let mut pool = self.pool;
+        pool.epoch = self.catalog.membership_epoch().unwrap_or(pool.epoch);
+
         // the catalog's row is the fact: seed the in-memory mirror from it so a restart
         // does not forget a member that was offline (or full) when the pool last closed.
         // A fresh catalog registered every member `healthy` a line above, so this only
@@ -1335,18 +1525,32 @@ impl FederatedStoreBuilder {
             .collect();
         let caps = caps::synthesise(&facts);
 
-        Ok(FederatedStore {
-            pool: Arc::new(self.pool),
-            members: self.members,
+        let shared = Shared {
+            state: RwLock::new(Arc::new(StoreState {
+                pool: Arc::new(pool),
+                members: self.members,
+                placement: self.placement,
+            })),
             catalog: self.catalog,
             capacity: self.capacity,
-            placement: self.placement,
+            placement_factory: self.placement_factory,
+            apply_lock: Mutex::new(()),
+            last_reload: Mutex::new(None),
+            last_note: Mutex::new(None),
+        };
+
+        Ok(FederatedStore {
+            shared: Arc::new(shared),
             paths: self.paths,
             caps,
             control: self.control,
             since_snapshot: AtomicU64::new(0),
             pending_traffic: Mutex::new(BTreeMap::new()),
             pending_health: Mutex::new(BTreeMap::new()),
+            reloader: RwLock::new(None),
+            reloading: AtomicBool::new(false),
+            last_reload_check_ms: AtomicU64::new(0),
+            reload_every_ms: AtomicU64::new(reload::RELOAD_EVERY_MS),
         })
     }
 }

@@ -43,7 +43,7 @@ pub async fn upload_part(
         .ok_or_else(|| unavailable(&member_id, "the pool has no store for it"))?;
     let physical = physical_key(&row.physical_key)?;
 
-    let ceiling = ceiling_of(&row, member);
+    let ceiling = ceiling_of(&row, &member);
     if request.part_number.get() > ceiling {
         return Err(StorageError::InvalidRequest(format!(
             "part {} is past this upload's last part ({ceiling}) on member {}",

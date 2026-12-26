@@ -411,11 +411,13 @@ async fn open_intents(
 // pieces shared with the two halves
 // ---------------------------------------------------------------------------
 
-pub(super) fn member_store<'a>(store: &'a FederatedStore, member: &str) -> Option<&'a MemberStore> {
+pub(super) fn member_store(
+    store: &FederatedStore,
+    member: &str,
+) -> Option<std::sync::Arc<MemberStore>> {
     MemberId::new(member.to_owned())
         .ok()
         .and_then(|id| store.member(&id))
-        .map(|member| member.as_ref())
 }
 
 /// The pool revision as an etag (`"pN"`). A literal this build builds is always legal,
