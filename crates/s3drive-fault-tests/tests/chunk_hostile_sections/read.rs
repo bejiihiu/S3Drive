@@ -422,7 +422,6 @@ async fn expected_checksum_shapes_and_overflowing_ranges() {
 }
 
 #[tokio::test]
-#[ignore = "bug: a non-SHA256 expected_checksum is refused only after fetching the bytes"]
 async fn non_sha256_expected_checksum_is_refused_before_any_member_call() {
     let fx = Fixture::with_policy(
         "chunk-hostile-read-checksum-algo",
