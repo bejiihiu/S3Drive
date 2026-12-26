@@ -27,11 +27,13 @@ mod caps;
 mod fleet;
 mod health;
 mod member;
+mod reload;
 
 pub use caps::{MemberFacts, synthesise};
 pub use fleet::{Fleet, FleetBuilder, FleetError};
 pub use health::FailureKind;
 pub use member::MemberStore;
+pub use reload::{FleetDocument, PoolReloader, RELOAD_EVERY_MS, ReloadError, ReloadReport};
 pub use s3drive_pool::{
     ErrorKind, HealthConfig, HealthConfigError, HealthOutcome, HealthTracker, LifecycleError,
     MemberHealth, MemberLifecycle, MemberRuntime,

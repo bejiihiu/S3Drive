@@ -13,7 +13,8 @@
 //! the pointer, so nobody ever sees half of the old member set and half of the new one.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use s3drive_pool::{MemberId, MemberLifecycle, MemberSpec, Pool, PoolError};
 use s3drive_storage::{Capabilities, ObjectStore};
@@ -21,6 +22,7 @@ use thiserror::Error;
 
 use crate::MemberStore;
 use crate::caps::{self, MemberFacts};
+use crate::reload::{PoolReloader, RELOAD_EVERY_MS, ReloadError, ReloadReport};
 
 /// Why a fleet could not be built or reloaded.
 /// `#[error]` carries the message; the enum is exempt from per-variant docs.
@@ -41,6 +43,8 @@ pub enum FleetError {
     CapabilityMissing(&'static str),
     #[error("the pool document is not valid: {0}")]
     Pool(#[from] PoolError),
+    #[error(transparent)]
+    Reload(#[from] ReloadError),
 }
 
 /// Builds a [`Fleet`], refusing a pool description it cannot honour.
@@ -105,6 +109,13 @@ impl FleetBuilder {
         Ok(Fleet {
             state: RwLock::new(Arc::new(state)),
             control: self.control,
+            apply_lock: Mutex::new(()),
+            reloader: RwLock::new(None),
+            last_check_ms: AtomicU64::new(0),
+            reload_every_ms: AtomicU64::new(RELOAD_EVERY_MS),
+            reloading: AtomicBool::new(false),
+            last_reload: Mutex::new(None),
+            last_note: Mutex::new(None),
         })
     }
 }
@@ -125,6 +136,15 @@ pub(crate) struct FleetState {
 pub struct Fleet {
     pub(crate) state: RwLock<Arc<FleetState>>,
     pub(crate) control: MemberId,
+    /// Serializes reloads so two windows cannot both diff against the same old state
+    /// and bump the epoch twice.
+    pub(crate) apply_lock: Mutex<()>,
+    pub(crate) reloader: RwLock<Option<Arc<dyn PoolReloader>>>,
+    pub(crate) last_check_ms: AtomicU64,
+    pub(crate) reload_every_ms: AtomicU64,
+    pub(crate) reloading: AtomicBool,
+    pub(crate) last_reload: Mutex<Option<ReloadReport>>,
+    pub(crate) last_note: Mutex<Option<String>>,
 }
 
 impl Fleet {
