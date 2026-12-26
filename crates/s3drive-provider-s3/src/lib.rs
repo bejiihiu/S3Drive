@@ -130,5 +130,6 @@ mod response;
 mod store;
 
 pub use config::S3StoreConfig;
+pub use objects::MAX_RANGE_BYTES;
 pub use probe::{ProbeCheck, ProbeCredentials, ProbeReport, ProbeRequest, ProbeState};
 pub use store::S3Store;

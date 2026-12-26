@@ -23,8 +23,23 @@ use crate::convert::{
     revision_from_provider, sdk_i64, system_time_from, write_condition_headers,
 };
 use crate::error::{CODE_SDK_STREAM, classify_sdk, should_retry};
-use crate::response::{check_range_response, check_whole_object_response, parse_content_range};
+use crate::response::{
+    check_body_growth, check_declared_length, check_range_response, check_whole_object_response,
+    parse_content_range,
+};
 use crate::store::S3Store;
+
+/// Hard ceiling on the body one `get_range` call may materialise, whatever
+/// the caller asked for.
+///
+/// The largest legitimate single read in this tree is the control plane's
+/// catalog-snapshot probe (`MAX_CATALOG_SNAPSHOT_BYTES + 1` = 256 MiB + 1);
+/// chunks are at most 64 MiB and blocks 1 MiB. Anything larger — an
+/// open-ended whole-object request or a closed range that asks for more — is
+/// still capped here so a hostile endpoint cannot make the adapter allocate
+/// without bound. A closed range is additionally capped at its own length,
+/// and a whole-object read or a chunked answer is cut while streaming.
+pub const MAX_RANGE_BYTES: u64 = (256 << 20) + 1;
 
 /// The wire `Range` header for a read, or `None` when the read has to go out
 /// as a plain GET.
@@ -71,6 +86,16 @@ pub(crate) fn get_range<'a>(
         let whole_object = range_header.is_none();
         let requested_start = request.range.start();
         let requested_len = request.range.len();
+        // cap for *this* read: the requested span when it names one, never
+        // above the adapter ceiling; an open-ended read gets the ceiling.
+        if let Some(len) = requested_len
+            && len > MAX_RANGE_BYTES
+        {
+            return Err(invalid(format!(
+                "requested range of {len} bytes exceeds the adapter's {MAX_RANGE_BYTES}-byte cap"
+            )));
+        }
+        let body_limit = requested_len.map_or(MAX_RANGE_BYTES, |len| len.min(MAX_RANGE_BYTES));
         let expected_checksum = request.expected_checksum.clone();
         let condition = request.condition.clone();
 
@@ -129,12 +154,12 @@ pub(crate) fn get_range<'a>(
                             .map(|v| core_u64(v, "content_length"))
                             .transpose()?;
 
-                        // The wire body is streamed chunk by chunk into a
-                        // buffer: a ranged read stays bounded by the requested
-                        // span because that is what the provider was asked
-                        // for, and a whole-object read is the object by
-                        // definition. The trait outcome is `Bytes`, so the
-                        // body is necessarily materialised.
+                        // An announced length over this read's cap is refused
+                        // before a byte is read; a chunked body is cut by
+                        // `check_body_growth` as it streams, so the provider
+                        // never gets to choose how much memory this costs.
+                        check_declared_length(content_length, content_range, body_limit)?;
+
                         let mut stream = resp.body;
                         let mut buf = BytesMut::new();
                         while let Some(chunk) = stream.next().await {
@@ -144,6 +169,7 @@ pub(crate) fn get_range<'a>(
                                     e.to_string(),
                                 )
                             })?;
+                            check_body_growth(buf.len(), chunk.len(), body_limit)?;
                             buf.extend_from_slice(&chunk);
                         }
                         let data = buf.freeze();
