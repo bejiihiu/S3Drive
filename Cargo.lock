@@ -2719,8 +2719,11 @@ dependencies = [
  "s3drive-cache",
  "s3drive-capacity",
  "s3drive-catalog",
+ "s3drive-chunk",
  "s3drive-core",
+ "s3drive-erasure",
  "s3drive-fs",
+ "s3drive-manifest",
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-placement",
@@ -2960,6 +2963,7 @@ dependencies = [
  "s3drive-namespace",
  "s3drive-placement",
  "s3drive-pool",
+ "s3drive-provider-s3",
  "s3drive-storage",
  "s3drive-testkit",
  "s3drive-transaction",
@@ -2968,6 +2972,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
