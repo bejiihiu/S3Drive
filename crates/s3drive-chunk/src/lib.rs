@@ -29,11 +29,18 @@
 #![warn(missing_docs)]
 
 pub mod chunking;
+pub mod digests;
 pub mod errors;
 pub mod policy;
 
 pub use chunking::{
     ChunkPlan, ChunkSpan, ChunkSpans, ChunkSplitter, plan_chunks, split_bytes, split_slice,
+};
+pub use digests::{
+    ChunkDigests, block_count, checksum_wire, compute_block_digests, compute_chunk_digests,
+    compute_chunk_digests_stream, digest_of_wire, ec_shard_digests, piece_checksum, shard_digest,
+    shard_digests_of, verify_anchor, verify_block, verify_block_digest, verify_manifest_chunk,
+    verify_piece_checksum,
 };
 pub use errors::ChunkError;
 pub use policy::{
