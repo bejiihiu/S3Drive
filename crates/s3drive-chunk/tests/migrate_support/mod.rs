@@ -13,10 +13,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use rusqlite::{Connection, params};
 use s3drive_capacity::PoolLimits;
-use s3drive_catalog::federation::control::MacKey;
 use s3drive_catalog::legacy_v2::LEGACY_SCHEMA_VERSION;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_catalog::pool::{
-    ChunkId as CatChunkId, FederationError, PoolCatalog, PoolMeta, chunk_get, file_get,
+    CatalogError, ChunkId as CatChunkId, PoolCatalog, PoolMeta, chunk_get, file_get,
     pieces_of_chunk, refs_of_generation,
 };
 use s3drive_chunk::{
@@ -466,7 +466,7 @@ impl Fixture {
     /// Read a committed v3 file back through the real piece reader.
     pub async fn read_v3_file(&self, catalog: &PoolCatalog, file_key: &str) -> Vec<u8> {
         let chunks = catalog
-            .read_with(|conn| -> Result<Vec<_>, FederationError> {
+            .read_with(|conn| -> Result<Vec<_>, CatalogError> {
                 let row = file_get(conn, file_key)?.expect("file row exists");
                 assert!(row.generation >= 1);
                 let refs = refs_of_generation(conn, file_key, row.generation)?;
@@ -495,7 +495,7 @@ impl Fixture {
 
     pub fn count(&self, catalog: &PoolCatalog, sql: &str) -> i64 {
         catalog
-            .read_with(|conn| -> Result<i64, FederationError> {
+            .read_with(|conn| -> Result<i64, CatalogError> {
                 Ok(conn.query_row(sql, [], |row| row.get(0))?)
             })
             .unwrap()

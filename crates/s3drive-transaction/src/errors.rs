@@ -3,8 +3,8 @@
 
 use s3drive_catalog::pool::model::PieceOp;
 use s3drive_catalog::pool::{
-    ChunksError, FederationError as CatalogError, FilesError, journal::JournalError,
-    ledger::LedgerError, snapshots::SnapshotError, uploads::UploadError,
+    CatalogError, ChunksError, FilesError, journal::JournalError, ledger::LedgerError,
+    snapshots::SnapshotError, uploads::UploadError,
 };
 use s3drive_manifest::ManifestError;
 use s3drive_storage::StorageError;

@@ -1,8 +1,8 @@
 //! The `s3drive pool` clap tree, flat on the chunk storage model.
 //!
 //! Parsing only: no IO, no clock, so the shape of the command line can be
-//! asserted without a document or a catalog. There is no `pool chunks` subtree:
-//! the storage is the pool, so its verbs live directly on `s3drive pool`.
+//! asserted without a document or a catalog. There is no separate chunks
+//! subtree: the storage is the pool, so its verbs live directly on `s3drive pool`.
 
 use std::path::PathBuf;
 
@@ -769,7 +769,7 @@ mod tests {
         ));
     }
 
-    /// There is no second command tree: `pool chunks ...` is not a verb.
+    /// There is no second command tree under `pool`: `chunks` is not a verb.
     #[test]
     fn there_is_no_pool_chunks_subtree() {
         let error = Cli::try_parse_from(["s3drive", "pool", "chunks", "status"]).unwrap_err();

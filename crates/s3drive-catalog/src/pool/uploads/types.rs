@@ -4,14 +4,14 @@ use super::super::model::{
     Checksum, ChunkEncoding, ChunkId, ChunkUploadRow, FileRef, Protection, UploadPartRow,
     UploadState,
 };
-use crate::federation::FederationError;
+use crate::pool::CatalogError;
 
 /// Everything the upload statements refuse, on top of the catalog's refusals.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
     /// The catalog itself refused: sqlite, a bad key, a broken row.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// An upload id the catalog already holds.
     #[error("upload {upload_id} already exists")]
     DuplicateUpload {
@@ -123,7 +123,7 @@ pub enum UploadError {
 
 impl From<rusqlite::Error> for UploadError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::Sqlite(error))
+        Self::Catalog(CatalogError::Sqlite(error))
     }
 }
 

@@ -321,7 +321,7 @@ async fn first_generation_publishes_manifest_head_catalog_and_journal() {
             assert!(!file.is_deleted());
             assert!(generation_get(conn, key(), 1).unwrap().is_some());
             assert!(refs_of_generation(conn, key(), 1).unwrap().is_empty());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     let row = world.txn_row(&prepared.id);
@@ -420,7 +420,7 @@ async fn second_generation_uses_if_match_and_parent_generation() {
             assert!(generation_get(conn, key(), 1).unwrap().is_some());
             let generation = generation_get(conn, key(), 2).unwrap().unwrap();
             assert_eq!(generation.parent_generation, Some(1));
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     assert_eq!(world.seq(), 2);
@@ -486,7 +486,7 @@ async fn manifest_collision_aborts_and_applies_nothing() {
         .read(|conn| {
             assert!(file_get(conn, key()).unwrap().is_none());
             assert!(generation_get(conn, key(), 1).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     assert_eq!(world.seq(), 0);
@@ -553,7 +553,7 @@ async fn a_stale_base_generation_is_a_conflict_and_touches_nothing() {
         .read(|conn| {
             assert_eq!(file_get(conn, key()).unwrap().unwrap().generation, 1);
             assert!(generation_get(conn, key(), 2).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
 }
@@ -601,7 +601,7 @@ async fn a_stale_prev_head_etag_is_refused_and_nothing_applied() {
         .catalog
         .read(|conn| {
             assert!(generation_get(conn, key(), 2).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
 }
@@ -671,7 +671,7 @@ async fn a_foreign_head_at_the_new_generation_is_a_conflict() {
         .catalog
         .read(|conn| {
             assert!(generation_get(conn, key(), 2).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
 }
@@ -758,7 +758,7 @@ async fn lost_answer_head_is_adopted_and_the_catalog_rolls_forward() {
             let file = file_get(conn, key()).unwrap().unwrap();
             assert_eq!(file.generation, 1);
             assert_eq!(file.manifest_sha256.as_deref(), Some(sha.as_str()));
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     let (control, _) = world.control_record(&prepared.id).await;
@@ -915,7 +915,7 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
         .read(|conn| {
             assert!(file_get(conn, key()).unwrap().is_none());
             assert!(generation_get(conn, key(), 1).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     assert_eq!(world.seq(), 0);
@@ -952,7 +952,7 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
             assert_eq!(refs[0].size, content.len() as u64);
             assert_eq!(refs[0].encoding, CatalogEncoding::Raw);
             assert_eq!(refs[0].blocks_digest, anchor.to_hex());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
 }
@@ -1030,7 +1030,7 @@ async fn unreachable_head_leaves_the_transaction_at_commit_and_a_retry_finishes(
         .catalog
         .read(|conn| {
             assert!(file_get(conn, key()).unwrap().is_none());
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     assert_eq!(world.seq(), 0);
@@ -1083,7 +1083,7 @@ async fn journal_failure_is_reported_behind_and_the_commit_stands() {
         .read(|conn| {
             let file = file_get(conn, key()).unwrap().unwrap();
             assert_eq!(file.generation, 1);
-            Ok::<_, s3drive_catalog::pool::FederationError>(())
+            Ok::<_, s3drive_catalog::pool::CatalogError>(())
         })
         .unwrap();
     assert!(

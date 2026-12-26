@@ -6,7 +6,7 @@
 
 use rusqlite::Row;
 
-use crate::federation::model::{MAX_POOL_NAME_CHARS, validate_key, validate_member_id};
+use crate::pool::model::{MAX_POOL_NAME_CHARS, validate_member_id, validate_text_key};
 
 use super::{LEGACY_FORMAT_VERSION, LegacyError, cell, corrupt, opt_u64_of, u8_of, u32_of, u64_of};
 
@@ -33,7 +33,8 @@ impl LegacyState {
     pub(super) fn from_row(row: &Row<'_>) -> Result<Self, LegacyError> {
         const TABLE: &str = "pool_state";
         let name: String = cell(row, "name", TABLE, "1")?;
-        validate_key("pool name", &name).map_err(|error| corrupt(TABLE, "1", error.to_string()))?;
+        validate_text_key("pool name", &name)
+            .map_err(|error| corrupt(TABLE, "1", error.to_string()))?;
         if name.chars().count() > MAX_POOL_NAME_CHARS {
             return Err(corrupt(
                 TABLE,
@@ -168,7 +169,7 @@ impl LegacyMember {
             return Err(corrupt(TABLE, &id, "prefix must not start with '/'"));
         }
         if !prefix.is_empty() {
-            validate_key("member prefix", &prefix)
+            validate_text_key("member prefix", &prefix)
                 .map_err(|error| corrupt(TABLE, &id, error.to_string()))?;
         }
         let mode_text: String = cell(row, "mode", TABLE, &id)?;
@@ -271,7 +272,7 @@ impl LegacyObject {
     pub(super) fn from_row(row: &Row<'_>) -> Result<Self, LegacyError> {
         const TABLE: &str = "objects";
         let key: String = cell(row, "key", TABLE, "?")?;
-        validate_key("object key", &key)
+        validate_text_key("object key", &key)
             .map_err(|error| corrupt(TABLE, &key, error.to_string()))?;
         let state_text: String = cell(row, "state", TABLE, &key)?;
         let state = match state_text.as_str() {
@@ -395,13 +396,13 @@ impl LegacyLocation {
     pub(super) fn from_row(row: &Row<'_>) -> Result<Self, LegacyError> {
         const TABLE: &str = "locations";
         let key: String = cell(row, "object_key", TABLE, "?")?;
-        validate_key("object key", &key)
+        validate_text_key("object key", &key)
             .map_err(|error| corrupt(TABLE, &key, error.to_string()))?;
         let member_id: String = cell(row, "member_id", TABLE, &key)?;
         let id = format!("{key}@{member_id}");
         validate_member_id(&member_id).map_err(|error| corrupt(TABLE, &id, error.to_string()))?;
         let physical_key: String = cell(row, "physical_key", TABLE, &id)?;
-        validate_key("physical key", &physical_key)
+        validate_text_key("physical key", &physical_key)
             .map_err(|error| corrupt(TABLE, &id, error.to_string()))?;
         let role_text: String = cell(row, "role", TABLE, &id)?;
         let role = match role_text.as_str() {
@@ -420,7 +421,7 @@ impl LegacyLocation {
         let opt_key = |column: &'static str| -> Result<Option<String>, LegacyError> {
             let value: Option<String> = cell(row, column, TABLE, &id)?;
             if let Some(value) = &value {
-                validate_key(column, value)
+                validate_text_key(column, value)
                     .map_err(|error| corrupt(TABLE, &id, error.to_string()))?;
             }
             Ok(value)

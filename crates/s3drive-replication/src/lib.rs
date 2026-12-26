@@ -39,17 +39,12 @@
 
 #![warn(missing_docs)]
 
-mod copies;
 pub mod ec;
 mod error;
 mod health_map;
 mod piece_repair;
 mod piece_target;
 pub mod pieces;
-mod read;
-mod repair;
-mod report;
-mod status;
 
 pub use ec::{EcStatus, ec_status};
 pub use error::ReplicationError;
@@ -59,7 +54,3 @@ pub use pieces::{
     read_order as piece_read_order, repair_tasks as piece_repair_tasks,
     status_of as piece_status_of,
 };
-pub use read::read_order;
-pub use repair::{RepairTask, repair_tasks};
-pub use report::UnderReplicationReport;
-pub use status::{CopyStatus, status_of};

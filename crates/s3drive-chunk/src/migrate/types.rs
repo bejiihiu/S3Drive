@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use s3drive_capacity::PoolLimits;
-use s3drive_catalog::federation::control::MacKey;
 use s3drive_catalog::legacy_v2::LegacyError;
-use s3drive_catalog::pool::{FederationError, FilesError};
+use s3drive_catalog::pool::control::MacKey;
+use s3drive_catalog::pool::{CatalogError, FilesError};
 use s3drive_fleet::Fleet;
 use s3drive_pool::PiecePlacement;
 use s3drive_storage::StorageError;
@@ -203,7 +203,7 @@ pub enum MigrateError {
     Legacy(#[from] LegacyError),
     /// The catalog itself refused a statement.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// A file statement of the catalog refused.
     #[error(transparent)]
     Files(#[from] FilesError),

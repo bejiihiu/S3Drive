@@ -510,7 +510,7 @@ fn catalog_snapshot_writes_the_signed_chunk_envelope() {
     // the sha256 covers the exact raw body bytes embedded in the envelope
     let secret = b"test-control-secret".to_vec();
     let key = blake3::derive_key("s3drive pool control chain v1", &secret);
-    let expected_mac = s3drive_catalog::federation::control::MacKey::new(key).mac(&[
+    let expected_mac = s3drive_catalog::pool::control::MacKey::new(key).mac(&[
         b"s3drive chunk catalog snapshot v1",
         epoch.as_bytes(),
         &seq.to_be_bytes(),
@@ -578,9 +578,9 @@ fn catalog_restore_rebuilds_from_the_control_plane_and_keeps_a_backup() {
     .unwrap();
     assert!(report.text.contains("restored:"), "{}", report.text);
     assert!(target.is_file());
-    let catalog = s3drive_catalog::federation::PoolCatalog::open(
+    let catalog = s3drive_catalog::pool::PoolCatalog::open(
         &target,
-        s3drive_catalog::federation::PoolMeta {
+        s3drive_catalog::pool::PoolMeta {
             name: "prod".to_owned(),
             format_version: 3,
         },
@@ -589,7 +589,7 @@ fn catalog_restore_rebuilds_from_the_control_plane_and_keeps_a_backup() {
     .unwrap();
     let files: i64 = catalog
         .read(|conn| {
-            Ok::<_, s3drive_catalog::federation::FederationError>(conn.query_row(
+            Ok::<_, s3drive_catalog::pool::CatalogError>(conn.query_row(
                 "SELECT COUNT(*) FROM chunk_files WHERE state = 'live'",
                 [],
                 |row| row.get(0),
@@ -692,9 +692,9 @@ fn create_writes_chunk_flags_and_a_fresh_v3_catalog() {
 
     let path = context.catalog_path("prod");
     assert!(path.is_file(), "create writes the fresh v3 catalog");
-    let catalog = s3drive_catalog::federation::PoolCatalog::open(
+    let catalog = s3drive_catalog::pool::PoolCatalog::open(
         &path,
-        s3drive_catalog::federation::PoolMeta {
+        s3drive_catalog::pool::PoolMeta {
             name: "prod".to_owned(),
             format_version: 3,
         },

@@ -67,14 +67,14 @@ async fn stale_sweep_aborts_only_uploads_outside_the_window() {
                 rusqlite::params![fresh.as_str()],
                 |row| row.get(0),
             )
-            .map_err(s3drive_catalog::pool::FederationError::from)
+            .map_err(s3drive_catalog::pool::CatalogError::from)
         })
         .unwrap();
     fixture
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::CatalogError> {
             tx.execute(
                 "UPDATE chunk_uploads SET touched_at_ms = ?2 WHERE upload_id = ?1",
                 rusqlite::params![old.as_str(), fresh_touched - 10_000],
@@ -124,7 +124,7 @@ async fn stale_sweep_treats_a_future_stamp_as_stale() {
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::CatalogError> {
             tx.execute(
                 "UPDATE chunk_uploads SET touched_at_ms = ?2 WHERE upload_id = ?1",
                 rusqlite::params![upload_id.as_str(), (now + 10_000_000) as i64],
@@ -150,7 +150,7 @@ async fn recover_sweeps_stale_uploads_before_the_transaction_matrix() {
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::CatalogError> {
             tx.execute(
                 "UPDATE chunk_uploads SET touched_at_ms = ?2 WHERE upload_id = ?1",
                 rusqlite::params![upload_id.as_str(), (now.max(2_000) - 1_000) as i64],

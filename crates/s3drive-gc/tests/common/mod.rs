@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_catalog::pool::gc::MAX_GC_BATCH;
 use s3drive_catalog::pool::model::{
     Checksum, ChunkEncoding, ChunkId, FileRef, PieceRole, PieceState,
@@ -684,7 +684,7 @@ impl Fixture {
 
     pub fn read<T>(
         &self,
-        f: impl FnOnce(&rusqlite::Connection) -> Result<T, s3drive_catalog::pool::FederationError>,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, s3drive_catalog::pool::CatalogError>,
     ) -> T {
         self.catalog.lock().unwrap().read(f).unwrap()
     }

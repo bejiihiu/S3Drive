@@ -21,7 +21,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_core::{ByteRange, ObjectKey};
 use s3drive_storage::{GetRangeRequest, ObjectStore, StorageError};
 use s3drive_transaction::{

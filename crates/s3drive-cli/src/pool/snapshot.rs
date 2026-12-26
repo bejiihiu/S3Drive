@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};

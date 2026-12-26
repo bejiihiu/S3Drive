@@ -17,8 +17,8 @@ use std::time::Duration;
 use s3drive_capacity::PoolLimits;
 use s3drive_catalog::pool::ledger::member_capacities;
 use s3drive_catalog::pool::{
-    ChunkId as CatChunkId, ChunkRow, FederationError, PieceIntentRow, PieceRow, PoolCatalog,
-    PoolMeta, chunk_get, pieces_of_chunk,
+    CatalogError, ChunkId as CatChunkId, ChunkRow, PieceIntentRow, PieceRow, PoolCatalog, PoolMeta,
+    chunk_get, pieces_of_chunk,
 };
 use s3drive_chunk::{ChunkId, ChunkPolicy, PieceWriter};
 use s3drive_fault_tests::fleet::{FakeMember, Fleet as FakeFleet, MemberProfile};
@@ -474,7 +474,7 @@ impl Fixture {
                     rusqlite::params![hex],
                     |row| row.get(0),
                 )?;
-                Ok::<_, FederationError>(u64::try_from(count).unwrap_or(0))
+                Ok::<_, CatalogError>(u64::try_from(count).unwrap_or(0))
             })
             .unwrap()
     }
@@ -486,7 +486,7 @@ impl Fixture {
             .read_with(|conn| {
                 let count: i64 =
                     conn.query_row("SELECT COUNT(*) FROM reservations", [], |row| row.get(0))?;
-                Ok::<_, FederationError>(u64::try_from(count).unwrap_or(0))
+                Ok::<_, CatalogError>(u64::try_from(count).unwrap_or(0))
             })
             .unwrap()
     }
@@ -504,7 +504,7 @@ impl Fixture {
                 while let Some(row) = rows.next()? {
                     out.push(PieceIntentRow::from_row(row)?);
                 }
-                Ok::<_, FederationError>(out)
+                Ok::<_, CatalogError>(out)
             })
             .unwrap()
     }
@@ -522,7 +522,7 @@ impl Fixture {
             .unwrap()
             .read_with(|conn| {
                 let rows = member_capacities(conn)?;
-                Ok::<_, FederationError>(
+                Ok::<_, CatalogError>(
                     rows.iter()
                         .find(|row| row.member_id == name)
                         .map(|row| row.indexed_used)

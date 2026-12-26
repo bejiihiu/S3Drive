@@ -18,25 +18,25 @@ use rusqlite::{Connection, params};
 use super::chunks::{chunk_get, pieces_of_chunk};
 use super::files::refs_of_generation;
 use super::model::{ChunkEncoding, ChunkRow, PieceRole, PieceRow};
-use crate::federation::FederationError;
+use crate::pool::CatalogError;
 
 /// Why a generation failed the pin gate.
 pub(super) enum PinCheckError {
     /// The generation exists but its refs/chunks/pieces cannot carry a pin.
     Incomplete(String),
     /// The catalog itself refused: sqlite trouble or a corrupt row.
-    Catalog(FederationError),
+    Catalog(CatalogError),
 }
 
-impl From<FederationError> for PinCheckError {
-    fn from(error: FederationError) -> Self {
+impl From<CatalogError> for PinCheckError {
+    fn from(error: CatalogError) -> Self {
         Self::Catalog(error)
     }
 }
 
 impl From<rusqlite::Error> for PinCheckError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::Sqlite(error))
+        Self::Catalog(CatalogError::Sqlite(error))
     }
 }
 

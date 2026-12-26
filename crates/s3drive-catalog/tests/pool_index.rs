@@ -1,17 +1,17 @@
-//! Rebuilding a pool's namespace index from the pool catalog.
+//! Rebuilding a pool's namespace index from its chunk catalog (`chunk_files`).
 //!
-//! A pool's objects live in the catalog by key, and a key the pool imported,
-//! attached or restored has no id-shaped name. These tests pin the whole pass:
-//! a catalog key becomes a listable entry bound to that exact key, a second
-//! pass is a delta of zero, a key the volume cannot name is counted instead of
-//! being mangled, and a path the index already holds is never overwritten.
+//! A managed key (`s3drive/data/<entry id>`) refreshes the entry that already
+//! exists; a foreign key (`foreign/<member>/<key>`) is adopted at `<key>` bound
+//! to the full chunk key; a second pass changes nothing; a key the volume cannot
+//! name is counted instead of mangled; a path the index already holds for
+//! another key is never overwritten.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::{Duration, SystemTime};
 
 use rusqlite::params;
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::{PoolCatalog, PoolMeta};
 use s3drive_catalog::{
     AdoptResult, CatalogError, CatalogObject, PoolRebuildOptions, adopt_object, rebuild_pool_index,
 };
@@ -37,21 +37,58 @@ fn catalog() -> PoolCatalog {
     PoolCatalog::open_in_memory(PoolMeta::new("test-pool"), NOW_MS).unwrap()
 }
 
-/// One live row in the catalog's `objects` table, written the way an import or
-/// a commit writes it: no copies needed for a namespace rebuild.
-fn seed(catalog: &mut PoolCatalog, key: &str, size: u64, version: u64) {
+/// A 64-hex digest derived from the key so every row has a distinct file_ref
+/// and manifest digest.
+fn hex64(seed: &str) -> String {
+    let digest = blake3::hash(seed.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// One live committed `chunk_files` row, written the way the store commits it.
+fn seed(catalog: &mut PoolCatalog, key: &str, size: u64, generation: u64) {
+    let file_ref = s3drive_catalog::pool::FileRef::of_key(key)
+        .as_str()
+        .to_owned();
+    let sha = hex64(&format!("sha:{key}:{generation}"));
     catalog
         .write::<(), rusqlite::Error>(|tx| {
             tx.execute(
-                "INSERT INTO objects(key, size, version, checksum, content_type, created_at_ms, \
-                 modified_at_ms, state, deleted_at_ms, copies_expected, origin) \
-                 VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?4, 'live', NULL, 1, 'created')",
+                "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size,
+                     manifest_sha256, head_etag, state, created_at_ms, modified_at_ms,
+                     deleted_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 4, ?5, NULL, 'live', ?6, ?7, NULL)",
                 params![
                     key,
+                    file_ref,
+                    i64::try_from(generation).unwrap(),
                     i64::try_from(size).unwrap(),
-                    i64::try_from(version).unwrap(),
+                    sha,
                     i64::try_from(NOW_MS - 1_000).unwrap(),
+                    i64::try_from(NOW_MS - 500).unwrap(),
                 ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// One live row that has not committed a generation yet.
+fn seed_uncommitted(catalog: &mut PoolCatalog, key: &str) {
+    let file_ref = s3drive_catalog::pool::FileRef::of_key(key)
+        .as_str()
+        .to_owned();
+    catalog
+        .write::<(), rusqlite::Error>(|tx| {
+            tx.execute(
+                "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size,
+                     manifest_sha256, state, created_at_ms, modified_at_ms)
+                 VALUES (?1, ?2, 0, 0, 4, NULL, 'live', ?3, ?3)",
+                params![key, file_ref, i64::try_from(NOW_MS - 1_000).unwrap()],
             )?;
             Ok(())
         })
@@ -68,10 +105,10 @@ fn rebuild(
 }
 
 #[test]
-fn a_catalog_key_becomes_a_listable_tree_and_a_second_pass_is_a_delta_of_zero() {
+fn foreign_keys_become_a_listable_tree_and_a_second_pass_changes_nothing() {
     let mut catalog = catalog();
-    seed(&mut catalog, "photos/a.jpg", 42, 3);
-    seed(&mut catalog, "photos/sub/b.png", 7, 1);
+    seed(&mut catalog, "foreign/aws/photos/a.jpg", 42, 3);
+    seed(&mut catalog, "foreign/aws/photos/sub/b.png", 7, 1);
     seed(&mut catalog, "loose.txt", 5, 2);
 
     let mut index = index();
@@ -84,6 +121,7 @@ fn a_catalog_key_becomes_a_listable_tree_and_a_second_pass_is_a_delta_of_zero() 
     assert_eq!(report.objects, 3);
     assert_eq!(report.files, 3);
     assert_eq!(report.dirs, 2);
+    assert_eq!(report.refreshed, 0);
     assert_eq!(report.already_known, 0);
     assert_eq!(report.conflicts, 0);
     assert_eq!(report.service, 0);
@@ -99,21 +137,25 @@ fn a_catalog_key_becomes_a_listable_tree_and_a_second_pass_is_a_delta_of_zero() 
     assert_eq!(a.kind, EntryKind::File);
     assert_eq!(a.size, 42);
     assert_eq!(
-        a.object_key, "photos/a.jpg",
-        "the catalog key, not an id key"
+        a.object_key, "foreign/aws/photos/a.jpg",
+        "the full chunk file key, not the logical path"
     );
-    assert_eq!(a.revision.etag.as_deref(), Some("p3"));
+    let sha16 = &hex64("sha:foreign/aws/photos/a.jpg:3")[..16];
+    assert_eq!(
+        a.revision.etag.as_deref(),
+        Some(format!("c3-{sha16}").as_str())
+    );
     assert_eq!(
         a.modified_at,
-        now() - Duration::from_millis(1_000),
-        "the catalog's time, not the pass's clock"
+        SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS - 500),
+        "the catalog's modified_at_ms, not the pass clock"
     );
     assert_eq!(
         index
             .resolve_path_str("photos/sub/b.png")
             .unwrap()
             .object_key,
-        "photos/sub/b.png"
+        "foreign/aws/photos/sub/b.png"
     );
     assert_eq!(
         index.resolve_path_str("loose.txt").unwrap().object_key,
@@ -134,24 +176,64 @@ fn a_catalog_key_becomes_a_listable_tree_and_a_second_pass_is_a_delta_of_zero() 
         PoolRebuildOptions::new(),
         CancellationToken::new(),
     );
-    assert_eq!(again.files, 0);
+    assert_eq!(again.files, 0, "nothing is adopted twice");
     assert_eq!(again.dirs, 0);
-    assert_eq!(again.already_known, 3);
+    assert_eq!(
+        again.refreshed, 3,
+        "existing bindings are refreshed in place"
+    );
     assert_eq!(again.conflicts, 0);
     assert_eq!(index.entry_count().unwrap(), count, "a re-run adds nothing");
+}
+
+#[test]
+fn managed_keys_refresh_their_entry_and_uncommitted_rows_are_counted() {
+    let mut index = index();
+    let root = index.root_id();
+    let entry = index
+        .create_file(root, "one.bin", 1, Revision::new(Some("p1"), None), now())
+        .unwrap();
+    let mut catalog = catalog();
+    let data_key = format!("s3drive/data/{}", entry.id);
+    seed(&mut catalog, &data_key, 4096, 2);
+    seed_uncommitted(&mut catalog, &format!("s3drive/data/{}", uuid::Uuid::nil()));
+    // a managed data key with no index entry is reported, not adopted at a path
+    let missing = format!("s3drive/data/{}", uuid::Uuid::from_u128(7));
+    seed(&mut catalog, &missing, 10, 1);
+
+    let report = rebuild(
+        &mut index,
+        &catalog,
+        PoolRebuildOptions::new(),
+        CancellationToken::new(),
+    );
+    assert_eq!(report.objects, 3);
+    assert_eq!(report.files, 0, "managed keys are refreshed, not adopted");
+    assert_eq!(report.refreshed, 1);
+    assert_eq!(report.missing_entries, 1);
+    assert_eq!(report.uncommitted, 1);
+    assert_eq!(report.service, 0);
+
+    let refreshed = index.resolve_path_str("one.bin").unwrap();
+    assert_eq!(refreshed.id, entry.id);
+    assert_eq!(refreshed.size, 4096);
+    let sha16 = &hex64(&format!("sha:{data_key}:2"))[..16];
+    assert_eq!(
+        refreshed.revision.etag.as_deref(),
+        Some(format!("c2-{sha16}").as_str())
+    );
+    assert_eq!(
+        refreshed.modified_at,
+        SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS - 500)
+    );
 }
 
 #[test]
 fn keys_the_volume_cannot_name_are_counted_and_never_mangled() {
     let mut catalog = catalog();
     seed(&mut catalog, "CON.txt", 1, 1);
-    seed(&mut catalog, "bad\\slash.txt", 1, 1);
-    seed(
-        &mut catalog,
-        &format!("s3drive/data/{}", uuid::Uuid::nil()),
-        1,
-        1,
-    );
+    seed(&mut catalog, "trailing .txt ", 1, 1);
+    seed(&mut catalog, "s3drive/other/x", 1, 1);
     seed(&mut catalog, "ok.txt", 1, 1);
 
     let mut index = index();
@@ -167,7 +249,7 @@ fn keys_the_volume_cannot_name_are_counted_and_never_mangled() {
         report.service, 1,
         "a key under the managed service prefix is the pool's own layout"
     );
-    assert_eq!(report.unsafe_names, 2, "CON.txt and a backslash key");
+    assert_eq!(report.unsafe_names, 2, "CON.txt and a trailing space name");
     assert!(
         report.unsafe_examples.iter().any(|key| key == "CON.txt"),
         "{:?}",
@@ -187,9 +269,9 @@ fn keys_the_volume_cannot_name_are_counted_and_never_mangled() {
 #[test]
 fn an_existing_entry_bound_to_another_key_is_never_overwritten() {
     let mut catalog = catalog();
-    seed(&mut catalog, "a.jpg", 42, 3);
-    seed(&mut catalog, "photos/inside.jpg", 1, 1);
-    seed(&mut catalog, "docs", 1, 1);
+    seed(&mut catalog, "foreign/aws/a.jpg", 42, 3);
+    seed(&mut catalog, "foreign/aws/photos/inside.jpg", 1, 1);
+    seed(&mut catalog, "foreign/aws/docs", 1, 1);
 
     let mut index = index();
     let root = index.root_id();
@@ -216,7 +298,11 @@ fn an_existing_entry_bound_to_another_key_is_never_overwritten() {
     );
     assert_eq!(report.files, 0, "nothing was adopted over a taken path");
     assert_eq!(report.conflicts, 3);
-    for key in ["a.jpg", "photos/inside.jpg", "docs"] {
+    for key in [
+        "foreign/aws/a.jpg",
+        "foreign/aws/photos/inside.jpg",
+        "foreign/aws/docs",
+    ] {
         assert!(
             report
                 .conflict_examples
@@ -249,7 +335,7 @@ fn an_existing_entry_bound_to_another_key_is_never_overwritten() {
 fn a_cancelled_pass_stops_between_pages_and_resumes_from_where_it_stopped() {
     let mut catalog = catalog();
     for i in 0..5 {
-        seed(&mut catalog, &format!("f{i}.bin"), i, 1);
+        seed(&mut catalog, &format!("f{i}.bin"), i.max(1), 1);
     }
     let mut index = index();
 
@@ -282,7 +368,7 @@ fn a_cancelled_pass_stops_between_pages_and_resumes_from_where_it_stopped() {
         "the second pass scans the catalog again"
     );
     assert_eq!(
-        resumed.already_known, 2,
+        resumed.refreshed, 2,
         "and recognises what the first pass adopted"
     );
     assert_eq!(resumed.files, 3);
@@ -292,9 +378,9 @@ fn a_cancelled_pass_stops_between_pages_and_resumes_from_where_it_stopped() {
 }
 
 #[test]
-fn adoption_is_managed_only_and_a_repeat_is_known() {
+fn adoption_is_managed_only_and_a_repeat_is_refreshed() {
     let mut catalog = catalog();
-    seed(&mut catalog, "x/y.bin", 3, 4);
+    seed(&mut catalog, "foreign/aws/x/y.bin", 3, 4);
 
     let mut native =
         MetadataDb::open_in_memory(NamespaceMode::Native(NativeConfig::new("").unwrap()), now())
@@ -312,9 +398,9 @@ fn adoption_is_managed_only_and_a_repeat_is_known() {
 
     let mut index = index();
     let object = CatalogObject {
-        key: "x/y.bin",
+        key: "foreign/aws/x/y.bin",
         size: 3,
-        version: 4,
+        revision: "c4-0123456789abcdef",
         created_at_ms: NOW_MS,
         modified_at_ms: NOW_MS,
     };
@@ -322,6 +408,6 @@ fn adoption_is_managed_only_and_a_repeat_is_known() {
     assert_eq!(first.result, AdoptResult::Adopted);
     assert_eq!(first.dirs_created, 1);
     let second = adopt_object(&mut index, &mode(), &object, now()).unwrap();
-    assert_eq!(second.result, AdoptResult::Known);
+    assert_eq!(second.result, AdoptResult::Refreshed);
     assert_eq!(second.dirs_created, 0);
 }

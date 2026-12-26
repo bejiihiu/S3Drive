@@ -8,9 +8,9 @@
 
 use rusqlite::Connection;
 
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::model::shown;
 use crate::pool::model::{FileRow, MAX_KEY_BYTES, validate_key};
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// Largest number of items one [`list_live_files`] page may return.
 pub const LIST_PAGE_MAX_KEYS: usize = 1000;
@@ -50,22 +50,22 @@ pub struct FileListPage {
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidKey`] for a prefix, cursor, delimiter or `max_keys`
-/// this catalog cannot hold, sqlite failures, or [`FederationError::CorruptRow`]
+/// [`CatalogError::InvalidKey`] for a prefix, cursor, delimiter or `max_keys`
+/// this catalog cannot hold, sqlite failures, or [`CatalogError::CorruptRow`]
 /// for a row this build cannot interpret.
 pub fn list_live_files(
     conn: &Connection,
     query: &FileListQuery<'_>,
 ) -> CatalogResult<FileListPage> {
     if query.max_keys == 0 || query.max_keys > LIST_PAGE_MAX_KEYS {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "max_keys",
             value: query.max_keys.to_string(),
             reason: "it must be between 1 and 1000",
         });
     }
     if query.prefix.len() > MAX_KEY_BYTES || query.prefix.chars().any(char::is_control) {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "list prefix",
             value: shown(query.prefix),
             reason: "it is longer than 1024 bytes or carries a control character",
@@ -75,7 +75,7 @@ pub fn list_live_files(
         Some("") | None => None,
         Some(value) => {
             if value.len() > MAX_KEY_BYTES || value.chars().any(char::is_control) {
-                return Err(FederationError::InvalidKey {
+                return Err(CatalogError::InvalidKey {
                     field: "delimiter",
                     value: shown(value),
                     reason: "it is longer than 1024 bytes or carries a control character",
@@ -91,7 +91,7 @@ pub fn list_live_files(
         validate_key("list cursor", cursor)?;
     }
     let prefix_len =
-        i64::try_from(query.prefix.chars().count()).map_err(|_| FederationError::InvalidKey {
+        i64::try_from(query.prefix.chars().count()).map_err(|_| CatalogError::InvalidKey {
             field: "list prefix",
             value: shown(query.prefix),
             reason: "it is longer than 1024 bytes",
@@ -101,7 +101,7 @@ pub fn list_live_files(
     let deliver_extra = delimiter
         .map(|value| i64::try_from(value.chars().count().saturating_sub(1)).unwrap_or(0))
         .unwrap_or(0);
-    let limit = i64::try_from(query.max_keys + 1).map_err(|_| FederationError::InvalidKey {
+    let limit = i64::try_from(query.max_keys + 1).map_err(|_| CatalogError::InvalidKey {
         field: "max_keys",
         value: query.max_keys.to_string(),
         reason: "it must be between 1 and 1000",

@@ -1,9 +1,8 @@
 //! Chunk-model analytics: the numbers the chunk catalog can honestly answer.
 //!
 //! One responsibility, the same as the rest of this crate: **read-only accounting
-//! over what the pool catalog already recorded**. During the build waves the old
-//! whole-object report (the root [`view`](crate::view)) stays untouched; the chunk
-//! queries live here beside it, and the cutover decides which one the CLI prints.
+//! over what the pool catalog already recorded**. The chunk queries live here
+//! and the `pool analytics` screen prints them.
 //!
 //! Where every figure comes from (design §5.10):
 //!
@@ -28,7 +27,7 @@ pub use day::{ChunkDailyRow, ChunkDaySummary, ChunkMemberDay, chunk_history, chu
 
 use rusqlite::Connection;
 use s3drive_capacity::{ChunkEncoding as CapacityEncoding, ChunkUsageRow, usage_of};
-use s3drive_catalog::pool::FederationError;
+use s3drive_catalog::pool::CatalogError;
 use s3drive_catalog::pool::gc::gc_summary;
 use s3drive_catalog::pool::model::{ChunkRow, PieceIntentState, PieceOp, TxnState, UploadState};
 use serde::Serialize;
@@ -250,7 +249,7 @@ pub(super) fn parse_capacity_encoding(raw: &str, chunk_id: &str) -> Result<Capac
     match raw {
         "raw" => Ok(CapacityEncoding::Raw),
         "ec-4-2" => Ok(CapacityEncoding::Ec42),
-        other => Err(AnalyticsError::Catalog(FederationError::CorruptRow {
+        other => Err(AnalyticsError::Catalog(CatalogError::CorruptRow {
             table: "chunks",
             id: chunk_id.to_owned(),
             reason: format!("unknown encoding {other:?}"),

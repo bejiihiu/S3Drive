@@ -361,7 +361,7 @@ fn ensure_not_duplicate(
     let hex = id.to_hex();
     let exists = store
         .catalog_read(
-            |conn| -> Result<bool, s3drive_catalog::pool::FederationError> {
+            |conn| -> Result<bool, s3drive_catalog::pool::CatalogError> {
                 let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM chunk_upload_chunks WHERE upload_id = ?1 AND chunk_id = ?2",
                 params![upload_id, hex],

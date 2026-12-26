@@ -1,16 +1,15 @@
-//! Schema v3 through the public surface: the additive chunk step lands on a v2
-//! file without losing a single old row, every chunk table/index/CHECK/FK from
-//! the chunk schema is really there, and reopening a v3 catalog is a no-op.
+//! Schema v3 through the public surface: a fresh catalog is chunk-only, every
+//! table/index/CHECK/FK from the final DDL is really there, reopening is a
+//! no-op, and whole-object files (v1/v2) are refused with the migration hint.
 //!
 //! The v2 fixture is the frozen v1 DDL plus the two v2 `ALTER`s — exactly what
-//! a 0.1.0 build left on disk. It is copied here on purpose: a shipped DDL is
-//! never edited, so the fixture is history, not a copy of live code.
+//! a 0.1.0 build left on disk. It lives only here and in the legacy reader's
+//! tests; the live schema knows nothing about it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rusqlite::{Connection, params};
-use s3drive_catalog::federation::schema::SCHEMA_VERSION;
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::{CatalogError, FORMAT_VERSION, PoolCatalog, PoolMeta, SCHEMA_VERSION};
 use s3drive_testkit::TestDir;
 
 /// What a v2 pool catalog file holds: v1 tables, v2 counter columns, user_version 2.
@@ -54,46 +53,25 @@ CREATE TABLE objects (
   state           TEXT NOT NULL,
   deleted_at_ms   INTEGER,
   copies_expected INTEGER NOT NULL,
-  origin          TEXT NOT NULL,
-  CHECK (state IN ('live','deleted')),
-  CHECK (version >= 1)
+  origin          TEXT NOT NULL
 );
-CREATE INDEX objects_recent_del  ON objects(deleted_at_ms) WHERE state = 'deleted';
 CREATE TABLE locations (
   object_key    TEXT NOT NULL REFERENCES objects(key) ON DELETE CASCADE,
   member_id     TEXT NOT NULL REFERENCES members(id),
   physical_key  TEXT NOT NULL,
-  key_digest    TEXT,
-  endpoint_fingerprint TEXT,
-  member_etag   TEXT,
-  member_size   INTEGER,
   role          TEXT NOT NULL,
   state         TEXT NOT NULL,
-  verified_at_ms INTEGER,
-  written_at_ms  INTEGER NOT NULL,
+  written_at_ms INTEGER NOT NULL,
   PRIMARY KEY (object_key, member_id)
 );
-CREATE INDEX locations_member   ON locations(member_id, state);
-CREATE INDEX locations_physical ON locations(member_id, physical_key);
 CREATE TABLE journal (
   seq              INTEGER PRIMARY KEY AUTOINCREMENT,
   op               TEXT    NOT NULL,
   object_key       TEXT    NOT NULL,
-  src_member       TEXT,
-  dst_member       TEXT,
-  src_physical     TEXT,
-  dst_physical     TEXT,
-  expected_version INTEGER,
-  bytes            INTEGER,
-  checksum         TEXT,
   state            TEXT    NOT NULL,
-  attempts         INTEGER NOT NULL DEFAULT 0,
   created_at_ms    INTEGER NOT NULL,
-  touched_at_ms    INTEGER NOT NULL,
-  detail           TEXT
+  touched_at_ms    INTEGER NOT NULL
 );
-CREATE INDEX journal_open   ON journal(state, created_at_ms);
-CREATE INDEX journal_object ON journal(object_key, seq);
 CREATE TABLE capacity (
   member_id        TEXT PRIMARY KEY REFERENCES members(id),
   reported_used    INTEGER,
@@ -111,17 +89,12 @@ CREATE TABLE reservations (
   created_at_ms INTEGER NOT NULL,
   touched_at_ms INTEGER NOT NULL
 );
-CREATE INDEX reservations_member ON reservations(member_id);
-CREATE INDEX reservations_key    ON reservations(object_key);
 CREATE TABLE multipart (
   upload_key       TEXT PRIMARY KEY,
   object_key       TEXT NOT NULL,
   member_id        TEXT NOT NULL REFERENCES members(id),
   physical_key     TEXT NOT NULL,
-  layout_part_size   INTEGER,
-  layout_object_size INTEGER,
   bytes_reserved   INTEGER NOT NULL DEFAULT 0,
-  expected_version INTEGER,
   started_at_ms    INTEGER NOT NULL,
   touched_at_ms    INTEGER NOT NULL
 );
@@ -139,10 +112,10 @@ CREATE TABLE counters_daily (
   bytes_written INTEGER NOT NULL DEFAULT 0,
   bytes_read    INTEGER NOT NULL DEFAULT 0,
   physical_sampled INTEGER NOT NULL DEFAULT 0,
+  logical_bytes INTEGER NOT NULL DEFAULT 0,
+  objects INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day, member_id)
 );
-ALTER TABLE counters_daily ADD COLUMN logical_bytes INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE counters_daily ADD COLUMN objects INTEGER NOT NULL DEFAULT 0;
 ";
 
 const EPOCH: &str = "b1d4c1a2-0000-4000-8000-000000000000";
@@ -151,8 +124,9 @@ const FILE_REF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const SHA_HEX: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const DIGEST_HEX: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
-/// The 14 tables MIGRATION_V3 adds, sorted.
-const CHUNK_TABLES: &[&str] = &[
+/// Every table the final v3 DDL creates, sorted.
+const TABLES: &[&str] = &[
+    "capacity",
     "chunk_files",
     "chunk_gc_candidates",
     "chunk_generations",
@@ -166,12 +140,16 @@ const CHUNK_TABLES: &[&str] = &[
     "chunk_upload_parts",
     "chunk_uploads",
     "chunks",
+    "counters_daily",
+    "members",
     "piece_journal",
+    "placement_counters",
+    "pool_state",
+    "reservations",
 ];
 
-/// The indexes MIGRATION_V3 adds, sorted (13 chunk indexes, two partial unique
-/// piece guards, plus the chunk reservation lookup on the reused table).
-const CHUNK_INDEXES: &[&str] = &[
+/// Every non-autoindex index the final v3 DDL creates, sorted.
+const INDEXES: &[&str] = &[
     "chunk_files_state",
     "chunk_gc_due",
     "chunk_pieces_member",
@@ -188,79 +166,11 @@ const CHUNK_INDEXES: &[&str] = &[
     "piece_journal_chunk",
     "piece_journal_open",
     "reservations_chunk",
+    "reservations_member",
 ];
 
-/// Write a v2 file with one row in each old table, so the migration has
-/// something to keep.
-fn v2_file(tag: &str) -> (TestDir, std::path::PathBuf) {
-    let dir = TestDir::new(tag);
-    let path = dir.join("catalog.db");
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(V2_DDL).unwrap();
-    conn.pragma_update(None, "user_version", 2).unwrap();
-    conn.execute(
-        "INSERT INTO pool_state(id, name, epoch, seq, format_version, created_at_ms,
-             updated_at_ms)
-         VALUES (1, 'legacy-pool', ?1, 7, 1, 10, 20)",
-        params![EPOCH],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
-             capacity_limit, failure_domain, health, lifecycle, health_at_ms, added_at_ms,
-             detached_at_ms)
-         VALUES ('aws', 's3', 'https://s3.example', 'eu-west-1', 'pool', 'data', 'managed',
-             1, 5000, 'provider:aws', 'healthy', 'attached', NULL, 10, NULL)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO objects(key, size, version, checksum, content_type, created_at_ms,
-             modified_at_ms, state, deleted_at_ms, copies_expected, origin)
-         VALUES ('ns/old.txt', 42, 3, 'sha256:abc123', 'text/plain', 10, 20, 'live', NULL, 1,
-             'created')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO locations(object_key, member_id, physical_key, key_digest,
-             endpoint_fingerprint, member_etag, member_size, role, state, verified_at_ms,
-             written_at_ms)
-         VALUES ('ns/old.txt', 'aws', 'data/old', 'blake3:aa', 'sha256:bb', '\"e1\"', 42,
-             'primary', 'present', 30, 20)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO capacity(member_id, reported_used, reported_at_ms, reported_source,
-             indexed_used, reserve_floor)
-         VALUES ('aws', 100, 50, 'cloudwatch', 42, 5)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO reservations(id, member_id, object_key, seq, bytes, created_at_ms,
-             touched_at_ms)
-         VALUES ('res-1', 'aws', 'ns/old.txt', NULL, 7, 10, 11)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
-             bytes_read, physical_sampled, logical_bytes, objects)
-         VALUES ('2026-12-24', 'aws', 3, 5, 1, 300, 500, 42, 42, 1)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO journal(op, object_key, state, created_at_ms, touched_at_ms)
-         VALUES ('place', 'ns/old.txt', 'committed', 10, 20)",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    (dir, path)
-}
+/// The whole-object tables the cutover removed.
+const OLD_TABLES: &[&str] = &["journal", "locations", "multipart", "objects"];
 
 fn table_names(conn: &Connection) -> Vec<String> {
     let mut names: Vec<String> = conn
@@ -299,18 +209,43 @@ fn count(conn: &Connection, table: &str) -> i64 {
     .unwrap()
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+/// Write a whole-object catalog fixture at `user_version` 1 or 2.
+fn legacy_file(tag: &str, version: i64) -> (TestDir, std::path::PathBuf) {
+    let dir = TestDir::new(tag);
+    let path = dir.join("catalog.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(V2_DDL).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+    conn.execute(
+        "INSERT INTO pool_state(id, name, epoch, seq, format_version, created_at_ms,
+             updated_at_ms)
+         VALUES (1, 'legacy-pool', ?1, 7, 1, 10, 20)",
+        params![EPOCH],
+    )
+    .unwrap();
+    drop(conn);
+    (dir, path)
+}
+
 #[test]
-fn a_v2_file_migrates_to_v3_and_keeps_every_old_row() {
-    let (_dir, path) = v2_file("pool-v3-migrate");
-    let catalog = PoolCatalog::open(&path, PoolMeta::new("legacy-pool"), 5_000).unwrap();
+fn a_fresh_catalog_has_the_final_chunk_schema_and_no_old_tables() {
+    let dir = TestDir::new("pool-v3-fresh");
+    let path = dir.join("catalog.db");
+    let catalog = PoolCatalog::open(&path, PoolMeta::new("fresh-pool"), 1_000).unwrap();
     assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(FORMAT_VERSION, 3);
     assert_eq!(catalog.schema_version(), 3);
-    assert_eq!(catalog.epoch(), EPOCH, "the old identity survived");
-    assert_eq!(catalog.seq().unwrap(), 7, "the watermark survived");
-    let state = catalog.pool_state().unwrap();
-    assert_eq!(state.name, "legacy-pool");
-    assert_eq!(state.created_at_ms, 10, "old timestamps are not re-stamped");
-    assert_eq!(state.updated_at_ms, 20);
+    assert_eq!(catalog.pool_state().unwrap().format_version, 3);
     drop(catalog);
 
     let conn = Connection::open(&path).unwrap();
@@ -318,137 +253,75 @@ fn a_v2_file_migrates_to_v3_and_keeps_every_old_row() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 3);
-
-    let member: (String, String) = conn
-        .query_row("SELECT id, mode FROM members", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(member, ("aws".to_owned(), "managed".to_owned()));
-    let object: (String, i64, String) = conn
-        .query_row("SELECT key, version, state FROM objects", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .unwrap();
-    assert_eq!(object, ("ns/old.txt".to_owned(), 3, "live".to_owned()));
-    assert_eq!(count(&conn, "locations"), 1);
-    assert_eq!(count(&conn, "journal"), 1);
-    assert_eq!(count(&conn, "reservations"), 1);
-    let capacity: (i64, i64, String) = conn
-        .query_row(
-            "SELECT indexed_used, reserve_floor, reported_source FROM capacity",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(capacity, (42, 5, "cloudwatch".to_owned()));
-    let counters: (i64, i64, i64) = conn
-        .query_row(
-            "SELECT puts, physical_sampled, logical_bytes FROM counters_daily",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(counters, (3, 42, 42));
-    // and the chunk half arrived empty, ready for T7+
-    for table in CHUNK_TABLES {
-        assert_eq!(count(&conn, table), 0, "{table} must start empty");
+    assert_eq!(table_names(&conn), TABLES);
+    for old in OLD_TABLES {
+        assert!(
+            !table_names(&conn).contains(&(*old).to_owned()),
+            "the old table {old} must not exist"
+        );
     }
+    assert_eq!(index_names(&conn), INDEXES);
 
-    // the reused state tables gained their chunk columns with the defaults an
-    // old row migrates to: empty chunk id, piece index 0, zero pieces / files
-    let reserved: (String, i64) = conn
-        .query_row(
-            "SELECT chunk_id, piece_index FROM reservations WHERE id = 'res-1'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(reserved, (String::new(), 0));
-    let has_column = |table: &str, column: &str| {
-        conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
-            params![table, column],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap()
-            == 1
-    };
-    assert!(has_column("reservations", "chunk_id"));
-    assert!(has_column("reservations", "piece_index"));
-    assert!(
-        has_column("reservations", "object_key"),
-        "the v2 column stays"
-    );
-    assert!(has_column("placement_counters", "pieces"));
-    assert!(
-        has_column("placement_counters", "objects"),
-        "the v2 column stays"
-    );
-    assert!(has_column("counters_daily", "files"));
-    assert!(
-        has_column("counters_daily", "objects"),
-        "the v2 column stays"
-    );
+    assert!(has_column(&conn, "reservations", "chunk_id"));
+    assert!(has_column(&conn, "reservations", "piece_index"));
+    assert!(!has_column(&conn, "reservations", "object_key"));
+    assert!(has_column(&conn, "placement_counters", "pieces"));
+    assert!(!has_column(&conn, "placement_counters", "objects"));
+    assert!(has_column(&conn, "counters_daily", "files"));
+    assert!(!has_column(&conn, "counters_daily", "objects"));
 }
 
 #[test]
-fn a_fresh_catalog_has_every_chunk_table_and_index_next_to_the_old_ones() {
-    let dir = TestDir::new("pool-v3-fresh");
-    let path = dir.join("catalog.db");
-    let catalog = PoolCatalog::open(&path, PoolMeta::new("fresh-pool"), 1_000).unwrap();
-    assert_eq!(catalog.schema_version(), 3);
-    drop(catalog);
-
+fn a_v2_catalog_is_refused_with_the_migration_hint() {
+    let (_dir, path) = legacy_file("pool-v3-v2", 2);
+    let error = PoolCatalog::open(&path, PoolMeta::new("legacy-pool"), 5_000).unwrap_err();
+    match &error {
+        CatalogError::NeedsChunkMigration { found } => assert_eq!(*found, 2),
+        other => panic!("expected NeedsChunkMigration, got {other}"),
+    }
+    assert!(error.to_string().contains("pool migrate"), "{error}");
     let conn = Connection::open(&path).unwrap();
-    let tables = table_names(&conn);
-    let mut expected: Vec<String> = CHUNK_TABLES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .chain(
-            [
-                "capacity",
-                "counters_daily",
-                "journal",
-                "locations",
-                "members",
-                "multipart",
-                "objects",
-                "placement_counters",
-                "pool_state",
-                "reservations",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
-        .collect();
-    expected.sort();
-    assert_eq!(tables, expected);
-
-    let indexes = index_names(&conn);
-    let mut expected_indexes: Vec<String> = CHUNK_INDEXES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .chain(
-            [
-                "journal_object",
-                "journal_open",
-                "locations_member",
-                "locations_physical",
-                "objects_recent_del",
-                "reservations_key",
-                "reservations_member",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
-        .collect();
-    expected_indexes.sort();
-    assert_eq!(indexes, expected_indexes);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(count(&conn, "objects"), 0);
 }
 
 #[test]
-fn reopening_a_v3_catalog_migrates_nothing_and_keeps_chunk_rows() {
+fn a_v1_catalog_is_refused_with_the_010_hint() {
+    let (_dir, path) = legacy_file("pool-v3-v1", 1);
+    let error = PoolCatalog::open(&path, PoolMeta::new("legacy-pool"), 5_000).unwrap_err();
+    match &error {
+        CatalogError::NeedsChunkMigration { found } => assert_eq!(*found, 1),
+        other => panic!("expected NeedsChunkMigration, got {other}"),
+    }
+    let message = error.to_string();
+    assert!(message.contains("0.1.0"), "{message}");
+    assert!(message.contains("pool migrate"), "{message}");
+}
+
+#[test]
+fn a_newer_schema_is_refused_as_too_new() {
+    let dir = TestDir::new("pool-v3-newer");
+    let path = dir.join("catalog.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V2_DDL).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+    }
+    let error = PoolCatalog::open(&path, PoolMeta::new("legacy-pool"), 5_000).unwrap_err();
+    match error {
+        CatalogError::SchemaTooNew { found, supported } => {
+            assert_eq!(found, 4);
+            assert_eq!(supported, 3);
+        }
+        other => panic!("expected SchemaTooNew, got {other}"),
+    }
+}
+
+#[test]
+fn reopening_a_v3_catalog_keeps_chunk_rows_and_does_not_restamp() {
     let dir = TestDir::new("pool-v3-idempotent");
     let path = dir.join("catalog.db");
     {
@@ -467,17 +340,10 @@ fn reopening_a_v3_catalog_migrates_nothing_and_keeps_chunk_rows() {
     }
     let catalog = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 2_000).unwrap();
     assert_eq!(catalog.schema_version(), 3);
+    assert_eq!(catalog.pool_state().unwrap().created_at_ms, 1_000);
     drop(catalog);
-
     let conn = Connection::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 3);
-    let kept: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(kept, 1, "a reopen is a no-op, not a second migration");
+    assert_eq!(count(&conn, "chunks"), 1);
 }
 
 /// One raw catalog connection on a fresh v3 file, with the foreign keys on so the

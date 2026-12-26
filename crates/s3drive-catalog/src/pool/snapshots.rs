@@ -33,16 +33,16 @@ use super::model::{
     validate_key,
 };
 use super::snapshot_pin::{PinCheckError, check_generation_complete};
-use crate::federation::FederationError;
-use crate::federation::Result as CatalogResult;
-use crate::federation::model::shown;
+use crate::pool::CatalogError;
+use crate::pool::Result as CatalogResult;
+use crate::pool::model::shown;
 
 /// Everything the snapshot statements refuse, on top of the catalog's refusals.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
     /// The catalog itself refused: sqlite, a bad key, a broken row.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// A snapshot with this id already exists.
     #[error("snapshot {snapshot_id} already exists")]
     DuplicateSnapshot {
@@ -148,7 +148,7 @@ pub enum SnapshotError {
 
 impl From<rusqlite::Error> for SnapshotError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::Sqlite(error))
+        Self::Catalog(CatalogError::Sqlite(error))
     }
 }
 
@@ -299,7 +299,7 @@ pub fn check_generation_pin(
         });
     }
     let corrupt = |field: &str, value: i64| {
-        SnapshotError::Catalog(FederationError::CorruptRow {
+        SnapshotError::Catalog(CatalogError::CorruptRow {
             table: "chunk_generations",
             id: format!("{file_key}@{generation}"),
             reason: format!("negative {field}: {value}"),
@@ -464,7 +464,7 @@ pub fn snapshot_delete(tx: &Transaction<'_>, snapshot_id: &str) -> Result<bool, 
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn snapshot_get(conn: &Connection, id: &str) -> CatalogResult<Option<SnapshotRow>> {
     let mut statement = conn.prepare("SELECT * FROM chunk_snapshots WHERE id = ?1")?;
     let mut rows = statement.query(params![id])?;
@@ -478,7 +478,7 @@ pub fn snapshot_get(conn: &Connection, id: &str) -> CatalogResult<Option<Snapsho
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn snapshot_find_by_name(conn: &Connection, name: &str) -> CatalogResult<Option<SnapshotRow>> {
     let mut statement = conn.prepare("SELECT * FROM chunk_snapshots WHERE name = ?1")?;
     let mut rows = statement.query(params![name])?;
@@ -492,7 +492,7 @@ pub fn snapshot_find_by_name(conn: &Connection, name: &str) -> CatalogResult<Opt
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn snapshot_list(conn: &Connection) -> CatalogResult<Vec<SnapshotRow>> {
     let mut statement =
         conn.prepare("SELECT * FROM chunk_snapshots ORDER BY created_at_ms ASC, id ASC")?;
@@ -508,7 +508,7 @@ pub fn snapshot_list(conn: &Connection) -> CatalogResult<Vec<SnapshotRow>> {
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn snapshot_refs(conn: &Connection, snapshot_id: &str) -> CatalogResult<Vec<SnapshotRefRow>> {
     let mut statement = conn.prepare(
         "SELECT * FROM chunk_snapshot_refs WHERE snapshot_id = ?1 ORDER BY file_key ASC",
@@ -525,7 +525,7 @@ pub fn snapshot_refs(conn: &Connection, snapshot_id: &str) -> CatalogResult<Vec<
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn snapshot_ref_get(
     conn: &Connection,
     snapshot_id: &str,
@@ -545,7 +545,7 @@ pub fn snapshot_ref_get(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn active_snapshot_refs(conn: &Connection) -> CatalogResult<Vec<SnapshotRefRow>> {
     let mut statement = conn.prepare(
         "SELECT r.snapshot_id, r.file_key, r.generation, r.manifest_sha256

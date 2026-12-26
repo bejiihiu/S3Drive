@@ -5,9 +5,9 @@ use rusqlite::Connection;
 use super::super::model::{ChunkUploadRow, MAX_KEY_BYTES, UploadState};
 use super::MAX_UPLOAD_PAGE;
 use super::types::UploadError;
-use crate::federation::FederationError;
-use crate::federation::Result as CatalogResult;
-use crate::federation::model::shown;
+use crate::pool::CatalogError;
+use crate::pool::Result as CatalogResult;
+use crate::pool::model::shown;
 
 // ---------------------------------------------------------------------------
 // plumbing
@@ -51,7 +51,7 @@ pub(super) fn check_page_size(max: u32) -> Result<(), UploadError> {
 
 pub(super) fn validate_prefix(prefix: &str) -> Result<(), UploadError> {
     if prefix.len() > MAX_KEY_BYTES || prefix.chars().any(char::is_control) {
-        return Err(FederationError::InvalidKey {
+        return Err(CatalogError::InvalidKey {
             field: "upload prefix",
             value: shown(prefix),
             reason: "it is too long or carries a control character",
@@ -62,7 +62,7 @@ pub(super) fn validate_prefix(prefix: &str) -> Result<(), UploadError> {
 }
 
 pub(super) fn ms_to_i64(ms: u64) -> Result<i64, UploadError> {
-    i64::try_from(ms).map_err(|_| FederationError::TimestampOutOfRange { value: ms }.into())
+    i64::try_from(ms).map_err(|_| CatalogError::TimestampOutOfRange { value: ms }.into())
 }
 
 pub(super) fn stored_u64(field: &'static str, value: u64) -> Result<i64, UploadError> {

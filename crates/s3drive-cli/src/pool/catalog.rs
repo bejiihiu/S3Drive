@@ -25,8 +25,8 @@ use rusqlite::Connection;
 use s3drive_analytics::{
     ChunkAnalytics, chunk_gc_candidates, chunk_generations, chunk_open_transactions, chunk_view,
 };
-use s3drive_catalog::federation::model::MemberRow;
 use s3drive_catalog::pool::ledger::MemberCapacityRow;
+use s3drive_catalog::pool::model::MemberRow;
 use s3drive_pool::{MemberHealth, MemberLifecycle};
 
 use crate::error::CliError;
@@ -37,7 +37,7 @@ use crate::error::CliError;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema version a chunk catalog has.
-const CHUNK_SCHEMA: u32 = 3;
+const CHUNK_SCHEMA: u32 = s3drive_catalog::pool::SCHEMA_VERSION;
 
 /// The chunk catalog as one report needs it.
 #[derive(Debug)]

@@ -1,4 +1,4 @@
-//! Typed failures of the pool catalog.
+//! Typed failures of the chunk pool catalog.
 //!
 //! Two families, kept apart on purpose: a *schema* refusal (the file on disk is
 //! not one this build may touch) and a *value* refusal (the caller handed the
@@ -7,16 +7,16 @@
 //! because a control character smuggled into a key must not reach a log line
 //! unescaped.
 //!
-//! This is the catalog's own error, not [`crate::CatalogError`]: the discovery
-//! and mirror side keeps its type, so nothing that already compiled changes
-//! meaning.
+//! This is the pool catalog's own error, not [`crate::CatalogError`] (the
+//! single-bucket discovery / mirror side keeps its type, so nothing that
+//! already compiled changes meaning).
 
 /// Convenience alias for the fallible pool-catalog operations.
-pub type Result<T> = std::result::Result<T, FederationError>;
+pub type Result<T> = std::result::Result<T, CatalogError>;
 
 /// Everything that can go wrong opening or reading a pool catalog.
 #[derive(Debug, thiserror::Error)]
-pub enum FederationError {
+pub enum CatalogError {
     /// The underlying sqlite database complained; source preserved.
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -45,20 +45,16 @@ pub enum FederationError {
         /// Lowest version this build can read.
         supported: u32,
     },
-    /// `SCHEMA_VERSION` claims a step the migration table does not hold. The two
-    /// are asserted equal at compile time, so this answers a table built
-    /// somewhere else, not a shape a shipped build reaches.
+    /// The file is a whole-object pool catalog (schema v1 or v2): chunk storage
+    /// reads only schema v3, and `s3drive pool migrate` is the one converter.
     #[error(
-        "no migration step for schema version {version}: the table holds {steps} step(s) \
-         but the build claims {supported}"
+        "the pool catalog is schema v{found} (whole-object); chunk storage needs schema v3. \
+         Run `s3drive pool migrate <name>` offline, with no mount running, to convert it \
+         (a schema v1 file needs a v2 backup made with the 0.1.0 build first)"
     )]
-    MissingMigration {
-        /// Version the runner asked for.
-        version: i64,
-        /// Number of steps actually in the table.
-        steps: usize,
-        /// Highest version this build claims to support.
-        supported: u32,
+    NeedsChunkMigration {
+        /// `PRAGMA user_version` found in the file.
+        found: i64,
     },
     /// The catalog stores a `format_version` this build does not understand.
     /// Separate from the schema number because a snapshot cannot be migrated in
@@ -84,7 +80,7 @@ pub enum FederationError {
     /// carrying a control character that would corrupt a log line or a listing.
     #[error("{field} {value} is not usable: {reason}")]
     InvalidKey {
-        /// Which argument it was (`object key`, `physical key`, `pool name`).
+        /// Which argument it was (`file key`, `physical key`, `pool name`).
         field: &'static str,
         /// The offending value, escaped and shortened for a log line.
         value: String,
@@ -144,20 +140,19 @@ pub enum FederationError {
         /// The offending value.
         value: u64,
     },
-    /// The pool dropped a member that still holds copies, so it cannot be detached
-    /// yet: its `locations` rows point at it and the operator has to drain it first.
-    /// Nothing was written — the whole sync is refused, not half-applied.
-    #[error("member {member} still holds {locations} location(s): drain it before detaching")]
+    /// The pool dropped a member that still holds pieces, so it cannot be detached
+    /// yet: its `chunk_pieces` rows point at it and the operator has to drain it
+    /// first. Nothing was written — the whole sync is refused, not half-applied.
+    #[error("member {member} still holds {pieces} piece(s): drain it before detaching")]
     MemberStillHoldsData {
         /// The member the pool no longer declares.
         member: String,
-        /// How many `locations` rows still point at it.
-        locations: u64,
+        /// How many `chunk_pieces` rows still point at it.
+        pieces: u64,
     },
     /// A reload tried to drop a member that still has work in flight: an open
-    /// journal row, a reservation or an unfinished multipart upload points at it
-    /// even though it holds no copies. Nothing was written — the sync and the
-    /// epoch bump are one transaction.
+    /// piece intent or a reservation points at it even though it holds no pieces.
+    /// Nothing was written — the sync and the epoch bump are one transaction.
     #[error(
         "member {member} still has {what} in flight: let it finish or drain it before detaching"
     )]
@@ -170,10 +165,6 @@ pub enum FederationError {
     /// A member asks for a place another member already holds in the catalog: the
     /// schema's `UNIQUE (endpoint, bucket, prefix)` one row up, refused by name before
     /// sqlite has to.
-    ///
-    /// The place is one pre-spelled string rather than three fields: this error travels
-    /// inside [`super::objects::ObjectError`] and [`StoreError`](crate), and an `Err`
-    /// variant big enough to be boxed would be a tax on every call for a message.
     #[error("member {member} cannot take place {place}, member {holder} already holds it")]
     MemberLocationTaken {
         /// The member the pool declares now.
@@ -185,7 +176,7 @@ pub enum FederationError {
     },
 }
 
-impl FederationError {
+impl CatalogError {
     /// Does this failure mean "come back later" (a lock, not a verdict)?
     ///
     /// A schema or value refusal is final; a busy database is not, which is what

@@ -8,8 +8,8 @@ mod store_support;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use s3drive_catalog::federation::control::MacKey;
-use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::control::MacKey;
+use s3drive_catalog::pool::{CatalogError, PoolCatalog, PoolMeta};
 use s3drive_chunk::{ChunkError, ChunkStoreBuilder, DeferReason, DeletePieceOutcome};
 use s3drive_core::{ChecksumAlgorithm, ReadCondition};
 use s3drive_fleet::MemberHealth;
@@ -219,7 +219,7 @@ async fn recover_rolls_back_a_stale_open_transaction_row() {
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), FederationError> {
+        .write_immediate(|tx| -> Result<(), CatalogError> {
             tx.execute(
                 "INSERT INTO chunk_transactions
                     (id, kind, file_key, file_ref, upload_id, base_generation, new_generation,
@@ -383,7 +383,7 @@ async fn piece_deleter_deletes_under_etag_and_never_blinds() {
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), FederationError> {
+        .write_immediate(|tx| -> Result<(), CatalogError> {
             tx.execute(
                 "UPDATE chunk_pieces SET member_etag = NULL WHERE chunk_id = ?1",
                 rusqlite::params![cat_id.to_string()],

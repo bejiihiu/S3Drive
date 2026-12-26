@@ -24,7 +24,7 @@ use super::document;
 use super::error::PoolError;
 use super::{Adapters, Context, Report, load_document, pool_of, shown};
 use crate::error::{CliError, Outcome};
-use s3drive_catalog::federation::PoolCatalog;
+use s3drive_catalog::pool::PoolCatalog;
 use s3drive_config::pool::{MetadataSection, PoolMember};
 use s3drive_config::{Config, PoolConfig};
 use s3drive_credentials::{Keys, Scope};
@@ -139,7 +139,7 @@ pub(crate) fn create(
     text.push_str(&format!(
         "catalog:  {} (fresh chunk catalog, schema v{}, format {})\n",
         shown(&catalog_path),
-        s3drive_catalog::federation::schema::SCHEMA_VERSION,
+        s3drive_catalog::pool::SCHEMA_VERSION,
         crate::engine::pool::CHUNK_FORMAT_VERSION
     ));
     Ok(Report {

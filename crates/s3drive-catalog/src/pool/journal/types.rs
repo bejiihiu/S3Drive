@@ -4,7 +4,7 @@ use super::super::model::{
     Checksum, ChunkId, MAX_PIECE_INDEX, PieceIntentRow, PieceIntentState, PieceOp, validate_key,
     validate_member_id,
 };
-use crate::federation::FederationError;
+use crate::pool::CatalogError;
 
 /// Convenience alias for the fallible piece-journal operations.
 pub type Result<T> = std::result::Result<T, JournalError>;
@@ -14,7 +14,7 @@ pub type Result<T> = std::result::Result<T, JournalError>;
 pub enum JournalError {
     /// The catalog refused: sqlite trouble or a value it cannot store.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// The state machine does not have this edge. Both ends are named.
     #[error("piece intent {seq} cannot move from {from:?} to {to:?}")]
     InvalidTransition {
@@ -95,7 +95,7 @@ pub enum JournalError {
 
 impl From<rusqlite::Error> for JournalError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::from(error))
+        Self::Catalog(CatalogError::from(error))
     }
 }
 

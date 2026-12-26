@@ -10,7 +10,7 @@
 
 use s3drive_provider_s3::probe::{ProbeCheck, ProbeReport, ProbeRequest, ProbeState};
 
-use s3drive_catalog::federation::{PoolCatalog, PoolMeta};
+use s3drive_catalog::pool::{PoolCatalog, PoolMeta};
 use s3drive_pool::MemberHealth;
 
 use super::command::{CreateArgs, MemberArgs, MemberCommand, NewMember, ProbeArgs, UpdateArgs};

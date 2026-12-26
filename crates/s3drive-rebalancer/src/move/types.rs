@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use s3drive_catalog::federation::journal::JournalError;
-use s3drive_catalog::federation::{FederationError, PoolCatalog};
+use s3drive_catalog::pool::{CatalogError, PoolCatalog};
 use s3drive_pool::{MemberId, Pool};
 use s3drive_storage::{ObjectStore, StorageError};
 
@@ -86,18 +85,6 @@ pub enum MoveKind {
     Move,
     /// Copy to the destination and keep the source: the catalog keeps both.
     Replicate,
-}
-
-impl MoveKind {
-    /// The journal op this kind records.
-    #[must_use]
-    pub(super) fn journal_op(self) -> s3drive_catalog::federation::JournalOp {
-        use s3drive_catalog::federation::JournalOp;
-        match self {
-            Self::Move => JournalOp::Move,
-            Self::Replicate => JournalOp::Replicate,
-        }
-    }
 }
 
 impl std::fmt::Display for MoveKind {
@@ -357,13 +344,7 @@ pub enum MoveError {
     Throttle(#[from] ThrottleError),
     /// The catalog refused.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
-    /// The journal refused a write.
-    #[error(transparent)]
-    Journal(#[from] JournalError),
-    /// The catalog's object and location rows refused.
-    #[error(transparent)]
-    Objects(#[from] s3drive_catalog::federation::objects::ObjectError),
+    Catalog(#[from] CatalogError),
     /// A member refused or did not answer.
     #[error(transparent)]
     Storage(#[from] s3drive_storage::StorageError),
@@ -470,7 +451,7 @@ impl MoveError {
 /// the knobs one run reads.
 ///
 /// The catalog is shared with whoever else has the pool open (a mount, the CLI),
-/// exactly like `CatalogHandle` does in the federation crate — one connection, one
+/// exactly like `CatalogHandle` does in the old pool catalog — one connection, one
 /// transaction at a time, no second view of the pool that can disagree with this
 /// one.
 #[derive(Clone)]

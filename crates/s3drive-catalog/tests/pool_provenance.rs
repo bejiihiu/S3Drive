@@ -21,7 +21,7 @@ use s3drive_catalog::pool::snapshots::{
 };
 use s3drive_catalog::pool::uploads::{NewUpload, UploadError, create_upload, upload_get};
 use s3drive_catalog::pool::{
-    Checksum, ChunksError, FederationError, FileTombstone, FilesError, GenerationCommit, NewChunk,
+    CatalogError, Checksum, ChunksError, FileTombstone, FilesError, GenerationCommit, NewChunk,
     NewPiece, PieceStateMark, PieceSwap, PoolCatalog, PoolMeta, chunk_insert, commit_generation,
     file_get, piece_mark_state, piece_swap_member, piece_upsert, pieces_of_chunk, tombstone_file,
 };
@@ -177,7 +177,7 @@ impl Fixture {
                             10 + index as i64
                         ],
                     )?;
-                    Ok::<_, FederationError>(())
+                    Ok::<_, CatalogError>(())
                 })
                 .unwrap();
         }
@@ -205,10 +205,7 @@ impl Fixture {
             .write_immediate(|tx| piece_upsert(tx, piece.clone()))
     }
 
-    fn pieces(
-        &self,
-        id: &ChunkId,
-    ) -> Result<Vec<s3drive_catalog::pool::PieceRow>, FederationError> {
+    fn pieces(&self, id: &ChunkId) -> Result<Vec<s3drive_catalog::pool::PieceRow>, CatalogError> {
         self.catalog.read(|conn| pieces_of_chunk(conn, id))
     }
 
@@ -366,7 +363,7 @@ fn tampered_file_and_upload_rows_are_refused_on_read_and_snapshot_ref() {
                 "UPDATE chunk_files SET file_ref = ?1 WHERE file_key = ?2",
                 params![forged, key],
             )?;
-            Ok::<_, FederationError>(())
+            Ok::<_, CatalogError>(())
         })
         .unwrap();
     let error = f
@@ -392,7 +389,7 @@ fn tampered_file_and_upload_rows_are_refused_on_read_and_snapshot_ref() {
     assert!(
         matches!(
             read_error,
-            FederationError::CorruptRow {
+            CatalogError::CorruptRow {
                 table: "chunk_files",
                 ..
             }
@@ -417,7 +414,7 @@ fn tampered_file_and_upload_rows_are_refused_on_read_and_snapshot_ref() {
     assert!(
         matches!(
             tombstone_error,
-            FilesError::Catalog(FederationError::CorruptRow {
+            FilesError::Catalog(CatalogError::CorruptRow {
                 table: "chunk_files",
                 ..
             })
@@ -434,7 +431,7 @@ fn tampered_file_and_upload_rows_are_refused_on_read_and_snapshot_ref() {
                 "UPDATE chunk_uploads SET file_ref = ?1 WHERE upload_id = ?2",
                 params![fake_hex("", 'd'), upload_id],
             )?;
-            Ok::<_, FederationError>(())
+            Ok::<_, CatalogError>(())
         })
         .unwrap();
     let upload_error = f
@@ -444,7 +441,7 @@ fn tampered_file_and_upload_rows_are_refused_on_read_and_snapshot_ref() {
     assert!(
         matches!(
             upload_error,
-            FederationError::CorruptRow {
+            CatalogError::CorruptRow {
                 table: "chunk_uploads",
                 ..
             }
@@ -692,14 +689,14 @@ fn read_mark_and_swap_refuse_a_tampered_stored_row() {
                   WHERE chunk_id = ?2 AND piece_index = 0 AND member_id = 'aws'",
                 params![fake_hex("blake3:", '0'), raw.as_str()],
             )?;
-            Ok::<_, FederationError>(())
+            Ok::<_, CatalogError>(())
         })
         .unwrap();
     let read_error = f.pieces(&raw).unwrap_err();
     assert!(
         matches!(
             read_error,
-            FederationError::CorruptRow {
+            CatalogError::CorruptRow {
                 table: "chunk_pieces",
                 ..
             }
@@ -731,7 +728,7 @@ fn read_mark_and_swap_refuse_a_tampered_stored_row() {
     assert!(
         matches!(
             mark_error,
-            ChunksError::Catalog(FederationError::CorruptRow {
+            ChunksError::Catalog(CatalogError::CorruptRow {
                 table: "chunk_pieces",
                 ..
             })
@@ -763,7 +760,7 @@ fn read_mark_and_swap_refuse_a_tampered_stored_row() {
     assert!(
         matches!(
             swap_error,
-            ChunksError::Catalog(FederationError::CorruptRow {
+            ChunksError::Catalog(CatalogError::CorruptRow {
                 table: "chunk_pieces",
                 ..
             })
@@ -779,7 +776,7 @@ fn read_mark_and_swap_refuse_a_tampered_stored_row() {
                   WHERE chunk_id = ?2 AND piece_index = 0 AND member_id = 'aws'",
                 params![key_digest(&raw, None, "aws"), raw.as_str()],
             )?;
-            Ok::<_, FederationError>(())
+            Ok::<_, CatalogError>(())
         })
         .unwrap();
     assert_eq!(f.pieces(&raw).unwrap().len(), 1);
@@ -872,7 +869,7 @@ fn keys_refuse_traversal_backslashes_empty_segments_and_overlong_values() {
         assert!(
             matches!(
                 error,
-                FederationError::InvalidKey {
+                CatalogError::InvalidKey {
                     field: "file key",
                     ..
                 }

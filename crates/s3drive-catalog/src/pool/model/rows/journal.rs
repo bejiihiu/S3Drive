@@ -8,7 +8,7 @@ use super::super::vocabulary::{
     TxnChunkState, TxnKind, TxnState, validate_file_key, validate_hex64, validate_key,
 };
 use super::common::{checksum_of, corrupt, opt_key, opt_member, u8_of, u32_of, u64_of};
-use crate::federation::Result;
+use crate::pool::Result;
 /// One row of `piece_journal`: a piece intent written before the member call and
 /// what became of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl PieceIntentRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// piece index outside 0..=5, an unusable member id or key, zero bytes, or a
     /// sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -167,7 +167,7 @@ impl ChunkTxnRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/file_ref/checksum,
+    /// [`CatalogError::CorruptRow`] for an unparseable id/file_ref/checksum,
     /// an unknown kind or state, a `new_generation` that is not `base + 1`, an
     /// unusable key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -273,7 +273,7 @@ impl TxnChunkRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// zero size, copies outside 1..=2, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let txn_id: String = row.get("txn_id")?;

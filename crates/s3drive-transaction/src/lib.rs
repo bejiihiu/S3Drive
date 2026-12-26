@@ -18,7 +18,7 @@
 //! ## the chain
 //!
 //! Journal records are chained with the same recipe the federation control
-//! area used ([`s3drive_catalog::federation::control::chain_mac`]): the MAC is
+//! area used ([`s3drive_catalog::pool::control::chain_mac`]): the MAC is
 //! `blake3::keyed_hash(key, prev_mac || seq_be || signed)` over a signed
 //! payload that carries the epoch, the kind and the raw payload bytes. A
 //! record that does not verify is [`ControlError::ChainBroken`] naming its
@@ -26,7 +26,7 @@
 //! hole in it.
 //!
 //! The catalog snapshot is signed with the same key
-//! ([`s3drive_catalog::federation::control::MacKey`]) under its own
+//! ([`s3drive_catalog::pool::control::MacKey`]) under its own
 //! domain string (`b"s3drive chunk catalog snapshot v1" || epoch || seq_be ||
 //! sha256_hex`); its body is embedded as raw bytes so the sha256 computed on
 //! read is over exactly the bytes that were written.

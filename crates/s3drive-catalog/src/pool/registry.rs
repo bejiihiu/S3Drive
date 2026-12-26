@@ -1,26 +1,23 @@
 //! The `members` table: the pool document is the only thing allowed to say which
 //! buckets exist, and this is the door it comes through.
 //!
-//! `locations.member_id` is a foreign key into `members`, so a catalog with no member
-//! rows physically cannot hold a single copy. That made this table the one piece of the
-//! schema nobody wrote: a fresh pool could be read (reads need no rows) and could not be
-//! written. [`PoolCatalog::sync_members`] closes it — it takes the pool's own
-//! [`MemberSet`] and makes the table agree with it, once per store, before any byte is
-//! routed.
+//! `chunk_pieces.member_id` and `capacity.member_id` are foreign keys into
+//! `members`, so a catalog with no member rows physically cannot hold a single
+//! piece. [`PoolCatalog::sync_members`] takes the pool's own `MemberSet` and
+//! makes the table agree with it, once per store, before any byte is routed.
 //!
 //! Three rules it is built around:
 //!
-//! - **A member the pool dropped is not deleted.** Its `locations` rows point at it, and
-//!   a copy nobody can explain is worse than a row that says `detached`. Detaching is
-//!   only allowed when the member holds no locations at all; otherwise the whole call is
-//!   refused ([`FederationError::MemberStillHoldsData`]) and the operator drains first.
-//! - **Health is not ours.** A probe, a write path or a tracker writes it, not a config
-//!   reload: an insert starts at `healthy` (the pool's own default for a member nobody
-//!   has measured) and [`PoolCatalog::set_health`] is the one door that moves it after
-//!   that — an existing value is never overwritten by a sync that changes everything
-//!   else about the member.
-//! - **`added_at_ms` is stamped once.** On the first insert, never moved; a member that
-//!   leaves the document and comes back keeps the day it joined.
+//! - **A member the pool dropped is not deleted.** Its `chunk_pieces` rows point
+//!   at it, and a piece nobody can explain is worse than a row that says
+//!   `detached`. Detaching is only allowed when the member holds no pieces at all
+//!   and no open intent or reservation names it; otherwise the whole call is
+//!   refused and the operator drains first.
+//! - **Health is not ours.** A probe, a write path or a tracker writes it, not a
+//!   config reload: an insert starts at `healthy` and [`PoolCatalog::set_health`]
+//!   is the one door that moves it after that.
+//! - **`added_at_ms` is stamped once.** On the first insert, never moved; a member
+//!   that leaves the document and comes back keeps the day it joined.
 
 use std::collections::BTreeSet;
 
@@ -28,15 +25,15 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use s3drive_pool::{MemberHealth, MemberLifecycle, MemberSet, MemberSpec};
 
 use super::db::{PoolCatalog, ms_to_i64};
-use super::error::{FederationError, Result};
+use super::error::{CatalogError, Result};
 use super::model::{MemberRow, validate_member_id};
 
 /// What one [`PoolCatalog::sync_members`] call changed.
 ///
-/// `inserted + updated + unchanged` is the size of the set it was handed; `detached`
-/// counts rows the catalog had and the pool no longer does. A second call with the same
-/// set answers `{ 0, 0, 0, n }` — the idempotency the store relies on every time it
-/// opens.
+/// `inserted + updated + unchanged` is the size of the set it was handed;
+/// `detached` counts rows the catalog had and the pool no longer does. A second
+/// call with the same set answers `{ 0, 0, 0, n }` — the idempotency the store
+/// relies on every time it opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncReport {
     /// Members the catalog did not know.
@@ -71,45 +68,40 @@ pub struct ReloadSync {
 
 /// Everything in the catalog that still depends on a member.
 ///
-/// A member with copies cannot leave the pool, and neither can one with work in
-/// flight: an open journal row or reservation names bytes a member may already
-/// hold, and an unfinished upload is a claim on its bucket. A reload asks this
-/// before it moves a member's place, and the strict detach asks inside its own
-/// transaction.
+/// A member with pieces cannot leave the pool, and neither can one with work in
+/// flight: an open piece intent or a reservation names bytes a member may already
+/// hold. A reload asks this before it moves a member's place, and the strict
+/// detach asks inside its own transaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemberWork {
-    /// `locations` rows that point at the member (live copies of objects).
-    pub locations: u64,
-    /// Journal rows not yet committed or abandoned that name it on either side.
+    /// `chunk_pieces` rows that point at the member.
+    pub pieces: u64,
+    /// `piece_journal` rows not yet committed or abandoned that name it on either
+    /// side.
     pub open_journal: u64,
     /// Ledger reservations it holds for writes in flight.
     pub reservations: u64,
-    /// Multipart uploads the pool mapped onto it and never finished.
-    pub multipart: u64,
 }
 
 impl MemberWork {
     /// Is anything at all still tied to the member?
     #[must_use]
     pub fn any(&self) -> bool {
-        self.locations + self.open_journal + self.reservations + self.multipart > 0
+        self.pieces + self.open_journal + self.reservations > 0
     }
 
     /// A short clause naming what is left, for an error message.
     #[must_use]
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
-        if self.locations > 0 {
-            parts.push(format!("{} location(s)", self.locations));
+        if self.pieces > 0 {
+            parts.push(format!("{} piece(s)", self.pieces));
         }
         if self.open_journal > 0 {
             parts.push(format!("{} open journal row(s)", self.open_journal));
         }
         if self.reservations > 0 {
             parts.push(format!("{} reservation(s)", self.reservations));
-        }
-        if self.multipart > 0 {
-            parts.push(format!("{} unfinished upload(s)", self.multipart));
         }
         if parts.is_empty() {
             "nothing".to_owned()
@@ -157,19 +149,14 @@ impl PoolCatalog {
     ///
     /// One transaction: either the catalog ends up describing exactly the members the
     /// pool declares (plus the detached history of the ones it dropped), or nothing
-    /// moved at all. The set is taken as it is — [`MemberSet`] validated it on
-    /// construction, including the `(endpoint, bucket, prefix)` uniqueness, so a set
-    /// only ever clashes with places an *earlier* document left behind.
-    ///
-    /// `now_ms` stamps `added_at_ms` on a first insert and `detached_at_ms` on a
-    /// detach; nothing reads a clock here.
+    /// moved at all.
     ///
     /// # Errors
     ///
-    /// [`FederationError::MemberStillHoldsData`] when a dropped member still holds
-    /// copies (nothing is written), [`FederationError::MemberLocationTaken`] when a
+    /// [`CatalogError::MemberStillHoldsData`] when a dropped member still holds
+    /// pieces (nothing is written), [`CatalogError::MemberLocationTaken`] when a
     /// declared member asks for a place the catalog already gave to another one,
-    /// [`FederationError::TimestampOutOfRange`] for a `now_ms` sqlite cannot store,
+    /// [`CatalogError::TimestampOutOfRange`] for a `now_ms` sqlite cannot store,
     /// sqlite failures otherwise.
     pub fn sync_members(&mut self, members: &MemberSet, now_ms: u64) -> Result<SyncReport> {
         let outcome = self.sync_members_bumping(members, now_ms, false)?;
@@ -179,20 +166,14 @@ impl PoolCatalog {
     /// Make the table agree with the pool and, when `bump` is true, move the
     /// membership epoch in the same transaction.
     ///
-    /// This is the reload door. Two things differ from [`Self::sync_members`]:
-    ///
-    /// - a dropped member is refused while anything still depends on it — not
-    ///   only a `locations` row but also an open journal row, a reservation or an
-    ///   unfinished multipart upload ([`FederationError::MemberStillBusy`]).
-    ///   The epoch and the member rows are one transaction, so a refusal writes
-    ///   nothing at all;
-    /// - the epoch moves exactly once per call, here, so a reload that changes
-    ///   membership or a policy counts as one effective change.
+    /// This is the reload door: a dropped member is refused while anything still
+    /// depends on it ([`CatalogError::MemberStillBusy`]), and the epoch moves
+    /// exactly once per call.
     ///
     /// # Errors
     ///
-    /// as [`Self::sync_members`], plus [`FederationError::MemberStillBusy`] and
-    /// [`FederationError::CounterOutOfRange`] for an epoch that cannot be stored.
+    /// as [`Self::sync_members`], plus [`CatalogError::MemberStillBusy`] and
+    /// [`CatalogError::CounterOutOfRange`] for an epoch that cannot be stored.
     pub fn sync_members_bumping(
         &mut self,
         members: &MemberSet,
@@ -220,7 +201,7 @@ impl PoolCatalog {
     ///
     /// # Errors
     ///
-    /// [`FederationError::InvalidMemberId`] for an id the pool cannot spell, and
+    /// [`CatalogError::InvalidMemberId`] for an id the pool cannot spell, and
     /// sqlite failures.
     pub fn member_work(&self, member: &str) -> Result<MemberWork> {
         validate_member_id(member)?;
@@ -232,7 +213,7 @@ impl PoolCatalog {
     ///
     /// # Errors
     ///
-    /// sqlite failures, or [`FederationError::CorruptRow`] for a row this build cannot
+    /// sqlite failures, or [`CatalogError::CorruptRow`] for a row this build cannot
     /// read.
     pub fn members(&self) -> Result<Vec<MemberRow>> {
         let mut statement = self.conn().prepare("SELECT * FROM members ORDER BY id")?;
@@ -251,8 +232,8 @@ impl PoolCatalog {
     ///
     /// # Errors
     ///
-    /// [`FederationError::InvalidMemberId`], sqlite failures, or
-    /// [`FederationError::CorruptRow`].
+    /// [`CatalogError::InvalidMemberId`], sqlite failures, or
+    /// [`CatalogError::CorruptRow`].
     pub fn member(&self, id: &str) -> Result<Option<MemberRow>> {
         validate_member_id(id)?;
         read_member(self.conn(), id)
@@ -260,22 +241,16 @@ impl PoolCatalog {
 
     /// Record what somebody just observed about a member's health.
     ///
-    /// Health is the catalog's fact, not the store's: whoever can see the member — a
-    /// write path that was refused for space, a probe that was answered, a tracker that
-    /// watched a run of failures — writes it here, and placement and the volume both
-    /// read it from the row.
-    ///
     /// Idempotent by design: a call that asks for the state the row already has writes
-    /// nothing and answers `changed: false`. That is what keeps a member that fails the
-    /// same way twenty times a minute one transition rather than twenty rows of churn.
+    /// nothing and answers `changed: false`.
     ///
     /// # Errors
     ///
-    /// [`FederationError::InvalidMemberId`] for an id the pool could never spell,
-    /// [`FederationError::UnknownMember`] for a well-formed id the catalog never
-    /// registered (a silent no-op would hide the caller's bug),
-    /// [`FederationError::CorruptRow`] for a stored health this build cannot read, and
-    /// [`FederationError::TimestampOutOfRange`] for an `at_ms` sqlite cannot store.
+    /// [`CatalogError::InvalidMemberId`] for an id the pool could never spell,
+    /// [`CatalogError::UnknownMember`] for a well-formed id the catalog never
+    /// registered, [`CatalogError::CorruptRow`] for a stored health this build
+    /// cannot read, and [`CatalogError::TimestampOutOfRange`] for an `at_ms`
+    /// sqlite cannot store.
     pub fn set_health(
         &mut self,
         member: &str,
@@ -286,7 +261,7 @@ impl PoolCatalog {
         let at_ms = ms_to_i64(at_ms)?;
         self.write(|tx| {
             let Some(row) = read_member(tx, member)? else {
-                return Err(FederationError::UnknownMember {
+                return Err(CatalogError::UnknownMember {
                     member: member.to_owned(),
                 });
             };
@@ -343,13 +318,10 @@ fn upsert_member(
         return Ok(());
     };
 
-    // the place moved: somebody else may be sitting there already
     if row.endpoint != endpoint || row.bucket != spec.bucket || row.prefix != spec.prefix {
         refuse_taken_place(tx, spec)?;
     }
 
-    // a member that comes back is attached again: the document declaring it is the one
-    // thing that outranks an earlier detach
     let returning = row.lifecycle == MemberLifecycle::Detached.as_str();
     let changed = returning
         || row.provider != spec.provider.label()
@@ -400,7 +372,7 @@ fn upsert_member(
 /// Rows the pool no longer declares: detached when empty, refused when not.
 ///
 /// `strict` is the reload rule: a member that still has work in flight is refused
-/// as well as one that still holds copies.
+/// as well as one that still holds pieces.
 fn detach_undeclared(
     tx: &Transaction<'_>,
     declared: &BTreeSet<&str>,
@@ -423,23 +395,21 @@ fn detach_undeclared(
     };
 
     for member in stale {
-        let locations: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM locations WHERE member_id = ?1",
+        let pieces: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chunk_pieces WHERE member_id = ?1",
             params![member],
             |row| row.get(0),
         )?;
-        if locations > 0 {
-            // the copies are still there: a detach would leave them pointing at a
-            // member the catalog calls gone, so the operator drains first
-            return Err(FederationError::MemberStillHoldsData {
+        if pieces > 0 {
+            return Err(CatalogError::MemberStillHoldsData {
                 member,
-                locations: u64::try_from(locations).unwrap_or(u64::MAX),
+                pieces: u64::try_from(pieces).unwrap_or(u64::MAX),
             });
         }
         if strict {
             let work = work_in(tx, &member)?;
             if work.any() {
-                return Err(FederationError::MemberStillBusy {
+                return Err(CatalogError::MemberStillBusy {
                     member,
                     what: work.describe(),
                 });
@@ -464,17 +434,20 @@ fn work_of(conn: &Connection, member: &str) -> Result<MemberWork> {
     let one: [&dyn rusqlite::ToSql; 1] = [&member];
     let two: [&dyn rusqlite::ToSql; 2] = [&member, &member];
     Ok(MemberWork {
-        locations: count("SELECT COUNT(*) FROM locations WHERE member_id = ?1", &one)?,
+        pieces: count(
+            "SELECT COUNT(*) FROM chunk_pieces WHERE member_id = ?1",
+            &one,
+        )?,
         open_journal: count(
-            "SELECT COUNT(*) FROM journal WHERE state NOT IN ('committed', 'abandoned') \
-             AND (src_member = ?1 OR dst_member = ?2)",
+            "SELECT COUNT(*) FROM piece_journal \
+              WHERE state NOT IN ('committed', 'abandoned') \
+                AND (src_member = ?1 OR dst_member = ?2)",
             &two,
         )?,
         reservations: count(
             "SELECT COUNT(*) FROM reservations WHERE member_id = ?1",
             &one,
         )?,
-        multipart: count("SELECT COUNT(*) FROM multipart WHERE member_id = ?1", &one)?,
     })
 }
 
@@ -498,7 +471,7 @@ fn read_membership_epoch(conn: &Connection) -> Result<u64> {
         [],
         |row| row.get(0),
     )?;
-    u64::try_from(stored).map_err(|_| FederationError::CorruptRow {
+    u64::try_from(stored).map_err(|_| CatalogError::CorruptRow {
         table: "pool_state",
         id: "1".to_owned(),
         reason: format!("membership_epoch does not fit u64: {stored}"),
@@ -506,9 +479,6 @@ fn read_membership_epoch(conn: &Connection) -> Result<u64> {
 }
 
 /// Refuse a place another member already holds in the catalog.
-///
-/// The schema's `UNIQUE (endpoint, bucket, prefix)` is the guard; this runs first so the
-/// operator gets two member names instead of "constraint failed".
 fn refuse_taken_place(tx: &Transaction<'_>, spec: &MemberSpec) -> Result<()> {
     let holder: Option<String> = tx
         .query_row(
@@ -524,7 +494,7 @@ fn refuse_taken_place(tx: &Transaction<'_>, spec: &MemberSpec) -> Result<()> {
         )
         .optional()?;
     match holder {
-        Some(holder) => Err(FederationError::MemberLocationTaken {
+        Some(holder) => Err(CatalogError::MemberLocationTaken {
             member: spec.id.as_str().to_owned(),
             holder,
             place: format!(
@@ -539,10 +509,6 @@ fn refuse_taken_place(tx: &Transaction<'_>, spec: &MemberSpec) -> Result<()> {
 }
 
 /// The `members.health` column as the pool crate spells it.
-///
-/// The five states the catalog itself writes (`MemberHealth::as_str`) round-trip; a
-/// sixth word means a hand-edited file, which this build refuses rather than guesses
-/// at — every decision above health reads it.
 fn parse_health(raw: &str, id: &str) -> Result<MemberHealth> {
     match raw {
         "healthy" => Ok(MemberHealth::Healthy),
@@ -550,7 +516,7 @@ fn parse_health(raw: &str, id: &str) -> Result<MemberHealth> {
         "offline" => Ok(MemberHealth::Offline),
         "read_only" | "readonly" => Ok(MemberHealth::ReadOnly),
         "full" => Ok(MemberHealth::Full),
-        other => Err(FederationError::CorruptRow {
+        other => Err(CatalogError::CorruptRow {
             table: "members",
             id: id.to_owned(),
             reason: format!("unknown health {other:?}"),
@@ -569,11 +535,8 @@ fn read_member(conn: &Connection, id: &str) -> Result<Option<MemberRow>> {
 }
 
 /// A configured ceiling as the signed integer the column stores.
-///
-/// Refused rather than clamped: a ceiling nobody can store is a document error, and
-/// clamping it would quietly raise the operator's limit to nine exabytes.
 fn capacity_of(limit: u64) -> Result<i64> {
-    i64::try_from(limit).map_err(|_| FederationError::InvalidKey {
+    i64::try_from(limit).map_err(|_| CatalogError::InvalidKey {
         field: "member capacity_limit",
         value: limit.to_string(),
         reason: "it does not fit a signed 64-bit column",

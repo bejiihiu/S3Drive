@@ -73,15 +73,13 @@
 //! no background thread: a `pool analytics` invocation or an explicit maintenance
 //! pass decides when a day is sampled and when old rows go.
 //!
-//! ## The chunk model lives beside the old one
+//! ## The chunk model is the only report
 //!
-//! Until the cutover the whole-object report above stays as it is, and the chunk
-//! tables are answered by [`chunk_view`], [`chunk_rollup`] and [`chunk_history`]:
-//! logical from live `chunk_files`, unique/physical from distinct reachable chunks
-//! (live generations and active snapshots) through `s3drive_capacity`'s one
-//! formula, pieces from the reachable `chunk_pieces` rows, and day traffic from
-//! `counters_daily.files` and the traffic columns. The two reports read different
-//! tables on purpose — neither counts the other's rows.
+//! The chunk tables are answered by [`chunk_view`], [`chunk_rollup`] and
+//! [`chunk_history`]: logical from live `chunk_files`, unique/physical from
+//! distinct reachable chunks (live generations and active snapshots) through
+//! `s3drive_capacity`'s one formula, pieces from the reachable `chunk_pieces`
+//! rows, and day traffic from `counters_daily.files` and the traffic columns.
 
 #![warn(missing_docs)]
 
@@ -90,11 +88,8 @@ mod cost;
 mod day;
 mod error;
 mod figure;
-mod read;
 mod retention;
-mod rollup;
 mod traffic;
-mod view;
 
 pub use chunk::{
     ChunkAnalytics, ChunkDailyRow, ChunkDaySummary, ChunkGcSummary, ChunkMemberDay,
@@ -106,6 +101,4 @@ pub use day::{Day, MILLIS_PER_DAY};
 pub use error::AnalyticsError;
 pub use figure::{Figure, FigureSource, Money};
 pub use retention::{DEFAULT_ANALYTICS_DAYS, prune};
-pub use rollup::{DailyRow, MemberDay, rollup};
 pub use traffic::Traffic;
-pub use view::{DaySummary, PoolAnalytics, ViewRequest, view};

@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_core::{ByteRange, Etag, ObjectKey, WriteCondition};
 use s3drive_manifest::FileRef;
 use s3drive_storage::objects::MAX_LIST_KEYS;

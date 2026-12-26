@@ -8,7 +8,7 @@ use super::super::vocabulary::{
     check_piece_key_row, validate_digest_spelling, validate_key, validate_member_id,
 };
 use super::common::{bool_of, checksum_of, corrupt, opt_u64_of, u8_of, u32_of, u64_of};
-use crate::federation::Result;
+use crate::pool::Result;
 /// One row of `chunks`: a unique chunk's bytes and the digest bookkeeping that
 /// lets any read be verified block by block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl ChunkRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/checksum/encoding,
+    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/encoding,
     /// a size or digest list outside the schema's windows, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let raw_id: String = row.get("id")?;
@@ -129,7 +129,7 @@ impl PieceRow {
     ///
     /// # Errors
     ///
-    /// [`FederationError::CorruptRow`] for an unparseable id/checksum/enum, an
+    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, an
     /// index outside 0..=5, a raw piece at a non-zero index, an unusable member
     /// id or key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {

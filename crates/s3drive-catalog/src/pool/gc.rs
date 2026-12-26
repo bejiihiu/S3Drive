@@ -22,8 +22,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::model::{ChunkId, GcCandidateRow};
-use crate::federation::FederationError;
-use crate::federation::Result as CatalogResult;
+use crate::pool::CatalogError;
+use crate::pool::Result as CatalogResult;
 
 /// The largest batch one due-list call returns (bounded sweep batches).
 pub const MAX_GC_BATCH: u32 = 1000;
@@ -34,7 +34,7 @@ pub const MAX_GC_BATCH: u32 = 1000;
 pub enum GcError {
     /// The catalog itself refused: sqlite, a broken row.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
     /// The chunk a candidate would point at is not in the catalog.
     #[error("chunk {chunk_id} is not in this catalog")]
     UnknownChunk {
@@ -61,7 +61,7 @@ pub enum GcError {
 
 impl From<rusqlite::Error> for GcError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::Sqlite(error))
+        Self::Catalog(CatalogError::Sqlite(error))
     }
 }
 
@@ -162,7 +162,7 @@ pub fn unmark_candidate(conn: &Connection, chunk_id: &ChunkId) -> CatalogResult<
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn candidate_get(
     conn: &Connection,
     chunk_id: &ChunkId,
@@ -179,7 +179,7 @@ pub fn candidate_get(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`].
+/// sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn gc_candidates(conn: &Connection) -> CatalogResult<Vec<GcCandidateRow>> {
     let mut statement =
         conn.prepare("SELECT * FROM chunk_gc_candidates ORDER BY marked_at_ms ASC, chunk_id ASC")?;
@@ -201,7 +201,7 @@ pub fn gc_candidates(conn: &Connection) -> CatalogResult<Vec<GcCandidateRow>> {
 /// # Errors
 ///
 /// [`GcError::InvalidBatch`] for `limit` outside `1..=MAX_GC_BATCH`,
-/// [`GcError::OutOfRange`], sqlite failures, or [`FederationError::CorruptRow`].
+/// [`GcError::OutOfRange`], sqlite failures, or [`CatalogError::CorruptRow`].
 pub fn due_candidates(
     conn: &Connection,
     now_ms: u64,
@@ -234,14 +234,14 @@ pub fn due_candidates(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a negative sum.
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a negative sum.
 pub fn gc_summary(conn: &Connection) -> CatalogResult<GcCandidateSummary> {
     let (candidates, bytes): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(bytes_estimate), 0) FROM chunk_gc_candidates",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let corrupt = |what: &str, value: i64| FederationError::CorruptRow {
+    let corrupt = |what: &str, value: i64| CatalogError::CorruptRow {
         table: "chunk_gc_candidates",
         id: "summary".to_owned(),
         reason: format!("negative {what}: {value}"),
@@ -306,7 +306,7 @@ pub fn mark_candidate_tx(
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] for a chunk id that is
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a chunk id that is
 /// not 64 lowercase hex or a size that is negative or does not fit `u64`.
 pub fn chunk_sizes(conn: &Connection) -> CatalogResult<Vec<(ChunkId, u64)>> {
     let mut statement = conn.prepare("SELECT id, size FROM chunks ORDER BY id ASC")?;
@@ -314,13 +314,13 @@ pub fn chunk_sizes(conn: &Connection) -> CatalogResult<Vec<(ChunkId, u64)>> {
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let raw: String = row.get(0)?;
-        let id = ChunkId::parse(&raw).map_err(|error| FederationError::CorruptRow {
+        let id = ChunkId::parse(&raw).map_err(|error| CatalogError::CorruptRow {
             table: "chunks",
             id: raw.clone(),
             reason: error.to_string(),
         })?;
         let raw_size: i64 = row.get(1)?;
-        let size = u64::try_from(raw_size).map_err(|_| FederationError::CorruptRow {
+        let size = u64::try_from(raw_size).map_err(|_| CatalogError::CorruptRow {
             table: "chunks",
             id: raw.clone(),
             reason: format!("negative size {raw_size}"),
@@ -368,7 +368,7 @@ pub enum SweptChunk {
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`FederationError::CorruptRow`] from the reachability
+/// sqlite failures, or [`CatalogError::CorruptRow`] from the reachability
 /// scan.
 pub fn delete_swept_chunk(tx: &Transaction<'_>, chunk_id: &ChunkId) -> Result<SweptChunk, GcError> {
     let known: Option<i64> = tx

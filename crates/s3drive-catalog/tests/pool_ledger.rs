@@ -145,7 +145,7 @@ fn a_claim_that_fits_is_taken_and_the_next_one_is_refused_with_the_numbers() {
     assert_eq!(id.as_str().len(), 36);
     assert_eq!(id, ReservationId::parse(id.as_str()).unwrap());
 
-    // the row carries the chunk columns and an empty v2 object_key
+    // the row carries the chunk columns
     let row = f
         .catalog
         .read(|conn| reservation_get(conn, &id))
@@ -156,7 +156,6 @@ fn a_claim_that_fits_is_taken_and_the_next_one_is_refused_with_the_numbers() {
     assert_eq!(row.piece_index, 2);
     assert_eq!(row.seq, Some(7));
     assert_eq!(row.bytes, 125);
-    assert_eq!(row.object_key, "");
     assert_eq!(row.created_at_ms, NOW);
     assert_eq!(row.touched_at_ms, NOW);
 
@@ -195,11 +194,12 @@ fn chunk_b_str() -> &'static str {
 fn the_room_is_total_minus_indexed_minus_floor_minus_reserved() {
     let mut f = Fixture::new("pool-ledger-arithmetic");
     set_capacity(&f.path, "aws", 200, None, 100);
-    // an old-style reservation row on the same member still shares the budget
+    // a reservation row on the same member shares the budget
     f.exec(
-        "INSERT INTO reservations(id, member_id, object_key, seq, bytes, created_at_ms,
-             touched_at_ms)
-         VALUES ('6f9619ff-8b86-4d01-b42d-00cf4fc964ff', 'aws', 'ns/old.txt', NULL, 50, 0, 0)",
+        "INSERT INTO reservations(id, member_id, chunk_id, piece_index, seq, bytes,
+             created_at_ms, touched_at_ms)
+         VALUES ('6f9619ff-8b86-4d01-b42d-00cf4fc964ff', 'aws',
+             'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, NULL, 50, 0, 0)",
         [],
     );
 
@@ -609,7 +609,7 @@ fn indexed_used_moves_and_refuses_to_go_negative() {
         .read(|conn| adjust_indexed(conn, "aws", -301))
         .unwrap_err();
     match refused {
-        s3drive_catalog::pool::FederationError::CorruptRow { table, reason, .. } => {
+        s3drive_catalog::pool::CatalogError::CorruptRow { table, reason, .. } => {
             assert_eq!(table, "capacity");
             assert!(reason.contains("would go negative"), "{reason}");
             assert!(reason.contains("300 -301"), "{reason}");
@@ -628,7 +628,7 @@ fn indexed_used_moves_and_refuses_to_go_negative() {
     assert!(
         matches!(
             unknown,
-            s3drive_catalog::pool::FederationError::UnknownMember { .. }
+            s3drive_catalog::pool::CatalogError::UnknownMember { .. }
         ),
         "{unknown:?}"
     );
@@ -691,13 +691,6 @@ fn member_capacities_reports_held_promised_and_reported_per_member() {
     f.catalog
         .write_immediate(|tx| reserve(tx, claim("aws", &chunk_a, 70), plenty(), NOW))
         .unwrap();
-    // the v2 multipart table is not part of the chunk ledger's pending figure
-    f.exec(
-        "INSERT INTO multipart(upload_key, object_key, member_id, physical_key, bytes_reserved,
-             started_at_ms, touched_at_ms)
-         VALUES ('fed1:aws:u1', 'big.bin', 'aws', 'data/big', 50, 0, 0)",
-        [],
-    );
 
     assert_eq!(
         f.catalog.read(member_capacities).unwrap(),
@@ -826,9 +819,9 @@ fn a_reservation_id_from_outside_has_to_be_a_uuid4() {
     assert!(ReservationId::parse("6f9619ff-8b86-4d01-b42d-00cf4fc964ff").is_ok());
     let refused = ReservationId::parse("not-an-id").unwrap_err();
     match refused {
-        LedgerError::Catalog(s3drive_catalog::pool::FederationError::InvalidKey {
-            field, ..
-        }) => assert_eq!(field, "reservation id"),
+        LedgerError::Catalog(s3drive_catalog::pool::CatalogError::InvalidKey { field, .. }) => {
+            assert_eq!(field, "reservation id")
+        }
         other => panic!("expected InvalidKey, got {other:?}"),
     }
     assert!(ReservationId::parse("6f9619ff-8b86-1d01-b42d-00cf4fc964ff").is_err());

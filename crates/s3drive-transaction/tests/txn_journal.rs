@@ -5,7 +5,7 @@
 
 mod support;
 
-use s3drive_catalog::federation::control::{MacKey, chain_mac};
+use s3drive_catalog::pool::control::{MacKey, chain_mac};
 use s3drive_core::encoding::base64_decode;
 use s3drive_manifest::FileRef;
 use s3drive_transaction::{ControlError, JournalKind, JournalRecord, TxnState};

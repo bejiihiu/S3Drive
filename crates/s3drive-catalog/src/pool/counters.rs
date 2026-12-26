@@ -24,7 +24,7 @@
 
 use rusqlite::Connection;
 
-use super::error::{FederationError, Result};
+use super::error::{CatalogError, Result};
 
 /// One operation's worth of traffic, per member.
 ///
@@ -107,7 +107,7 @@ impl Traffic {
 ///
 /// # Errors
 ///
-/// [`FederationError::TimestampOutOfRange`] for a count that does not fit sqlite's signed
+/// [`CatalogError::TimestampOutOfRange`] for a count that does not fit sqlite's signed
 /// integer, and sqlite failures.
 pub fn add(conn: &Connection, day: &str, member: &str, delta: &Traffic) -> Result<()> {
     if delta.is_empty() {
@@ -138,7 +138,7 @@ pub fn add(conn: &Connection, day: &str, member: &str, delta: &Traffic) -> Resul
 
 /// One counter as the signed 64-bit integer the column stores.
 fn fits(value: u64, column: &'static str) -> Result<i64> {
-    i64::try_from(value).map_err(|_| FederationError::CounterOutOfRange { column, value })
+    i64::try_from(value).map_err(|_| CatalogError::CounterOutOfRange { column, value })
 }
 
 #[cfg(test)]
@@ -149,7 +149,7 @@ mod tests {
 
     fn catalog() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(super::super::schema::MIGRATION_V1)
+        conn.execute_batch(super::super::schema::MIGRATION_V3)
             .unwrap();
         conn
     }

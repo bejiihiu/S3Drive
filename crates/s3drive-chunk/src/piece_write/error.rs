@@ -11,8 +11,8 @@
 //! editing one shared enum from two tasks.
 
 use s3drive_capacity::CapacityError;
+use s3drive_catalog::pool::CatalogError;
 use s3drive_catalog::pool::ChunksError;
-use s3drive_catalog::pool::FederationError;
 use s3drive_catalog::pool::gc::GcError;
 use s3drive_catalog::pool::journal::JournalError;
 use s3drive_catalog::pool::ledger::LedgerError;
@@ -37,7 +37,7 @@ pub enum PieceWriteError {
 
     /// The pool catalog itself refused (sqlite, a corrupt row, a bad key).
     #[error(transparent)]
-    Catalog(#[from] FederationError),
+    Catalog(#[from] CatalogError),
 
     /// A chunk or piece statement refused (shape, slot, ready gate, ledger hook).
     #[error(transparent)]
@@ -163,7 +163,7 @@ pub enum PieceWriteError {
 
 impl From<rusqlite::Error> for PieceWriteError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::from(error))
+        Self::Catalog(CatalogError::from(error))
     }
 }
 

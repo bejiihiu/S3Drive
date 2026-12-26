@@ -207,7 +207,7 @@ async fn a_base_generation_moved_under_the_upload_is_a_precondition_failure() {
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::CatalogError> {
             tx.execute(
                 "UPDATE chunk_transactions SET state = 'aborted' WHERE upload_id = ?1",
                 rusqlite::params![upload_id.as_str()],
@@ -453,7 +453,7 @@ async fn complete_recovers_the_lost_answer_when_publish_committed_but_the_row_st
         .shared
         .lock()
         .unwrap()
-        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::CatalogError> {
             tx.execute(
                 "UPDATE chunk_uploads SET state = 'open' WHERE upload_id = ?1",
                 rusqlite::params![upload_id.as_str()],

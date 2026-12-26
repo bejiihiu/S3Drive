@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_chunk::{
     ChunkPolicy, MigrateError, MigrateOptions, MigratePaths, MigrateReport, MigrateRequest,
     dedup_key_from_chain_key, migrate_v2,

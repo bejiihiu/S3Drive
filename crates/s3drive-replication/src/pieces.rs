@@ -35,7 +35,11 @@ use s3drive_pool::{FailureDomain, MemberHealth, MemberId, PieceCandidate};
 
 use crate::ec::{self, DATA_SHARDS, READ_QUORUM, SHARDS};
 use crate::health_map::MemberHealthMap;
-use crate::status::count;
+
+/// Narrow a count into a `u8` without wrapping.
+pub(crate) fn count(found: usize) -> u8 {
+    u8::try_from(found.min(usize::from(u8::MAX))).unwrap_or(u8::MAX)
+}
 
 pub use crate::piece_repair::{RepairTask, repair_tasks};
 

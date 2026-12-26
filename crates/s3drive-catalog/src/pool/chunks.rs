@@ -50,8 +50,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::model::{
     Checksum, ChunkEncoding, ChunkId, ChunkRow, MAX_CHUNK_BYTES, PieceRole, PieceRow, PieceState,
 };
-use crate::federation::ledger::LedgerError;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// Everything a chunk or piece statement can refuse on top of the catalog's own
 /// errors.
@@ -59,11 +58,7 @@ use crate::federation::{FederationError, Result as CatalogResult};
 pub enum ChunksError {
     /// The catalog itself refused: sqlite trouble, a bad key, a broken row.
     #[error(transparent)]
-    Catalog(#[from] FederationError),
-    /// The ledger refused to move `capacity.indexed_used`: a delta that would
-    /// take it below zero or a member the catalog does not hold.
-    #[error(transparent)]
-    Ledger(#[from] LedgerError),
+    Catalog(#[from] CatalogError),
     /// The chunk the statement is about has no `chunks` row.
     #[error("chunk {0} is not in the catalog")]
     ChunkNotFound(ChunkId),
@@ -150,7 +145,7 @@ pub enum ChunksError {
 // cheaper than a second `#[from]` variant that would say the same thing
 impl From<rusqlite::Error> for ChunksError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Catalog(FederationError::from(error))
+        Self::Catalog(CatalogError::from(error))
     }
 }
 
@@ -160,7 +155,6 @@ impl ChunksError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Catalog(error) => error.is_transient(),
-            Self::Ledger(error) => error.is_transient(),
             _ => false,
         }
     }
@@ -331,7 +325,7 @@ pub(super) fn read_chunk(conn: &Connection, id: &ChunkId) -> CatalogResult<Optio
 ///
 /// Every stored row is re-derived against the chunk, its member row and the
 /// pool name before it is handed out: a tampered key or digest is a
-/// [`crate::federation::FederationError::CorruptRow`], never a key to fetch or
+/// [`crate::pool::CatalogError::CorruptRow`], never a key to fetch or
 /// delete from.
 pub(super) fn read_pieces(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<PieceRow>> {
     let mut statement = conn.prepare(

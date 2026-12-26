@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use rusqlite::params;
 use s3drive_catalog::pool::{
-    Checksum, ChunkEncoding, ChunkId, ChunksError, FederationError, NewChunk, NewPiece, PieceRole,
+    CatalogError, Checksum, ChunkEncoding, ChunkId, ChunksError, NewChunk, NewPiece, PieceRole,
     PieceState, PieceStateMark, PieceSwap, PoolCatalog, PoolMeta, chunk_get, chunk_insert,
     chunk_mark_ready, member_piece_bytes, piece_delete_confirmed, piece_mark_state,
     piece_swap_member, piece_upsert, pieces_of_chunk,
@@ -60,7 +60,7 @@ impl Fixture {
                              'healthy', 'attached', NULL, ?5, NULL)",
                         params![id, endpoint, prefix, domain, added],
                     )?;
-                    Ok::<_, FederationError>(())
+                    Ok::<_, CatalogError>(())
                 })
                 .unwrap();
         }
@@ -728,7 +728,7 @@ fn marked_state_updates_etag_size_and_stamp_without_moving_the_ledger() {
                 piece_mark_state(tx, bad)
             })
             .unwrap_err(),
-        ChunksError::Catalog(FederationError::InvalidKey { .. })
+        ChunksError::Catalog(CatalogError::InvalidKey { .. })
     ));
 }
 
@@ -789,7 +789,7 @@ fn confirmed_delete_drops_the_row_and_its_bytes_and_is_idempotent() {
         f.catalog
             .write_immediate(|tx| piece_delete_confirmed(tx, &chunk_id(1), 0, "BAD"))
             .unwrap_err(),
-        ChunksError::Catalog(FederationError::InvalidMemberId { .. })
+        ChunksError::Catalog(CatalogError::InvalidMemberId { .. })
     ));
 }
 

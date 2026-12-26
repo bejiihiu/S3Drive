@@ -13,12 +13,12 @@ use rusqlite::{Connection, Transaction, params};
 
 use super::ChunksError;
 use super::read_pieces;
-use crate::federation::ledger::adjust_indexed_in;
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::ledger::adjust_indexed as adjust_indexed_in;
+use crate::pool::model::shown;
 use crate::pool::model::{
     ChunkEncoding, ChunkId, ChunkRow, MAX_CHUNK_BYTES, PieceRow, validate_member_id,
 };
+use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// The bytes one piece row of `chunk` accounts for.
 #[must_use]
@@ -92,12 +92,12 @@ fn adjust_deltas(
 ///
 /// Raw rows count `chunks.size`, EC shard rows count `shard_size_for(size)`.
 /// A member with no pieces answers `0`; a row whose chunk id, size or encoding
-/// cannot be read is a loud [`FederationError::CorruptRow`].
+/// cannot be read is a loud [`CatalogError::CorruptRow`].
 ///
 /// # Errors
 ///
-/// [`FederationError::InvalidMemberId`] for an id the pool cannot spell,
-/// sqlite failures, or [`FederationError::CorruptRow`] for a row this build
+/// [`CatalogError::InvalidMemberId`] for an id the pool cannot spell,
+/// sqlite failures, or [`CatalogError::CorruptRow`] for a row this build
 /// cannot interpret.
 pub fn member_piece_bytes(conn: &Connection, member: &str) -> CatalogResult<u64> {
     validate_member_id(member)?;
@@ -111,19 +111,19 @@ pub fn member_piece_bytes(conn: &Connection, member: &str) -> CatalogResult<u64>
     let mut total: u64 = 0;
     while let Some(row) = rows.next()? {
         let raw_id: String = row.get(0)?;
-        ChunkId::parse(&raw_id).map_err(|error| FederationError::CorruptRow {
+        ChunkId::parse(&raw_id).map_err(|error| CatalogError::CorruptRow {
             table: "chunk_pieces",
             id: shown(&raw_id),
             reason: error.to_string(),
         })?;
         let raw_size: i64 = row.get(1)?;
-        let size = u64::try_from(raw_size).map_err(|_| FederationError::CorruptRow {
+        let size = u64::try_from(raw_size).map_err(|_| CatalogError::CorruptRow {
             table: "chunks",
             id: shown(&raw_id),
             reason: format!("negative size {raw_size}"),
         })?;
         if size == 0 || size > MAX_CHUNK_BYTES {
-            return Err(FederationError::CorruptRow {
+            return Err(CatalogError::CorruptRow {
                 table: "chunks",
                 id: shown(&raw_id),
                 reason: format!("size {size} is outside 1..={MAX_CHUNK_BYTES}"),
@@ -131,7 +131,7 @@ pub fn member_piece_bytes(conn: &Connection, member: &str) -> CatalogResult<u64>
         }
         let encoding_text: String = row.get(2)?;
         let encoding =
-            ChunkEncoding::from_db(&encoding_text).ok_or_else(|| FederationError::CorruptRow {
+            ChunkEncoding::from_db(&encoding_text).ok_or_else(|| CatalogError::CorruptRow {
                 table: "chunks",
                 id: shown(&raw_id),
                 reason: format!("unknown encoding {encoding_text:?}"),
@@ -142,7 +142,7 @@ pub fn member_piece_bytes(conn: &Connection, member: &str) -> CatalogResult<u64>
         };
         total = total
             .checked_add(bytes)
-            .ok_or_else(|| FederationError::CorruptRow {
+            .ok_or_else(|| CatalogError::CorruptRow {
                 table: "chunk_pieces",
                 id: shown(member),
                 reason: "piece bytes do not fit u64".to_owned(),

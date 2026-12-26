@@ -24,35 +24,20 @@
 //! ids (the data objects are keyed by them) and refusing to guess when the
 //! snapshot and the per-entry records disagree.
 //!
-//! ## The pool catalog: object identity -> physical locations ([`federation`])
+//! ## The chunk catalog: the pool catalog of schema v3 ([`pool`])
 //!
 //! A storage pool is several buckets seen as one volume, so the map from a pool
-//! object to the copies of its bytes is shared by every mount of that pool and
-//! outlives them. It gets its own SQLite file and its own schema:
-//! [`federation::PoolCatalog`]. Nothing here reuses the mount's index, and the
-//! discovery / mirror side above is untouched by it.
-//!
-//! ## The chunk catalog: rows and vocabulary of schema v3 ([`pool`])
-//!
-//! Schema v3 adds the chunk model (chunk files, generations, refs, chunks,
-//! pieces, the piece journal, transactions, uploads, snapshots, GC candidates)
-//! additively next to the whole-object tables. [`pool::model`] holds one row
-//! mapper per chunk table and the enum spellings; the chunk statements land on
-//! top of it and ride the same [`federation::PoolCatalog`] doors, never a second
-//! connection or open path.
+//! file to its chunks and the pieces of their bytes is shared by every mount of
+//! that pool and outlives them. It gets its own SQLite file and its own schema:
+//! [`pool::PoolCatalog`], chunk-only since schema v3. [`pool::model`] holds one
+//! row mapper per table and the enum spellings; the statement modules land on
+//! top of it.
 //!
 //! ## Adopting catalog keys into a pool's index ([`pool_index`])
 //!
-//! A pool mount's tree is its own index, and a managed entry names its data
-//! object by entry id; the catalog knows objects by key, and an imported,
-//! attached or restored object keeps the member's name. [`pool_index`] bridges
-//! the two: [`adopt_object`] creates an index entry bound to an existing catalog
-//! key (`entries.object_key` holds that key; managed mode only, never under the
-//! service prefix), and [`rebuild_pool_index`] walks the catalog in bounded,
-//! cancellable pages and adopts what the index does not know yet. A path the
-//! index already holds for a different key is a counted conflict, never an
-//! overwrite. Files created through the mount still get id-shaped keys — read
-//! the module doc for why that needs no second path-to-key rule.
+//! A pool mount's tree is its own index; [`pool_index`] walks live
+//! `chunk_files` rows and adopts foreign keys at their logical paths or refreshes
+//! managed entries from the chunk catalog's size and revision.
 //!
 //! ## what this crate is not
 //!
@@ -62,7 +47,7 @@
 //!   the whole bucket" is a decision with a bill attached;
 //! - no rewriting of existing entries: a rebuild imports what the index does
 //!   not know yet and leaves the rest alone;
-//! - no placement or rebalancing: [`federation`] stores what those crates decide,
+//! - no placement or rebalancing: [`pool`] stores what those crates decide,
 //!   it does not decide for them.
 
 #![warn(missing_docs)]
@@ -70,7 +55,6 @@
 pub mod discovery;
 mod entry;
 pub mod error;
-pub mod federation;
 pub mod legacy_v2;
 pub mod mirror;
 pub mod pool;
@@ -81,6 +65,7 @@ pub use discovery::{RebuildOptions, RebuildProgress, RebuildReport, rebuild};
 pub use entry::{CATALOG_FORMAT_VERSION, CatalogEntry, CatalogSnapshot, SNAPSHOT_FORMAT_VERSION};
 pub use error::{CatalogError, Result};
 pub use mirror::CatalogMirror;
+pub use pool::{PoolCatalog, PoolMeta};
 pub use pool_index::{
     AdoptOutcome, AdoptResult, CatalogObject, PoolRebuildOptions, PoolRebuildProgress,
     PoolRebuildReport, adopt_object, rebuild_pool_index,

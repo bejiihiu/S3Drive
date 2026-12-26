@@ -487,14 +487,14 @@ fn an_intent_recovery_cannot_act_on_is_refused_before_the_insert() {
         .destination_physical("k");
     assert!(matches!(
         bad_member.validate().unwrap_err(),
-        JournalError::Catalog(s3drive_catalog::pool::FederationError::InvalidMemberId { .. })
+        JournalError::Catalog(s3drive_catalog::pool::CatalogError::InvalidMemberId { .. })
     ));
     let bad_key = NewPieceIntent::new(PieceOp::WritePiece, chunk(CHUNK_A), 0, 10, checksum())
         .destination("aws")
         .destination_physical("bad\nkey");
     assert!(matches!(
         bad_key.validate().unwrap_err(),
-        JournalError::Catalog(s3drive_catalog::pool::FederationError::InvalidKey { .. })
+        JournalError::Catalog(s3drive_catalog::pool::CatalogError::InvalidKey { .. })
     ));
 
     // none of the refusals wrote a row

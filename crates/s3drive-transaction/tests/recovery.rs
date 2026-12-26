@@ -195,9 +195,9 @@ impl World {
             self.catalog
                 .write_immediate(|tx| -> Result<(), TxnError> {
                     tx.execute(
-                        "INSERT INTO reservations(id, member_id, object_key, chunk_id, piece_index,
+                        "INSERT INTO reservations(id, member_id, chunk_id, piece_index,
                                 seq, bytes, created_at_ms, touched_at_ms)
-                         VALUES (?1, ?2, '', ?3, ?4, NULL, ?5, ?6, ?6)",
+                         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?6)",
                         rusqlite::params![
                             format!("res-{seq}"),
                             member,

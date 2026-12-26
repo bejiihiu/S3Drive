@@ -8,11 +8,11 @@ use super::read::{chunk_row_of, file_get, refs_of_generation};
 use super::{
     CommitOutcome, FileTombstone, FilesError, GenerationCommit, TombstoneOutcome, file_revision,
 };
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result as CatalogResult};
+use crate::pool::model::shown;
 use crate::pool::model::{
     ChunkRefRow, FileRef, FileState, validate_file_key, validate_hex64, validate_key,
 };
+use crate::pool::{CatalogError, Result as CatalogResult};
 use std::collections::HashSet;
 
 /// Record one committed generation in one transaction: the file head, the
@@ -434,7 +434,7 @@ fn bump_seq(tx: &Transaction<'_>, now_ms: i64) -> CatalogResult<u64> {
         params![now_ms],
     )?;
     if changed == 0 {
-        return Err(FederationError::CorruptRow {
+        return Err(CatalogError::CorruptRow {
             table: "pool_state",
             id: "1".to_owned(),
             reason: "the row is missing".to_owned(),
@@ -448,7 +448,7 @@ fn read_seq(conn: &rusqlite::Connection) -> CatalogResult<u64> {
     let stored: i64 = conn.query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
         row.get(0)
     })?;
-    u64::try_from(stored).map_err(|_| FederationError::CorruptRow {
+    u64::try_from(stored).map_err(|_| CatalogError::CorruptRow {
         table: "pool_state",
         id: "1".to_owned(),
         reason: format!("seq does not fit u64: {stored}"),

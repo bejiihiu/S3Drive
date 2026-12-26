@@ -8,7 +8,7 @@ use super::ledger::{member_piece_map, reconcile_after};
 use super::{
     ChunksError, NewPiece, PieceStateMark, PieceSwap, fits, read_chunk, read_pieces, require_member,
 };
-use crate::federation::Result as CatalogResult;
+use crate::pool::Result as CatalogResult;
 use crate::pool::model::{
     ChunkEncoding, ChunkId, ChunkRow, ENDPOINT_FINGERPRINT_PREFIX, KEY_DIGEST_PREFIX,
     MAX_PIECE_INDEX, PieceRole, PieceRow, PieceState, validate_canonical_piece_key,
@@ -23,7 +23,7 @@ use crate::pool::model::{
 ///
 /// # Errors
 ///
-/// sqlite failures, or [`crate::federation::FederationError::CorruptRow`] for a
+/// sqlite failures, or [`crate::pool::CatalogError::CorruptRow`] for a
 /// row this build cannot interpret.
 pub fn pieces_of_chunk(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<PieceRow>> {
     read_pieces(conn, id)
@@ -45,9 +45,8 @@ pub fn pieces_of_chunk(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<Pie
 ///
 /// # Errors
 ///
-/// as above, plus [`ChunksError::Ledger`] when the ledger refuses the delta and
-/// [`ChunksError::Catalog`] for sqlite failures or a key the catalog cannot
-/// hold.
+/// as above, plus [`ChunksError::Catalog`] when the ledger refuses the delta, a
+/// sqlite failure or a key the catalog cannot hold.
 pub fn piece_upsert(
     tx: &mut Transaction<'_>,
     piece: NewPiece,
@@ -237,7 +236,7 @@ pub fn piece_mark_state(
 /// # Errors
 ///
 /// [`ChunksError::InvalidPiece`] for an index above 5 or a bad member id,
-/// [`ChunksError::Ledger`] when the ledger refuses the delta, and
+/// [`ChunksError::Catalog`] when the ledger refuses the delta, and
 /// [`ChunksError::Catalog`] for sqlite failures.
 pub fn piece_delete_confirmed(
     tx: &mut Transaction<'_>,
@@ -407,7 +406,7 @@ pub(super) fn validate_rows(
             &row.key_digest,
             &row.endpoint_fingerprint,
         )
-        .map_err(|error| crate::federation::FederationError::CorruptRow {
+        .map_err(|error| crate::pool::CatalogError::CorruptRow {
             table: "chunk_pieces",
             id: format!("{}/{}", row.chunk_id, row.piece_index),
             reason: error.to_string(),
@@ -456,7 +455,7 @@ fn pool_name(conn: &rusqlite::Connection) -> std::result::Result<String, ChunksE
         })
         .optional()?;
     name.ok_or_else(|| {
-        ChunksError::Catalog(crate::federation::FederationError::CorruptRow {
+        ChunksError::Catalog(crate::pool::CatalogError::CorruptRow {
             table: "pool_state",
             id: "1".to_owned(),
             reason: "the row is missing".to_owned(),

@@ -20,7 +20,7 @@ pub enum AnalyticsError {
     /// The catalog read a row this build cannot interpret (a bad enum spelling, a
     /// sign error, an unparseable checksum).
     #[error("catalog row: {0}")]
-    Catalog(#[from] s3drive_catalog::federation::FederationError),
+    Catalog(#[from] s3drive_catalog::pool::CatalogError),
     /// Two figures that answer different questions were about to be added.
     ///
     /// The refusal exists so that "our ledger says 10 GiB" and "the provider bills
