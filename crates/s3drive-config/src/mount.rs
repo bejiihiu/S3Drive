@@ -22,6 +22,15 @@ pub const MAX_PART_CONCURRENCY: u32 = 16;
 /// useless enough that the number is almost certainly a typo.
 pub const MIN_VOLUME_SIZE_BYTES: u64 = 1024 * 1024;
 
+/// What the wizard shows for an empty prefix, so the prefix screen is never
+/// blank. It is a label, never a key prefix: the wizard turns it back into the
+/// empty string, and a document that carries the literal text is refused.
+pub const BUCKET_ROOT_PLACEHOLDER: &str = "(bucket root)";
+
+/// Sensible default key prefix for a managed mount, which cannot live at the
+/// bucket root: its metadata sits under this named prefix.
+pub const DEFAULT_MANAGED_PREFIX: &str = "s3drive";
+
 /// Largest object a volume can commit at this part size.
 ///
 /// Providers stop at part number 10 000, so `part_size * 10000` is the
@@ -552,7 +561,52 @@ impl MountConfig {
         self.validate_credentials(&field)?;
         self.validate_namespace(&field)?;
         self.validate_consistency(&field)?;
+        self.validate_prefix_mode(&field)?;
         self.validate_pins(&field)?;
+        Ok(())
+    }
+
+    /// The prefix has to be usable in the namespace the mount runs. Both modes
+    /// validate the prefix with the same rules the namespace mapper applies
+    /// when a volume is built; managed additionally cannot be the bucket root,
+    /// because it keeps its metadata under a named prefix. Doing this here is
+    /// what lets `s3drive config validate` catch a document that would fail at
+    /// mount with "not a usable service prefix".
+    fn validate_prefix_mode(&self, field: &impl Fn(&str) -> String) -> Result<(), ConfigError> {
+        match self.namespace {
+            NamespaceMode::Native => {
+                s3drive_namespace::NativeConfig::new(&self.prefix).map_err(|error| {
+                    ConfigError::invalid(
+                        field("prefix"),
+                        format!(
+                            "prefix {:?} is not a usable native prefix: {error}",
+                            self.prefix
+                        ),
+                    )
+                })?;
+            }
+            NamespaceMode::Managed => {
+                if self.prefix.is_empty() {
+                    return Err(ConfigError::invalid(
+                        field("prefix"),
+                        format!(
+                            "namespace = \"managed\" keeps its metadata in a named key prefix, \
+                             so it needs a non-empty prefix (for example \"{DEFAULT_MANAGED_PREFIX}\"); \
+                             give one or use namespace = \"native\" to mount the bucket root"
+                        ),
+                    ));
+                }
+                s3drive_namespace::ManagedConfig::new(&self.prefix).map_err(|error| {
+                    ConfigError::invalid(
+                        field("prefix"),
+                        format!(
+                            "prefix {:?} is not a usable managed service prefix: {error}",
+                            self.prefix
+                        ),
+                    )
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -701,8 +755,22 @@ impl MountConfig {
 }
 
 fn validate_prefix(prefix: &str) -> Result<(), String> {
-    if prefix.starts_with('/') || prefix.starts_with('\\') || prefix.contains('\0') {
-        return Err(format!("prefix {prefix:?} must be relative and NUL-free"));
+    if prefix.trim() == BUCKET_ROOT_PLACEHOLDER {
+        return Err(format!(
+            "prefix {prefix:?} is the wizard's label for the bucket root, not a key prefix; \
+             write prefix = \"\" for the bucket root or name a real prefix"
+        ));
+    }
+    if prefix.starts_with('/') || prefix.starts_with('\\') {
+        return Err(format!("prefix {prefix:?} must be relative"));
+    }
+    if prefix.chars().any(char::is_control) {
+        return Err(format!(
+            "prefix {prefix:?} must not contain control characters"
+        ));
+    }
+    if prefix.chars().any(char::is_whitespace) {
+        return Err(format!("prefix {prefix:?} must not contain whitespace"));
     }
     if prefix.split('/').any(|segment| segment == "..") {
         return Err(format!("prefix {prefix:?} must not contain '..' segments"));
@@ -930,6 +998,12 @@ mod tests {
         mount.prefix = "a/../b".to_owned();
         assert!(mount.validate("m").is_err());
         mount = valid_mount();
+        mount.prefix = BUCKET_ROOT_PLACEHOLDER.to_owned();
+        assert!(mount.validate("m").is_err());
+        mount = valid_mount();
+        mount.prefix = "my folder".to_owned();
+        assert!(mount.validate("m").is_err());
+        mount = valid_mount();
         mount.drive_letter = "S".to_owned();
         assert!(mount.validate("m").is_err());
         mount = valid_mount();
@@ -944,6 +1018,47 @@ mod tests {
         mount = valid_mount();
         mount.retry.max_backoff_ms = 1;
         assert!(mount.validate("m").is_err());
+    }
+
+    /// Managed keeps its metadata in a named prefix, so an empty one (the
+    /// bucket root) is not a mount it can build: the mount path refused it with
+    /// "empty path: a non-root path was required". The config layer now refuses
+    /// it at validation, naming the field, and native still allows the root.
+    #[test]
+    fn managed_refuses_the_bucket_root_and_native_allows_it() {
+        let mut managed = valid_mount();
+        managed.prefix = String::new();
+        let error = managed.validate("m").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("mounts.m.prefix"), "{text}");
+        assert!(text.contains("managed"), "{text}");
+        assert!(text.contains("named key prefix"), "{text}");
+        assert!(text.contains("native"), "{text}");
+        assert!(text.contains(DEFAULT_MANAGED_PREFIX), "{text}");
+
+        // the suggested default validates and reaches the document
+        managed.prefix = DEFAULT_MANAGED_PREFIX.to_owned();
+        managed.validate("m").unwrap();
+        let parsed = crate::Config::from_toml_str(
+            "[mounts.m]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+             prefix = \"s3drive\"\nnamespace = \"managed\"\nconsistency = \"exclusive\"\n\
+             [mounts.m.capabilities]\nconditional_writes = \"confirmed\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.mounts["m"].prefix, "s3drive");
+
+        // native may sit at the bucket root, and its prefix rules are the
+        // namespace's own (a doubled separator is not a native prefix)
+        let mut native = valid_mount();
+        native.namespace = NamespaceMode::Native;
+        native.consistency = ConsistencyMode::Optimistic;
+        native.capabilities = CapabilitiesConfig::default();
+        native.prefix = String::new();
+        native.validate("m").unwrap();
+        native.prefix = "a//b".to_owned();
+        let error = native.validate("m").unwrap_err();
+        assert!(error.to_string().contains("mounts.m.prefix"), "{error}");
+        assert!(error.to_string().contains("native prefix"), "{error}");
     }
 
     #[test]

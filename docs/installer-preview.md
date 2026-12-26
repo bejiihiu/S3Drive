@@ -86,9 +86,9 @@ Install  1/14
   > Endpoint         
     Region           auto
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -113,9 +113,9 @@ Install  1/14
   > Endpoint         
     Region           auto
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -141,9 +141,9 @@ Install  2/14
     Endpoint         https://account.r2.cloudflarestorage.com
   > Region           auto
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -169,9 +169,9 @@ Install  3/14
     Endpoint         https://account.r2.cloudflarestorage.com
     Region           auto
   > Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -196,9 +196,9 @@ Install  4/14
     Endpoint         https://account.r2.cloudflarestorage.com
     Region           auto
     Bucket           my-bucket
-  > Prefix           (bucket root)
+  > Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -208,9 +208,9 @@ Install  4/14
     Autostart        logon-task
     Telemetry        info
   
-  Prefix: (bucket root)
+  Prefix: s3drive
 
-  Prefix: key prefix inside the bucket; empty means the bucket root
+  Prefix: key prefix inside the bucket; managed needs a name, native may be empty (bucket root)
   Enter keeps the value shown, or q to go back
 ```
 
@@ -226,7 +226,7 @@ Install  5/14
     Bucket           my-bucket
     Prefix           workspace
   > Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -254,7 +254,7 @@ Install  6/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-  > Namespace        managed
+  > Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -267,7 +267,7 @@ Install  6/14
     1. native
   > 2. managed
 
-  Namespace: managed keeps S3Drive metadata in the bucket, native shows keys as they are
+  Namespace: managed keeps S3Drive metadata in the bucket (one writer per bucket), native shows keys as they are (several writers allowed)
   up/down moves, Enter picks, q quits
 ```
 
@@ -283,7 +283,7 @@ Install  7/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
   > Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -311,7 +311,7 @@ Install  8/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
   > Cache size       10 GiB
     Cache mode       standard
@@ -339,7 +339,7 @@ Install  9/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
   > Cache mode       standard
@@ -370,7 +370,7 @@ Install  10/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -398,7 +398,7 @@ Install  11/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -426,7 +426,7 @@ Install  12/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -454,7 +454,7 @@ Install  13/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -484,7 +484,7 @@ Install  14/14
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -581,6 +581,7 @@ Ready to go
   Drive letter   S:
   Mount name     default
   Namespace      managed
+  Writers        readonly
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        128 MiB parts, 2 at a time
   Retries        5
@@ -610,6 +611,7 @@ Ready to go
   Drive letter   S:
   Mount name     default
   Namespace      managed
+  Writers        readonly
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        128 MiB parts, 2 at a time
   Retries        5
@@ -632,7 +634,7 @@ S3Drive Setup 0.1.0
 
 Installing
 
-  copying the binary and writing the configuration
+  copying the binary and the WinFsp runtime, writing the configuration
   storing the keys and registering the autostart
   starting the mount
 
@@ -646,7 +648,9 @@ S3Drive Setup 0.1.0
 
 Installed
 
+  ok   data directory C:\ProgramData\S3Drive was already there; SYSTEM and Administrators only and the user who mounts can read or write it (C:\ProgramData\S3Drive, C:\ProgramData\S3Drive\bin, C:\ProgramData\S3Drive\credentials)
   ok   binary       installed at C:\ProgramData\S3Drive\bin\s3drive.exe
+  ok   winfsp runtime C:\ProgramData\S3Drive\bin\winfsp-x64.dll (copied from the installed WinFsp runtime)
   ok   config       C:\ProgramData\S3Drive\config.toml
   ok   credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   ok   manifest     C:\ProgramData\S3Drive\install-manifest.toml
@@ -665,7 +669,7 @@ S3Drive Setup 0.1.0
 
 Repairing
 
-  checking the binary, the configuration and the keys
+  checking the binary, the WinFsp runtime, the configuration and the keys
   putting back the autostart if it went missing
 
   this runs on its own; the result follows
@@ -679,6 +683,7 @@ S3Drive Setup 0.1.0
 Repair
 
   fix  binary       was missing, restored at C:\ProgramData\S3Drive\bin\s3drive.exe
+  ok   winfsp runtime C:\ProgramData\S3Drive\bin\winfsp-x64.dll
   FAIL config       invalid TOML configuration: TOML parse error at line 1, column 6
   |
 1 | this is not a configuration
@@ -704,9 +709,9 @@ Change the configuration  1/14
   > Endpoint         https://account.r2.cloudflarestorage.com
     Region           auto
     Bucket           my-bucket
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (readonly)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -838,6 +843,7 @@ Uninstalled
   skip cache        kept
   ok   manifest     removed
   ok   binary       removed
+  ok   winfsp runtime removed the copy from bin
 
   press Enter to close
 ```

@@ -371,6 +371,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
+    /// The gap an interrupted install left: the manifest says logon-task but the
+    /// scheduler has no task. Repair has to notice the claim without the task
+    /// and create it, even from a non-elevated console whose scheduler refuses
+    /// `/RL HIGHEST`.
+    #[test]
+    fn a_manifest_claiming_the_logon_task_without_one_is_detected_and_fixed() {
+        let (_dir, layout, source, _host) = installed("repair-task-gap", AutostartMode::LogonTask);
+        let manifest = Manifest::load(&layout.manifest()).unwrap();
+        assert_eq!(manifest.autostart_mode(), AutostartMode::LogonTask);
+        let host = Arc::new(FakeHost::new().refusing_highest());
+        assert!(
+            !*host.task_present.lock().unwrap(),
+            "no task on the machine"
+        );
+        let ctx = context(&layout, &source, &host, false);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("logon task"), Some(State::Repaired));
+        assert!(*host.task_present.lock().unwrap());
+        let create = host
+            .calls()
+            .into_iter()
+            .find(|(program, args)| {
+                program == "schtasks.exe" && args.first().map(String::as_str) == Some("/Create")
+            })
+            .unwrap();
+        assert!(!create.1.iter().any(|arg| arg == "/RL"), "{:?}", create.1);
+        assert_eq!(
+            Manifest::load(&layout.manifest()).unwrap().autostart_mode(),
+            AutostartMode::LogonTask
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// An existing document with managed + empty prefix used to pass validation
+    /// and only failed at mount. Repair reports it against the config step,
+    /// naming the field, instead of pretending the config is fine.
+    #[test]
+    fn a_managed_mount_with_an_empty_prefix_is_reported_not_mounted() {
+        let (_dir, layout, source, host) =
+            installed("repair-managed-prefix", AutostartMode::LogonTask);
+        let config_text = std::fs::read_to_string(layout.config()).unwrap();
+        let broken = config_text.replace("prefix = \"s3drive\"", "prefix = \"\"");
+        assert_ne!(
+            broken, config_text,
+            "the sample install is managed + s3drive"
+        );
+        std::fs::write(layout.config(), broken).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("config"), Some(State::Failed));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "config")
+            .unwrap();
+        assert!(
+            line.detail.contains("mounts.default.prefix"),
+            "{}",
+            line.detail
+        );
+        assert!(line.detail.contains("managed"), "{}", line.detail);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
     #[test]
     fn a_broken_config_is_reported_not_guessed() {
         let (_dir, layout, source, host) = installed("repair-config", AutostartMode::LogonTask);
@@ -413,6 +479,16 @@ mod tests {
             .find(|line| line.name == "logon task")
             .unwrap();
         assert!(line.detail.contains("administrator"), "{}", line.detail);
+        assert!(
+            line.detail.contains("keys are installed"),
+            "{}",
+            line.detail
+        );
+        assert!(
+            line.detail.contains("logon task does not exist"),
+            "{}",
+            line.detail
+        );
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

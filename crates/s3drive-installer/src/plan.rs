@@ -9,7 +9,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use s3drive_config::mount::{MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES};
+use s3drive_config::mount::{
+    BUCKET_ROOT_PLACEHOLDER, DEFAULT_MANAGED_PREFIX, MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES,
+};
 use s3drive_config::root::{CacheConfig, GlobalConfig};
 use s3drive_config::{
     ByteSize, CacheMode, CapabilitiesConfig, CapabilityState, Config, ConsistencyMode, MountConfig,
@@ -179,7 +181,9 @@ impl InstallPlan {
             endpoint: String::new(),
             region: "auto".to_owned(),
             bucket: String::new(),
-            prefix: String::new(),
+            // managed is the default namespace and cannot live at the bucket
+            // root; native clears this to the empty string for the root
+            prefix: DEFAULT_MANAGED_PREFIX.to_owned(),
             drive_letter: "S:".to_owned(),
             namespace: NamespaceMode::Managed,
             consistency: ConsistencyMode::Exclusive,
@@ -203,7 +207,7 @@ impl InstallPlan {
         parse_endpoint(&self.endpoint)?;
         parse_region(&self.region)?;
         parse_bucket(&self.bucket)?;
-        parse_prefix(&self.prefix)?;
+        self.normalized_prefix()?;
         parse_drive_letter(&self.drive_letter)?;
         if self.cache_dir.as_os_str().is_empty() {
             return Err(InstallerError::invalid("cache folder", "must not be empty"));
@@ -327,13 +331,34 @@ impl InstallPlan {
         }
     }
 
+    /// The prefix the document will carry, after normalizing the wizard's
+    /// display label back to the empty string. Managed keeps its metadata in a
+    /// named prefix and cannot be the bucket root: say so on the prefix field,
+    /// like the config layer does, instead of letting a blank answer travel
+    /// all the way to a mount that refuses to start.
+    fn normalized_prefix(&self) -> Result<String, InstallerError> {
+        let prefix = parse_prefix(&self.prefix)?;
+        if self.namespace == NamespaceMode::Managed && prefix.is_empty() {
+            return Err(InstallerError::invalid(
+                "prefix",
+                format!(
+                    "managed keeps its metadata in a named prefix; give one (for example \
+                     \"{DEFAULT_MANAGED_PREFIX}\") or pick the native namespace, which mounts \
+                     the bucket root"
+                ),
+            ));
+        }
+        Ok(prefix)
+    }
+
     /// The TOML document, in the shape the service and the CLI already read.
     pub fn to_config(&self) -> Result<Config, InstallerError> {
+        let prefix = self.normalized_prefix()?;
         let mount = MountConfig {
             endpoint: self.endpoint.clone(),
             region: self.region.clone(),
             bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
+            prefix,
             // an install that just wrote the document means the mount to come
             // up at logon
             enabled: true,
@@ -430,7 +455,7 @@ impl InstallPlan {
             (
                 "Prefix".to_owned(),
                 if self.prefix.is_empty() {
-                    "(bucket root)".to_owned()
+                    BUCKET_ROOT_PLACEHOLDER.to_owned()
                 } else {
                     self.prefix.clone()
                 },
@@ -581,10 +606,32 @@ pub fn parse_bucket(value: &str) -> Result<String, InstallerError> {
 }
 
 /// Prefix may be empty (bucket root), otherwise a relative key path.
+///
+/// The wizard shows [`BUCKET_ROOT_PLACEHOLDER`] when the prefix is empty and
+/// keeps the shown text when the answer is empty, so pasting that label back
+/// means "the bucket root", not a folder named after the placeholder: it is
+/// stored as the empty string. Whether the namespace allows an empty prefix is
+/// the config layer's call (managed needs a named prefix, native allows the
+/// root).
 pub fn parse_prefix(value: &str) -> Result<String, InstallerError> {
-    let trimmed = value.trim().trim_start_matches('/');
-    if trimmed.contains('\0') {
-        return Err(InstallerError::invalid("prefix", "must not contain NUL"));
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case(BUCKET_ROOT_PLACEHOLDER) {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(InstallerError::invalid(
+            "prefix",
+            "must be relative: drop the leading separator",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(InstallerError::invalid(
+            "prefix",
+            "must not contain control characters",
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(InstallerError::invalid("prefix", "must not contain spaces"));
     }
     if trimmed.split('/').any(|segment| segment == "..") {
         return Err(InstallerError::invalid(
@@ -1012,6 +1059,79 @@ mod tests {
             Err(InstallerError::InvalidField { field, .. }) => Some(field),
             other => panic!("expected a field error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_bucket_root_label_is_never_stored_as_a_prefix() {
+        assert_eq!(parse_prefix("").unwrap(), "");
+        assert_eq!(parse_prefix("(bucket root)").unwrap(), "");
+        assert_eq!(parse_prefix("  (BUCKET ROOT)  ").unwrap(), "");
+        assert_eq!(parse_prefix("photos").unwrap(), "photos");
+
+        for bad in [
+            "a/../b",
+            "/photos",
+            "\\photos",
+            "my photos",
+            "bad\tprefix",
+            "nul\0prefix",
+            "ctrl\x1fprefix",
+        ] {
+            match parse_prefix(bad) {
+                Err(InstallerError::InvalidField { field, .. }) => {
+                    assert_eq!(field, "prefix", "{bad:?}");
+                }
+                other => panic!("{bad:?} should be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// Managed keeps its metadata in a named prefix, so the bucket root is not
+    /// a mount it can build. The refusal names the field; the default the
+    /// wizard starts from and the native root both land in the written TOML.
+    #[test]
+    fn managed_needs_a_named_prefix_while_native_can_use_the_root() {
+        let mut managed = plan();
+        managed.prefix = String::new();
+        match managed.validate() {
+            Err(InstallerError::InvalidField { field, message }) => {
+                assert_eq!(field, "prefix");
+                assert!(message.contains("managed"), "{message}");
+                assert!(message.contains("named prefix"), "{message}");
+                assert!(message.contains("native"), "{message}");
+            }
+            other => panic!("expected a field error, got {other:?}"),
+        }
+
+        // the label the wizard shows for an empty prefix is the root, and for
+        // managed that is refused too
+        managed.prefix = "(bucket root)".to_owned();
+        assert_eq!(field_of(&managed), Some("prefix"));
+
+        // managed with the default name validates and reaches the document
+        let mut named = plan();
+        named.prefix = DEFAULT_MANAGED_PREFIX.to_owned();
+        named.validate().unwrap();
+        let text = named.to_config().unwrap().to_toml_string().unwrap();
+        let parsed = Config::from_toml_str(&text).unwrap();
+        assert_eq!(
+            parsed.mounts[DEFAULT_MOUNT_NAME].prefix,
+            DEFAULT_MANAGED_PREFIX
+        );
+
+        // native accepts the bucket root and writes the empty string, not the
+        // label it was typed as
+        let mut native = plan();
+        native.namespace = NamespaceMode::Native;
+        native.consistency = ConsistencyMode::Optimistic;
+        native.capabilities = CapabilitiesConfig::default();
+        native.prefix = "(bucket root)".to_owned();
+        native.validate().unwrap();
+        let text = native.to_config().unwrap().to_toml_string().unwrap();
+        assert!(text.contains("prefix = \"\""), "{text}");
+        assert!(!text.contains("(bucket root)"), "{text}");
+        let parsed = Config::from_toml_str(&text).unwrap();
+        assert_eq!(parsed.mounts[DEFAULT_MOUNT_NAME].prefix, "");
     }
 
     #[test]

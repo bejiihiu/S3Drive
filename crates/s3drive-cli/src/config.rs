@@ -114,6 +114,48 @@ namespace = "native"
         assert!(err.to_string().contains("endpoint"), "{err}");
     }
 
+    /// `s3drive config validate` has to catch the document that used to pass
+    /// validation and only fail at mount: managed keeps its metadata under a
+    /// named prefix, so an empty prefix is not a mount it can build.
+    #[test]
+    fn validate_rejects_a_managed_mount_with_an_empty_prefix() {
+        let empty = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "my-projects"
+prefix = ""
+namespace = "managed"
+consistency = "exclusive"
+
+[mounts.production.capabilities]
+conditional_writes = "confirmed"
+"#;
+        let (_dir, path) = write_temp("managed-empty-prefix", empty);
+        let err = validate_report(&path).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("mounts.production.prefix"), "{text}");
+        assert!(text.contains("managed"), "{text}");
+        assert!(text.contains("named key prefix"), "{text}");
+        assert!(text.contains("native"), "{text}");
+
+        let fixed = empty.replace("prefix = \"\"", "prefix = \"s3drive\"");
+        let (_dir, path) = write_temp("managed-named-prefix", &fixed);
+        let report = validate_report(&path).unwrap();
+        assert!(report.contains("is valid"), "{report}");
+
+        // native may sit at the bucket root
+        let native = r#"
+[mounts.production]
+endpoint = "https://s3.example.com"
+bucket = "my-projects"
+prefix = ""
+namespace = "native"
+"#;
+        let (_dir, path) = write_temp("native-root", native);
+        let report = validate_report(&path).unwrap();
+        assert!(report.contains("is valid"), "{report}");
+    }
+
     #[test]
     fn show_prints_toml_that_round_trips() {
         let (_dir, path) = write_temp("show", VALID);

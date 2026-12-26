@@ -21,8 +21,8 @@ pub use capability::{Addressing, CapabilitiesConfig, CapabilityState, checksum_b
 pub use edit::{render_capabilities_table, upsert_capabilities};
 pub use error::ConfigError;
 pub use mount::{
-    CacheMode, ConsistencyMode, DeadlineConfig, MountConfig, MultipartConfig, NamespaceMode,
-    OnConflict, RetryConfig,
+    BUCKET_ROOT_PLACEHOLDER, CacheMode, ConsistencyMode, DEFAULT_MANAGED_PREFIX, DeadlineConfig,
+    MountConfig, MultipartConfig, NamespaceMode, OnConflict, RetryConfig,
 };
 pub use pool::{
     CapacitySection, CostSection, MetadataSection, Micros, PlacementRuleSection, PlacementSection,

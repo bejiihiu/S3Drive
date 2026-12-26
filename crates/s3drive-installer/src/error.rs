@@ -43,8 +43,9 @@ pub enum InstallerError {
     NotInstalled { path: PathBuf },
 
     #[error(
-        "the Task Scheduler refused the logon task: {detail}. On a machine where on-logon tasks \
-         need elevation, rerun this setup as administrator"
+        "the Task Scheduler refused the logon task: {detail}. The binary, configuration and keys \
+         are installed, but the logon task does not exist. Run `s3drive setup install` from an \
+         administrator console to finish the install"
     )]
     LogonTask { detail: String },
 

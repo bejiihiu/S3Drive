@@ -126,7 +126,7 @@ impl Context {
     }
 
     pub fn autostart(&self) -> Autostart {
-        Autostart::new(MOUNT_TASK_NAME, Arc::clone(&self.runner))
+        Autostart::new(MOUNT_TASK_NAME, Arc::clone(&self.runner)).with_elevation(self.is_admin)
     }
 }
 
@@ -208,21 +208,32 @@ pub fn install_with(
     }
     // the manifest goes down before the autostart step: an autostart that the
     // machine refuses (no elevation) leaves a state repair can finish, instead
-    // of an install nobody can recognise.
-    Manifest::for_plan(plan, &ctx.layout).save(&ctx.layout.manifest())?;
+    // of an install nobody can recognise. If the autostart does fail, the
+    // manifest is rolled back to `none` before the error leaves -- it must not
+    // claim an autostart that does not exist.
+    let mut manifest = Manifest::for_plan(plan, &ctx.layout);
+    manifest.save(&ctx.layout.manifest())?;
     report.push(
         State::Done,
         "manifest",
         ctx.layout.manifest().display().to_string(),
     );
-    match plan.autostart {
-        AutostartMode::Service => start_service(ctx, &mut report)?,
-        AutostartMode::LogonTask => start_logon_task(ctx, &mut report)?,
-        AutostartMode::None => report.push(
-            State::Skipped,
-            "autostart",
-            "off; start the mount yourself with `s3drive mount --all`",
-        ),
+    let autostart_result = match plan.autostart {
+        AutostartMode::Service => start_service(ctx, &mut report),
+        AutostartMode::LogonTask => start_logon_task(ctx, &mut report),
+        AutostartMode::None => {
+            report.push(
+                State::Skipped,
+                "autostart",
+                "off; start the mount yourself with `s3drive mount --all`",
+            );
+            Ok(())
+        }
+    };
+    if let Err(error) = autostart_result {
+        manifest.autostart = AutostartMode::None.as_str().to_owned();
+        let _ = manifest.save(&ctx.layout.manifest());
+        return Err(error);
     }
     // a mode whose promise stops short of a drive says so in the report, not
     // only in the docs
@@ -711,9 +722,76 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("Task Scheduler"), "{text}");
         assert!(text.contains("administrator"), "{text}");
+        assert!(text.contains("keys are installed"), "{text}");
+        assert!(text.contains("logon task does not exist"), "{text}");
+        assert!(
+            text.contains("`s3drive setup install` from an administrator console"),
+            "{text}"
+        );
         // the binary, config and keys are already down: repair can finish this
         assert!(layout.config().is_file());
         assert!(layout.credentials().is_file());
+        // and the manifest does not claim an autostart that is not there
+        assert_eq!(
+            Manifest::load(&layout.manifest()).unwrap().autostart_mode(),
+            AutostartMode::None
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// A non-elevated setup cannot create an elevated task: the scheduler
+    /// answers access denied for `/RL HIGHEST`. The per-user logon task runs in
+    /// the user's own session without that request, so the install succeeds.
+    #[test]
+    fn a_non_elevated_logon_task_install_does_not_ask_for_highest() {
+        let (_dir, layout, source) = temp_layout("install-task-non-elevated");
+        let host = Arc::new(FakeHost::new().refusing_highest());
+        let ctx = context(&layout, &source, &host, false);
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert!(*host.task_present.lock().unwrap());
+        let creates: Vec<_> = host
+            .calls()
+            .into_iter()
+            .filter(|(program, args)| {
+                program == "schtasks.exe" && args.first().map(String::as_str) == Some("/Create")
+            })
+            .collect();
+        assert_eq!(creates.len(), 1);
+        assert!(
+            !creates[0].1.iter().any(|arg| arg == "/RL"),
+            "{:?}",
+            creates[0].1
+        );
+        assert_eq!(
+            Manifest::load(&layout.manifest()).unwrap().autostart_mode(),
+            AutostartMode::LogonTask
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// An elevated caller can still ask for the highest run level, which is
+    /// what the task used to request unconditionally.
+    #[test]
+    fn an_elevated_logon_task_install_still_requests_the_highest_run_level() {
+        let (_dir, layout, source) = temp_layout("install-task-elevated");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let create = host
+            .calls()
+            .into_iter()
+            .find(|(program, args)| {
+                program == "schtasks.exe" && args.first().map(String::as_str) == Some("/Create")
+            })
+            .unwrap();
+        let position = create
+            .1
+            .iter()
+            .position(|arg| arg == "/RL")
+            .expect("an elevated task still requests HIGHEST");
+        assert_eq!(create.1[position + 1], "HIGHEST");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

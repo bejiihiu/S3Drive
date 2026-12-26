@@ -29,6 +29,9 @@ pub struct FakeHost {
     pub refuse_tasks: bool,
     /// The scheduler accepts the task but will not start it now.
     pub refuse_run: bool,
+    /// The scheduler refuses `/RL HIGHEST` (a non-elevated caller asking for
+    /// the highest run level), the way Windows does with access denied.
+    pub refuse_highest: bool,
 }
 
 impl FakeHost {
@@ -55,6 +58,15 @@ impl FakeHost {
     pub fn refusing_run(self) -> Self {
         Self {
             refuse_run: true,
+            ..self
+        }
+    }
+
+    /// A machine where the scheduler refuses `/RL HIGHEST` from a
+    /// non-elevated caller.
+    pub fn refusing_highest(self) -> Self {
+        Self {
+            refuse_highest: true,
             ..self
         }
     }
@@ -110,7 +122,7 @@ impl CommandRunner for FakeHost {
         let verb = raw_args.first().map(String::as_str).unwrap_or_default();
         match program {
             "sc.exe" => self.sc(verb),
-            "schtasks.exe" => self.schtasks(verb),
+            "schtasks.exe" => self.schtasks(verb, raw_args),
             "icacls.exe" => Ok(if self.fail_acl {
                 failed("Access is denied.")
             } else {
@@ -167,12 +179,16 @@ impl FakeHost {
         })
     }
 
-    fn schtasks(&self, verb: &str) -> Result<CommandOutput, ServiceError> {
+    fn schtasks(&self, verb: &str, raw_args: &[String]) -> Result<CommandOutput, ServiceError> {
         let mut present = self.task_present.lock().expect("lock");
+        let asks_highest = raw_args
+            .windows(2)
+            .any(|pair| pair[0] == "/RL" && pair[1] == "HIGHEST");
         Ok(match verb {
             "/Query" if *present => ok("TaskName: S3Drive-Mount"),
             "/Query" => failed("ERROR: cannot find the file specified"),
             "/Create" if self.refuse_tasks => failed("ERROR: Access is denied."),
+            "/Create" if self.refuse_highest && asks_highest => failed("ERROR: Access is denied."),
             "/Create" => {
                 *present = true;
                 ok("SUCCESS")

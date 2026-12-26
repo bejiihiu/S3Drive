@@ -304,7 +304,7 @@ fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
     assert!(error.to_string().contains("mounts.work"), "{error}");
 
     let mut native = Config::from_toml_str(
-        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"a//b\"\n\
+        "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nprefix = \"workspace\"\n\
          namespace = \"native\"\n",
     )
     .unwrap()
@@ -312,6 +312,7 @@ fn a_prefix_the_namespace_refuses_is_a_configuration_message() {
     .remove("work")
     .unwrap();
     native.namespace = s3drive_config::NamespaceMode::Native;
+    native.prefix = "a//b".to_owned();
     let error = namespace_mode("work", &native).unwrap_err();
     assert!(error.to_string().contains("native prefix"), "{error}");
 }
