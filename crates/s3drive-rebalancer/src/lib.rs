@@ -31,6 +31,7 @@
 mod drain;
 mod error;
 mod r#move;
+mod observer;
 mod plan;
 mod throttle;
 mod view;
@@ -41,6 +42,7 @@ pub use r#move::{
     DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
     MoveOutcome, Verification, VerifyMode, execute_move,
 };
+pub use observer::{CallObserver, CallOutcome};
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,
     MoveRequest, RunLimit, SkipReason, plan_balance,

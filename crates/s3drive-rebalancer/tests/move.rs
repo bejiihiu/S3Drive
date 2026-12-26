@@ -27,12 +27,12 @@ use s3drive_federation::{
 };
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{
-    ConditionalWriteSupport, Endpoint, HostPolicy, MemberHealth, MemberId, MemberLifecycle,
-    MemberSet, MemberSpec, MetadataPolicy, Pool, PoolId, ProviderKind,
+    ConditionalWriteSupport, Endpoint, HealthOutcome, HostPolicy, MemberHealth, MemberId,
+    MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, Pool, PoolId, ProviderKind,
 };
 use s3drive_rebalancer::{
-    MoveCtx, MoveError, MoveKind, MoveOptions, MoveRequest, Throttle, ThrottleConfig, Verification,
-    VerifyMode, execute_move,
+    CallObserver, CallOutcome, MoveCtx, MoveError, MoveKind, MoveOptions, MoveRequest, Throttle,
+    ThrottleConfig, Verification, VerifyMode, execute_move,
 };
 use s3drive_storage::{
     BoxFuture, Capabilities, CompleteMultipartOutcome, CompleteMultipartRequest, CopyOutcome,
@@ -121,7 +121,7 @@ impl World {
         );
         let mut builder =
             FederatedStoreBuilder::new(self.pool.clone(), handle, capacity, placement);
-        let mut ctx = MoveCtx::new(Arc::clone(&shared), options);
+        let mut wired = Vec::new();
         for (id, store) in self.fleet.stores() {
             let store = wrap(&id, store);
             let spec = self
@@ -130,15 +130,47 @@ impl World {
                 .find(|spec| spec.id.as_str() == id)
                 .cloned()
                 .unwrap();
-            ctx = ctx.with_member(id.clone(), Arc::clone(&store));
+            wired.push((id, Arc::clone(&store)));
             builder = builder.member(spec, store);
+        }
+        let store = Arc::new(builder.build(OPENED).unwrap());
+        let mut ctx =
+            MoveCtx::new(Arc::clone(&shared), options).with_observer(Arc::new(StoreObserver {
+                store: Arc::clone(&store),
+            }));
+        for (id, store) in wired {
+            ctx = ctx.with_member(id, store);
         }
         Session {
             ctx,
-            store: builder.build(OPENED).unwrap(),
+            store,
             shared,
             fleet: Arc::clone(&self.fleet),
         }
+    }
+}
+
+/// The bridge the CLI wires: every call a move makes goes through the store's own
+/// `note_call` / `note_failure`, so the test checks the real tracker and catalog row.
+struct StoreObserver {
+    store: Arc<FederatedStore>,
+}
+
+impl CallObserver for StoreObserver {
+    fn observe<'a>(&'a self, member: &'a MemberId, outcome: CallOutcome<'a>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let now = now_ms();
+            match outcome {
+                CallOutcome::Answered { latency } => {
+                    self.store
+                        .note_call(member, HealthOutcome::Ok { latency }, now)
+                        .await;
+                }
+                CallOutcome::Failed(error) => {
+                    self.store.note_failure(member, error, now).await;
+                }
+            }
+        })
     }
 }
 
@@ -150,7 +182,7 @@ fn plain(_id: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
 /// One open connection to the pool, plus the executor context over it.
 struct Session {
     ctx: MoveCtx,
-    store: FederatedStore,
+    store: Arc<FederatedStore>,
     shared: Arc<Mutex<PoolCatalog>>,
     fleet: Arc<Fleet>,
 }
@@ -259,6 +291,21 @@ impl Session {
 
     fn is_reconciled(&self) -> bool {
         self.shared.lock().unwrap().reconcile().unwrap().is_clean()
+    }
+
+    /// A member's health as the catalog row spells it.
+    fn health(&self, member: &str) -> String {
+        let member = member.to_owned();
+        self.query(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            conn.query_row(
+                "SELECT health FROM members WHERE id = ?1",
+                [member],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+        })
     }
 
     /// Every write any member was asked to make for `key`, before and after a run.
@@ -1947,4 +1994,46 @@ async fn the_recovery_pass_ends_the_upload_a_crashed_move_left() {
     );
     assert_eq!(second.locations(BIG)[0].0, AWS);
     assert!(second.is_reconciled());
+}
+
+// ---------------------------------------------------------------------------
+// the mover feeds the same health mechanism the store does
+// ---------------------------------------------------------------------------
+
+/// A member that fails a move step is reported by the mover: the destination's put (and
+/// then its head on the retry) goes through the store's own tracker, and enough failed
+/// runs take its catalog row `offline` while the source that answered every read stays
+/// healthy.
+#[tokio::test]
+async fn the_mover_marks_a_member_that_failed_a_step() {
+    let world = World::new();
+    let session = world.session_with(reread(), plain);
+    let etag = session.seed(KEY, PAYLOAD);
+    let file = request(KEY, PAYLOAD, &etag);
+
+    session.member(R2).set_offline(true);
+    assert_eq!(session.health(R2), "healthy", "nobody measured it yet");
+
+    for _ in 0..25 {
+        let answer = execute_move(
+            &session.ctx,
+            &file,
+            MoveKind::Move,
+            &throttle(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(answer.is_err(), "the destination is down: {answer:?}");
+    }
+
+    assert_eq!(
+        session.health(R2),
+        "offline",
+        "the failed destination steps took its row offline"
+    );
+    assert_eq!(
+        session.health(AWS),
+        "healthy",
+        "the source answered every read, so its row did not move"
+    );
 }

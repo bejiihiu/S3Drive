@@ -48,6 +48,7 @@
 //! source before the destination is confirmed, at any stage.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -129,11 +130,13 @@ pub(super) async fn land(
     cancel: &CancellationToken,
 ) -> Result<Landed, StreamedFailure> {
     if resumed {
-        match ends
+        let started = Instant::now();
+        let answer = ends
             .destination
             .head(HeadRequest::new(ends.key.clone()), cancel.clone())
-            .await
-        {
+            .await;
+        ctx.observe(&ends.destination_id, started, &answer).await;
+        match answer {
             Ok(found) => {
                 costs.requests += 1;
                 if found.size != request.bytes {
@@ -217,7 +220,7 @@ pub(super) async fn land(
             if ended == Ended::GaveUp
                 && let Some(upload_id) = upload
             {
-                abort(ends, &upload_id, costs).await;
+                abort(ctx, ends, &upload_id, costs).await;
             }
             Err(StreamedFailure { error, ended })
         }
@@ -247,7 +250,7 @@ async fn stream(
     let mut adopted: Option<UploadId> = None;
     if resumed && let Some(raw) = journaled {
         match UploadId::new(raw.clone()) {
-            Ok(upload_id) => match list_parts(ends, &upload_id, costs, cancel).await {
+            Ok(upload_id) => match list_parts(ctx, ends, &upload_id, costs, cancel).await {
                 Ok(parts) => {
                     for part in parts {
                         held.insert(u64::from(part.part_number.get()), (part.size, part.etag));
@@ -278,7 +281,7 @@ async fn stream(
             upload_id
         }
         None => {
-            let created = create(ends, costs, cancel).await?;
+            let created = create(ctx, ends, costs, cancel).await?;
             // journal it before the first part: from here on a crash has something
             // to abort, and a resume has something to adopt
             *upload = Some(created.clone());
@@ -298,7 +301,7 @@ async fn stream(
         // read under the source's own etag: every byte is hashed, including the
         // ones the member already has, because the digest is of the object and a
         // crashed attempt left no per-part digest to reuse
-        let data = read_window(request, ends, throttle, offset, len, costs, cancel).await?;
+        let data = read_window(ctx, request, ends, throttle, offset, len, costs, cancel).await?;
         hasher.update(&data);
 
         let part_no = part_number(number)?;
@@ -312,6 +315,7 @@ async fn stream(
             continue;
         }
         let permit = charge(throttle, len, cancel).await?;
+        let started = Instant::now();
         let answer = ends
             .destination
             .upload_part(
@@ -320,6 +324,7 @@ async fn stream(
             )
             .await;
         drop(permit);
+        ctx.observe(&ends.destination_id, started, &answer).await;
         costs.requests += 1;
         match answer {
             Ok(uploaded) => {
@@ -360,10 +365,12 @@ async fn stream(
         condition: WriteCondition::CreateNew,
         checksum: None,
     };
+    let started = Instant::now();
     let answer = ends
         .destination
         .complete_multipart(complete, cancel.clone())
         .await;
+    ctx.observe(&ends.destination_id, started, &answer).await;
     costs.requests += 1;
     match answer {
         Ok(outcome) => {
@@ -397,10 +404,12 @@ async fn stream(
 /// value a multipart object carries is not the object's digest, so asking for one
 /// would only produce a number nothing can compare against.
 async fn create(
+    ctx: &MoveCtx,
     ends: &Ends,
     costs: &mut Costs,
     cancel: &CancellationToken,
 ) -> Result<UploadId, MoveError> {
+    let started = Instant::now();
     let answer = ends
         .destination
         .create_multipart(
@@ -408,6 +417,7 @@ async fn create(
             cancel.clone(),
         )
         .await;
+    ctx.observe(&ends.destination_id, started, &answer).await;
     costs.requests += 1;
     match answer {
         Ok(created) => Ok(created.upload_id),
@@ -418,6 +428,7 @@ async fn create(
 
 /// Every part the upload holds, page by page.
 async fn list_parts(
+    ctx: &MoveCtx,
     ends: &Ends,
     upload_id: &UploadId,
     costs: &mut Costs,
@@ -429,7 +440,9 @@ async fn list_parts(
         let mut request =
             s3drive_storage::ListPartsRequest::new(ends.key.clone(), upload_id.clone());
         request.part_number_marker = marker;
+        let started = Instant::now();
         let page = ends.destination.list_parts(request, cancel.clone()).await;
+        ctx.observe(&ends.destination_id, started, &page).await;
         costs.requests += 1;
         let page = match page {
             Ok(page) => page,
@@ -453,15 +466,17 @@ async fn list_parts(
 /// The failure that brought us here is the one the caller gets; an abort that also
 /// fails is a warning, and the intent row keeps the upload id for a pass that can
 /// ask a member that is alive by then.
-async fn abort(ends: &Ends, upload_id: &UploadId, costs: &mut Costs) {
+async fn abort(ctx: &MoveCtx, ends: &Ends, upload_id: &UploadId, costs: &mut Costs) {
     let request = AbortMultipartRequest {
         key: ends.key.clone(),
         upload_id: upload_id.clone(),
     };
+    let started = Instant::now();
     let answer = ends
         .destination
         .abort_multipart(request, CancellationToken::new())
         .await;
+    ctx.observe(&ends.destination_id, started, &answer).await;
     costs.requests += 1;
     match answer {
         Ok(()) | Err(StorageError::NoSuchUpload(_)) => {}
