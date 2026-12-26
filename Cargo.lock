@@ -2911,6 +2911,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-fleet"
+version = "0.1.0"
+dependencies = [
+ "s3drive-core",
+ "s3drive-pool",
+ "s3drive-storage",
+ "thiserror",
+ "tokio-util",
+]
+
+[[package]]
 name = "s3drive-fs"
 version = "0.1.0"
 dependencies = [
