@@ -621,22 +621,21 @@ mod tests {
         pool.members = MemberSet::new(all).unwrap();
         assert_eq!(pool.pool_max_object_bytes(shape), 4096);
 
-        let mut attach_only = member(
-            "attach",
+        let mut read_only = member(
+            "readonly",
             ProviderKind::Minio,
             "https://lan.example.com",
             "five",
             10,
         );
-        attach_only.conditional_writes = ConditionalWriteSupport::Unavailable;
-        attach_only.mode = MemberMode::Attach;
+        read_only.conditional_writes = ConditionalWriteSupport::Unavailable;
         let mut all: Vec<MemberSpec> = pool.members.iter().cloned().collect();
-        all.push(attach_only);
+        all.push(read_only);
         pool.members = MemberSet::new(all).unwrap();
         assert_eq!(
             pool.pool_max_object_bytes(shape),
             4096,
-            "an attach-only member takes no new object, so it cannot lower the ceiling"
+            "a member that takes no new object cannot lower the ceiling"
         );
     }
 
