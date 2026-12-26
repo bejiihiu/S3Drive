@@ -329,6 +329,29 @@ multipart = \"confirmed\"
     }
 
     #[test]
+    fn a_measured_conditional_delete_is_rendered_and_reads_back() {
+        for state in [CapabilityState::Confirmed, CapabilityState::Unavailable] {
+            let mut measured = profile();
+            measured.conditional_delete = state;
+            let edited = upsert_capabilities(DOC, "work", &measured).unwrap();
+            assert!(
+                edited.contains(&format!("conditional_delete = \"{}\"", state.as_str())),
+                "{edited}"
+            );
+            assert!(edited.contains("# uploads"), "{edited}");
+            assert_eq!(
+                Config::from_toml_str(&edited).unwrap().mounts["work"].capabilities,
+                measured
+            );
+        }
+        // not probed (the default) stays out of the body, so adding the knob
+        // does not rewrite tables that never stated it
+        let unprobed = profile();
+        let edited = upsert_capabilities(DOC, "work", &unprobed).unwrap();
+        assert!(!edited.contains("conditional_delete"), "{edited}");
+    }
+
+    #[test]
     fn a_header_with_a_trailing_comment_still_counts() {
         let doc = "[mounts.work] # mine\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
                    namespace = \"native\"\n";
