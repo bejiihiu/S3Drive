@@ -4,7 +4,7 @@
 //! capacity ledger and where every copy lives — so it is a pure function of what
 //! the catalog says, and two runs against an unchanged catalog produce the same
 //! plan byte for byte. `--dry-run` prints it and stops there; a real run executes
-//! the moves, each one journalled, verified and resumable.
+//! the drops and the moves, each one journalled, verified and resumable.
 //!
 //! ## `--resume`
 //!
@@ -18,11 +18,12 @@
 //! ## Drops
 //!
 //! The plan can also propose *drops*: a redundant copy on an over-full member whose
-//! removal still leaves enough verified copies. This build prints them and does not
-//! execute them — the rebalancer crate has no executor for a single-copy delete,
-//! and doing it here would mean a second writer of the ledger's location rows. The
-//! report says so on the line that counts them, so a run never claims a byte it did
-//! not free.
+//! removal still leaves enough verified copies. A drop costs a request, not a byte
+//! of egress, so it does not spend `--max-bytes`; it does spend `--max-moves` like
+//! any other operation. Drops run before moves under the same throttle, each one
+//! journalled and re-checked against the object's promise (`execute_drop`), and the
+//! report counts them with their own counters: bytes freed and requests made.
+//! `--dry-run` still only prints the plan.
 
 use s3drive_catalog::federation::model::{JournalRow, LocationRow, ObjectRow};
 use s3drive_rebalancer::{
@@ -61,40 +62,45 @@ pub(crate) fn run(
     };
 
     let mut text = header(&store, &facts, args);
-    let requests = if args.resume {
+    let (requests, drops) = if args.resume {
         let (requests, skipped) = resume_requests(&store)?;
         text.push_str(&resume_text(&requests, &skipped));
-        requests
+        (requests, Vec::new())
     } else {
         let view = store.capacity_view(&facts, &states)?;
         let scan = Store::scan(&facts)?;
         let plan = plan_balance(&view, &scan, &policy)
             .map_err(|error| CliError::message(format!("the pool cannot be planned: {error}")))?;
         text.push_str(&plan_text(&plan, &policy));
-        plan.moves
+        (plan.moves, plan.drops)
     };
 
-    if args.dry_run || (requests.is_empty() && !args.resume) {
-        if requests.is_empty() && !args.resume {
-            text.push_str(
-                "note:     the plan is empty, so a real run would move nothing; that is the pool \
-                 being even, not this build refusing\n",
-            );
-        }
+    if args.dry_run {
+        return Ok(Report::done(text));
+    }
+    if requests.is_empty() && drops.is_empty() && !args.resume {
+        text.push_str(
+            "note:     the plan is empty, so a real run would move nothing; that is the pool \
+             being even, not this build refusing\n",
+        );
         return Ok(Report::done(text));
     }
 
     let runtime = super::runtime()?;
-    let report = runtime.block_on(transfer::run(
+    let report = runtime.block_on(transfer::run_with_drops(
         &store,
         &requests,
+        &drops,
         MoveKind::Move,
         budget,
         &crate::print_flushed,
     ))?;
+    if !drops.is_empty() {
+        text.push_str(&report.drops_summary());
+    }
     text.push_str(&report.summary(MoveKind::Move));
     text.push_str(&closing_note(&report));
-    let outcome = if report.failed > 0 {
+    let outcome = if report.failed > 0 || report.drops_failed > 0 {
         Outcome::new(crate::EXIT_INCOMPLETE_STEPS)
     } else {
         Outcome::DONE
@@ -115,7 +121,7 @@ fn header(store: &Store, facts: &super::catalog::Facts, args: &RebalanceArgs) ->
     } else if args.resume {
         "plan:     resuming the moves an earlier run left open; nothing is re-planned\n"
     } else {
-        "plan:     a real run: every move below is executed under the byte throttle\n"
+        "plan:     a real run: drops and moves below are executed under the throttle\n"
     });
     out
 }
@@ -132,7 +138,8 @@ fn plan_text(plan: &BalancePlan, policy: &BalancePolicy) -> String {
         plan.skipped.len()
     ));
     out.push_str(&format!(
-        "budget:   at most {} move(s) and {}\n",
+        "budget:   at most {} operation(s) (moves plus drops) and {} of moved bytes; drops cost \
+         requests, not bytes\n",
         policy.max_moves,
         crate::cache::human_bytes(policy.max_bytes)
     ));
@@ -154,13 +161,22 @@ fn plan_text(plan: &BalancePlan, policy: &BalancePolicy) -> String {
         }
     }
     if !plan.drops.is_empty() {
-        out.push_str(&format!(
-            "drops:    {} redundant copy(ies) could go, freeing {} -- planned, not executed: this \
-             build has no executor for a single-copy delete, and `pool verify` still counts the \
-             copies as present\n",
-            plan.drops.len(),
-            crate::cache::human_bytes(plan.dropped_bytes)
-        ));
+        let head = if policy.dry_run {
+            format!(
+                "drops:    {} redundant copy(ies) would go, freeing {} -- dry run: nothing was \
+                 deleted\n",
+                plan.drops.len(),
+                crate::cache::human_bytes(plan.dropped_bytes)
+            )
+        } else {
+            format!(
+                "drops:    {} redundant copy(ies) planned, freeing {}; they run first under the \
+                 request budget (drops cost requests, not bytes)\n",
+                plan.drops.len(),
+                crate::cache::human_bytes(plan.dropped_bytes)
+            )
+        };
+        out.push_str(&head);
         for drop in plan.drops.iter().take(10) {
             out.push_str(&format!(
                 "  {:<10} {key:?} on {}\n",
@@ -355,6 +371,13 @@ fn closing_note(report: &transfer::TransferReport) -> String {
             "note:     {} object(s) failed; their bytes are still on the source, and the catalog \
              still points there\n",
             report.failed
+        ));
+    }
+    if report.drops_failed > 0 {
+        out.push_str(&format!(
+            "note:     {} drop(s) did not happen; those copies are still on their members and \
+             their location rows stay counted\n",
+            report.drops_failed
         ));
     }
     out

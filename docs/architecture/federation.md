@@ -223,11 +223,16 @@ Four jobs, in the order an operator meets them:
   copies live into a deterministic list of moves — plus cheap drops of
   redundant copies, which it prefers over moves because not writing a byte
   is cheaper than moving one. Every candidate it leaves alone gets a
-  reason, so a `--dry-run` explains itself without prose. The drops are
-  **planned, not executed**: the rebalancer has no executor for a
-  single-copy delete, so `pool rebalance` prints them in the plan and the
-  report's drops line says so — it never claims a byte it did not free,
-  and `pool verify` still counts those copies as present.
+  reason, so a `--dry-run` explains itself without prose. A drop is
+  executed by `execute_drop`: it runs before the moves under the same
+  throttle, journals a `delete` intent first, re-checks the promise right
+  before deleting (the remaining verified copies and the failure domains
+  the policy keeps — a drop that would break either is refused by name,
+  its intent abandoned and nothing deleted), deletes the copy under its
+  recorded etag, and removes the location row and its ledger bytes in one
+  transaction. A drop costs a request, not a byte of egress: it spends the
+  operation budget and never the byte budget, and the report counts the
+  bytes it freed and the requests it made separately from any move.
 - **the throttle.** Moves run under a byte budget per second and a
   bounded number in flight. There is no background task and no ticker:
   the throttle sleeps on the tokio timer only while a move actually waits.
