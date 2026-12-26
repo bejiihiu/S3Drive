@@ -1,7 +1,7 @@
 //! The byte-moving half of a move: read the source in windows, write it
 //! created-new, prove it arrived, drop the source.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -28,11 +28,13 @@ pub(super) async fn land(
     if resumed {
         // the crash matrix' question, asked before writing again: what does the destination
         // already hold under this physical key?
-        match ends
+        let started = Instant::now();
+        let answer = ends
             .destination
             .head(HeadRequest::new(ends.key.clone()), cancel.clone())
-            .await
-        {
+            .await;
+        ctx.observe(&ends.destination_id, started, &answer).await;
+        match answer {
             Ok(found) => {
                 costs.requests += 1;
                 if found.size != request.bytes {
@@ -73,8 +75,10 @@ pub(super) async fn land(
         content_type: None,
     };
     let permit = charge(throttle, request.bytes, cancel).await?;
+    let started = Instant::now();
     let answer = ends.destination.put(put, cancel.clone()).await;
     drop(permit);
+    ctx.observe(&ends.destination_id, started, &answer).await;
     costs.requests += 1;
     match answer {
         Ok(outcome) => {
@@ -124,7 +128,7 @@ async fn copy_source(
     let mut offset = 0_u64;
     while offset < request.bytes {
         let window = ctx.window(request.bytes - offset);
-        let data = read_window(request, ends, throttle, offset, window, costs, cancel).await?;
+        let data = read_window(ctx, request, ends, throttle, offset, window, costs, cancel).await?;
         hasher.update(&data);
         buffer.extend_from_slice(&data);
         offset += window;
@@ -152,7 +156,9 @@ async fn copy_source(
 /// in one place: a source that changed under the move fails the read loudly instead
 /// of being copied half-old, and a short range is never extended with whatever the
 /// member happened to send.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read_window(
+    ctx: &MoveCtx,
     request: &MoveRequest,
     ends: &Ends,
     throttle: &Throttle,
@@ -165,6 +171,7 @@ pub(super) async fn read_window(
         return Err(MoveError::Cancelled);
     }
     let permit = charge(throttle, window, cancel).await?;
+    let started = Instant::now();
     let read = ends
         .source
         .get_range(
@@ -178,6 +185,7 @@ pub(super) async fn read_window(
         )
         .await;
     drop(permit);
+    ctx.observe(&ends.source_id, started, &read).await;
     let read = match read {
         Ok(read) => read,
         Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
@@ -247,6 +255,7 @@ pub(super) async fn verify(
             })
         }
         VerifyMode::ProviderChecksum => {
+            let started = Instant::now();
             let head = ends
                 .destination
                 .head(
@@ -257,6 +266,7 @@ pub(super) async fn verify(
                     cancel.clone(),
                 )
                 .await;
+            ctx.observe(&ends.destination_id, started, &head).await;
             costs.requests += 1;
             let head = match head {
                 Ok(head) => head,
@@ -307,6 +317,7 @@ pub(super) async fn read_back(
         }
         let window = ctx.window(copy.size - offset);
         let permit = charge(throttle, window, cancel).await?;
+        let started = Instant::now();
         let read = ends
             .destination
             .get_range(
@@ -320,6 +331,7 @@ pub(super) async fn read_back(
             )
             .await;
         drop(permit);
+        ctx.observe(&ends.destination_id, started, &read).await;
         let read = match read {
             Ok(read) => read,
             Err(StorageError::Cancelled) => return Err(MoveError::Cancelled),
@@ -342,10 +354,12 @@ pub(super) async fn read_back(
 
 /// Delete the source copy under its own etag, and say honestly what happened.
 pub(super) async fn drop_source(
+    ctx: &MoveCtx,
     ends: &Ends,
     request: &MoveRequest,
     cancel: &CancellationToken,
 ) -> (bool, Option<String>) {
+    let started = Instant::now();
     let answer = ends
         .source
         .delete(
@@ -356,6 +370,7 @@ pub(super) async fn drop_source(
             cancel.clone(),
         )
         .await;
+    ctx.observe(&ends.source_id, started, &answer).await;
     match answer {
         Ok(()) | Err(StorageError::NotFound { .. }) => (true, None),
         Err(error) => (

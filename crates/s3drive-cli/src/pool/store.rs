@@ -56,7 +56,11 @@ use s3drive_catalog::federation::model::MemberRow;
 use s3drive_config::{Config, PoolConfig};
 use s3drive_core::ChecksumAlgorithm;
 use s3drive_federation::{CatalogHandle, FederatedStore};
-use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle, MemberSpec, PlacementCandidate, Pool};
+use s3drive_pool::{
+    HealthOutcome, MemberHealth, MemberId, MemberLifecycle, MemberSpec, PlacementCandidate, Pool,
+};
+use s3drive_rebalancer::{CallObserver, CallOutcome};
+use s3drive_storage::BoxFuture;
 
 use super::catalog::{self, Facts};
 use super::error::PoolError;
@@ -137,11 +141,14 @@ impl Store {
 
         let handle = CatalogHandle::from_shared(Arc::clone(assembly.catalog()));
         // the same member adapters the store routes through: a move and a write
-        // cannot disagree about which member a key lives on
+        // cannot disagree about which member a key lives on, nor about its health
         let mut ctx = s3drive_rebalancer::MoveCtx::new(
             Arc::clone(assembly.catalog()),
             move_options(&pool_config),
-        );
+        )
+        .with_observer(Arc::new(StoreCalls {
+            store: Arc::clone(assembly.store()),
+        }));
         for member in assembly.members() {
             ctx = ctx.with_member(
                 member.spec.id.as_str().to_owned(),
@@ -479,6 +486,33 @@ impl Store {
             (Ok(a), Ok(b)) => a.failure_domain() != b.failure_domain(),
             _ => false,
         }
+    }
+}
+
+/// The bridge from the mover's call observer to the store's own health mechanism.
+///
+/// Every member call a move makes goes through the same `note_call` / `note_failure`
+/// the write path uses, so the tracker in memory and the catalog row the volume reads
+/// are one answer, whichever command made the call.
+struct StoreCalls {
+    store: Arc<FederatedStore>,
+}
+
+impl CallObserver for StoreCalls {
+    fn observe<'a>(&'a self, member: &'a MemberId, outcome: CallOutcome<'a>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let now = crate::pool::now_ms();
+            match outcome {
+                CallOutcome::Answered { latency } => {
+                    self.store
+                        .note_call(member, HealthOutcome::Ok { latency }, now)
+                        .await;
+                }
+                CallOutcome::Failed(error) => {
+                    self.store.note_failure(member, error, now).await;
+                }
+            }
+        })
     }
 }
 

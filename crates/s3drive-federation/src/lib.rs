@@ -60,6 +60,7 @@ mod candidates;
 pub mod caps;
 mod commit;
 mod evidence;
+mod health;
 pub mod import;
 pub mod listing;
 pub mod multipart;
@@ -72,6 +73,7 @@ pub mod write;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use rusqlite::Transaction;
 use s3drive_capacity::{CapacityError, PoolLimits, PoolMember, PoolTotals, pool_totals};
@@ -502,12 +504,38 @@ impl MemberStore {
     /// here: a run of faults drifts to `degraded` and then `offline`, and a sustained run
     /// of successes pays for the recovery. `NotFound` is not a fault (the member
     /// answered), so it never moves the state.
+    ///
+    /// `full` and `read_only` are facts about what a member accepts, not an error trend:
+    /// an answered call proves reachability, never room or a write guard. They are kept
+    /// while the tracker has nothing worse to say, and only silence (`offline`) replaces
+    /// them.
+    ///
+    /// A member whose state came from the catalog at open has no tracker history, so a
+    /// single answer cannot be its recovery: leaving `degraded`/`offline` still takes
+    /// [`s3drive_pool::HealthConfig::recovery_successes`] successes in a row, the same
+    /// rule the tracker applies to a member it watched fail. A fault never improves a
+    /// member's state.
     pub fn observe(&self, outcome: HealthOutcome) -> MemberHealth {
         let mut tracker = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
         tracker.record(outcome);
-        let state = tracker.state();
-        lock_runtime(&self.runtime).health = state;
-        state
+        let classified = tracker.state();
+        let mut runtime = lock_runtime(&self.runtime);
+        let previous = runtime.health;
+        let recovered = tracker.consecutive_successes() >= tracker.config().recovery_successes;
+        let answered = matches!(outcome, HealthOutcome::Ok { .. });
+        let waiting_for_recovery = classified == MemberHealth::Healthy
+            && matches!(previous, MemberHealth::Degraded | MemberHealth::Offline)
+            && !recovered;
+        runtime.health = match (previous, classified) {
+            (MemberHealth::Full | MemberHealth::ReadOnly, MemberHealth::Offline) => {
+                MemberHealth::Offline
+            }
+            (MemberHealth::Full | MemberHealth::ReadOnly, _) => previous,
+            _ if waiting_for_recovery && answered => MemberHealth::Degraded,
+            _ if waiting_for_recovery => previous,
+            _ => classified,
+        };
+        runtime.health
     }
 
     /// Where the member sits in the detach story.
@@ -602,6 +630,10 @@ pub struct FederatedStore {
     /// transaction here: the next commit (or the clean close) adds the batch to
     /// `counters_daily` in a transaction that already exists.
     pending_traffic: Mutex<BTreeMap<(String, String), counters::Traffic>>,
+    /// Health moves a reader or a move observed while the catalog would not take the
+    /// row (a second process held the write lock past the busy timeout). Best effort:
+    /// the observation stays in memory and the clean close tries the row once more.
+    pending_health: Mutex<BTreeMap<MemberId, (MemberHealth, u64)>>,
 }
 
 impl FederatedStore {
@@ -804,6 +836,7 @@ impl FederatedStore {
     ///
     /// as [`Self::write_control_snapshot`].
     pub async fn close(&self) -> Result<(), String> {
+        self.flush_health().await;
         self.flush_traffic().await;
         if self.control.is_none() {
             return Ok(());
@@ -900,28 +933,115 @@ impl FederatedStore {
         self.publish_health(member, health, now_ms).await;
     }
 
+    /// Feed a failed member call through the store's own fault classifier.
+    ///
+    /// A member that could not be reached, timed out, throttled or answered 5xx moves the
+    /// error-rate tracker (and therefore the row only when the classification moves). A
+    /// refusal for space is `full`, the one state the tracker cannot infer. Everything
+    /// else — `NotFound`, `412`, a bad request, a cancellation — is an answer from a
+    /// member that is up, or the caller leaving, and moves nothing.
+    pub async fn note_failure(&self, member: &MemberId, error: &StorageError, now_ms: u64) {
+        if matches!(error, StorageError::InsufficientCapacity { .. }) {
+            self.mark_health(member, MemberHealth::Full, now_ms).await;
+            return;
+        }
+        if let Some(kind) = health::fault_of(error) {
+            self.note_call(
+                member,
+                HealthOutcome::Err {
+                    kind,
+                    at: Instant::now(),
+                },
+                now_ms,
+            )
+            .await;
+        }
+    }
+
     /// Put one health value in the catalogue row. Best effort: the caller already holds
     /// the observation, and a refused write is a log line — not a reason to unwind a put
-    /// whose bytes landed.
+    /// whose bytes landed, or a read whose bytes arrived. A row write the catalog would
+    /// not take is kept for the clean close ([`Self::close`]).
     async fn publish_health(&self, member: &MemberId, health: MemberHealth, now_ms: u64) {
+        match self.write_health_row(member, health, now_ms).await {
+            Ok(changed) => {
+                self.pending_health
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(member);
+                if changed {
+                    tracing::info!(
+                        member = %member,
+                        to = %health,
+                        "member health moved"
+                    );
+                }
+            }
+            Err(error) => {
+                self.pending_health
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(member.clone(), (health, now_ms));
+                tracing::warn!(
+                    member = %member,
+                    %error,
+                    "the catalog refused a health change; the observation stays in memory \
+                     and the next flush retries the row"
+                );
+            }
+        }
+    }
+
+    /// One row write, with the catalog's own idempotency answering whether it moved.
+    async fn write_health_row(
+        &self,
+        member: &MemberId,
+        health: MemberHealth,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let id = member.as_str().to_owned();
         let answer = self
             .catalog
             .with_pool(move |catalog| catalog.set_health(&id, health, now_ms))
             .await;
         match answer {
-            Ok(Ok(change)) if change.changed => tracing::info!(
-                member = %member,
-                from = %change.previous,
-                to = %change.current,
-                "member health moved"
-            ),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(member = %member, %error, "the catalog refused a health change");
-            }
-            Err(error) => {
-                tracing::warn!(member = %member, %error, "the health change task died");
+            Ok(Ok(change)) => Ok(change.changed),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Retry the health rows a best-effort write could not land.
+    async fn flush_health(&self) {
+        let pending: Vec<(MemberId, MemberHealth, u64)> = {
+            let mut pending = self
+                .pending_health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *pending)
+                .into_iter()
+                .map(|(member, (health, now_ms))| (member, health, now_ms))
+                .collect()
+        };
+        for (member, health, now_ms) in pending {
+            match self.write_health_row(&member, health, now_ms).await {
+                Ok(changed) => {
+                    if changed {
+                        tracing::info!(member = %member, to = %health, "member health moved");
+                    }
+                }
+                Err(error) => {
+                    self.pending_health
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(member.clone(), (health, now_ms));
+                    tracing::warn!(
+                        member = %member,
+                        %error,
+                        "the health row still will not take the change; the catalog keeps \
+                         its previous answer"
+                    );
+                }
             }
         }
     }
@@ -1226,6 +1346,7 @@ impl FederatedStoreBuilder {
             control: self.control,
             since_snapshot: AtomicU64::new(0),
             pending_traffic: Mutex::new(BTreeMap::new()),
+            pending_health: Mutex::new(BTreeMap::new()),
         })
     }
 }

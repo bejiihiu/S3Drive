@@ -369,7 +369,7 @@ pub async fn recover(
         report.cancelled = true;
         return Ok(report);
     }
-    sweep_orphans(store, &claimed, &mut report, &cancel).await?;
+    sweep_orphans(store, &claimed, now_ms, &mut report, &cancel).await?;
     if report.cancelled {
         return Ok(report);
     }

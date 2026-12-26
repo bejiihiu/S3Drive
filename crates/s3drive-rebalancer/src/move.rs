@@ -74,6 +74,7 @@ pub use types::{
 use s3drive_core::{
     Checksum, ChecksumAlgorithm, Etag, MAX_PART_NUMBER, ObjectKey, ReadCondition, WriteCondition,
 };
+use s3drive_pool::MemberId;
 use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
@@ -93,6 +94,8 @@ pub(super) struct Ends {
     pub(super) source_key: ObjectKey,
     pub(super) source: Arc<dyn ObjectStore>,
     pub(super) destination: Arc<dyn ObjectStore>,
+    pub(super) source_id: MemberId,
+    pub(super) destination_id: MemberId,
     pub(super) source_condition: ReadCondition,
 }
 
@@ -153,11 +156,11 @@ pub async fn execute_move(
     let mut costs = Costs::default();
     match plan_next(request, kind, &snapshot, open)? {
         Next::Complete => {
-            Ok(complete_outcome(request, kind, &snapshot, &ends, &mut costs, cancel).await)
+            Ok(complete_outcome(ctx, request, kind, &snapshot, &ends, &mut costs, cancel).await)
         }
         Next::Settle { seq } => {
             close_intent(ctx, seq).await?;
-            Ok(complete_outcome(request, kind, &snapshot, &ends, &mut costs, cancel).await)
+            Ok(complete_outcome(ctx, request, kind, &snapshot, &ends, &mut costs, cancel).await)
         }
         Next::Finish { seq, landed } => {
             finish_after_commit(ctx, request, seq, &landed, &ends, costs, cancel).await
@@ -262,7 +265,7 @@ pub async fn execute_move(
                 resumed,
             };
             if kind == MoveKind::Move {
-                let (removed, leftover) = bytes::drop_source(&ends, request, cancel).await;
+                let (removed, leftover) = bytes::drop_source(ctx, &ends, request, cancel).await;
                 outcome.requests += 1;
                 outcome.source_removed = removed;
                 outcome.leftover = leftover;
@@ -320,6 +323,8 @@ fn resolve(request: &MoveRequest, ctx: &MoveCtx) -> Result<Ends, MoveError> {
         source_key: parse_key(&request.src_physical)?,
         source: ctx.member_or_err(request.from.as_str())?,
         destination: ctx.member_or_err(request.to.as_str())?,
+        source_id: request.from.clone(),
+        destination_id: request.to.clone(),
         source_condition,
     })
 }

@@ -11,7 +11,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use s3drive_capacity::{CapacityError, CapacityPolicy, PoolLimits, PoolMember};
@@ -30,6 +30,7 @@ use s3drive_pool::{
     ProviderKind,
 };
 use s3drive_storage::{GetRangeRequest, HeadRequest, StorageError};
+use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
 const CONTROL: &str = "aws";
@@ -775,4 +776,286 @@ async fn a_control_key_keeps_the_provider_revision() {
         .await
         .unwrap();
     assert_eq!(second.data, &b"{\"mount\":\"a\"}"[..]);
+}
+
+// ---------------------------------------------------------------------------
+// the read path feeds the same health mechanism the write path does
+// ---------------------------------------------------------------------------
+
+/// Count every `members.health` row update inside the catalog.
+async fn install_health_counter(harness: &Harness) {
+    harness
+        .store
+        .catalog()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE health_writes(n INTEGER);
+                 INSERT INTO health_writes(n) VALUES (0);
+                 CREATE TRIGGER count_health AFTER UPDATE OF health ON members
+                 BEGIN UPDATE health_writes SET n = n + 1; END;",
+            )?;
+            Ok::<(), StoreError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn health_writes(harness: &Harness) -> i64 {
+    harness
+        .store
+        .catalog()
+        .read(|catalog| {
+            catalog.read(|conn| {
+                let n: i64 = conn.query_row("SELECT n FROM health_writes", [], |row| row.get(0))?;
+                Ok(n)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+async fn health_of(harness: &Harness, member: &str) -> String {
+    let member = member.to_owned();
+    harness
+        .store
+        .catalog()
+        .read(move |catalog| {
+            catalog.read(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT health FROM members WHERE id = ?1",
+                    rusqlite::params![member],
+                    |row| row.get(0),
+                )?;
+                Ok(raw)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// A member that stays up under reads is healthy and costs no catalog write; one that
+/// starts failing crosses the tracker's thresholds and is written degraded, then
+/// offline — two row updates for two hundred failing reads, never one per read.
+#[tokio::test]
+async fn reads_feed_the_tracker_and_write_the_row_only_on_a_transition() {
+    let harness = Harness::two(20).await;
+    harness
+        .seed(
+            "photos/2024.jpg",
+            b"real bytes",
+            &[("aws", LocationRole::Primary)],
+        )
+        .await;
+    let aws = MemberId::new("aws").unwrap();
+    install_health_counter(&harness).await;
+
+    for _ in 0..200 {
+        read::get_range(&harness.store, open_ended(), cancel())
+            .await
+            .unwrap();
+    }
+    assert_eq!(health_of(&harness, "aws").await, "healthy");
+    assert_eq!(
+        health_writes(&harness).await,
+        0,
+        "a read is memory-only while the member stays healthy"
+    );
+
+    harness.member("aws").set_offline(true);
+    for _ in 0..10 {
+        assert!(matches!(
+            read::get_range(&harness.store, open_ended(), cancel()).await,
+            Err(StorageError::Unavailable { .. })
+        ));
+    }
+    assert_eq!(
+        health_of(&harness, "aws").await,
+        "degraded",
+        "the first threshold a run of faults crosses"
+    );
+
+    for _ in 0..200 {
+        assert!(matches!(
+            read::get_range(&harness.store, open_ended(), cancel()).await,
+            Err(StorageError::Unavailable { .. })
+        ));
+    }
+    assert_eq!(health_of(&harness, "aws").await, "offline");
+    assert_eq!(
+        health_writes(&harness).await,
+        2,
+        "degraded and offline are the only two transitions over 210 failing reads"
+    );
+    assert_eq!(
+        harness.store.member(&aws).unwrap().health(),
+        MemberHealth::Offline,
+        "the in-memory mirror agrees with the row"
+    );
+}
+
+/// `NotFound` is an answer from a member that is up: a reachable member's 404 never
+/// moves health, and no health row is written however many of them the reader sees.
+#[tokio::test]
+async fn not_found_from_a_reachable_member_never_moves_its_health() {
+    let harness = Harness::two(21).await;
+    harness
+        .seed(
+            "photos/2024.jpg",
+            b"real bytes",
+            &[("aws", LocationRole::Primary)],
+        )
+        .await;
+    let aws = MemberId::new("aws").unwrap();
+    install_health_counter(&harness).await;
+    harness.member("aws").expect_at_call(1, Fault::Vanish);
+
+    assert!(matches!(
+        read::get_range(&harness.store, open_ended(), cancel()).await,
+        Err(StorageError::NotFound { .. })
+    ));
+    for _ in 0..50 {
+        let _ = read::get_range(&harness.store, open_ended(), cancel()).await;
+    }
+    assert_eq!(health_of(&harness, "aws").await, "healthy");
+    assert_eq!(
+        harness.store.member(&aws).unwrap().health(),
+        MemberHealth::Healthy
+    );
+    assert_eq!(
+        health_writes(&harness).await,
+        0,
+        "an answered 404 is not a fault"
+    );
+}
+
+/// A member that answers `412` (the recorded copy changed underneath) is also an
+/// answer: the conditional read fails, and the row stays where it was.
+#[tokio::test]
+async fn a_precondition_answer_never_moves_health() {
+    let harness = Harness::two(22).await;
+    harness
+        .seed(
+            "photos/2024.jpg",
+            b"real bytes",
+            &[("aws", LocationRole::Primary)],
+        )
+        .await;
+    install_health_counter(&harness).await;
+    harness
+        .member("aws")
+        .put_external("photos/2024.jpg", b"changed!");
+    let mut request = open_ended();
+    request.condition = ReadCondition::new(Some(Etag::new("\"p1\"").unwrap()), None);
+    assert!(matches!(
+        read::get_range(&harness.store, request, cancel()).await,
+        Err(StorageError::Unavailable { .. })
+    ));
+    assert_eq!(health_of(&harness, "aws").await, "healthy");
+    assert_eq!(health_writes(&harness).await, 0);
+}
+
+/// `--readonly` takes no writer lock, so a reader's health transition write lands on a
+/// catalog another process may be writing. The write is best effort: the read still
+/// answers its bytes while the catalog is locked, the row keeps its old value, and the
+/// clean close flushes the pending transition.
+#[tokio::test]
+async fn a_locked_catalog_never_fails_a_read_and_close_flushes_the_health_row() {
+    let dir = TestDir::new("fed-read-health-locked");
+    let path = dir.join("catalog.db");
+    let shared = Arc::new(Mutex::new(
+        PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap(),
+    ));
+    let catalog = CatalogHandle::from_shared(Arc::clone(&shared));
+    // the failure path under test is "short busy timeout, give up", not five seconds
+    catalog
+        .read(|catalog| {
+            catalog.read(|conn| {
+                conn.busy_timeout(Duration::from_millis(25))?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let fleet = Fleet::builder(23).extend(two_members()).build();
+    let specs: Vec<MemberSpec> = fleet.member_ids().iter().map(|id| spec(id)).collect();
+    let mut builder = FederatedStoreBuilder::new(
+        pool(specs),
+        catalog,
+        Arc::new(NoCapacity),
+        Arc::new(FirstCandidate),
+    );
+    for (id, store) in fleet.stores() {
+        builder = builder.member(spec(&id), store);
+    }
+    let store = builder.build(2_000).unwrap();
+
+    // one object on aws, and the member is marked offline in the row and in memory
+    let bytes = b"real bytes";
+    let etag = fleet.member("aws").put_external("photos/2024.jpg", bytes);
+    let mut put = CommittedPut::new(
+        "photos/2024.jpg",
+        bytes.len() as u64,
+        ObjectOrigin::Created,
+        2_000,
+    );
+    put.copies_expected = 1;
+    let mut location = CommittedLocation::new("aws", "photos/2024.jpg", LocationRole::Primary);
+    location.member_etag = Some(etag);
+    location.member_size = Some(bytes.len() as u64);
+    location.state = LocationState::Present;
+    put.locations.push(location);
+    store
+        .catalog()
+        .write(move |tx| objects::commit_put(tx, put).map_err(StoreError::from))
+        .await
+        .unwrap();
+    let aws = MemberId::new("aws").unwrap();
+    store
+        .member(&aws)
+        .unwrap()
+        .set_health(MemberHealth::Offline);
+    store
+        .catalog()
+        .with_pool(|catalog| catalog.set_health("aws", MemberHealth::Offline, 2_100))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // another process holds the pool's write lock
+    let rival = rusqlite::Connection::open(&path).unwrap();
+    rival.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    // the read answers, and the successful answers try to move the row back to healthy;
+    // one success is not the tracker's recovery, so it takes three in a row
+    for _ in 0..3 {
+        let outcome = read::get_range(&store, open_ended(), cancel())
+            .await
+            .unwrap();
+        assert_eq!(outcome.data, &bytes[..]);
+        let row = store
+            .catalog()
+            .read(|catalog| catalog.member("aws"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.health, "offline",
+            "the locked catalog kept its old answer; no transition was written"
+        );
+    }
+
+    rival.execute_batch("ROLLBACK;").unwrap();
+    drop(rival);
+    store.close().await.unwrap();
+    let row = store
+        .catalog()
+        .read(|catalog| catalog.member("aws"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.health, "healthy",
+        "the clean close flushed the transition the reads could not write"
+    );
 }

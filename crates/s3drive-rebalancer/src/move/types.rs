@@ -3,13 +3,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use s3drive_catalog::federation::journal::JournalError;
 use s3drive_catalog::federation::{FederationError, PoolCatalog};
-use s3drive_pool::Pool;
-use s3drive_storage::ObjectStore;
+use s3drive_pool::{MemberId, Pool};
+use s3drive_storage::{ObjectStore, StorageError};
 
 use super::super::throttle::ThrottleError;
+use super::super::{CallObserver, CallOutcome};
 
 /// The default read window, which is also the largest object this build moves
 /// through one put.
@@ -405,6 +407,8 @@ pub struct MoveCtx {
     /// The pool as the document describes it, when the caller has it. A drop
     /// reads the replication promise from here; a move does not need it.
     pub(super) pool: Option<Pool>,
+    /// Where each member call is reported; `None` when nobody asked for health feedback.
+    pub(super) observer: Option<Arc<dyn CallObserver>>,
 }
 
 impl std::fmt::Debug for MoveCtx {
@@ -424,7 +428,19 @@ impl MoveCtx {
             members: BTreeMap::new(),
             options,
             pool: None,
+            observer: None,
         }
+    }
+
+    /// Tell the move where to report every member call it makes.
+    ///
+    /// The composition root hands the federated store's own health mechanism in
+    /// (`note_call` / `note_failure`), so a member that fails a move step moves the same
+    /// tracker and catalog row a failed put or read would.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn CallObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Add one member's store. A later call with the same id replaces it.
@@ -491,6 +507,28 @@ impl MoveCtx {
     /// The size of one read window: never more than what is left.
     pub(super) fn window(&self, remaining: u64) -> u64 {
         remaining.min(self.options.read_buffer)
+    }
+
+    /// Report one member call's result to the observer, when there is one.
+    ///
+    /// A success is an answer; a failure is passed on whole and classified there, so
+    /// this crate does not keep a second table of which errors are a member's fault.
+    pub(super) async fn observe<T>(
+        &self,
+        member: &MemberId,
+        started: Instant,
+        result: &Result<T, StorageError>,
+    ) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let outcome = match result {
+            Ok(_) => CallOutcome::Answered {
+                latency: started.elapsed(),
+            },
+            Err(error) => CallOutcome::Failed(error),
+        };
+        observer.observe(member, outcome).await;
     }
 }
 

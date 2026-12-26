@@ -16,12 +16,12 @@ use s3drive_catalog::federation::journal::{self, NewIntent};
 use s3drive_catalog::federation::objects::{CommittedLocation, CommittedPut, commit_put};
 use s3drive_catalog::federation::{JournalOp, LocationRole, ObjectOrigin, PoolCatalog, PoolMeta};
 use s3drive_config::{ByteSize, Config, PoolConfig};
-use s3drive_core::{ObjectKey, WriteCondition};
+use s3drive_core::{ByteRange, ObjectKey, WriteCondition};
 use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
 use s3drive_federation::CapacitySource as _;
 use s3drive_namespace::ManagedConfig;
 use s3drive_pool::{MemberHealth, MemberId};
-use s3drive_storage::{ObjectStore, PutRequest};
+use s3drive_storage::{GetRangeRequest, ObjectStore, PutRequest, StorageError};
 use s3drive_testkit::TestDir;
 use s3drive_winfsp::volume::VolumeCapacity as _;
 use tokio_util::sync::CancellationToken;
@@ -557,4 +557,89 @@ fn a_pool_with_every_member_offline_shows_zero_free_and_says_why() {
         error.to_string().contains("offline"),
         "the refusal says the member is offline: {error}"
     );
+}
+
+/// A read-only volume never takes the writer lock: its own read path notices a member
+/// that starts failing, the row goes degraded then offline, and the free space the
+/// volume advertises drops by that member's share — with no catalog write per read.
+#[test]
+fn reads_take_a_failing_member_offline_and_free_drops() {
+    let fixture = Fixture::new(Some(1_000));
+    fixture.seed_on("aws", "objects/one", &[7u8; 400]);
+    fixture
+        .catalog
+        .lock()
+        .unwrap()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE health_writes(n INTEGER);
+                 INSERT INTO health_writes(n) VALUES (0);
+                 CREATE TRIGGER count_health AFTER UPDATE OF health ON members
+                 BEGIN UPDATE health_writes SET n = n + 1; END;",
+            )?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .unwrap();
+    let writes = || -> i64 {
+        fixture
+            .catalog
+            .lock()
+            .unwrap()
+            .read(|conn| Ok(conn.query_row("SELECT n FROM health_writes", [], |row| row.get(0))?))
+            .unwrap()
+    };
+    let request = || {
+        GetRangeRequest::new(
+            ObjectKey::new("objects/one").unwrap(),
+            ByteRange::open_ended(0),
+        )
+    };
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        // the member is up: a hundred reads keep it healthy and write no row
+        for _ in 0..100 {
+            fixture
+                .store
+                .get_range(request(), CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(fixture.health("aws"), "healthy");
+        assert_eq!(writes(), 0, "a healthy read costs no catalog write");
+        assert_eq!(fixture.capacity.view(NOW).unwrap().totals.free, 1_600);
+
+        // then it starts failing: the tracker's thresholds move the row, and the
+        // volume's free number drops by aws's share
+        fixture.fake("aws").set_offline(true);
+        for _ in 0..10 {
+            assert!(matches!(
+                fixture
+                    .store
+                    .get_range(request(), CancellationToken::new())
+                    .await,
+                Err(StorageError::Unavailable { .. })
+            ));
+        }
+        assert_eq!(fixture.health("aws"), "degraded");
+
+        for _ in 0..200 {
+            let _ = fixture
+                .store
+                .get_range(request(), CancellationToken::new())
+                .await;
+        }
+        assert_eq!(fixture.health("aws"), "offline");
+        let view = fixture.capacity.view(NOW).unwrap();
+        assert_eq!(
+            view.totals.free, 1_000,
+            "only cold's share is advertised; the dead member offers nothing"
+        );
+        assert_eq!(view.totals.used, 400, "its bytes are still accounted for");
+        assert_eq!(
+            writes(),
+            2,
+            "degraded and offline are the only two transitions over 310 reads"
+        );
+    });
 }

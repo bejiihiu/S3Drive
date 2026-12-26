@@ -1,6 +1,8 @@
 //! What the catalog and the journal say, and the one transaction that makes the
 //! destination the truth.
 
+use std::time::Instant;
+
 use s3drive_catalog::federation::journal::{self, IntentDetail, IntentOutcome, JournalError};
 use s3drive_catalog::federation::objects::{
     self, CommittedLocation, CommittedPut, LocationSwap, ObjectError,
@@ -390,6 +392,7 @@ pub(super) async fn discard(
     landed: &Landed,
     seq: u64,
 ) {
+    let started = Instant::now();
     let removed = ends
         .destination
         .delete(
@@ -400,6 +403,7 @@ pub(super) async fn discard(
             CancellationToken::new(),
         )
         .await;
+    ctx.observe(&ends.destination_id, started, &removed).await;
     match removed {
         Ok(()) | Err(StorageError::NotFound { .. }) => abandon_intent(ctx, seq).await,
         Err(error) => tracing::warn!(
@@ -422,7 +426,7 @@ pub(super) async fn finish_after_commit(
     costs: Costs,
     cancel: &CancellationToken,
 ) -> Result<MoveOutcome, MoveError> {
-    let (removed, leftover) = drop_source(ends, request, cancel).await;
+    let (removed, leftover) = drop_source(ctx, ends, request, cancel).await;
     if removed {
         close_intent(ctx, seq).await?;
     }
@@ -451,6 +455,7 @@ pub(super) async fn finish_after_commit(
 /// the copy, so all this run does is look at the source to say honestly whether
 /// anything is left there.
 pub(super) async fn complete_outcome(
+    ctx: &MoveCtx,
     request: &MoveRequest,
     kind: MoveKind,
     snapshot: &Snapshot,
@@ -471,11 +476,13 @@ pub(super) async fn complete_outcome(
     let mut source_removed = kind == MoveKind::Replicate;
     let mut leftover = None;
     if kind == MoveKind::Move {
-        match ends
+        let started = Instant::now();
+        let answer = ends
             .source
             .head(HeadRequest::new(ends.source_key.clone()), cancel.clone())
-            .await
-        {
+            .await;
+        ctx.observe(&ends.source_id, started, &answer).await;
+        match answer {
             Ok(found) => {
                 costs.requests += 1;
                 // the matrix' fifth row: the move is committed and the source delete is
@@ -490,7 +497,8 @@ pub(super) async fn complete_outcome(
                         request.from, found.size, request.src_physical
                     ));
                 } else {
-                    let (removed, why) = super::bytes::drop_source(ends, request, cancel).await;
+                    let (removed, why) =
+                        super::bytes::drop_source(ctx, ends, request, cancel).await;
                     costs.requests += 1;
                     source_removed = removed;
                     leftover = why;

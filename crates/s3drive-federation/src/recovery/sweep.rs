@@ -5,6 +5,7 @@
 //! and its parts are ours. Everything else is counted and named for the CLI to decide.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use rusqlite::params;
 use s3drive_catalog::federation::multipart;
@@ -16,6 +17,7 @@ use s3drive_storage::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::health::observe_call;
 use crate::{FederatedStore, MemberStore, StoreError};
 
 use super::{OrphanKey, RecoveryReport, UploadItem, UploadOutcome, member_store};
@@ -30,6 +32,7 @@ const MAX_LIST_PAGES: usize = 1024;
 pub(super) async fn sweep_orphans(
     store: &FederatedStore,
     claimed: &BTreeSet<(String, String)>,
+    now_ms: u64,
     report: &mut RecoveryReport,
     cancel: &CancellationToken,
 ) -> Result<(), StoreError> {
@@ -44,7 +47,7 @@ pub(super) async fn sweep_orphans(
         let member_id = member.id().as_str().to_owned();
         let named = named_physical(store, &member_id).await?;
         let prefix = member.spec().prefix.clone();
-        let listed = match list_keys(member, &prefix, cancel).await {
+        let listed = match list_keys(store, member, &prefix, now_ms, cancel).await {
             Ok(listed) => listed,
             Err(SweepStop::Cancelled) => {
                 report.cancelled = true;
@@ -104,8 +107,10 @@ enum SweepStop {
 }
 
 async fn list_keys(
+    store: &FederatedStore,
     member: &MemberStore,
     prefix: &str,
+    now_ms: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<(String, u64)>, SweepStop> {
     let mut keys = Vec::new();
@@ -117,11 +122,13 @@ async fn list_keys(
         let mut request = ListRequest::new(prefix.to_owned());
         request.max_keys = LIST_PAGE;
         request.continuation_token = token.clone();
-        let page = match member
+        let started = Instant::now();
+        let answer = member
             .object_store()
             .list_page(request, cancel.clone())
-            .await
-        {
+            .await;
+        observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
+        let page = match answer {
             Ok(page) => page,
             Err(StorageError::Cancelled) => return Err(SweepStop::Cancelled),
             Err(_) => return Err(SweepStop::Unavailable),
@@ -165,11 +172,13 @@ pub(super) async fn sweep_uploads(
             continue;
         };
         let request = ListPartsRequest::new(physical, upload_id);
-        match member
+        let started = Instant::now();
+        let answer = member
             .object_store()
             .list_parts(request, cancel.clone())
-            .await
-        {
+            .await;
+        observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
+        match answer {
             Ok(_) => {
                 report.uploads_reported += 1;
                 report.uploads.push(UploadItem {
@@ -248,7 +257,7 @@ pub(super) async fn sweep_uploads(
         let member_id = member.id().as_str().to_owned();
         let known = known_uploads(store, &member_id).await?;
         let prefix = member.spec().prefix.clone();
-        let uploads = match list_uploads(member, &prefix, cancel).await {
+        let uploads = match list_uploads(store, member, &prefix, now_ms, cancel).await {
             Ok(uploads) => uploads,
             Err(SweepStop::Cancelled) => {
                 report.cancelled = true;
@@ -370,11 +379,13 @@ async fn settle_forgotten(
             "the catalog records a physical key this build cannot use; the rows stay".to_owned(),
         ));
     };
-    let head = match member
+    let started = Instant::now();
+    let answer = member
         .object_store()
         .head(HeadRequest::new(physical.clone()), cancel.clone())
-        .await
-    {
+        .await;
+    observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
+    let head = match answer {
         Ok(head) => head,
         Err(StorageError::Cancelled) => return Ok(Forgotten::Unknown("cancelled".to_owned())),
         Err(StorageError::NotFound { .. }) => {
@@ -498,8 +509,10 @@ fn release_part_claims(tx: &rusqlite::Transaction<'_>, object_key: &str) -> Resu
 }
 
 async fn list_uploads(
+    store: &FederatedStore,
     member: &MemberStore,
     prefix: &str,
+    now_ms: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<(String, String)>, SweepStop> {
     let mut uploads = Vec::new();
@@ -515,11 +528,13 @@ async fn list_uploads(
         };
         request.key_marker = key_marker.clone();
         request.upload_id_marker = upload_marker.clone();
-        let page = match member
+        let started = Instant::now();
+        let answer = member
             .object_store()
             .list_uploads(request, cancel.clone())
-            .await
-        {
+            .await;
+        observe_call(store, member.id(), started.elapsed(), &answer, now_ms).await;
+        let page = match answer {
             Ok(page) => page,
             Err(StorageError::Cancelled) => return Err(SweepStop::Cancelled),
             Err(_) => return Err(SweepStop::Unavailable),

@@ -818,6 +818,72 @@ async fn cancellation_stops_the_walk_before_a_half_decision() {
     assert!(harness.object("docs/live").await.is_none());
 }
 
+// ---------------------------------------------------------------------------
+// health: what recovery saw, and what it was never in a position to see
+// ---------------------------------------------------------------------------
+
+async fn set_catalog_health(harness: &Harness, member: &str, health: MemberHealth) {
+    let member = member.to_owned();
+    harness
+        .store
+        .catalog()
+        .with_pool(move |catalog| catalog.set_health(&member, health, NOW))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn catalog_health(harness: &Harness, member: &str) -> String {
+    let member = member.to_owned();
+    harness
+        .store
+        .catalog()
+        .read(move |catalog| {
+            catalog.read(|conn| {
+                let raw: String = conn.query_row(
+                    "SELECT health FROM members WHERE id = ?1",
+                    params![member],
+                    |row| row.get(0),
+                )?;
+                Ok(raw)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// A member the pass skipped as unreachable keeps the state it had. Not asking is not
+/// an answer, so a pure recovery pass never writes a member healthy by omission.
+#[tokio::test]
+async fn recovery_does_not_heal_a_member_it_never_asked() {
+    let harness = Harness::two(62).await;
+    let seq = harness.seed(place("docs/a", "aws", "data/docs/a", 8)).await;
+    harness
+        .member("aws")
+        .put_external("data/docs/a", b"12345678");
+    offline(&harness, "aws");
+    set_catalog_health(&harness, "aws", MemberHealth::Offline).await;
+
+    let report = harness.run_at(LATER).await;
+
+    assert_eq!(report.left_pending, 1, "{report:?}");
+    assert_eq!(report.items[0].decision, Decision::LeftPending);
+    assert_eq!(
+        catalog_health(&harness, "aws").await,
+        "offline",
+        "the pass never asked the member, so it has nothing new to say about it"
+    );
+    assert_eq!(
+        harness
+            .store
+            .member(&MemberId::new("aws").unwrap())
+            .unwrap()
+            .health(),
+        MemberHealth::Offline
+    );
+    assert_eq!(harness.journal(seq).await.state, JournalState::Pending);
+}
+
 /// Orphan claims do not shrink `Free` forever: the pass expires the stale ones and
 /// leaves a claim stamped in the future alone.
 ///
