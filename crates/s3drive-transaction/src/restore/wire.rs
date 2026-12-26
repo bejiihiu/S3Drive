@@ -536,9 +536,9 @@ pub(crate) fn validate_body(body: &SnapshotBody) -> Result<(), TxnError> {
     // refs: existing generation + chunk, dense indices per generation
     let mut ref_layout: Vec<(&str, i64, i64)> = Vec::new();
     for reference in &body.refs {
-        if !generation_keys.iter().any(|(key, numbered, _)| {
+        let Some((_, _, generation)) = generation_keys.iter().find(|(key, numbered, _)| {
             *key == reference.file_key.as_str() && *numbered == reference.generation
-        }) {
+        }) else {
             return Err(bad(
                 "refs",
                 format!(
@@ -546,7 +546,7 @@ pub(crate) fn validate_body(body: &SnapshotBody) -> Result<(), TxnError> {
                     reference.file_key, reference.generation, reference.chunk_index
                 ),
             ));
-        }
+        };
         if !chunk_map
             .iter()
             .any(|(id, _)| *id == reference.chunk_id.as_str())
@@ -571,6 +571,18 @@ pub(crate) fn validate_body(body: &SnapshotBody) -> Result<(), TxnError> {
                 format!(
                     "{}@{}.{} has a bad index or size",
                     reference.file_key, reference.generation, reference.chunk_index
+                ),
+            ));
+        }
+        if reference.chunk_index >= generation.chunk_count {
+            return Err(bad(
+                "refs",
+                format!(
+                    "{}@{}.{} is past the generation's {} chunk(s)",
+                    reference.file_key,
+                    reference.generation,
+                    reference.chunk_index,
+                    generation.chunk_count
                 ),
             ));
         }
@@ -603,12 +615,14 @@ pub(crate) fn validate_body(body: &SnapshotBody) -> Result<(), TxnError> {
             .find(|(file, numbered, _)| *file == *key && numbered == generation)
             .map(|(_, _, wire)| *wire)
             .ok_or_else(|| bad("refs", "generation vanished mid-check".to_owned()))?;
-        if count != wire.chunk_count {
+        if count > wire.chunk_count
+            || (generation_is_pinned(body, key, *generation) && count != wire.chunk_count)
+        {
             return Err(bad(
                 "refs",
                 format!(
-                    "{key}@{generation} says {} chunks, {} refs are listed",
-                    wire.chunk_count, count
+                    "{key}@{generation} says {} chunks, {count} refs are listed",
+                    wire.chunk_count
                 ),
             ));
         }
@@ -787,6 +801,27 @@ pub(crate) fn validate_piece_provenance(
         }
     }
     Ok(())
+}
+
+/// Is this generation kept complete by a live file's current generation or an
+/// active snapshot pin? Only such generations must list every manifest ref: GC
+/// may prune the refs of an unreachable chunk from older/tombstoned/deleting
+/// generations.
+fn generation_is_pinned(body: &SnapshotBody, file_key: &str, generation: i64) -> bool {
+    let live_current = body.files.iter().any(|file| {
+        file.file_key == file_key && file.state == "live" && file.generation == generation
+    });
+    if live_current {
+        return true;
+    }
+    body.snapshots.iter().any(|snapshot| {
+        snapshot.state == "active"
+            && body.snapshot_refs.iter().any(|reference| {
+                reference.snapshot_id == snapshot.id
+                    && reference.file_key == file_key
+                    && reference.generation == generation
+            })
+    })
 }
 
 fn check_encoding(text: &str) -> Result<(), TxnError> {

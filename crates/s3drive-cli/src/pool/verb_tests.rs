@@ -208,8 +208,6 @@ fn verify_sample_and_chunk_filters_narrow_the_deep_pass() {
 // gc
 // ---------------------------------------------------------------------------
 
-// keep the helper for tombstone-shaped fixtures in future tests
-#[allow(dead_code)]
 fn delete_managed(world: &World, key: &str) {
     let runtime = World::runtime();
     let request_key = ObjectKey::new(key).unwrap();
@@ -376,6 +374,89 @@ fn gc_dry_run_writes_nothing_and_a_real_sweep_collects_the_dead_chunk() {
     .unwrap();
     let json: serde_json::Value = serde_json::from_str(&again.text).unwrap();
     assert_eq!(json["swept_chunks"], 0, "{}", again.text);
+}
+
+#[test]
+fn gc_sweeps_a_tombstoned_files_chunk_and_verify_stays_clean() {
+    let world = World::new(
+        "gc-tombstone",
+        &chunk_document("single", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    assert_eq!(
+        verify(&world, false, None, None, None)
+            .unwrap()
+            .outcome
+            .code(),
+        0,
+        "sanity: the world starts clean"
+    );
+    delete_managed(&world, "s3drive/data/a");
+
+    let swept = run_world(
+        &world,
+        PoolCommand::Gc(GcArgs {
+            name: "prod".to_owned(),
+            dry_run: false,
+            grace: Some(0),
+            max_bytes: None,
+            json: true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(swept.outcome.code(), 0, "{}", swept.text);
+    let json: serde_json::Value = serde_json::from_str(&swept.text).unwrap();
+    assert_eq!(json["candidates"], 1, "{}", swept.text);
+    assert_eq!(json["swept_chunks"], 1, "{}", swept.text);
+    assert_eq!(json["swept_pieces"], 1, "{}", swept.text);
+    assert_eq!(json["deferred"], 0, "{}", swept.text);
+    assert_eq!(
+        json["snapshot_written"], true,
+        "the post-GC catalog snapshot body validates: {}",
+        swept.text
+    );
+    assert_eq!(
+        catalog_value(&world, "SELECT COUNT(*) FROM chunks"),
+        "0",
+        "the tombstones dead chunk is gone"
+    );
+    assert_eq!(
+        catalog_value(&world, "SELECT COUNT(*) FROM chunk_refs"),
+        "0",
+        "its dead refs are pruned"
+    );
+    assert_eq!(
+        catalog_value(
+            &world,
+            "SELECT state || ':' || generation FROM chunk_files WHERE file_key = 's3drive/data/a'"
+        ),
+        "deleted:2",
+        "the tombstone row survives"
+    );
+    assert_eq!(
+        catalog_value(&world, "SELECT COUNT(*) FROM chunk_generations"),
+        "1",
+        "the generation row survives for history and snapshots"
+    );
+
+    let again = run_world(
+        &world,
+        PoolCommand::Gc(GcArgs {
+            name: "prod".to_owned(),
+            dry_run: false,
+            grace: Some(0),
+            max_bytes: None,
+            json: true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(again.outcome.code(), 0, "{}", again.text);
+    let json: serde_json::Value = serde_json::from_str(&again.text).unwrap();
+    assert_eq!(json["swept_chunks"], 0, "{}", again.text);
+
+    let after = verify(&world, false, None, None, None).unwrap();
+    assert_eq!(after.outcome.code(), 0, "{}", after.text);
+    assert!(after.text.contains("\"clean\": true"), "{}", after.text);
 }
 
 #[test]

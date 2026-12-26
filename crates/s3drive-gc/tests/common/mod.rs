@@ -1010,6 +1010,22 @@ impl Fixture {
         self.chunk_row(n).is_some()
     }
 
+    pub fn file_row(&self, key: &str) -> Option<s3drive_catalog::pool::FileRow> {
+        self.read(|conn| s3drive_catalog::pool::file_get(conn, key))
+    }
+
+    pub fn generation_row(
+        &self,
+        key: &str,
+        generation: u64,
+    ) -> Option<s3drive_catalog::pool::GenerationRow> {
+        self.read(|conn| s3drive_catalog::pool::generation_get(conn, key, generation))
+    }
+
+    pub fn refs_of(&self, key: &str, generation: u64) -> Vec<s3drive_catalog::pool::ChunkRefRow> {
+        self.read(|conn| s3drive_catalog::pool::refs_of_generation(conn, key, generation))
+    }
+
     pub fn indexed_used(&self, member: &str) -> u64 {
         self.read(|conn| {
             let stored: Option<i64> = conn

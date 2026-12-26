@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use s3drive_catalog::pool::model::{ChunkEncoding, FileState, PieceRole};
 use s3drive_catalog::pool::{
-    ChunkRefRow, ChunkRow, FileRow, GenerationRow, PieceRow, PoolCatalog, SnapshotRefRow, file_get,
-    refs_of_generation,
+    ChunkRefRow, ChunkRow, FileRow, GenerationRow, NewChunkRef, PieceRow, PoolCatalog,
+    SnapshotRefRow, file_get, refs_of_generation,
 };
 use s3drive_manifest::{FileRef as ManifestFileRef, blocks_digest_anchor};
 use tokio_util::sync::CancellationToken;
@@ -164,37 +164,58 @@ pub(crate) async fn verify_restored(
             .get(&(generation.file_key.clone(), generation.generation))
             .cloned()
             .unwrap_or_default();
-        if derived.len() != stored.len() {
-            return Err(disagree(
-                what,
-                format!(
-                    "the manifest names {} chunks, the snapshot holds {} refs",
-                    derived.len(),
-                    stored.len()
-                ),
-            ));
-        }
-        for (index, (want, have)) in derived.iter().zip(stored.iter()).enumerate() {
-            if want.chunk_index != have.chunk_index
-                || want.chunk_id.as_str() != have.chunk_id.as_str()
-                || want.size != have.size
-                || want.checksum.to_string() != have.checksum.to_string()
-                || want.encoding.as_str() != have.encoding.as_str()
-                || want.blocks_digest != have.blocks_digest
-            {
+        // A live current generation or an active snapshot pin keeps every ref:
+        // GC prunes refs only from generations no live file or active snapshot
+        // reads (older, tombstoned, deleting), so those may be a subset.
+        let pinned = generation_is_pinned(&restored, &generation.file_key, generation.generation);
+        if pinned {
+            if derived.len() != stored.len() {
                 return Err(disagree(
                     what.clone(),
-                    format!("ref {index} disagrees with the manifest"),
+                    format!(
+                        "the manifest names {} chunks, the snapshot holds {} refs",
+                        derived.len(),
+                        stored.len()
+                    ),
                 ));
+            }
+            for (index, (want, have)) in derived.iter().zip(stored.iter()).enumerate() {
+                if !same_ref(want, have) {
+                    return Err(disagree(
+                        what.clone(),
+                        format!("ref {index} disagrees with the manifest"),
+                    ));
+                }
+            }
+        } else {
+            for have in &stored {
+                let Some(want) = derived
+                    .iter()
+                    .find(|row| row.chunk_index == have.chunk_index)
+                else {
+                    return Err(disagree(
+                        what.clone(),
+                        format!("ref {} is not in the manifest", have.chunk_index),
+                    ));
+                };
+                if !same_ref(want, have) {
+                    return Err(disagree(
+                        what.clone(),
+                        format!("ref {} disagrees with the manifest", have.chunk_index),
+                    ));
+                }
             }
         }
         for chunk in &manifest.chunks {
             let id = chunk.id.to_hex();
             let Some(row) = restored.chunks.get(&id) else {
-                return Err(disagree(
-                    what.clone(),
-                    format!("manifest names chunk {id} which is not in the snapshot"),
-                ));
+                if pinned {
+                    return Err(disagree(
+                        what.clone(),
+                        format!("manifest names chunk {id} which is not in the snapshot"),
+                    ));
+                }
+                continue;
             };
             if row.size != u64::from(chunk.size)
                 || row.checksum.to_string() != format_chunk_checksum(chunk)?
@@ -492,6 +513,28 @@ fn collect(catalog: &PoolCatalog) -> Result<Restored, TxnError> {
             active_snapshot_refs,
         })
     })
+}
+
+fn generation_is_pinned(restored: &Restored, file_key: &str, generation: u64) -> bool {
+    let live_current = restored.files.iter().any(|file| {
+        file.file_key == file_key && file.state == FileState::Live && file.generation == generation
+    });
+    if live_current {
+        return true;
+    }
+    restored
+        .active_snapshot_refs
+        .iter()
+        .any(|reference| reference.file_key == file_key && reference.generation == generation)
+}
+
+fn same_ref(want: &NewChunkRef, have: &ChunkRefRow) -> bool {
+    want.chunk_index == have.chunk_index
+        && want.chunk_id.as_str() == have.chunk_id.as_str()
+        && want.size == have.size
+        && want.checksum.to_string() == have.checksum.to_string()
+        && want.encoding.as_str() == have.encoding.as_str()
+        && want.blocks_digest == have.blocks_digest
 }
 
 fn expected_pieces(chunk: &ChunkRow) -> Vec<(u8, PieceRole)> {

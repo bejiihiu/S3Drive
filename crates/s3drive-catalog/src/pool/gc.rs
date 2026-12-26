@@ -333,7 +333,8 @@ pub fn chunk_sizes(conn: &Connection) -> CatalogResult<Vec<(ChunkId, u64)>> {
 /// What removing one swept chunk row did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweptChunk {
-    /// The `chunks` row is gone; its candidate row cascaded with it.
+    /// The `chunks` row is gone; its candidate row and the dead `chunk_refs`
+    /// rows naming it went with it.
     Deleted,
     /// There was no such chunk row (already swept, or never there).
     Missing,
@@ -355,6 +356,15 @@ pub enum SweptChunk {
 /// would skip the ledger delta) or under a chunk that became reachable again
 /// ([`SweptChunk::Referenced`], defence in depth: the sweep runs under the pool
 /// lock, but a stale reader must never make us drop a live chunk's row).
+///
+/// Once the chunk is unreachable, the `chunk_refs` rows that still name it are
+/// dead index entries: no live file's current generation and no active snapshot
+/// references it (the reachability check just proved that), so they can only
+/// belong to older generations of a file, a tombstone's history or a deleting
+/// snapshot. They are pruned in the same transaction before the `chunks` row,
+/// because `chunk_refs.chunk_id` references `chunks(id)` without a cascade; the
+/// `chunk_generations` rows and control-plane manifests stay (snapshots, history
+/// and orphan-metadata ownership refer to them).
 ///
 /// # Errors
 ///
@@ -384,6 +394,10 @@ pub fn delete_swept_chunk(tx: &Transaction<'_>, chunk_id: &ChunkId) -> Result<Sw
     if super::reach::gc_reachable(tx)?.contains(chunk_id) {
         return Ok(SweptChunk::Referenced);
     }
+    tx.execute(
+        "DELETE FROM chunk_refs WHERE chunk_id = ?1",
+        params![chunk_id.as_str()],
+    )?;
     tx.execute(
         "DELETE FROM chunks WHERE id = ?1",
         params![chunk_id.as_str()],
