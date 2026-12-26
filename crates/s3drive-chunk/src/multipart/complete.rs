@@ -77,6 +77,36 @@ pub(crate) async fn complete_multipart(
     if row.state != UploadState::Open {
         return Err(StorageError::NoSuchUpload(upload_id));
     }
+    // lost answer window: publish committed (the transaction is complete) but
+    // the process died before the upload row moved to `completed`. Recognise
+    // it and finish marking the upload instead of refusing a committed file.
+    if let Some(txn_id) = txn_for_upload(store, &upload_id)? {
+        let state = store
+            .catalog_read(|conn| txn_state(conn, &txn_id))
+            .map_err(|error| convert::storage_error(ChunkError::Txn(error)))?;
+        if state == Some(TxnState::Complete) {
+            let outcome = completed_outcome(store, &row)?;
+            let upload_for_tx = upload_id.clone();
+            let _ = store.catalog_write(
+                |tx: &mut rusqlite::Transaction<'_>| -> Result<(), ChunkError> {
+                    if let Some(current) = upload_get(tx, &upload_for_tx)?
+                        && current.state == UploadState::Open
+                    {
+                        let _ = set_upload_state(
+                            tx,
+                            &upload_for_tx,
+                            UploadState::Completed,
+                            convert::now_ms(),
+                        )
+                        .map_err(|error| ChunkError::Storage(upload_error(error)))?;
+                    }
+                    Ok(())
+                },
+            );
+            let _ = store.spool.remove_upload_dir(&upload_id);
+            return Ok(outcome);
+        }
+    }
     let now_ms = convert::now_ms();
     match complete_open(store, &row, &request, &file_key, now_ms, &cancel).await {
         Ok(outcome) => Ok(outcome),

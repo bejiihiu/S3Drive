@@ -432,6 +432,54 @@ async fn a_repeated_complete_after_success_answers_the_same_revision() {
 }
 
 #[tokio::test]
+async fn complete_recovers_the_lost_answer_when_publish_committed_but_the_row_stayed_open() {
+    let fixture = StoreFixture::new("mp-cond-lost-answer", &[("a", "d1")]);
+    let key = "s3drive/data/lost-answer";
+    let upload_id = create_upload(&fixture, key).await;
+    let part = upload_part(&fixture, key, &upload_id, 1, b"once".to_vec()).await;
+    let first = complete_etags(
+        &fixture,
+        key,
+        &upload_id,
+        &[(1, part.etag.as_str().to_owned())],
+        WriteCondition::CreateNew,
+        Some(composite_checksum(&[b"once"])),
+    )
+    .await
+    .unwrap();
+    // simulate the crash window: the transaction is complete, the file is
+    // committed, but the upload row never moved off 'open'
+    fixture
+        .shared
+        .lock()
+        .unwrap()
+        .write_immediate(|tx| -> Result<(), s3drive_catalog::pool::FederationError> {
+            tx.execute(
+                "UPDATE chunk_uploads SET state = 'open' WHERE upload_id = ?1",
+                rusqlite::params![upload_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let repeat = complete_etags(
+        &fixture,
+        key,
+        &upload_id,
+        &[(1, part.etag.as_str().to_owned())],
+        WriteCondition::CreateNew,
+        Some(composite_checksum(&[b"once"])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat.revision, first.revision);
+    assert_eq!(
+        fixture.sql_count("SELECT COUNT(*) FROM chunk_uploads WHERE state = 'completed'"),
+        1
+    );
+    assert_eq!(fixture.file_row(key).unwrap().generation, 1);
+}
+
+#[tokio::test]
 async fn completing_an_aborted_upload_is_no_such_upload() {
     let fixture = StoreFixture::new("mp-cond-aborted", &[("a", "d1")]);
     let key = "s3drive/data/aborted-complete";
