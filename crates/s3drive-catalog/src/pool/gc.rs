@@ -296,3 +296,36 @@ pub fn mark_candidate_tx(
 ) -> Result<GcCandidateRow, GcError> {
     mark_candidate(tx, chunk_id, bytes_estimate, now_ms)
 }
+
+// ---------------------------------------------------------------------------
+// what the sweep and the orphan pass ask the chunk tables
+// ---------------------------------------------------------------------------
+
+/// Every chunk row's `(id, size)`, ordered by id: what the mark pass walks to
+/// find chunks that are neither reachable nor candidates yet.
+///
+/// # Errors
+///
+/// sqlite failures, or [`FederationError::CorruptRow`] for a chunk id that is
+/// not 64 lowercase hex or a size that is negative or does not fit `u64`.
+pub fn chunk_sizes(conn: &Connection) -> CatalogResult<Vec<(ChunkId, u64)>> {
+    let mut statement = conn.prepare("SELECT id, size FROM chunks ORDER BY id ASC")?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let id = ChunkId::parse(&raw).map_err(|error| FederationError::CorruptRow {
+            table: "chunks",
+            id: raw.clone(),
+            reason: error.to_string(),
+        })?;
+        let raw_size: i64 = row.get(1)?;
+        let size = u64::try_from(raw_size).map_err(|_| FederationError::CorruptRow {
+            table: "chunks",
+            id: raw.clone(),
+            reason: format!("negative size {raw_size}"),
+        })?;
+        out.push((id, size));
+    }
+    Ok(out)
+}
