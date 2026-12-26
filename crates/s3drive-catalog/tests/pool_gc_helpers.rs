@@ -165,9 +165,7 @@ fn delete_swept_chunk_refuses_pieces_and_live_refs_and_cascades_candidate() {
     // a chunk with piece rows is never deleted: a cascade would skip the ledger
     let held = f
         .catalog
-        .write_immediate(|tx| {
-            Ok::<_, s3drive_catalog::pool::gc::GcError>(delete_swept_chunk(tx, &id(CHUNK_A))?)
-        })
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_A)))
         .unwrap();
     assert_eq!(held, SweptChunk::PiecesRemain { remaining: 1 });
     assert!(
@@ -179,9 +177,7 @@ fn delete_swept_chunk_refuses_pieces_and_live_refs_and_cascades_candidate() {
     // a referenced chunk is left alone even when no pieces are left
     let referenced = f
         .catalog
-        .write_immediate(|tx| {
-            Ok::<_, s3drive_catalog::pool::gc::GcError>(delete_swept_chunk(tx, &id(CHUNK_C))?)
-        })
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_C)))
         .unwrap();
     assert_eq!(referenced, SweptChunk::Referenced);
     assert!(
@@ -215,9 +211,7 @@ fn delete_swept_chunk_refuses_pieces_and_live_refs_and_cascades_candidate() {
     // a second delete is a no-op
     let missing = f
         .catalog
-        .write_immediate(|tx| {
-            Ok::<_, s3drive_catalog::pool::gc::GcError>(delete_swept_chunk(tx, &id(CHUNK_B))?)
-        })
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_B)))
         .unwrap();
     assert_eq!(missing, SweptChunk::Missing);
 }
@@ -274,7 +268,7 @@ fn orphan_predicates_protect_generations_files_and_open_transactions() {
     );
 
     // a terminal transaction pins nothing
-    let mut g = Fixture::new("pool-gc-orphans-closed");
+    let g = Fixture::new("pool-gc-orphans-closed");
     g.txn("txn-done", "aborted", Some(MANIFEST));
     assert!(
         !g.catalog
@@ -288,7 +282,7 @@ fn orphan_predicates_protect_generations_files_and_open_transactions() {
     );
 
     // a committed generation pins its manifest and its file row pins the head
-    let mut h = Fixture::new("pool-gc-orphans-live");
+    let h = Fixture::new("pool-gc-orphans-live");
     h.live_file("s3drive/data/a", 1);
     assert!(
         h.catalog
