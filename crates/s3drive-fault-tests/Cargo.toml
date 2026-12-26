@@ -29,8 +29,11 @@ tokio-util = { workspace = true }
 # recovery over the mount path (recovery manager, staged policy) and sqlite
 # surgery on rows no public API can reach: both are test-only shapes.
 s3drive-consistency = { path = "../s3drive-consistency" }
-# chunk engine crash/soak harness: the real catalog, fleet, control plane, store and gc
-# over the fake members this crate already carries
+# chunk crash/soak and hostile/limits tests drive the real catalog, control plane,
+# fleet, chunk store and gc over the fake members this crate already carries.
+blake3 = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
 s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-catalog = { path = "../s3drive-catalog" }
 s3drive-chunk = { path = "../s3drive-chunk" }

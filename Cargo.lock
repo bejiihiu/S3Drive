@@ -2942,7 +2942,9 @@ dependencies = [
 name = "s3drive-fault-tests"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
+ "futures-util",
  "rusqlite",
  "s3drive-cache",
  "s3drive-capacity",
@@ -2962,6 +2964,7 @@ dependencies = [
  "s3drive-testkit",
  "s3drive-transaction",
  "s3drive-utils",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-util",
