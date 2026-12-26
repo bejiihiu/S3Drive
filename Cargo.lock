@@ -2953,29 +2953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "s3drive-federation"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "rusqlite",
- "s3drive-capacity",
- "s3drive-catalog",
- "s3drive-core",
- "s3drive-fault-tests",
- "s3drive-placement",
- "s3drive-pool",
- "s3drive-replication",
- "s3drive-storage",
- "s3drive-testkit",
- "s3drive-utils",
- "sha2",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "s3drive-fleet"
 version = "0.1.0"
 dependencies = [
