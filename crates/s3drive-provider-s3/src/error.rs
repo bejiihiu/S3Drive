@@ -8,6 +8,7 @@
 //! `code()` (plus a few status-shaped codes some providers use), with typed
 //! variants covered because their `code()` reports the variant name.
 
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use s3drive_core::ObjectKey;
@@ -21,6 +22,11 @@ pub(crate) const CODE_SDK_DISPATCH: &str = "SdkDispatchFailure";
 pub(crate) const CODE_SDK_RESPONSE: &str = "SdkResponseError";
 pub(crate) const CODE_SDK_STREAM: &str = "SdkStreamError";
 pub(crate) const CODE_SDK_CREDENTIALS: &str = "SdkCredentialsNotLoaded";
+
+/// One spelling for every 3xx answer from an endpoint: the adapter never
+/// follows a redirect (`Location` is not read or requested), so any 3xx is a
+/// permanent refusal rather than a second request to somewhere else.
+pub(crate) const CODE_REDIRECT: &str = "Redirect";
 
 /// Classify one provider error code (+ message) into our error taxonomy.
 /// Pure function of the strings, so the verbatim-fixture unit tests below
@@ -42,6 +48,15 @@ pub(crate) fn classify_code(
             None => StorageError::provider(code.map(str::to_owned), message),
         },
         Some("NoSuchUpload") => StorageError::NoSuchUpload(upload_id.unwrap_or(message).to_owned()),
+        // 3xx: a redirect is never followed; classify it by its own code even
+        // when the SDK hands it over as a service error without the raw status
+        Some(
+            code @ ("PermanentRedirect" | "Redirect" | "TemporaryRedirect" | "301" | "302" | "303"
+            | "307" | "308"),
+        ) => StorageError::provider(
+            Some(CODE_REDIRECT.to_owned()),
+            format!("provider answered a redirect ({code}); redirects are never followed"),
+        ),
         // everything else keeps its provider code verbatim: InvalidPart,
         // BadDigest, InvalidRequest, SlowDown, throttling, 5xx, ...
         Some(other) => StorageError::provider(Some(other.to_owned()), message),
@@ -49,17 +64,28 @@ pub(crate) fn classify_code(
     }
 }
 
-/// Classify a full `SdkError<E, R>` from a fluent builder `send()`.
-/// `R` is the raw response type carried by `SdkError` variants we don't
-/// inspect; it needs no bounds since we only look at `E` and the variants.
-pub(crate) fn classify_sdk<E, R>(
-    error: SdkError<E, R>,
+/// Classify a full `SdkError<E, HttpResponse>` from a fluent builder `send()`.
+pub(crate) fn classify_sdk<E>(
+    error: SdkError<E, HttpResponse>,
     key: Option<&ObjectKey>,
     upload_id: Option<&str>,
 ) -> StorageError
 where
     E: ProvideErrorMetadata + std::fmt::Display,
 {
+    // Any 3xx is refused by status before anything else: the HTTP client
+    // does not follow redirects and the adapter must never ask for the
+    // Location either. Handle it ahead of the variant match so both
+    // ServiceError and ResponseError shapes land on the same typed refusal.
+    if let Some(raw) = error.raw_response() {
+        let status = raw.status().as_u16();
+        if (300..=399).contains(&status) {
+            return StorageError::provider(
+                Some(CODE_REDIRECT.to_owned()),
+                format!("provider answered HTTP {status} redirect; redirects are never followed"),
+            );
+        }
+    }
     match error {
         SdkError::ServiceError(service_err) => {
             let inner = service_err.err();
@@ -277,6 +303,28 @@ mod tests {
         );
         assert!(!err.is_retryable());
         assert!(!should_retry(&err, true));
+    }
+
+    #[test]
+    fn redirect_codes_are_classified_as_one_permanent_refusal() {
+        for code in [
+            "PermanentRedirect",
+            "Redirect",
+            "TemporaryRedirect",
+            "301",
+            "302",
+            "303",
+            "307",
+            "308",
+        ] {
+            let err = classify_code(Some(code), "moved elsewhere", Some(&key()), None);
+            assert!(
+                matches!(err, StorageError::Provider { code: Some(ref c), .. } if c == CODE_REDIRECT),
+                "{code}: {err:?}"
+            );
+            assert!(!err.is_retryable(), "{code}");
+            assert!(!should_retry(&err, true), "{code}");
+        }
     }
 
     #[test]

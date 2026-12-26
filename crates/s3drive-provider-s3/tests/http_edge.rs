@@ -440,6 +440,159 @@ async fn a_confirmed_guarded_delete_sends_if_match_to_the_endpoint() {
     assert_eq!(calls[0].1.as_deref(), Some("\"e1\""));
 }
 
-// M6 and M7 sections land in their own commits below.
-#[allow(dead_code)]
-fn _unused_imports(_: HeadRequest) {}
+// ---------------------------------------------------------------------------
+// M6: any 3xx is a typed refusal and is never followed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn redirects_are_typed_refusals_and_never_followed() {
+    for status in [301u16, 302, 303, 307, 308] {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_counter = Arc::clone(&target_hits);
+        let (target, _) = spawn_server(move |mut socket, _| {
+            let counter = Arc::clone(&target_counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = read_head(&mut socket).await;
+                let _ = write_raw(
+                    &mut socket,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            }
+        })
+        .await;
+        let location = format!("{target}/elsewhere");
+        let location_server = location.clone();
+        let (endpoint, hits) = spawn_server(move |mut socket, _| {
+            let location = location_server.clone();
+            async move {
+                let _ = read_head(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = write_raw(&mut socket, response.as_bytes()).await;
+            }
+        })
+        .await;
+        let store = store(&endpoint);
+        let request = GetRangeRequest::new(key("redirect.bin"), ByteRange::open_ended(0));
+        let error = store
+            .get_range(request, CancellationToken::new())
+            .await
+            .expect_err("a 3xx answer must be a typed refusal");
+        assert_eq!(
+            provider_code(&error),
+            Some("Redirect"),
+            "status {status}: {error:?}"
+        );
+        assert!(
+            !error.to_string().contains(&location),
+            "the Location header must neither be requested nor echoed: {error}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "status {status}: exactly one request, no retry and no second hop"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "status {status}: the redirect target must not be contacted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redirect_is_refused_for_head_and_delete_too_without_requesting_location() {
+    let targets: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&targets);
+    let (endpoint, hits) = spawn_server(move |mut socket, _| {
+        let seen = Arc::clone(&seen_server);
+        async move {
+            let head = read_head(&mut socket).await;
+            if let Ok(head) = head {
+                seen.lock().unwrap().push(head.target.clone());
+            }
+            let response = "HTTP/1.1 302 Found\r\n\
+                            Location: /moved/elsewhere\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = write_raw(&mut socket, response.as_bytes()).await;
+        }
+    })
+    .await;
+    let store = store(&endpoint);
+
+    let head_error = store
+        .head(HeadRequest::new(key("head.bin")), CancellationToken::new())
+        .await
+        .expect_err("a redirect on HEAD must be refused");
+    assert_eq!(
+        provider_code(&head_error),
+        Some("Redirect"),
+        "{head_error:?}"
+    );
+
+    let delete_error = store
+        .delete(
+            DeleteRequest::new(key("delete.bin")),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("a redirect on DELETE must be refused");
+    assert_eq!(
+        provider_code(&delete_error),
+        Some("Redirect"),
+        "{delete_error:?}"
+    );
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "one request per operation");
+    let seen = targets.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter()
+            .all(|target| !target.contains("moved/elsewhere")),
+        "Location must never be requested: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M6: TLS is always verified; an https endpoint with a bad channel fails
+// as a typed dispatch error (no insecure knob exists in S3StoreConfig)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_https_endpoint_that_speaks_plaintext_fails_as_a_typed_dispatch_error() {
+    let (http_endpoint, hits) = spawn_server(|mut socket, _| async move {
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = write_raw(
+            &mut socket,
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+    })
+    .await;
+    let endpoint = http_endpoint.replacen("http://", "https://", 1);
+    let store = store(&endpoint);
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.head(HeadRequest::new(key("tls.bin")), CancellationToken::new()),
+    )
+    .await
+    .expect("a TLS handshake failure must be prompt");
+    let error = answer.expect_err("an https endpoint that speaks plaintext must be refused");
+    assert!(
+        matches!(error, StorageError::Provider { .. }),
+        "expected a typed transport refusal, got {error:?}"
+    );
+    assert_eq!(
+        provider_code(&error),
+        Some("SdkDispatchFailure"),
+        "TLS/TCP dispatch failures stay typed: {error:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// M7 deadlines section lands in its own commit below.
