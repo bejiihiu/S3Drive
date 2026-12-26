@@ -36,6 +36,9 @@ pub(super) fn document_path(config: &PoolConfig, error: &PoolError) -> String {
         PoolError::ReservedPrefix { .. } | PoolError::ReplicationRuleReserved { .. } => {
             "pool".to_owned()
         }
+        // chunk policy refusals: the chunk table is the doc section they come
+        // from; a bad chunk key is derived from an id, never a document key
+        PoolError::ChunkKey(_) | PoolError::Protection(_) => "pool.chunks".to_owned(),
     }
 }
 
@@ -88,6 +91,9 @@ fn placement_path(config: &PoolConfig, error: &PlacementError) -> String {
         | PlacementError::NoCandidate { .. } => "pool.rules".to_owned(),
         PlacementError::LatencyNeverMeasured => strategy_path(config, Strategy::LatencyAware),
         PlacementError::CostWithoutPrices => strategy_path(config, Strategy::CostAware),
+        // piece requests name chunk ids, not document rules; nothing to point
+        // at but the rules table itself
+        PlacementError::InvalidChunkKey(_) => "pool.rules".to_owned(),
     }
 }
 
