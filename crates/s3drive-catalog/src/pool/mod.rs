@@ -14,10 +14,32 @@
 //! single-writer discipline. Both types are re-exported here so chunk code has
 //! one import path while the cutover moves the definition out of `federation`.
 
+pub mod gc;
 pub mod journal;
 pub mod ledger;
 pub mod model;
+pub mod snapshots;
+pub mod uploads;
 
 pub use crate::federation::db::{PoolCatalog, PoolMeta};
 pub use crate::federation::error::{FederationError, Result};
 pub use model::*;
+
+impl PoolCatalog {
+    /// Run one read and keep the caller's own error type.
+    ///
+    /// [`PoolCatalog::read`] fixes the error to [`FederationError`]; the chunk
+    /// statements answer typed refusals of their own (`UploadError`,
+    /// `JournalError`, ...), and a caller shouldn't have to flatten those just to
+    /// look a row up.
+    ///
+    /// # Errors
+    ///
+    /// whatever `f` answers; the connection itself hands out nothing new.
+    pub fn read_with<T, E>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        f(self.conn())
+    }
+}
