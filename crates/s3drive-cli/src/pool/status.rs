@@ -451,7 +451,7 @@ fn consistency_label(pool: &PoolConfig) -> String {
 }
 
 /// Declared failure domains grouped from the document's members.
-fn domains_of(pool: &PoolConfig) -> Vec<DomainLine> {
+pub(crate) fn domains_of(pool: &PoolConfig) -> Vec<DomainLine> {
     let model = pool.to_pool().ok();
     let mut domains: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for member in &pool.members {

@@ -81,6 +81,9 @@ pub struct Facts {
     pub gc_candidate_bytes: u64,
     /// Age of the oldest marked GC candidate, ms.
     pub gc_oldest_marked_age_ms: Option<u64>,
+    /// Local reference-chain disagreements (`chunk_refs` vs `chunks` and
+    /// `chunk_generations`), one sentence each; empty when clean.
+    pub ref_problems: Vec<String>,
 }
 
 impl Default for Facts {
@@ -116,6 +119,7 @@ impl Default for Facts {
             gc_candidates: 0,
             gc_candidate_bytes: 0,
             gc_oldest_marked_age_ms: None,
+            ref_problems: Vec::new(),
         }
     }
 }
@@ -287,6 +291,7 @@ impl Catalog {
             gc_candidates: gc.candidates,
             gc_candidate_bytes: gc.bytes_estimate,
             gc_oldest_marked_age_ms: gc_oldest_marked_ms.map(|at| now_ms.saturating_sub(at)),
+            ref_problems: self.ref_problems()?,
         })
     }
 
@@ -329,6 +334,54 @@ impl Catalog {
             );
         }
         Ok(out)
+    }
+
+    /// Local reference-chain checks: every live file's current generation has
+    /// a generation row whose counts and sizes match its refs, every ref names
+    /// a chunk row of the same size and encoding. No manifest or piece is read
+    /// here (`pool verify` is the deep pass).
+    fn ref_problems(&self) -> Result<Vec<String>, CliError> {
+        let checks = [
+            (
+                "chunk ref(s) naming a chunk row that is gone",
+                "SELECT COUNT(*) FROM chunk_refs r \
+                   LEFT JOIN chunks c ON c.id = r.chunk_id WHERE c.id IS NULL",
+            ),
+            (
+                "live file(s) whose current generation row is missing",
+                "SELECT COUNT(*) FROM chunk_files f \
+                   LEFT JOIN chunk_generations g \
+                     ON g.file_key = f.file_key AND g.generation = f.generation \
+                  WHERE f.state = 'live' AND f.generation > 0 AND g.file_key IS NULL",
+            ),
+            (
+                "live file(s) whose generation disagrees with its refs",
+                "SELECT COUNT(*) FROM chunk_files f \
+                   JOIN chunk_generations g \
+                     ON g.file_key = f.file_key AND g.generation = f.generation \
+                  WHERE f.state = 'live' AND ( \
+                     g.chunk_count <> (SELECT COUNT(*) FROM chunk_refs r \
+                                        WHERE r.file_key = g.file_key \
+                                          AND r.generation = g.generation) \
+                     OR g.size <> (SELECT COALESCE(SUM(r.size), 0) FROM chunk_refs r \
+                                    WHERE r.file_key = g.file_key \
+                                      AND r.generation = g.generation))",
+            ),
+            (
+                "chunk ref(s) whose size or encoding disagrees with the chunk row",
+                "SELECT COUNT(*) FROM chunk_refs r \
+                   JOIN chunks c ON c.id = r.chunk_id \
+                  WHERE r.size <> c.size OR r.encoding <> c.encoding",
+            ),
+        ];
+        let mut problems = Vec::new();
+        for (what, sql) in checks {
+            let count = count(&self.conn, sql, &self.path)?;
+            if count > 0 {
+                problems.push(format!("{count} {what}"));
+            }
+        }
+        Ok(problems)
     }
 
     /// Pieces and their accounted bytes per member, from the chunk tables.

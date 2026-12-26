@@ -4,6 +4,7 @@ use super::*;
 use crate::engine_state::{
     CacheSummary, ConflictSummary, IndexInfo, JournalSummary, StagingSummary,
 };
+use crate::pool::fixtures::{World, chunk_document};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -61,6 +62,10 @@ fn untouched(_: &str, _: &MountConfig, _: &Path) -> MountState {
     MountState::default()
 }
 
+fn no_legacy(_: &Config, _: &PoolConfig, _: &Path) -> LegacyJournalProbe {
+    LegacyJournalProbe::checked(false, "nothing under .s3drive/journal/")
+}
+
 fn probes<'a>(
     letters: &'a dyn Fn(&str) -> bool,
     endpoint: &'a dyn Fn(&str) -> EndpointProbe,
@@ -73,6 +78,7 @@ fn probes<'a>(
         engine_state: state,
         data_dir,
         now_ms: NOW,
+        legacy_journal: &no_legacy,
     }
 }
 
@@ -463,4 +469,452 @@ fn a_closed_port_probes_as_unreachable() {
     let probe = probe_endpoint("http://127.0.0.1:1", Duration::from_millis(500));
     assert!(!probe.ok, "{}", probe.detail);
     assert!(!probe.detail.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// chunk-aware pool checks
+// ---------------------------------------------------------------------------
+
+/// A pool document with no mounts: two members in two derived domains, the
+/// control member (`aws`) reading its keys from a sealed file, both stating
+/// confirmed conditional writes.
+fn pool_doc(protection: &str) -> String {
+    format!(
+        "[global]\nlog_level = \"info\"\n\
+         [pool]\nname = \"prod\"\ndrive_letter = \"S:\"\nconsistency = \"exclusive\"\n\
+         capacity = {{ mode = \"quota\" }}\n\
+         [pool.chunks]\nprotection = \"{protection}\"\nchunk_size = \"4MiB\"\n\
+         [pool.metadata]\nmember = \"aws\"\n\
+         [[pool.members]]\nid = \"aws\"\nprovider = \"s3\"\nendpoint = \"https://aws.example.com\"\n\
+         bucket = \"aws-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = true\n\
+         [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n\
+         [[pool.members]]\nid = \"r2\"\nprovider = \"r2\"\nendpoint = \"https://r2.example.com\"\n\
+         bucket = \"r2-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = false\n\
+         [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n"
+    )
+}
+
+/// Seal the control member's keys into the data directory the way setup does.
+fn seal_control(data_dir: &Path, id: &str, endpoint: &str) {
+    let path = s3drive_credentials::member_file_path(data_dir, id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let keys = s3drive_credentials::Keys::new("AKIAEXAMPLEKEY", "top-secret-value");
+    let blob = s3drive_credentials::encrypt_for_member(
+        &keys,
+        id,
+        endpoint,
+        s3drive_credentials::Scope::CurrentUser,
+    )
+    .unwrap();
+    std::fs::write(&path, blob).unwrap();
+}
+
+fn pool_probes<'a>(
+    data_dir: &'a Path,
+    legacy: &'a dyn Fn(&Config, &PoolConfig, &Path) -> LegacyJournalProbe,
+) -> Probes<'a> {
+    Probes {
+        drive_letter_free: &free_letters,
+        probe_endpoint: &reachable,
+        engine_state: &untouched,
+        data_dir,
+        now_ms: NOW,
+        legacy_journal: legacy,
+    }
+}
+
+fn write_catalog_version(data_dir: &Path, pool: &str, version: i64) {
+    let path = data_dir.join("pools").join(pool).join("catalog.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+fn pool_checks_only<'a>(report: &'a Report, prefix: &str) -> Vec<&'a Check> {
+    report
+        .checks
+        .iter()
+        .filter(|check| check.name.starts_with(prefix))
+        .collect()
+}
+
+/// `chunk_document` with the control member reading its keys from a sealed
+/// file, so the control-key check passes on a world fixture.
+fn sealed_world_doc(protection: &str) -> String {
+    chunk_document(protection, "4MiB").replacen(
+        "use_installer_credentials = false",
+        "use_installer_credentials = true",
+        1,
+    )
+}
+
+fn seal_world(world: &World) {
+    seal_control(&world.context.data_dir, "aws", "https://aws.example.com");
+}
+
+#[test]
+fn a_healthy_pool_passes_every_chunk_check() {
+    let (dir, path) = temp_config("pool-healthy", &pool_doc("single"));
+    let data = dir.join("data");
+    seal_control(&data, "aws", "https://aws.example.com");
+    let report = run(
+        &path,
+        &pool_probes(&data, &|_, _, _| {
+            LegacyJournalProbe::checked(false, "nothing under .s3drive/journal/")
+        }),
+    );
+    assert!(report.all_ok(), "{}", report.render());
+    assert_eq!(report.warnings(), 0, "{}", report.render());
+    // version, config, then the ten pool checks (the document has no mounts)
+    assert_eq!(report.checks.len(), 12, "{}", report.render());
+    for prefix in [
+        "pool catalog",
+        "pool registry",
+        "pool control key",
+        "pool control writes",
+        "pool domains",
+        "pool journal",
+        "pool gc",
+        "pool ledger",
+        "pool refs",
+        "pool legacy journal",
+    ] {
+        let found = pool_checks_only(&report, prefix);
+        assert_eq!(found.len(), 1, "{prefix}: {:?}", report.checks);
+        assert_eq!(found[0].level, Level::Pass, "{:?}", found[0]);
+    }
+    let catalog = &pool_checks_only(&report, "pool catalog")[0];
+    assert!(catalog.detail.contains("not created yet"), "{catalog:?}");
+    let domains = &pool_checks_only(&report, "pool domains")[0];
+    assert!(
+        domains.detail.contains("2 declared domain(s)"),
+        "{domains:?}"
+    );
+    let key = &pool_checks_only(&report, "pool control key")[0];
+    assert!(key.detail.contains("can be derived"), "{key:?}");
+    assert!(
+        !key.detail.contains("top-secret-value"),
+        "the secret never reaches the report: {key:?}"
+    );
+}
+
+#[test]
+fn a_v1_v2_or_future_catalog_fails_naming_the_remedy() {
+    for (version, expected) in [
+        (1i64, "0.1.0"),
+        (2, "pool migrate prod"),
+        (4, "newer release"),
+    ] {
+        let (dir, path) = temp_config(&format!("pool-schema-{version}"), &pool_doc("single"));
+        let data = dir.join("data");
+        seal_control(&data, "aws", "https://aws.example.com");
+        write_catalog_version(&data, "prod", version);
+        let report = run(&path, &pool_probes(&data, &no_legacy));
+        assert!(!report.all_ok(), "schema v{version}: {}", report.render());
+        assert_eq!(report.failures(), 1, "{}", report.render());
+        let check = &pool_checks_only(&report, "pool catalog")[0];
+        assert_eq!(check.level, Level::Fail, "{check:?}");
+        assert!(check.detail.contains(expected), "v{version}: {check:?}");
+        if version == 2 {
+            assert!(check.detail.contains("pool migrate"), "{check:?}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_or_disabled_control_key_fails_with_the_remedy() {
+    let (dir, path) = temp_config(
+        "pool-key-disabled",
+        &pool_doc("single").replace(
+            "id = \"aws\"\nprovider = \"s3\"\nendpoint = \"https://aws.example.com\"\n\
+             bucket = \"aws-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = true",
+            "id = \"aws\"\nprovider = \"s3\"\nendpoint = \"https://aws.example.com\"\n\
+             bucket = \"aws-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = false",
+        ),
+    );
+    let data = dir.join("data");
+    let report = run(&path, &pool_probes(&data, &no_legacy));
+    let check = &pool_checks_only(&report, "pool control key")[0];
+    assert_eq!(check.level, Level::Fail, "{check:?}");
+    assert!(
+        check.detail.contains("use_installer_credentials = true"),
+        "{check:?}"
+    );
+    assert_eq!(report.failures(), 1, "{}", report.render());
+
+    // sealed keys are on by default, and a machine that never sealed them
+    let (dir, path) = temp_config("pool-key-missing", &pool_doc("single"));
+    let data = dir.join("data");
+    let report = run(&path, &pool_probes(&data, &no_legacy));
+    let check = &pool_checks_only(&report, "pool control key")[0];
+    assert_eq!(check.level, Level::Fail, "{check:?}");
+    assert!(
+        check
+            .detail
+            .contains("s3drive pool member add --write-config"),
+        "{check:?}"
+    );
+    assert!(!report.all_ok());
+}
+
+#[test]
+fn an_unconfirmed_control_write_fails_with_the_probe_recipe() {
+    let config = Config::from_toml_str(&pool_doc("single")).expect("the document loads");
+    let mut pool = config.pool.clone().unwrap();
+    pool.members[0].capabilities.conditional_writes = s3drive_config::CapabilityState::Unknown;
+    let data = PathBuf::from(".");
+    let checks = pool::checks(&pool, &data, NOW, &no_legacy(&config, &pool, &data));
+    let check = checks
+        .iter()
+        .find(|check| check.name.starts_with("pool control writes"))
+        .unwrap();
+    assert_eq!(check.level, Level::Fail, "{check:?}");
+    assert!(
+        check.detail.contains("s3drive pool member probe prod aws"),
+        "{check:?}"
+    );
+    assert!(check.detail.contains("unknown"), "{check:?}");
+}
+
+#[test]
+fn declared_domains_short_of_a_protection_warn() {
+    let config = Config::from_toml_str(&pool_doc("mirror-2")).expect("the mirror-2 document loads");
+    let mut pool = config.pool.clone().unwrap();
+    // a document that got past load (e.g. a member probe cleared a confirmation
+    // later) can no longer place ec-4-2 over two declared domains
+    pool.chunks.protection = s3drive_config::pool::ChunkProtection::Ec42;
+    let data = std::path::PathBuf::from(".");
+    let checks = pool::checks(&pool, &data, NOW, &no_legacy(&config, &pool, &data));
+    let check = checks
+        .iter()
+        .find(|check| check.name.starts_with("pool domains"))
+        .unwrap();
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("ec-4-2"), "{check:?}");
+    assert!(check.detail.contains("needs 6"), "{check:?}");
+    assert!(check.detail.contains("declares 2"), "{check:?}");
+}
+
+#[test]
+fn open_piece_intents_and_chunk_transactions_warn_until_recovery() {
+    let mut world = World::new(
+        "doctor-journal",
+        &sealed_world_doc("single"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute(
+            "INSERT INTO piece_journal
+             (op, chunk_id, piece_index, bytes, checksum, state, attempts, created_at_ms, touched_at_ms)
+             VALUES ('write_piece', 'deadbeef', 0, 10, 'sha256:x', 'pending', 0, ?1, ?1)",
+            [i64::try_from(NOW - 3_600_000).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_transactions
+             (id, kind, file_key, file_ref, base_generation, new_generation, state, chunk_size, size,
+              created_at_ms, touched_at_ms)
+             VALUES ('txn-1', 'put', 'k', 'ref', 0, 1, 'prepare', 4194304, 10, ?1, ?1)",
+            [i64::try_from(NOW - 3_600_000).unwrap()],
+        )
+        .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool journal")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(
+        check.detail.contains("1 open chunk transaction(s)"),
+        "{check:?}"
+    );
+    assert!(check.detail.contains("1 open piece intent(s)"), "{check:?}");
+    assert!(check.detail.contains("oldest 1h 0m"), "{check:?}");
+    assert!(
+        check.detail.contains("2 untouched for over 1m"),
+        "{check:?}"
+    );
+    assert!(
+        report.all_ok(),
+        "warnings do not fail doctor: {}",
+        report.render()
+    );
+    world.close_and_drop();
+}
+
+#[test]
+fn gc_candidates_warn_and_name_the_grace() {
+    let mut world = World::new(
+        "doctor-gc",
+        &sealed_world_doc("single"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute(
+            "INSERT INTO chunk_gc_candidates (chunk_id, marked_at_ms, attempts, bytes_estimate)
+             SELECT id, ?1, 0, size FROM chunks LIMIT 1",
+            [i64::try_from(NOW - 2 * 3_600_000).unwrap()],
+        )
+        .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool gc")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("1 candidate(s)"), "{check:?}");
+    assert!(check.detail.contains("still inside the grace"), "{check:?}");
+    assert!(check.detail.contains("24h"), "{check:?}");
+
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute(
+            "UPDATE chunk_gc_candidates SET marked_at_ms = ?1",
+            [i64::try_from(NOW - 25 * 3_600_000).unwrap()],
+        )
+        .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool gc")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("past the grace"), "{check:?}");
+    assert!(check.detail.contains("s3drive pool gc prod"), "{check:?}");
+    world.close_and_drop();
+}
+
+#[test]
+fn ledger_drift_fails_the_run() {
+    let mut world = World::new(
+        "doctor-ledger",
+        &sealed_world_doc("single"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute("UPDATE capacity SET indexed_used = indexed_used + 5", [])
+            .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool ledger")[0];
+    assert_eq!(check.level, Level::Fail, "{check:?}");
+    assert!(check.detail.contains("stores"), "{check:?}");
+    assert!(check.detail.contains("piece rows add up to"), "{check:?}");
+    assert_eq!(report.failures(), 1, "{}", report.render());
+    world.close_and_drop();
+}
+
+#[test]
+fn a_ref_chain_disagreement_fails_the_run() {
+    let mut world = World::new(
+        "doctor-refs",
+        &sealed_world_doc("single"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute("UPDATE chunk_refs SET size = size + 1", [])
+            .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool refs")[0];
+    assert_eq!(check.level, Level::Fail, "{check:?}");
+    assert!(
+        check.detail.contains("generation disagrees with its refs"),
+        "{check:?}"
+    );
+    assert!(
+        check.detail.contains("size or encoding disagrees"),
+        "{check:?}"
+    );
+    assert_eq!(report.failures(), 1, "{}", report.render());
+    world.close_and_drop();
+}
+
+#[test]
+fn a_member_without_a_registry_row_warns() {
+    let mut world = World::new(
+        "doctor-registry",
+        &sealed_world_doc("single"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    let holders: Vec<String> = {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT member_id FROM chunk_pieces")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    let free = ["aws", "r2"]
+        .into_iter()
+        .find(|id| !holders.iter().any(|held| held == id))
+        .expect("one piece leaves one member free");
+    {
+        let conn = rusqlite::Connection::open(world.catalog_path()).unwrap();
+        conn.execute("DELETE FROM capacity WHERE member_id = ?1", [free])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM placement_counters WHERE member_id = ?1",
+            [free],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM members WHERE id = ?1", [free])
+            .unwrap();
+    }
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool registry")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains(free), "{check:?}");
+    assert!(check.detail.contains("no row for"), "{check:?}");
+    assert!(report.all_ok());
+    world.close_and_drop();
+}
+
+#[test]
+fn legacy_journal_present_warns_and_unchecked_says_so() {
+    let (dir, path) = temp_config("pool-legacy", &pool_doc("single"));
+    let data = dir.join("data");
+    seal_control(&data, "aws", "https://aws.example.com");
+    let present = |_: &Config, _: &PoolConfig, _: &Path| {
+        LegacyJournalProbe::checked(true, "a listing returned 1 key(s)")
+    };
+    let report = run(&path, &pool_probes(&data, &present));
+    let check = &pool_checks_only(&report, "pool legacy journal")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("harmless"), "{check:?}");
+    assert!(check.detail.contains(".s3drive/journal/"), "{check:?}");
+    assert!(report.all_ok(), "a warning does not fail doctor");
+
+    let unchecked = |_: &Config, _: &PoolConfig, _: &Path| {
+        LegacyJournalProbe::unchecked("no sealed credentials at C:/keys/aws.dpapi")
+    };
+    let report = run(&path, &pool_probes(&data, &unchecked));
+    let check = &pool_checks_only(&report, "pool legacy journal")[0];
+    assert_eq!(check.level, Level::Pass, "{check:?}");
+    assert!(check.detail.contains("not checked"), "{check:?}");
+    assert!(check.detail.contains("no sealed credentials"), "{check:?}");
 }

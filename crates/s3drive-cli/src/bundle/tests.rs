@@ -74,6 +74,14 @@ fn no_engine(_: &str, _: &MountConfig, _: &Path) -> MountState {
     MountState::default()
 }
 
+fn no_legacy(
+    _: &s3drive_config::Config,
+    _: &s3drive_config::PoolConfig,
+    _: &Path,
+) -> doctor::LegacyJournalProbe {
+    doctor::LegacyJournalProbe::checked(false, "nothing under .s3drive/journal/")
+}
+
 fn inputs<'a>(
     config_path: &'a Path,
     data_dir: &'a Path,
@@ -89,6 +97,7 @@ fn inputs<'a>(
         drive_letter_free: &free,
         probe_endpoint: endpoint,
         engine_state: &no_engine,
+        legacy_journal: &no_legacy,
     }
 }
 

@@ -319,6 +319,9 @@ fn run_doctor(config_path: &Path, bundle: Option<&Path>) -> Result<Outcome, CliE
             },
             data_dir: &data_dir,
             now_ms: pool::now_ms(),
+            legacy_journal: &|config, pool, data_dir| {
+                doctor::probe_legacy_journal(config, pool, data_dir)
+            },
         },
     );
     print!("{}", report.render());
@@ -339,6 +342,9 @@ fn run_doctor(config_path: &Path, bundle: Option<&Path>) -> Result<Outcome, CliE
                 probe_endpoint: &|endpoint| doctor::probe_endpoint(endpoint, ENDPOINT_TIMEOUT),
                 engine_state: &|name, mount, cache_root| {
                     engine_state::collect(name, mount, &layout, cache_root, SystemTime::now())
+                },
+                legacy_journal: &|config, pool, data_dir| {
+                    doctor::probe_legacy_journal(config, pool, data_dir)
                 },
             },
         )?;

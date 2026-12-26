@@ -76,6 +76,10 @@ pub struct Inputs<'a> {
     pub drive_letter_free: &'a dyn Fn(&str) -> bool,
     pub probe_endpoint: &'a dyn Fn(&str) -> EndpointProbe,
     pub engine_state: &'a dyn Fn(&str, &MountConfig, &Path) -> MountState,
+    /// The legacy `.s3drive/journal/` question for `doctor.txt`, injected the
+    /// same way `doctor` takes it.
+    pub legacy_journal:
+        &'a dyn Fn(&Config, &s3drive_config::PoolConfig, &Path) -> doctor::LegacyJournalProbe,
 }
 
 /// Write the bundle into `dir`, creating it (and its parents) if needed.
@@ -280,6 +284,7 @@ fn doctor_report(inputs: &Inputs<'_>) -> String {
             engine_state: inputs.engine_state,
             data_dir: inputs.data_dir,
             now_ms: crate::pool::now_ms(),
+            legacy_journal: inputs.legacy_journal,
         },
     );
     redacted(&report.render())
