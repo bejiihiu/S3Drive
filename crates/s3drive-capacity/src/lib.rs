@@ -47,20 +47,28 @@
 
 mod admission;
 mod arithmetic;
+pub mod chunk;
 mod error;
 mod info;
 mod limits;
+pub mod piece;
 mod reservation;
 mod totals;
 
 pub use admission::{Admission, AdmissionRequest, admit};
 pub use arithmetic::{claimed_bytes, free_of, member_total, reserve_floor};
+pub use chunk::{
+    ChunkCapacity, ChunkEncoding, ChunkUsage, ChunkUsageRow, Footprint, MAX_CHUNK_BYTES,
+    Protection, allocation_of, allocation_of_with_domains, footprint, free_alloc,
+    protection_footprint, shard_size_for, total_alloc, usage_of,
+};
 pub use error::{CapacityError, MemberList};
 pub use info::{
     CapacityInfo, Confidence, MemberCapacity, REPORT_STALE_AFTER_MS, ReportedUsage, UsageSource,
     capacity_info,
 };
 pub use limits::PoolLimits;
+pub use piece::{CapacityView, admit_piece};
 pub use reservation::{Reservation, ReservationBook, ReservationKind};
 pub use totals::{PoolMember, PoolTotals, pool_totals};
 

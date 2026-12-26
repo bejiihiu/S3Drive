@@ -115,4 +115,21 @@ pub enum CapacityError {
     /// quietly falling back to configured limits.
     #[error("provider capacity needs a total from every member, and these state none: {members}")]
     ModeNeedsProviderTotal { members: MemberList },
+
+    /// A piece must carry bytes. Chunks are never empty — the zero-byte file is
+    /// a manifest with no chunks at all — so a zero-byte piece is a caller bug,
+    /// not something to admit as a fake success.
+    #[error("a piece must carry at least one byte")]
+    EmptyPiece,
+
+    /// A chunk is larger than the catalog's 64 MiB ceiling, so no footprint can
+    /// describe one and no row should ever name one.
+    #[error("a {bytes}-byte chunk is over the {limit}-byte chunk ceiling")]
+    ChunkTooLarge { bytes: u64, limit: u64 },
+
+    /// The stored footprint arithmetic overflowed 64 bits. Defensive: the
+    /// chunk ceiling is far below the overflow boundary, so this only fires if
+    /// the ceiling is ever raised past what the arithmetic can hold.
+    #[error("the stored footprint of a {bytes}-byte chunk overflows 64-bit byte arithmetic")]
+    FootprintOverflow { bytes: u64 },
 }
