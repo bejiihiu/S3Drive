@@ -32,6 +32,7 @@ pub mod cache;
 pub mod chunking;
 pub mod digests;
 pub mod errors;
+pub mod migrate;
 pub mod piece_read;
 pub mod piece_write;
 pub mod plan;
@@ -48,6 +49,10 @@ pub use digests::{
     verify_piece_checksum,
 };
 pub use errors::ChunkError;
+pub use migrate::{
+    MigrateError, MigrateEstimate, MigrateFailure, MigrateIncomplete, MigrateOptions, MigratePaths,
+    MigrateReport, MigrateRequest, migrate_v2,
+};
 pub use piece_read::{
     ChunkReader, LatencyFn, PieceReader, ReadMembers, chunk_range, fleet_health_map,
 };

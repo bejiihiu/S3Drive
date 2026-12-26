@@ -25,6 +25,8 @@ s3drive-pool = { path = "../s3drive-pool" }
 s3drive-replication = { path = "../s3drive-replication" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-transaction = { path = "../s3drive-transaction" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
