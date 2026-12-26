@@ -1,10 +1,10 @@
 //! What a storage pool is, as data.
 //!
 //! A pool is a set of S3-compatible members described once and then spoken
-//! about by every federation crate: which members exist, what each one can
-//! honestly do, where a new object may go, how many copies a path keeps and
-//! which member holds the control objects. This crate owns that vocabulary and
-//! every rule that decides whether a description is honest.
+//! about by every pool crate: which members exist, what each one can honestly
+//! do, where a piece may go, which protection a path keeps and which member
+//! holds the control objects. This crate owns that vocabulary and every rule
+//! that decides whether a description is honest.
 //!
 //! It does no I/O: no database, no network, no clock. Anything that needs to
 //! know the time takes an `Instant` argument, and anything that needs to know

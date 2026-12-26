@@ -591,3 +591,38 @@ fn check_reload_honours_the_ttl_window_and_announces_each_note_once() {
     assert_eq!(reloader.calls(), 5);
     assert_eq!(fleet.membership_epoch(), 1);
 }
+
+#[test]
+fn a_chunk_protection_change_is_an_effective_reload() {
+    use s3drive_pool::{FailureDomain, Protection, ProtectionPolicy, ProtectionRule};
+
+    let mut aws = support::spec("aws");
+    aws.failure_domain = Some(FailureDomain::Named("one".into()));
+    let mut r2 = support::spec("r2");
+    r2.failure_domain = Some(FailureDomain::Named("two".into()));
+    let p0 = pool("aws", vec![aws.clone(), r2.clone()]);
+    let fleet = build_fleet(p0, |_| support::confirmed());
+
+    let mut single = pool("aws", vec![aws, r2]);
+    let report = apply(&fleet, &document(&single, |_| support::confirmed()));
+    assert!(!report.applied, "the same document is a no-op");
+
+    // [pool.chunks] protection and rules land in Pool.protection, so a reload
+    // comparing the Pool sees the edit and bumps the epoch once
+    single.protection = ProtectionPolicy {
+        protection: Protection::Mirror2,
+        rules: vec![ProtectionRule::new("media/", Protection::Single)],
+    };
+    let report = apply(&fleet, &document(&single, |_| support::confirmed()));
+    assert!(
+        report.applied,
+        "a chunk protection change must be effective"
+    );
+    assert_eq!(report.previous_epoch, 0);
+    assert_eq!(report.epoch, 1);
+    assert_eq!(fleet.membership_epoch(), 1);
+
+    let again = apply(&fleet, &document(&single, |_| support::confirmed()));
+    assert!(!again.applied);
+    assert_eq!(again.epoch, 1);
+}

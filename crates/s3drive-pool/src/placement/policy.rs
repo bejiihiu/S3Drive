@@ -110,7 +110,7 @@ impl PathRule {
 
 /// Which rule a path resolved to.
 ///
-/// One type for placement and replication: the index refers to the rule list of
+/// One type for placement and protection: the index refers to the rule list of
 /// whichever policy returned it, and `Reserved` is the answer for control keys,
 /// which follow no policy at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

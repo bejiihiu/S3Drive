@@ -61,7 +61,7 @@ pub struct Pool {
     /// member that was detached after the decision.
     pub epoch: u64,
     /// the prefix the pool owns inside every member. Keys under it never follow
-    /// placement or replication policy.
+    /// placement or protection policy.
     pub reserved_prefix: String,
 }
 

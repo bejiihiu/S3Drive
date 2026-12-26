@@ -448,6 +448,63 @@ fn the_capacity_view_reports_allocation_numbers_not_raw_free() {
     assert_eq!(view.free_alloc, 0);
 }
 
+/// `[pool.chunks]` protection and rules land on the assembled pool, the store's
+/// policy and the placement vocabulary in the same values.
+#[test]
+fn chunk_protection_rules_reach_the_pool_and_the_store_policy() {
+    let document = document_with_chunks(
+        Some(1_000),
+        "protection = \"mirror-2\"\n\n[[chunks.rules]]\npath = \"media/\"\nprotection = \"single\"\n",
+    );
+    let policy = s3drive_chunk::ChunkPolicy::from_section(&document.chunks);
+    let pool = document.to_pool().unwrap();
+    assert_eq!(pool.protection.protection, Protection::Mirror2);
+    assert_eq!(pool.protection.rules.len(), 1);
+    assert_eq!(policy.protection, Protection::Mirror2);
+    assert_eq!(policy.rules.len(), 1);
+    for path in ["media/clip.mkv", "docs/a.txt"] {
+        assert_eq!(
+            pool.resolve_protection(Some(path)),
+            policy.protection_for(Some(path)),
+            "{path}: the pool and the chunk policy disagree"
+        );
+    }
+    assert_eq!(
+        pool.resolve_protection(Some("media/clip.mkv")),
+        Protection::Single
+    );
+    assert_eq!(
+        pool.resolve_protection(Some("docs/a.txt")),
+        Protection::Mirror2
+    );
+
+    let fixture = Fixture::with_document(
+        document,
+        MemberProfile::new("aws").domain("aws"),
+        MemberProfile::new("cold").domain("cold"),
+    );
+    assert_eq!(
+        fixture.assembly.pool().resolve_protection(Some("media/a")),
+        Protection::Single
+    );
+    assert_eq!(
+        fixture
+            .assembly
+            .store()
+            .policy()
+            .protection_for(Some("media/a")),
+        Protection::Single
+    );
+    assert_eq!(
+        fixture
+            .assembly
+            .store()
+            .policy()
+            .protection_for(Some("docs/b")),
+        Protection::Mirror2
+    );
+}
+
 /// A pool that states no total shows `0` free and says why, once, at mount; the
 /// notice also names the protection and the declared domain count.
 #[test]
