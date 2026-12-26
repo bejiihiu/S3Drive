@@ -9,8 +9,9 @@ imposes component and path length limits.
 
 The `s3drive-namespace` crate is the layer that translates between the two
 worlds predictably. Scope is deliberately narrow: **one bucket, one mount,
-the core namespace**. Chunked storage and multi-bucket federation are out
-of scope here.
+the core namespace**. Chunked pool storage is out of scope here — a pool
+mount uses this same namespace layer over its catalog (see
+[chunks.md](chunks.md)).
 
 ## Principles
 
@@ -152,7 +153,8 @@ the service prefix, and every later read, write, rename and delete resolves
 the entry through it. Creation and catalog restore are untouched — a file
 created through a mount still gets `<prefix>/data/<id>`, and a managed rename
 still rewrites names only. Rebuilding a pool's index from its catalog is a
-separate pass (`s3drive-catalog::pool_index`, see [federation.md](federation.md)).
+separate pass (`s3drive-catalog::pool_index`, see
+[chunks.md](chunks.md#importing-foreign-objects)).
 
 ## Discovery: a bucket that existed before the volume
 
