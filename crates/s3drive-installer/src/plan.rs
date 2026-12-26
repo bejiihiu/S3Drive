@@ -524,9 +524,10 @@ impl InstallPlan {
     pub fn provider_summary(&self) -> String {
         if !self.capabilities.is_unproven() {
             return format!(
-                "conditional writes {} ({})",
+                "conditional writes {} ({}), conditional delete {}",
                 self.capabilities.conditional_writes.as_str(),
-                if self.probe { "measured" } else { "stated" }
+                if self.probe { "measured" } else { "stated" },
+                self.capabilities.conditional_delete.as_str()
             );
         }
         if self.probe {
@@ -1227,9 +1228,25 @@ mod tests {
         stated.probe = false;
         assert!(stated.provider_summary().contains("stated"));
         assert!(stated.provider_summary().contains("confirmed"));
+        assert!(
+            stated
+                .provider_summary()
+                .contains("conditional delete unknown"),
+            "the line must show the delete answer as it is: {}",
+            stated.provider_summary()
+        );
 
         let measured = plan();
         assert!(measured.provider_summary().contains("measured"));
+        let mut measured_delete = plan();
+        measured_delete.capabilities.conditional_delete = CapabilityState::Confirmed;
+        assert!(
+            measured_delete
+                .provider_summary()
+                .contains("conditional delete confirmed"),
+            "{}",
+            measured_delete.provider_summary()
+        );
 
         // a plan that has not been measured yet is not the same promise as one
         // that opted out of measuring

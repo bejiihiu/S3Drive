@@ -491,6 +491,7 @@ bucket = "b"
 
 [capabilities]
 conditional_writes = "confirmed"
+conditional_delete = "confirmed"
 multipart = "confirmed"
 checksums = ["sha256"]
 addressing = "path"
@@ -506,6 +507,10 @@ secret_key = "s"
             s3drive_config::CapabilityState::Confirmed
         );
         assert_eq!(
+            plan.capabilities.conditional_delete,
+            s3drive_config::CapabilityState::Confirmed
+        );
+        assert_eq!(
             plan.capabilities.addressing,
             s3drive_config::Addressing::Path
         );
@@ -516,7 +521,7 @@ secret_key = "s"
         let asking = format!(
             "probe = true\n{}",
             stated.replace(
-                "[capabilities]\nconditional_writes = \"confirmed\"\nmultipart = \"confirmed\"\nchecksums = [\"sha256\"]\naddressing = \"path\"\n\n",
+                "[capabilities]\nconditional_writes = \"confirmed\"\nconditional_delete = \"confirmed\"\nmultipart = \"confirmed\"\nchecksums = [\"sha256\"]\naddressing = \"path\"\n\n",
                 "",
             )
         );
