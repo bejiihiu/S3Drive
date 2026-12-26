@@ -5,7 +5,9 @@ use rusqlite::{Connection, params};
 
 use crate::federation::model::shown;
 use crate::federation::{FederationError, Result as CatalogResult};
-use crate::pool::model::{ChunkId, ChunkRefRow, ChunkRow, FileRow, GenerationRow, validate_key};
+use crate::pool::model::{
+    ChunkId, ChunkRefRow, ChunkRow, FileRow, GenerationRow, validate_file_key,
+};
 
 /// The row of `chunk_files` for `file_key`, tombstone included.
 ///
@@ -18,7 +20,7 @@ use crate::pool::model::{ChunkId, ChunkRefRow, ChunkRow, FileRow, GenerationRow,
 /// sqlite failures, or [`FederationError::CorruptRow`] for a row this build
 /// cannot interpret.
 pub fn file_get(conn: &Connection, file_key: &str) -> CatalogResult<Option<FileRow>> {
-    validate_key("file key", file_key)?;
+    validate_file_key(file_key)?;
     let mut statement = conn.prepare(
         "SELECT file_key, file_ref, generation, size, chunk_size, manifest_sha256, head_etag,
                 state, created_at_ms, modified_at_ms, deleted_at_ms
@@ -43,7 +45,7 @@ pub fn generation_get(
     file_key: &str,
     generation: u64,
 ) -> CatalogResult<Option<GenerationRow>> {
-    validate_key("file key", file_key)?;
+    validate_file_key(file_key)?;
     let Ok(generation) = i64::try_from(generation) else {
         // a generation past i64 cannot have a row; the schema stores i64
         return Ok(None);
@@ -72,7 +74,7 @@ pub fn refs_of_generation(
     file_key: &str,
     generation: u64,
 ) -> CatalogResult<Vec<ChunkRefRow>> {
-    validate_key("file key", file_key)?;
+    validate_file_key(file_key)?;
     let Ok(generation) = i64::try_from(generation) else {
         return Ok(Vec::new());
     };

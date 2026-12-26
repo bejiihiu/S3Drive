@@ -633,7 +633,7 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
         f.commit(zero_chunk_size).unwrap_err(),
         FilesError::InvalidFile { .. }
     ));
-    let mut bad_key = base;
+    let mut bad_key = base.clone();
     bad_key.file_key = "bad\nkey".to_owned();
     assert!(matches!(
         f.commit(bad_key).unwrap_err(),
@@ -641,6 +641,41 @@ fn malformed_refs_and_bad_arguments_are_refused_without_writes() {
             field: "file key",
             ..
         })
+    ));
+    // the reserved control and chunk prefixes are not logical files (the row
+    // mapper rejects them on read, so the writer must refuse them first)
+    for reserved in [".s3drive", ".s3drive/heads/x", "s3drive/chunks/r/aa/x"] {
+        let mut key = base.clone();
+        key.file_key = reserved.to_owned();
+        assert!(matches!(
+            f.commit(key).unwrap_err(),
+            FilesError::Catalog(FederationError::InvalidKey {
+                field: "file key",
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        f.tombstone(FileTombstone {
+            file_key: ".s3drive/heads/x".to_owned(),
+            base_generation: 0,
+            head_etag: None,
+            now_ms: 5_000,
+        })
+        .unwrap_err(),
+        FilesError::Catalog(FederationError::InvalidKey {
+            field: "file key",
+            ..
+        })
+    ));
+    assert!(matches!(
+        f.catalog
+            .read(|conn| file_get(conn, "s3drive/chunks/r/aa/x"))
+            .unwrap_err(),
+        FederationError::InvalidKey {
+            field: "file key",
+            ..
+        }
     ));
 
     assert_eq!(f.seq(), 0);

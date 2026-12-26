@@ -10,7 +10,7 @@ use super::{
 };
 use crate::federation::model::shown;
 use crate::federation::{FederationError, Result as CatalogResult};
-use crate::pool::model::{ChunkRefRow, FileState, validate_hex64, validate_key};
+use crate::pool::model::{ChunkRefRow, FileState, validate_file_key, validate_hex64, validate_key};
 use std::collections::HashSet;
 
 /// Record one committed generation in one transaction: the file head, the
@@ -38,7 +38,7 @@ pub fn commit_generation(
     tx: &mut Transaction<'_>,
     commit: GenerationCommit,
 ) -> std::result::Result<CommitOutcome, FilesError> {
-    validate_key("file key", &commit.file_key)?;
+    validate_file_key(&commit.file_key)?;
     validate_key("manifest key", &commit.manifest_key)?;
     validate_hex64("manifest_sha256", &commit.manifest_sha256)?;
     if let Some(etag) = &commit.head_etag {
@@ -247,7 +247,7 @@ pub fn tombstone_file(
     tx: &mut Transaction<'_>,
     tombstone: FileTombstone,
 ) -> std::result::Result<TombstoneOutcome, FilesError> {
-    validate_key("file key", &tombstone.file_key)?;
+    validate_file_key(&tombstone.file_key)?;
     if let Some(etag) = &tombstone.head_etag {
         validate_key("head etag", etag)?;
     }
