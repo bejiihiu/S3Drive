@@ -593,6 +593,7 @@ mod tests {
                 "objects_recent_del",
                 "piece_journal_chunk",
                 "piece_journal_open",
+                "reservations_chunk",
                 "reservations_key",
                 "reservations_member",
             ]

@@ -20,10 +20,12 @@ mod common;
 mod file;
 mod journal;
 mod snapshot;
+mod state;
 mod upload;
 
 pub use chunk::*;
 pub use file::*;
 pub use journal::*;
 pub use snapshot::*;
+pub use state::*;
 pub use upload::*;

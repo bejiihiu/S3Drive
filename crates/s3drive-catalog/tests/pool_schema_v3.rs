@@ -169,7 +169,8 @@ const CHUNK_TABLES: &[&str] = &[
     "piece_journal",
 ];
 
-/// The 13 indexes MIGRATION_V3 adds, sorted.
+/// The indexes MIGRATION_V3 adds, sorted (13 chunk indexes plus the chunk
+/// reservation lookup on the reused `reservations` table).
 const CHUNK_INDEXES: &[&str] = &[
     "chunk_files_state",
     "chunk_gc_due",
@@ -184,6 +185,7 @@ const CHUNK_INDEXES: &[&str] = &[
     "chunk_uploads_open",
     "piece_journal_chunk",
     "piece_journal_open",
+    "reservations_chunk",
 ];
 
 /// Write a v2 file with one row in each old table, so the migration has
@@ -350,6 +352,42 @@ fn a_v2_file_migrates_to_v3_and_keeps_every_old_row() {
     for table in CHUNK_TABLES {
         assert_eq!(count(&conn, table), 0, "{table} must start empty");
     }
+
+    // the reused state tables gained their chunk columns with the defaults an
+    // old row migrates to: empty chunk id, piece index 0, zero pieces / files
+    let reserved: (String, i64) = conn
+        .query_row(
+            "SELECT chunk_id, piece_index FROM reservations WHERE id = 'res-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(reserved, (String::new(), 0));
+    let has_column = |table: &str, column: &str| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    };
+    assert!(has_column("reservations", "chunk_id"));
+    assert!(has_column("reservations", "piece_index"));
+    assert!(
+        has_column("reservations", "object_key"),
+        "the v2 column stays"
+    );
+    assert!(has_column("placement_counters", "pieces"));
+    assert!(
+        has_column("placement_counters", "objects"),
+        "the v2 column stays"
+    );
+    assert!(has_column("counters_daily", "files"));
+    assert!(
+        has_column("counters_daily", "objects"),
+        "the v2 column stays"
+    );
 }
 
 #[test]
