@@ -154,6 +154,19 @@ pub enum FederationError {
         /// How many `locations` rows still point at it.
         locations: u64,
     },
+    /// A reload tried to drop a member that still has work in flight: an open
+    /// journal row, a reservation or an unfinished multipart upload points at it
+    /// even though it holds no copies. Nothing was written — the sync and the
+    /// epoch bump are one transaction.
+    #[error(
+        "member {member} still has {what} in flight: let it finish or drain it before detaching"
+    )]
+    MemberStillBusy {
+        /// The member the pool no longer declares.
+        member: String,
+        /// What still depends on it, in a short clause.
+        what: String,
+    },
     /// A member asks for a place another member already holds in the catalog: the
     /// schema's `UNIQUE (endpoint, bucket, prefix)` one row up, refused by name before
     /// sqlite has to.

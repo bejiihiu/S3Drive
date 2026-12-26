@@ -378,3 +378,78 @@ fn set_health_refuses_a_member_the_catalog_never_registered() {
     );
     assert_eq!(catalog.members().unwrap().len(), 1, "nothing was written");
 }
+
+#[test]
+fn a_reload_sync_bumps_the_epoch_in_the_same_transaction() {
+    let mut catalog = catalog();
+    assert_eq!(catalog.pool_state().unwrap().membership_epoch, 1);
+
+    let first = catalog
+        .sync_members_bumping(&set(&["aws", "r2"]), 2_000, true)
+        .unwrap();
+    assert_eq!(first.epoch, 2);
+    assert_eq!(first.report.inserted, 2);
+    assert_eq!(catalog.pool_state().unwrap().membership_epoch, 2);
+
+    // the same set without a bump leaves the counter alone
+    let idle = catalog
+        .sync_members_bumping(&set(&["aws", "r2"]), 3_000, false)
+        .unwrap();
+    assert_eq!(idle.epoch, 2);
+    assert!(!idle.report.changed());
+
+    // adding a third member is one change, so one bump
+    let third = catalog
+        .sync_members_bumping(&set(&["aws", "r2", "b2"]), 4_000, true)
+        .unwrap();
+    assert_eq!(third.report.inserted, 1);
+    assert_eq!(third.epoch, 3);
+    assert_eq!(catalog.pool_state().unwrap().membership_epoch, 3);
+}
+
+#[test]
+fn a_reload_detach_refuses_a_member_with_work_in_flight_and_writes_nothing() {
+    use s3drive_catalog::federation::JournalOp;
+    use s3drive_catalog::federation::journal::{self, NewIntent};
+
+    let mut catalog = catalog();
+    catalog.sync_members(&set(&["aws", "r2"]), 2_000).unwrap();
+    catalog
+        .write(|tx| {
+            journal::begin_intent(
+                tx,
+                NewIntent::new(JournalOp::Place, "objects/one")
+                    .sized(10)
+                    .destination("r2")
+                    .destination_physical("objects/one"),
+                3_000,
+            )
+        })
+        .unwrap();
+    let work = catalog.member_work("r2").unwrap();
+    assert_eq!(work.open_journal, 1);
+    assert!(work.any());
+
+    let error = catalog
+        .sync_members_bumping(&set(&["aws"]), 4_000, true)
+        .unwrap_err();
+    assert!(
+        matches!(error, FederationError::MemberStillBusy { ref member, .. } if member == "r2"),
+        "{error}"
+    );
+    assert_eq!(
+        catalog.pool_state().unwrap().membership_epoch,
+        1,
+        "the refused reload did not bump the epoch"
+    );
+    assert_eq!(
+        catalog.member("r2").unwrap().unwrap().lifecycle,
+        "attached",
+        "the refused reload did not detach the member"
+    );
+
+    // the old door (no strict work check) still detaches a member with no locations
+    let report = catalog.sync_members(&set(&["aws"]), 5_000).unwrap();
+    assert_eq!(report.detached, 1);
+    assert_eq!(catalog.member("r2").unwrap().unwrap().lifecycle, "detached");
+}
