@@ -45,6 +45,8 @@
 pub mod commit;
 pub mod intent;
 pub mod publish;
+pub mod recovery;
+pub mod restore;
 pub mod state;
 
 mod control;
@@ -66,13 +68,18 @@ pub use control::{ChunkControlPlane, MAX_LIST_PAGES, MAX_LISTED_KEYS};
 pub use errors::{ControlError, Result, TxnError};
 pub use intent::{IntentOutcome, PieceEndpoint, PieceIntent, PieceIntentState, PieceOp};
 pub use publish::{
-    FILE_COMMIT_PAYLOAD_FORMAT, FileCommitPayload, JournalSync, PublishOutcome, PublishRequest,
-    publish, refs_from_manifest,
+    FILE_COMMIT_PAYLOAD_FORMAT, FILE_DELETE_PAYLOAD_FORMAT, FileCommitPayload, FileDeletePayload,
+    JournalSync, PublishOutcome, PublishRequest, publish, refs_from_manifest,
 };
 pub use records::{
     JOURNAL_RECORD_FORMAT_VERSION, JournalKind, JournalRecord, TXN_FORMAT_VERSION, TxnKind,
     TxnRecord, TxnState,
 };
+pub use recovery::{
+    DEFAULT_MAX_INTENTS, DEFAULT_MAX_TXNS, DEFAULT_STALE_MS, IntentRecovery, IntentRecoveryOutcome,
+    RecoveryOptions, RecoveryReport, TxnRecovery, TxnRecoveryOutcome, recover,
+};
+pub use restore::{RestoreOptions, RestoreReport, catalog_snapshot_body, restore, restore_catalog};
 pub use snapshot_types::{
     CATALOG_SNAPSHOT_FORMAT_VERSION, CatalogSnapshot, RestoreReading, SNAPSHOT_FORMAT_VERSION,
     SnapshotRecord, SnapshotRef,

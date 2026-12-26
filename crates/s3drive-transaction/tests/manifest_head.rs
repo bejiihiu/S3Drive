@@ -420,9 +420,17 @@ async fn head_if_match_generation_rules_and_lost_answer() {
     let adopted = plane.publish_head(&gen2, Some(&e1), token()).await.unwrap();
     assert_eq!(adopted, e2, "lost answer resolves to the stored head");
 
-    // and with no prev_etag at all (CreateNew clash) the same retry adopts too
-    let adopted_new = plane.publish_head(&gen2, None, token()).await.unwrap();
-    assert_eq!(adopted_new, e2);
+    // CreateNew with a generation past 1 is refused: only generation 1 may be
+    // created with no predecessor (security m2)
+    let error = plane.publish_head(&gen2, None, token()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            s3drive_transaction::ControlError::PreconditionFailed { .. }
+        ),
+        "got {error:?}"
+    );
+    assert_eq!(fixture.bucket.counts().puts, 2);
 
     // another writer with the same generation and a different manifest loses
     let conflict = head_record(plane, &reference, 2, &hex64('d'));

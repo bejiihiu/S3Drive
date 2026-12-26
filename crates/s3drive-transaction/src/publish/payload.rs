@@ -16,6 +16,9 @@ use crate::validate::check_format;
 /// The payload format a `file-commit` journal record carries.
 pub const FILE_COMMIT_PAYLOAD_FORMAT: u32 = 1;
 
+/// The payload format a `file-delete` journal record carries.
+pub const FILE_DELETE_PAYLOAD_FORMAT: u32 = 1;
+
 /// The compact payload of a `file-commit` journal record.
 ///
 /// The generation row itself; its refs are derivable from the manifest the
@@ -128,6 +131,126 @@ impl FileCommitPayload {
         let payload: Self =
             serde_json::from_slice(bytes).map_err(|error| TxnError::InvalidRequest {
                 reason: format!("cannot parse the file commit payload: {error}"),
+            })?;
+        payload.validate()?;
+        Ok(payload)
+    }
+}
+
+/// The compact payload of a `file-delete` journal record: the tombstone a
+/// delete transaction committed (design §4.3, §5.3.2 Delete).
+///
+/// The delete commit has no manifest of its own; `manifest_sha256` is the last
+/// live manifest the tombstone row keeps so the delete revision
+/// `c<generation>-<sha16>` stays computable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDeletePayload {
+    /// Payload format; this build reads [`FILE_DELETE_PAYLOAD_FORMAT`].
+    pub format: u32,
+    /// Logical file key.
+    pub file_key: String,
+    /// `blake3(file_key)` as 64 lowercase hex.
+    pub file_ref: String,
+    /// Tombstone generation (`base_generation + 1`).
+    pub generation: u64,
+    /// Generation the delete replaced.
+    pub base_generation: u64,
+    /// SHA-256 of the last live manifest, when the file had one.
+    pub manifest_sha256: Option<String>,
+    /// Logical file size at the delete.
+    pub size: u64,
+    /// Chunk size profile the file was written with.
+    pub chunk_size: u64,
+    /// When the tombstone was written, ms since the Unix epoch.
+    pub deleted_at_ms: u64,
+}
+
+impl FileDeletePayload {
+    /// Check the payload's own invariants.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::FormatTooNew`] for a newer format, [`TxnError::InvalidRequest`]
+    /// for a bad field.
+    pub fn validate(&self) -> Result<(), TxnError> {
+        if self.format > FILE_DELETE_PAYLOAD_FORMAT {
+            return Err(TxnError::FormatTooNew {
+                found: self.format,
+                supported: FILE_DELETE_PAYLOAD_FORMAT,
+            });
+        }
+        check_format(
+            "file delete payload",
+            self.format,
+            FILE_DELETE_PAYLOAD_FORMAT,
+        )?;
+        s3drive_catalog::pool::validate_file_key(&self.file_key)?;
+        s3drive_catalog::pool::validate_hex64("file_ref", &self.file_ref)?;
+        if let Some(sha) = &self.manifest_sha256 {
+            s3drive_catalog::pool::validate_hex64("manifest_sha256", sha)?;
+        }
+        if self.generation == 0 {
+            return Err(TxnError::InvalidRequest {
+                reason: "a file delete names a committed generation (at least 1)".to_owned(),
+            });
+        }
+        if self.base_generation.checked_add(1) != Some(self.generation) {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "generation {} is not base_generation {} + 1",
+                    self.generation, self.base_generation
+                ),
+            });
+        }
+        if self.chunk_size == 0 {
+            return Err(TxnError::InvalidRequest {
+                reason: "chunk_size is zero".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Encode as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] when the encoding fails or is over the
+    /// journal payload cap.
+    pub fn to_json(&self) -> Result<Vec<u8>, TxnError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|error| TxnError::InvalidRequest {
+            reason: format!("cannot encode the file delete payload: {error}"),
+        })?;
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the file delete payload is {} bytes, over the {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Strict parse of a `file-delete` journal payload.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] over the payload cap or for a bad shape,
+    /// plus whatever [`FileDeletePayload::validate`] refuses.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, TxnError> {
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the file delete payload is {} bytes, over the {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        let payload: Self =
+            serde_json::from_slice(bytes).map_err(|error| TxnError::InvalidRequest {
+                reason: format!("cannot parse the file delete payload: {error}"),
             })?;
         payload.validate()?;
         Ok(payload)
