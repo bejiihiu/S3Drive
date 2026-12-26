@@ -758,7 +758,7 @@ budget: it walks one member once.
 
 | Verb | What it does | Writes |
 | --- | --- | --- |
-| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the moves under a byte throttle; drops of redundant copies are planned and printed too, but not executed — this build has no executor for them | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
+| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the drops and the moves under a throttle; a drop deletes a redundant copy under its recorded etag after re-checking that the copies left behind still keep the copy count and failure domains the object promised, and spends `--max-moves` (a request), not `--max-bytes` | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
 | `pool repair` | finds the objects holding fewer copies than promised and replicates a missing copy from a verified one in a different failure domain, through the same mover a rebalance uses | the missing copy, and its catalog row; `--object KEY` narrows the run to one object |
 | `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full content verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
 | `pool member detach` | lets an emptied, verified member go — refused with exit `23` while any location remains | the member's lifecycle state in the catalog |
