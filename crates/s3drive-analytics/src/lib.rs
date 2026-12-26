@@ -2,10 +2,10 @@
 //!
 //! One responsibility: **read-only accounting over what the pool catalog already
 //! recorded**. This crate opens no bucket, starts no timer, calls no provider and
-//! writes exactly one thing — the per-member daily sample it takes itself
-//! (`physical_sampled`, `logical_bytes`, `objects`). Everything else it answers
-//! from `objects`, `locations`, `multipart`, `journal`, `capacity` and
-//! `counters_daily`, and every number it prints says where it came from.
+//! writes only the per-member daily samples its own rollups take
+//! (`physical_sampled`, `logical_bytes`, plus `objects` for the old object model
+//! and `files` for the chunk model). Everything else it answers from the catalog
+//! tables, and every number it prints says where it came from.
 //!
 //! ## The honesty table is a type
 //!
@@ -72,9 +72,20 @@
 //! [`rollup()`], [`view()`] and [`prune()`] are calls. There is no daemon, no interval and
 //! no background thread: a `pool analytics` invocation or an explicit maintenance
 //! pass decides when a day is sampled and when old rows go.
+//!
+//! ## The chunk model lives beside the old one
+//!
+//! Until the cutover the whole-object report above stays as it is, and the chunk
+//! tables are answered by [`chunk_view`], [`chunk_rollup`] and [`chunk_history`]:
+//! logical from live `chunk_files`, unique/physical from distinct reachable chunks
+//! (live generations and active snapshots) through `s3drive_capacity`'s one
+//! formula, pieces from the reachable `chunk_pieces` rows, and day traffic from
+//! `counters_daily.files` and the traffic columns. The two reports read different
+//! tables on purpose — neither counts the other's rows.
 
 #![warn(missing_docs)]
 
+mod chunk;
 mod cost;
 mod day;
 mod error;
@@ -85,6 +96,11 @@ mod rollup;
 mod traffic;
 mod view;
 
+pub use chunk::{
+    ChunkAnalytics, ChunkDailyRow, ChunkDaySummary, ChunkGcSummary, ChunkMemberDay,
+    chunk_gc_candidates, chunk_generations, chunk_history, chunk_open_transactions, chunk_rollup,
+    chunk_view,
+};
 pub use cost::CostModel;
 pub use day::{Day, MILLIS_PER_DAY};
 pub use error::AnalyticsError;
