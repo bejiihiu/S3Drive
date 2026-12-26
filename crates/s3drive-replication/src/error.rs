@@ -32,4 +32,30 @@ pub enum ReplicationError {
         used: u32,
         available: u32,
     },
+    #[error(
+        "chunk {chunk_id} cannot be rebuilt: {available} piece(s)/shard(s) still hold bytes and at \
+         least {needed} are needed to read or reconstruct it"
+    )]
+    Unrecoverable {
+        chunk_id: String,
+        available: u8,
+        needed: u8,
+    },
+    #[error(
+        "chunk {chunk_id} needs piece {piece_index} rebuilt, but no verified piece of it is \
+         readable right now; wait for a member to answer instead of rebuilding from unverified bytes"
+    )]
+    NoPieceSource { chunk_id: String, piece_index: u8 },
+    #[error(
+        "chunk {chunk_id} needs piece {piece_index} rebuilt in a failure domain no surviving piece \
+         occupies: the survivors hold {domains_used} domain(s), {domains_free} further domain(s) \
+         exist among the {candidates} candidate(s) that may take new pieces"
+    )]
+    PieceUnsatisfiable {
+        chunk_id: String,
+        piece_index: u8,
+        domains_used: u32,
+        domains_free: u32,
+        candidates: u32,
+    },
 }

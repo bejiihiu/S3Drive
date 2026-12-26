@@ -76,6 +76,6 @@ pub(crate) fn status_of_copies(expected: u8, copies: &[Copy]) -> CopyStatus {
 
 /// A row count as a `u8`, saturating rather than wrapping: a pool with 300 copies
 /// of one object is not something to panic a status command over.
-fn count(found: usize) -> u8 {
+pub(crate) fn count(found: usize) -> u8 {
     u8::try_from(found).unwrap_or(u8::MAX)
 }
