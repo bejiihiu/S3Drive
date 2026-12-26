@@ -44,6 +44,7 @@
 
 pub mod commit;
 pub mod intent;
+pub mod publish;
 pub mod state;
 
 mod control;
@@ -64,6 +65,10 @@ pub use commit::{
 pub use control::{ChunkControlPlane, MAX_LIST_PAGES, MAX_LISTED_KEYS};
 pub use errors::{ControlError, Result, TxnError};
 pub use intent::{IntentOutcome, PieceEndpoint, PieceIntent, PieceIntentState, PieceOp};
+pub use publish::{
+    FILE_COMMIT_PAYLOAD_FORMAT, FileCommitPayload, JournalSync, PublishOutcome, PublishRequest,
+    publish, refs_from_manifest,
+};
 pub use records::{
     JOURNAL_RECORD_FORMAT_VERSION, JournalKind, JournalRecord, TXN_FORMAT_VERSION, TxnKind,
     TxnRecord, TxnState,
