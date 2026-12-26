@@ -263,6 +263,7 @@ impl StopReason {
 
 #[cfg(feature = "winfsp-host")]
 mod live {
+    use std::path::Path;
     use std::sync::Arc;
 
     use s3drive_config::{Config, MountConfig, PoolConfig};
