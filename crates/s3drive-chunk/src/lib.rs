@@ -31,6 +31,7 @@
 pub mod chunking;
 pub mod digests;
 pub mod errors;
+pub mod plan;
 pub mod policy;
 
 pub use chunking::{
@@ -43,6 +44,10 @@ pub use digests::{
     verify_piece_checksum,
 };
 pub use errors::ChunkError;
+pub use plan::{
+    ChunkDisposition, DedupProbe, ExistingChunk, NewChunk, PlannedChunk, PlannedGeneration,
+    plan_generation,
+};
 pub use policy::{
     ChunkPolicy, ChunkRule, DEFAULT_BLOCK_CACHE_BYTES, DEFAULT_CHUNK_SIZE,
     DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_READ_CONCURRENCY, DEFAULT_WRITE_CONCURRENCY,

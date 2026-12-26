@@ -115,6 +115,13 @@ impl ChunkDigests {
                 limit: MAX_CHUNK_SIZE,
             });
         }
+        if self.size == 0 {
+            return Err(ChunkError::Integrity {
+                what: "chunk size".to_owned(),
+                expected: "at least 1 byte".to_owned(),
+                actual: "0".to_owned(),
+            });
+        }
         if content.len() != self.size as usize {
             return Err(ChunkError::Integrity {
                 what: "chunk size".to_owned(),

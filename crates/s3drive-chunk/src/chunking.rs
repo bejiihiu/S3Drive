@@ -285,6 +285,7 @@ impl<R: Read> ChunkSplitter<R> {
         }
         self.produced = self.produced.saturating_add(1);
         if self.produced > u64::from(MAX_CHUNKS_PER_FILE) {
+            self.done = true;
             return Err(ChunkError::Limit {
                 what: "chunks per file",
                 limit: MAX_CHUNKS_PER_FILE as usize,
