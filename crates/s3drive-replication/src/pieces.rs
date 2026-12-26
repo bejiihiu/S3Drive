@@ -2,16 +2,16 @@
 //!
 //! The chunk model stores every chunk as pieces: one raw copy (`single`), two
 //! raw copies on distinct domains (`mirror-2`), or six Reed-Solomon shards
-//! (`ec-4-2`). This module is the piece counterpart of the whole-object
-//! [`crate::status_of`] / [`crate::read_order`]; both sets of names live side
-//! by side until the object path is deleted.
+//! (`ec-4-2`). This module is the piece accounting: status, read order and
+//! domain report. The repair half ([`repair_tasks`], [`RepairTask`]) is defined
+//! beside this module and re-exported here under the same names.
 //!
-//! The reading is the same one the object crate settled on, applied to pieces:
+//! The reading is the one the crate is built around, applied to pieces:
 //! a piece whose member is **offline** is *unreachable*, not *missing* — the
 //! bytes very probably exist and we cannot see them; a piece the member
 //! answered `404` for (or that never landed) is `missing`; a piece written but
 //! never verified is `present` without being `verified`. Conflating those is
-//! how a repair puts a copy next to a healthy one that was merely out of sight.
+//! how a repair puts a piece next to a healthy one that was merely out of sight.
 //!
 //! Piece-level facts the rest of the chunk engine relies on:
 //!
