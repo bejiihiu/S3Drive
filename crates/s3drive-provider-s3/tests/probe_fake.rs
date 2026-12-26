@@ -16,6 +16,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use s3drive_provider_s3::ProbeCredentials;
@@ -34,16 +35,34 @@ struct Behaviour {
     refuse_checksums: bool,
     /// Refuse `CreateMultipartUpload`.
     refuse_multipart: bool,
+    /// Accept `If-Match` on `DeleteObject` and delete anyway (an endpoint that
+    /// does not check delete conditions).
+    ignore_delete_conditions: bool,
+    /// Refuse `If-Match` on `DeleteObject` with `501 NotImplemented`.
+    refuse_delete_conditions: bool,
+    /// Answer 412 to every conditioned delete, even with the matching etag.
+    always_412_delete: bool,
+}
+
+struct Stored {
+    body: Vec<u8>,
+    etag: String,
 }
 
 #[derive(Default)]
 struct State {
-    objects: Mutex<HashMap<String, Vec<u8>>>,
+    objects: Mutex<HashMap<String, Stored>>,
+    next_etag: AtomicU64,
 }
 
 impl State {
     fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn new_etag(&self) -> String {
+        let n = self.next_etag.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("\"etag-{n}\"")
     }
 }
 
@@ -266,8 +285,15 @@ fn route(request: &Request, state: &State, behaviour: Behaviour, bucket: &str) -
         if request.has("x-amz-checksum-sha256") {
             // the SDK signs the digest of the body it sent; a wrong one would
             // be `BadDigest`, which is not what this fake is for
-            objects.insert(key.clone(), request.body.clone());
-            return reply(200, &[("ETag", "\"checksum-etag\"")], Vec::new());
+            let etag = state.new_etag();
+            objects.insert(
+                key.clone(),
+                Stored {
+                    body: request.body.clone(),
+                    etag: etag.clone(),
+                },
+            );
+            return reply(200, &[("ETag", etag.as_str())], Vec::new());
         }
         let exists = objects.contains_key(&key);
         let conditional = request.header("if-none-match") == Some("*");
@@ -281,8 +307,15 @@ fn route(request: &Request, state: &State, behaviour: Behaviour, bucket: &str) -
                 ),
             );
         }
-        objects.insert(key.clone(), request.body.clone());
-        return reply(200, &[("ETag", "\"put-etag\"")], Vec::new());
+        let etag = state.new_etag();
+        objects.insert(
+            key.clone(),
+            Stored {
+                body: request.body.clone(),
+                etag: etag.clone(),
+            },
+        );
+        return reply(200, &[("ETag", etag.as_str())], Vec::new());
     }
 
     if request.method == "POST" && query.starts_with("uploads") {
@@ -311,11 +344,18 @@ fn route(request: &Request, state: &State, behaviour: Behaviour, bucket: &str) -
                 error_body("PreconditionFailed", "the key already exists"),
             );
         }
-        objects.insert(key.clone(), b"completed multipart".to_vec());
+        let etag = state.new_etag();
+        objects.insert(
+            key.clone(),
+            Stored {
+                body: b"completed multipart".to_vec(),
+                etag: etag.clone(),
+            },
+        );
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
              <CompleteMultipartUploadResult><Location>{bucket}/{key}</Location>\
-             <Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>\"complete-etag\"</ETag>\
+             <Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>{etag}</ETag>\
              </CompleteMultipartUploadResult>"
         );
         return reply(200, &[], body.into_bytes());
@@ -325,12 +365,46 @@ fn route(request: &Request, state: &State, behaviour: Behaviour, bucket: &str) -
         if query.starts_with("uploadId") {
             return reply(204, &[], Vec::new());
         }
+        if let Some(if_match) = request.header("if-match") {
+            if behaviour.refuse_delete_conditions {
+                return reply(
+                    501,
+                    &[],
+                    error_body("NotImplemented", "no conditional deletes here"),
+                );
+            }
+            if behaviour.always_412_delete {
+                return reply(
+                    412,
+                    &[],
+                    error_body("PreconditionFailed", "the condition did not hold"),
+                );
+            }
+            match objects.get(&key).map(|stored| stored.etag.clone()) {
+                Some(etag) if etag == if_match => {
+                    objects.remove(&key);
+                    return reply(204, &[], Vec::new());
+                }
+                Some(_) if behaviour.ignore_delete_conditions => {
+                    objects.remove(&key);
+                    return reply(204, &[], Vec::new());
+                }
+                Some(_) => {
+                    return reply(
+                        412,
+                        &[],
+                        error_body("PreconditionFailed", "the etag did not match"),
+                    );
+                }
+                None => return reply(404, &[], error_body("NoSuchKey", "no such key")),
+            }
+        }
         objects.remove(&key);
         return reply(204, &[], Vec::new());
     }
 
     if request.method == "GET" {
-        let Some(object) = objects.get(&key).cloned() else {
+        let Some(object) = objects.get(&key).map(|stored| stored.body.clone()) else {
             return reply(404, &[], error_body("NoSuchKey", "no such key"));
         };
         let total = object.len();
@@ -410,6 +484,7 @@ async fn a_confirming_endpoint_yields_a_confirmed_profile() {
 
     assert_eq!(report.conditional_writes, ProbeState::Confirmed);
     assert_eq!(report.conditional_complete, ProbeState::Confirmed);
+    assert_eq!(report.conditional_delete, ProbeState::Confirmed);
     assert_eq!(report.multipart, ProbeState::Confirmed);
     assert!(report.range_reads);
     assert_eq!(
@@ -442,6 +517,9 @@ async fn an_endpoint_that_ignores_the_condition_is_recorded_as_unavailable() {
     assert_eq!(report.conditional_complete, ProbeState::Unavailable);
     // multipart itself still works on this endpoint
     assert_eq!(report.multipart, ProbeState::Confirmed);
+    // and the delete axis is answered on its own: this fake checks If-Match on
+    // DeleteObject even though its puts ignore the condition
+    assert_eq!(report.conditional_delete, ProbeState::Confirmed);
     assert!(!report.confirms_writes());
     assert!(fake.state.keys().is_empty());
 }
@@ -474,6 +552,7 @@ async fn without_write_the_write_side_checks_are_skipped_and_the_mi_bill_is_smal
     assert_eq!(report.conditional_writes, ProbeState::Confirmed);
     assert_eq!(report.multipart, ProbeState::Unknown, "nothing was claimed");
     assert_eq!(report.conditional_complete, ProbeState::Unknown);
+    assert_eq!(report.conditional_delete, ProbeState::Unknown);
     assert!(report.checksums.is_empty());
     assert!(report.range_reads);
     let skipped: Vec<&str> = report
@@ -484,6 +563,93 @@ async fn without_write_the_write_side_checks_are_skipped_and_the_mi_bill_is_smal
         .collect();
     assert!(skipped.contains(&"multipart"), "{skipped:?}");
     assert!(skipped.contains(&"checksum round-trip"), "{skipped:?}");
+    assert!(skipped.contains(&"conditional delete"), "{skipped:?}");
+}
+
+#[tokio::test]
+async fn an_endpoint_that_ignores_delete_conditions_is_recorded_as_unavailable() {
+    let fake = FakeS3::start(Behaviour {
+        ignore_delete_conditions: true,
+        ..Behaviour::default()
+    })
+    .await;
+    let report = probe::run(&fake.request("workspace", true), &token())
+        .await
+        .expect("an ignored header on delete is an answer, not a failure");
+
+    assert_eq!(report.conditional_delete, ProbeState::Unavailable);
+    // the put side still answered on its own
+    assert_eq!(report.conditional_writes, ProbeState::Confirmed);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.step == "conditional delete")
+        .unwrap();
+    assert!(
+        check.detail.contains("ignored"),
+        "the check must say the header was ignored: {check:?}"
+    );
+    assert!(fake.state.keys().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_delete_condition_is_recorded_as_unavailable() {
+    let fake = FakeS3::start(Behaviour {
+        refuse_delete_conditions: true,
+        ..Behaviour::default()
+    })
+    .await;
+    let report = probe::run(&fake.request("workspace", true), &token())
+        .await
+        .expect("a 501 on the delete condition is the endpoint answering");
+
+    assert_eq!(report.conditional_delete, ProbeState::Unavailable);
+    assert_eq!(report.conditional_writes, ProbeState::Confirmed);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.step == "conditional delete")
+        .unwrap();
+    assert!(check.detail.contains("NotImplemented"), "{check:?}");
+    // the unconditional cleanup still removed the scratch object
+    assert!(fake.state.keys().is_empty());
+}
+
+#[tokio::test]
+async fn a_412_on_the_fresh_etag_is_not_recorded_as_confirmed() {
+    let fake = FakeS3::start(Behaviour {
+        always_412_delete: true,
+        ..Behaviour::default()
+    })
+    .await;
+    let report = probe::run(&fake.request("workspace", true), &token())
+        .await
+        .expect("an unexpected 412 is a check result, not a failed probe");
+
+    assert_eq!(report.conditional_delete, ProbeState::Unknown);
+    assert_ne!(report.conditional_delete, ProbeState::Confirmed);
+    assert!(fake.state.keys().is_empty());
+}
+
+#[tokio::test]
+async fn the_probe_never_deletes_an_object_it_did_not_create() {
+    let fake = FakeS3::start(Behaviour::default()).await;
+    fake.state.objects.lock().unwrap().insert(
+        "workspace/keep.txt".to_owned(),
+        Stored {
+            body: b"somebody else's bytes".to_vec(),
+            etag: "\"foreign-etag\"".to_owned(),
+        },
+    );
+    let report = probe::run(&fake.request("workspace", true), &token())
+        .await
+        .expect("the fake endpoint answers every check");
+    assert_eq!(report.conditional_delete, ProbeState::Confirmed);
+    assert_eq!(
+        fake.state.keys(),
+        vec!["workspace/keep.txt".to_owned()],
+        "the probe touched a key outside its own scratch object"
+    );
 }
 
 #[tokio::test]

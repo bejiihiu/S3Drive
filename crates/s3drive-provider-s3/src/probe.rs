@@ -14,6 +14,14 @@
 //! deleted again, and the unique key keeps two machines probing the same prefix
 //! from mistaking each other's object for a leftover.
 //!
+//! Conditional delete is a write-side check of its own: the endpoint is asked
+//! to delete the scratch object under `If-Match`. A delete under a *wrong*
+//! etag has to fail (412) before a delete under the fresh one proves anything:
+//! an endpoint that ignores the header answers 204 and deletes in both cases,
+//! and answering 204 is not a confirmation. Without `--write` the question is
+//! not asked (it deletes the scratch object under a condition) and the answer
+//! stays `Unknown`.
+//!
 //! Three outcomes per capability, and the difference matters:
 //!
 //! - `Confirmed` -- the endpoint answered the way the capability says it should.
@@ -30,7 +38,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use s3drive_core::{
-    ByteRange, Checksum, ChecksumAlgorithm, CompletedPart, ObjectKey, PartNumber, WriteCondition,
+    ByteRange, Checksum, ChecksumAlgorithm, CompletedPart, Etag, ObjectKey, PartNumber,
+    ReadCondition, WriteCondition,
 };
 use s3drive_storage::ObjectStore as _;
 use s3drive_storage::StorageError;
@@ -172,6 +181,10 @@ pub struct ProbeReport {
     pub conditional_writes: ProbeState,
     /// The same header on `CompleteMultipartUpload`.
     pub conditional_complete: ProbeState,
+    /// `DeleteObject` guarded by `If-Match` (`--write` only): a delete under a
+    /// wrong etag has to fail with 412, and the delete under the fresh etag has
+    /// to remove the scratch object.
+    pub conditional_delete: ProbeState,
     /// Multipart upload at all.
     pub multipart: ProbeState,
     /// Algorithms whose checksum the endpoint accepted on a write *and* whose
@@ -258,6 +271,7 @@ async fn measure(
     let seed = Bytes::from_static(b"s3drive capability probe");
     let mut conditional_writes = ProbeState::Unknown;
     let mut conditional_complete = ProbeState::Unknown;
+    let mut conditional_delete = ProbeState::Unknown;
     let mut multipart = ProbeState::Unknown;
     let mut checksums = Vec::new();
     let mut range_reads = false;
@@ -344,6 +358,10 @@ async fn measure(
             checks.push(ProbeCheck::skipped(
                 "conditional complete",
                 "needs --write: a multipart upload is the only way to ask",
+            ));
+            checks.push(ProbeCheck::skipped(
+                "conditional delete",
+                "needs --write: it deletes the scratch object under an If-Match condition",
             ));
             return Ok(());
         }
@@ -499,6 +517,47 @@ async fn measure(
                 }
             }
         }
+
+        // -- conditional delete: a wrong etag must fail, the fresh one delete --
+        // a fresh put gives this run an etag nobody else can change (the key is
+        // unique to the run). asking only with the right etag would not tell an
+        // honoured condition from an ignored one -- both answer 204 and delete --
+        // so the question is asked twice: first with an etag that cannot match
+        // (412 = the endpoint checks it, 204 = it ignored the header), then with
+        // the real one (204 = confirmed).
+        let fresh = store
+            .put(PutRequest::new(key.clone(), body.clone()), cancel.clone())
+            .await?;
+        if let Some(etag) = fresh.revision.etag.clone() {
+            let wrong = mismatched_etag(&etag)?;
+            let ignored_or_enforced =
+                store
+                    .delete(guarded_delete(key.clone(), wrong), cancel.clone())
+                    .await;
+            match wrong_etag_verdict(ignored_or_enforced)? {
+                None => {
+                    // the condition was enforced: the object survived, now delete
+                    // it under the etag it actually carries
+                    let (state, detail) =
+                        real_etag_verdict(store.delete(guarded_delete(key.clone(), etag), cancel.clone()).await)?;
+                    conditional_delete = state;
+                    if state == ProbeState::Confirmed {
+                        checks.push(ProbeCheck::passed("conditional delete", detail));
+                    } else {
+                        checks.push(ProbeCheck::absent("conditional delete", detail));
+                    }
+                }
+                Some((state, detail)) => {
+                    conditional_delete = state;
+                    checks.push(ProbeCheck::absent("conditional delete", detail));
+                }
+            }
+        } else {
+            checks.push(ProbeCheck::absent(
+                "conditional delete",
+                "the endpoint returned no etag for the scratch object, so If-Match could not be asked",
+            ));
+        }
         Ok(())
     }
     .await;
@@ -525,6 +584,7 @@ async fn measure(
         prefix: request.prefix.clone(),
         conditional_writes,
         conditional_complete,
+        conditional_delete,
         multipart,
         checksums,
         path_style,
@@ -536,7 +596,8 @@ async fn measure(
 /// The store the probe talks through. The profile it carries is the *claim* the
 /// probe is about to test: conditional writes and completes are marked confirmed
 /// so the headers actually go out (the adapter refuses to send a condition it
-/// was not told about), and nothing else is claimed.
+/// was not told about), and the same goes for a guarded delete, so nothing else
+/// is claimed.
 fn build(request: &ProbeRequest, path_style: bool) -> Result<S3Store, StorageError> {
     let capabilities = Capabilities {
         conditional_writes: ConditionalWriteSupport::Confirmed,
@@ -553,6 +614,7 @@ fn build(request: &ProbeRequest, path_style: bool) -> Result<S3Store, StorageErr
         .with_endpoint_url(&request.endpoint)
         .with_force_path_style(path_style)
         .with_capabilities(capabilities)
+        .with_conditional_delete(ConditionalWriteSupport::Confirmed)
         .with_max_concurrent_requests(4)
         // a probe reports what happened now, not what happened after three
         // retries; the SDK's own retry layer is already off
@@ -601,6 +663,96 @@ fn scratch_key(prefix: &str) -> Result<ObjectKey, StorageError> {
             "the probe could not build its scratch key: {error}"
         ))
     })
+}
+
+/// A delete of the probe's own scratch key guarded by an etag.
+fn guarded_delete(key: ObjectKey, etag: Etag) -> DeleteRequest {
+    let mut request = DeleteRequest::new(key);
+    request.condition = ReadCondition::new(Some(etag), None);
+    request
+}
+
+/// A well-formed etag that cannot equal the scratch object's real one: the
+/// precondition has to be visibly checked before a matching delete says
+/// anything.
+fn mismatched_etag(etag: &Etag) -> Result<Etag, StorageError> {
+    let raw = etag.as_str();
+    let fake = match raw
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+    {
+        Some(inner) => format!("\"s3drive-probe-{inner}\""),
+        None => format!("\"s3drive-probe-{raw}\""),
+    };
+    Etag::new(fake).map_err(|error| {
+        StorageError::InvalidRequest(format!("probe could not build a mismatched etag: {error}"))
+    })
+}
+
+/// What a delete under a deliberately wrong etag says: `None` means the
+/// endpoint refused with 412 (the condition is checked, the object survived,
+/// ask with the real etag); `Some` is a final answer, already classified.
+fn wrong_etag_verdict(
+    result: Result<(), StorageError>,
+) -> Result<Option<(ProbeState, String)>, StorageError> {
+    match result {
+        Ok(()) => Ok(Some((
+            ProbeState::Unavailable,
+            "the endpoint deleted the object under a wrong etag, so If-Match was ignored"
+                .to_owned(),
+        ))),
+        Err(StorageError::PreconditionFailed) => Ok(None),
+        Err(StorageError::ConditionalConflict) => Ok(Some((
+            ProbeState::Unknown,
+            "409 ConditionalRequestConflict on a wrong etag; nothing recorded".to_owned(),
+        ))),
+        Err(StorageError::NotFound { .. }) => Ok(Some((
+            ProbeState::Unknown,
+            "the scratch object was already gone before the guarded delete; nothing recorded"
+                .to_owned(),
+        ))),
+        Err(error) => match provider_refusal(&error) {
+            Some(code) => Ok(Some((
+                ProbeState::Unavailable,
+                format!("the endpoint refused If-Match on a delete with {code}"),
+            ))),
+            None => Err(error),
+        },
+    }
+}
+
+/// What the delete under the fresh etag says after the wrong-etag check
+/// confirmed that the endpoint looks at the header.
+fn real_etag_verdict(
+    result: Result<(), StorageError>,
+) -> Result<(ProbeState, String), StorageError> {
+    match result {
+        Ok(()) => Ok((
+            ProbeState::Confirmed,
+            "a wrong etag was refused with 412 and the fresh etag deleted the scratch object"
+                .to_owned(),
+        )),
+        Err(StorageError::PreconditionFailed) => Ok((
+            ProbeState::Unknown,
+            "412 PreconditionFailed on the fresh etag: not recorded as confirmed".to_owned(),
+        )),
+        Err(StorageError::ConditionalConflict) => Ok((
+            ProbeState::Unknown,
+            "409 ConditionalRequestConflict on the fresh etag: not recorded as confirmed"
+                .to_owned(),
+        )),
+        Err(StorageError::NotFound { .. }) => Ok((
+            ProbeState::Unknown,
+            "the scratch object disappeared before the guarded delete; nothing recorded".to_owned(),
+        )),
+        Err(error) => match provider_refusal(&error) {
+            Some(code) => Ok((
+                ProbeState::Unavailable,
+                format!("the endpoint refused If-Match on a delete with {code}"),
+            )),
+            None => Err(error),
+        },
+    }
 }
 
 /// What one conditional request answered.
@@ -839,5 +991,76 @@ mod tests {
         use sha2::Digest as _;
         let expected = aws_smithy_types::base64::encode(sha2::Sha256::digest(&body));
         assert_eq!(checksum.value(), expected);
+    }
+
+    #[test]
+    fn the_mismatched_etag_cannot_match_the_real_one() {
+        for raw in ["\"abc123\"", "abc123", "W/\"weak\""] {
+            let real = Etag::new(raw).unwrap();
+            let wrong = mismatched_etag(&real).unwrap();
+            assert_ne!(wrong, real);
+            assert!(!wrong.as_str().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_wrong_etag_delete_is_enforced_only_on_a_412() {
+        // 412: the condition is checked and the object survived -> ask with the
+        // real etag next
+        assert!(
+            wrong_etag_verdict(Err(StorageError::PreconditionFailed))
+                .unwrap()
+                .is_none()
+        );
+        // 204 under a wrong etag: the endpoint ignored the header
+        let (state, detail) = wrong_etag_verdict(Ok(())).unwrap().unwrap();
+        assert_eq!(state, ProbeState::Unavailable);
+        assert!(detail.contains("ignored"), "{detail}");
+        // a refusal code is an answer ("does not do this")
+        let (state, _) = wrong_etag_verdict(Err(StorageError::provider(
+            Some("NotImplemented".to_owned()),
+            "no",
+        )))
+        .unwrap()
+        .unwrap();
+        assert_eq!(state, ProbeState::Unavailable);
+        // 409 on a wrong etag is not a usable answer
+        let (state, _) = wrong_etag_verdict(Err(StorageError::ConditionalConflict))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state, ProbeState::Unknown);
+        // permission/transport failures stop the probe
+        assert!(
+            wrong_etag_verdict(Err(StorageError::provider(
+                Some("AccessDenied".to_owned()),
+                "no"
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_fresh_etag_delete_confirms_only_on_success() {
+        let (state, _) = real_etag_verdict(Ok(())).unwrap();
+        assert_eq!(state, ProbeState::Confirmed);
+        // 412 on the fresh etag is unexpected, not a confirmation
+        let (state, detail) = real_etag_verdict(Err(StorageError::PreconditionFailed)).unwrap();
+        assert_eq!(state, ProbeState::Unknown);
+        assert!(detail.contains("not recorded"), "{detail}");
+        let (state, _) = real_etag_verdict(Err(StorageError::ConditionalConflict)).unwrap();
+        assert_eq!(state, ProbeState::Unknown);
+        let (state, _) = real_etag_verdict(Err(StorageError::provider(
+            Some("InvalidArgument".to_owned()),
+            "no",
+        )))
+        .unwrap();
+        assert_eq!(state, ProbeState::Unavailable);
+        assert!(
+            real_etag_verdict(Err(StorageError::provider(
+                Some("AccessDenied".to_owned()),
+                "no"
+            )))
+            .is_err()
+        );
     }
 }
