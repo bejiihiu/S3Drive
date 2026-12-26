@@ -5,13 +5,14 @@
 //! under another name, so the grammar and the run live here and both entry
 //! points are thin.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::error::InstallerError;
 use crate::layout::Layout;
 use crate::unattended::{self, Unattended};
+use crate::winfsp::{SystemWinFsp, WinFspLocator};
 use crate::wizard::Scenario;
 
 /// The setup command line: an optional scenario plus the flags every scenario
@@ -127,19 +128,36 @@ fn dry_run(layout: &Layout, args: &SetupArgs) -> Result<usize, InstallerError> {
     };
     let parsed = unattended::load(path, &layout.default_cache_dir())?;
     parsed.plan.validate()?;
-    print!("{}", preview(layout, &parsed));
+    print!(
+        "{}",
+        preview(layout, &parsed, SystemWinFsp.locate().as_deref())
+    );
     Ok(0)
 }
 
 /// What a dry run prints: the summary the confirmation screen would show, plus
 /// the paths the install would touch and any warning the chosen autostart
 /// carries. No secret is ever in it.
-fn preview(layout: &Layout, parsed: &Unattended) -> String {
+fn preview(layout: &Layout, parsed: &Unattended, winfsp_source: Option<&Path>) -> String {
     let mut out = format!(
         "Dry run: nothing will be changed.\n\n  {:<14} {}\n",
         "Binary",
         layout.binary().display()
     );
+    let runtime = layout.winfsp_dll();
+    match winfsp_source {
+        Some(source) => out.push_str(&format!(
+            "  {:<14} {} (copied from {})\n",
+            "WinFsp runtime",
+            runtime.display(),
+            source.display()
+        )),
+        None => out.push_str(&format!(
+            "  {:<14} {} (needs WinFsp 2.x from winfsp.dev; the install fails without it)\n",
+            "WinFsp runtime",
+            runtime.display()
+        )),
+    }
     for (name, value) in parsed.plan.summary(&parsed.credentials) {
         out.push_str(&format!("  {name:<14} {value}\n"));
     }
@@ -348,7 +366,7 @@ mod tests {
         )
         .unwrap();
         let parsed = unattended::load(&file, &layout.default_cache_dir()).unwrap();
-        let text = preview(&layout, &parsed);
+        let text = preview(&layout, &parsed, None);
         assert!(text.contains("mounts no drive"), "{text}");
         assert!(!text.contains("shhh"), "the secret reached the preview");
 
@@ -362,12 +380,40 @@ mod tests {
         )
         .unwrap();
         let parsed = unattended::load(&default_file, &layout.default_cache_dir()).unwrap();
-        let text = preview(&layout, &parsed);
+        let text = preview(&layout, &parsed, None);
         assert!(!text.contains("Warning"), "{text}");
         assert!(
             text.contains("logon task: the drive mounts when you sign in"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_dry_run_lists_the_winfsp_runtime_it_installs() {
+        let root = temp_root("dry-run-winfsp");
+        let layout = Layout::rooted(&root);
+        let file = root.join("unattended.toml");
+        std::fs::write(
+            &file,
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\nconsistency = \"readonly\"\n\n\
+             [credentials]\naccess_key = \"k\"\nsecret_key = \"shhh\"\n",
+        )
+        .unwrap();
+        let parsed = unattended::load(&file, &layout.default_cache_dir()).unwrap();
+        let source = PathBuf::from(r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll");
+        let text = preview(&layout, &parsed, Some(&source));
+        let destination = layout.winfsp_dll().display().to_string();
+        assert!(text.contains("WinFsp runtime"), "{text}");
+        assert!(text.contains(&destination), "{text}");
+        assert!(text.contains("Program Files (x86)"), "{text}");
+
+        // the same preview on a machine without WinFsp says so instead of
+        // promising a copy that cannot happen
+        let missing = preview(&layout, &parsed, None);
+        assert!(missing.contains(&destination), "{missing}");
+        assert!(missing.contains("winfsp.dev"), "{missing}");
+        assert!(!missing.contains("shhh"), "the secret reached the preview");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -82,6 +82,14 @@ pub enum InstallerError {
     #[error("setup cancelled; nothing was changed")]
     Cancelled,
 
+    #[error(
+        "WinFsp 2.x runtime not found: no winfsp-x64.dll in %ProgramFiles(x86)%\\WinFsp\\bin, \
+         %ProgramFiles%\\WinFsp\\bin or on PATH. The mount host links the DLL at load time, so \
+         s3drive.exe cannot start without it. Install WinFsp 2.x from https://winfsp.dev/ and \
+         run setup again"
+    )]
+    WinFspRuntimeMissing,
+
     #[error("no s3drive.exe found next to the installer; pass --exe <path> to the release binary")]
     MissingSourceBinary,
 }

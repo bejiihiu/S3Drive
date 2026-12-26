@@ -26,6 +26,7 @@ pub fn repair(ctx: &Context) -> Result<Report, InstallerError> {
     let mut report = Report::default();
 
     check_binary(ctx, &mut report)?;
+    check_winfsp(ctx, &mut report)?;
     check_config(ctx, &mut report)?;
     check_credentials(ctx, &mut report)?;
     match manifest.autostart_mode() {
@@ -79,6 +80,27 @@ fn check_binary(ctx: &Context, report: &mut Report) -> Result<(), InstallerError
             Ok(())
         }
     }
+}
+
+/// The runtime DLL is part of the install: put it back from the machine's
+/// WinFsp runtime when it went missing, and say plainly when there is no
+/// runtime to put back.
+fn check_winfsp(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    match crate::winfsp::sync(&ctx.layout, ctx.winfsp.as_ref()) {
+        Ok(crate::winfsp::Placement::Already { target }) => {
+            report.push(State::Done, "winfsp runtime", target.display().to_string());
+        }
+        Ok(crate::winfsp::Placement::Copied { target, .. }) => report.push(
+            State::Repaired,
+            "winfsp runtime",
+            format!(
+                "was missing or outdated, restored at {} from the installed WinFsp runtime",
+                target.display()
+            ),
+        ),
+        Err(error) => report.push(State::Failed, "winfsp runtime", error.to_string()),
+    }
+    Ok(())
 }
 
 fn check_config(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
@@ -280,7 +302,49 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["s3drive.exe".to_owned()]);
+        assert_eq!(
+            names.len(),
+            2,
+            "the binary and the WinFsp runtime DLL: {names:?}"
+        );
+        assert!(names.iter().any(|name| name == "s3drive.exe"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name == "winfsp-x64.dll"),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn repair_re_copies_the_winfsp_runtime_when_absent() {
+        let (_dir, layout, source, host) = installed("repair-winfsp", AutostartMode::LogonTask);
+        let runtime = crate::testkit::fake_winfsp(&layout);
+        std::fs::remove_file(layout.winfsp_dll()).unwrap();
+        let ctx = context(&layout, &source, &host, true);
+        let report = repair(&ctx).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Repaired));
+        assert_eq!(
+            std::fs::read(layout.winfsp_dll()).unwrap(),
+            std::fs::read(&runtime).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn repair_without_a_winfsp_runtime_fails_with_the_remedy() {
+        let (_dir, layout, source, host) = installed("repair-no-winfsp", AutostartMode::LogonTask);
+        let mut ctx = context(&layout, &source, &host, true);
+        ctx.winfsp = Arc::new(crate::testkit::FakeWinFsp::missing());
+        let report = repair(&ctx).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Failed));
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "winfsp runtime")
+            .unwrap();
+        assert!(line.detail.contains("winfsp.dev"), "{}", line.detail);
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

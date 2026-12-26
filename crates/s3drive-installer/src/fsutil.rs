@@ -29,11 +29,16 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
 /// Copy a file the same way. `source` may be the destination itself, which is
 /// what happens when setup runs from the installed location; that is a no-op.
 pub fn copy_atomic(source: &Path, target: &Path) -> Result<bool, InstallerError> {
+    copy_named(source, target, "could not read the source binary")
+}
+
+/// The same copy with the sentence a failed read reports, so a missing runtime
+/// DLL does not call itself the source binary.
+pub fn copy_named(source: &Path, target: &Path, read_action: &str) -> Result<bool, InstallerError> {
     if same_file(source, target) {
         return Ok(false);
     }
-    let bytes = std::fs::read(source)
-        .map_err(|e| InstallerError::io("could not read the source binary", source, e))?;
+    let bytes = std::fs::read(source).map_err(|e| InstallerError::io(read_action, source, e))?;
     write_atomic(target, &bytes)?;
     Ok(true)
 }

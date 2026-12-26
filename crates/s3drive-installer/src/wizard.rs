@@ -412,7 +412,7 @@ impl<'a> Wizard<'a> {
         self.working(
             "Installing",
             &[
-                "copying the binary and writing the configuration",
+                "copying the binary and the WinFsp runtime, writing the configuration",
                 "storing the keys and registering the autostart",
                 "starting the mount",
             ],
@@ -469,6 +469,7 @@ impl<'a> Wizard<'a> {
             "Applying the configuration",
             &[
                 "writing the configuration and storing the keys",
+                "checking the WinFsp runtime next to the binary",
                 "switching the autostart to the mode you picked",
             ],
         )?;
@@ -488,7 +489,7 @@ impl<'a> Wizard<'a> {
         self.working(
             "Repairing",
             &[
-                "checking the binary, the configuration and the keys",
+                "checking the binary, the WinFsp runtime, the configuration and the keys",
                 "putting back the autostart if it went missing",
             ],
         )?;

@@ -97,6 +97,9 @@ pub struct Context {
     /// because the real answer needs Win32 and a test cannot create a directory
     /// owned by another account.
     pub ownership: Arc<dyn crate::datadir::Ownership>,
+    /// Where the WinFsp runtime DLL comes from. Injected so a test never reads
+    /// the machine's real WinFsp installation.
+    pub winfsp: Arc<dyn crate::winfsp::WinFspLocator>,
 }
 
 impl Context {
@@ -114,6 +117,7 @@ impl Context {
             source_binary,
             probe: Arc::new(Unavailable),
             ownership: Arc::new(crate::datadir::SystemOwnership),
+            winfsp: Arc::new(crate::winfsp::SystemWinFsp),
         }
     }
 
@@ -168,6 +172,7 @@ pub fn install_with(
     crate::datadir::adopt(ctx, secret::scope_for(plan.autostart), &mut report)?;
 
     place_binary(ctx, &mut report)?;
+    place_winfsp(ctx, &mut report)?;
     write_config(ctx, plan, &mut report)?;
     let scope = secret::scope_for(plan.autostart);
     if members.is_empty() {
@@ -250,6 +255,31 @@ pub(crate) fn place_binary(ctx: &Context, report: &mut Report) -> Result<(), Ins
             "legacy binary",
             format!("removed the old per-program copy at {}", path.display()),
         );
+    }
+    Ok(())
+}
+
+/// Put the WinFsp runtime DLL next to the installed binary. The mount host
+/// imports it at load time, so bin\ without it is a binary that cannot start.
+///
+/// Shared by install and reconfigure: both reach the same desired state (a
+/// copy in bin\), and a machine with no WinFsp runtime is a named failure at
+/// this step rather than a silent skip.
+pub(crate) fn place_winfsp(ctx: &Context, report: &mut Report) -> Result<(), InstallerError> {
+    match crate::winfsp::sync(&ctx.layout, ctx.winfsp.as_ref())? {
+        crate::winfsp::Placement::Copied { target, .. } => report.push(
+            State::Done,
+            "winfsp runtime",
+            format!(
+                "{} (copied from the installed WinFsp runtime)",
+                target.display()
+            ),
+        ),
+        crate::winfsp::Placement::Already { target } => report.push(
+            State::Skipped,
+            "winfsp runtime",
+            format!("{} is already the installed runtime", target.display()),
+        ),
     }
     Ok(())
 }
@@ -493,7 +523,10 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, vec!["s3drive.exe".to_owned()]);
+        assert_eq!(
+            names,
+            vec!["s3drive.exe".to_owned(), "winfsp-x64.dll".to_owned()]
+        );
         assert_eq!(
             std::fs::read(layout.binary()).unwrap(),
             std::fs::read(&source).unwrap(),
@@ -509,6 +542,70 @@ mod tests {
                     .iter()
                     .any(|arg| arg.to_lowercase().contains("bin\\s3drive.exe"))
         }));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// The WinFsp runtime in its default x86 install folder is found, and the
+    /// DLL lands next to the binary: the mount host imports it at load time.
+    #[test]
+    fn winfsp_in_the_default_location_lands_next_to_the_binary() {
+        let (_dir, layout, source) = temp_layout("install-winfsp");
+        let host = Arc::new(FakeHost::new());
+        let mut ctx = context(&layout, &source, &host, false);
+        let x86 = layout.data_dir().join("Program Files (x86)");
+        let bin = x86.join("WinFsp").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let runtime = bin.join(crate::winfsp::RUNTIME_DLL_NAME);
+        std::fs::write(&runtime, b"fake winfsp runtime").unwrap();
+        // the real lookup finds it under %ProgramFiles(x86)%
+        let located = crate::winfsp::find_runtime(Some(x86.as_os_str()), None, None)
+            .expect("the default location is found");
+        assert_eq!(located, runtime);
+        ctx.winfsp = Arc::new(crate::testkit::FakeWinFsp::at(located));
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Done));
+        assert_eq!(
+            std::fs::read(layout.winfsp_dll()).unwrap(),
+            std::fs::read(&runtime).unwrap(),
+            "bin\\winfsp-x64.dll is a copy of the installed runtime"
+        );
+        let line = report
+            .lines()
+            .iter()
+            .find(|line| line.name == "winfsp runtime")
+            .unwrap();
+        assert!(
+            line.detail
+                .contains(&layout.winfsp_dll().display().to_string()),
+            "{}",
+            line.detail
+        );
+        // a second run finds the same bytes and copies nothing over a DLL a
+        // running mount may have loaded
+        let report = install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Skipped));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    /// No WinFsp runtime means no DLL to copy, and an exe that cannot start:
+    /// the install stops with a named failure that names the fix.
+    #[test]
+    fn install_without_a_winfsp_runtime_fails_with_the_remedy() {
+        let (_dir, layout, source) = temp_layout("install-no-winfsp");
+        let host = Arc::new(FakeHost::new());
+        let mut ctx = context(&layout, &source, &host, false);
+        ctx.winfsp = Arc::new(crate::testkit::FakeWinFsp::missing());
+        let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
+        assert!(
+            matches!(error, InstallerError::WinFspRuntimeMissing),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("WinFsp 2.x"), "{text}");
+        assert!(text.contains("winfsp.dev"), "{text}");
+        assert!(!layout.winfsp_dll().exists());
+        assert!(!layout.config().exists(), "no config over a broken install");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
@@ -631,6 +728,7 @@ mod tests {
             source_binary: Path::new("C:/nope/s3drive.exe").to_path_buf(),
             probe: Arc::new(crate::install::Unavailable),
             ownership: Arc::new(crate::testkit::TestOwnership::default()),
+            winfsp: Arc::new(crate::testkit::FakeWinFsp::missing()),
         };
         let error = install(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
         assert!(error.to_string().contains("nope"), "{error}");

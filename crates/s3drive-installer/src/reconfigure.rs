@@ -34,6 +34,7 @@ pub fn reconfigure(ctx: &Context, request: &InstallRequest) -> Result<Report, In
         "binary",
         format!("kept at {}", ctx.layout.binary().display()),
     );
+    crate::install::place_winfsp(ctx, &mut report)?;
     write_config(ctx, plan, &mut report)?;
     secret::write(
         &ctx.layout,
@@ -161,6 +162,38 @@ mod tests {
         assert_eq!(config.mounts["default"].drive_letter, "T:");
         // the binary is not copied again -- it is what we are running
         assert_eq!(report.state_of("binary"), Some(State::Skipped));
+        assert!(layout.winfsp_dll().is_file());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn reconfigure_puts_the_winfsp_runtime_back() {
+        let (_dir, layout, source) = temp_layout("reconfigure-winfsp");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        std::fs::remove_file(layout.winfsp_dll()).unwrap();
+        let report = reconfigure(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        assert_eq!(report.state_of("winfsp runtime"), Some(State::Done));
+        assert!(layout.winfsp_dll().is_file());
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn reconfiguring_without_a_winfsp_runtime_is_a_named_failure() {
+        let (_dir, layout, source) = temp_layout("reconfigure-no-winfsp");
+        let host = Arc::new(FakeHost::new());
+        let mut ctx = context(&layout, &source, &host, true);
+        install(&ctx, &request(AutostartMode::LogonTask)).unwrap();
+        std::fs::remove_file(layout.winfsp_dll()).unwrap();
+        ctx.winfsp = Arc::new(crate::testkit::FakeWinFsp::missing());
+        let error = reconfigure(&ctx, &request(AutostartMode::LogonTask)).unwrap_err();
+        assert!(
+            matches!(error, InstallerError::WinFspRuntimeMissing),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("winfsp.dev"), "{error}");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 
