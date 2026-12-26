@@ -145,8 +145,9 @@ always fails: service keys resolve to entries by id
 (`entry_id_from_service_key`), and non-service keys in a managed bucket
 are foreign objects (`NotManagedKey`). Managed buckets are dedicated.
 
-One exception exists for pools: a pool catalog knows objects by key, and an
-object imported, attached or restored has no id-shaped name. An index entry
+One exception exists for pools: a pool catalog knows files by key, and a
+file that arrived by `pool import` or a catalog restore has no id-shaped
+name. An index entry
 can be *adopted* with an explicit key (`NamespaceStore::adopt_file`, managed
 mode only): the key is stored verbatim in `entries.object_key`, never under
 the service prefix, and every later read, write, rename and delete resolves

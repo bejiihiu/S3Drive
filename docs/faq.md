@@ -26,13 +26,16 @@ metadata index, the two-layer cache and the namespace layer — together
 with the file engine (staging, conditional commits, crash recovery),
 the consistency layer and a CLI whose config, cache, status, doctor
 and service commands work. On top of that, `s3drive mount` brings a
-configured bucket up as a drive letter (WinFsp 2.2 must be installed),
-and `s3drive unmount` or Ctrl+C takes it down again; the mount
-lifecycle is exercised by live tests against a real volume. `s3drive setup`
-installs the machine from one exe, and `s3drive update check` asks GitHub for a
-newer release. What is still ahead: the first published release, a scheduled
-update check, and a live mount against real credentials. See the
-[roadmap](../README.md#roadmap).
+configured volume up as a drive letter (WinFsp 2.2 must be installed) —
+a single bucket through a `[mounts.<name>]` table, or a chunk-based pool
+through `[pool]` — and `s3drive unmount` or Ctrl+C takes it down again;
+the mount lifecycle is exercised by live tests against a real volume.
+`s3drive setup` installs the machine from one exe, and `s3drive update
+check` asks GitHub for a newer release. What is still ahead: a scheduled
+update check, and the live provider contract of the chunk engine (the
+fault, crash and hostile suites are in; the env-gated run against real
+endpoints is being added). See the
+[status section of the README](../README.md#status).
 
 Building without the `winfsp-host` feature gives you a binary that
 does everything except mount; its `mount` command exits with code 3
@@ -62,6 +65,33 @@ the same path to two keys and drift apart silently. Give each drive its own
 bucket, or use `namespace = "native"` (paths are keys, several writers are
 allowed) when two machines really do share one bucket.
 
+## What is a pool, and when would I want one?
+
+A `[pool]` table is a second kind of volume: one drive letter whose
+bytes are spread over one or more buckets and stored as immutable
+chunks — with copies or erasure-coded pieces where the pool's protection
+says so, a catalog that says exactly where every piece is, and garbage
+collection, rebalancing and repair as explicit commands. A single bucket
+mounted directly is simpler and is the right shape for most cases; a
+pool is for when one bucket is not enough room, or when the bytes should
+survive more than one bucket failing. A pool is one writer: a second
+mount of the same pool is refused, not reconciled. The design is on
+[the chunk storage page](architecture/chunks.md) and the commands in
+[the CLI reference](cli.md#s3drive-pool).
+
+## I have a pool from an older build — what now?
+
+Pools created before chunks stored whole objects and kept a v2 catalog;
+this build refuses to open one until it is converted. The conversion is
+`offline`: unmount the pool, make sure the document no longer carries
+the removed keys (`[pool.replication]`, `mode = "attach"`), make sure the
+control member has its sealed key file, and run
+`s3drive pool migrate <name>` — `--dry-run` first, to see what it will
+read and write. The old catalog is kept as `catalog.v2.bak` and the old
+snapshots of that pool cannot be restored afterwards, so take a fresh
+`pool catalog snapshot` once the migration is done. The details are in
+[the chunk storage page](architecture/chunks.md#migrating-a-v2-pool).
+
 ## Which S3 providers are supported?
 
 The provider adapter is written against `aws-sdk-s3` and targets any
@@ -71,7 +101,7 @@ about it:
 
 - **AWS S3**: conditional writes (`If-Match`/`If-None-Match`) are
   documented and atomic — the basis of S3Drive's optimistic
-  concurrency.
+  concurrency, and the one answer a pool's control member must give.
 - **Cloudflare R2**: conditional writes are documented and atomic;
   create-only conditions must be sent on the multipart *complete*
   call, which the adapter accounts for.

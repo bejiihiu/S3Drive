@@ -75,6 +75,25 @@ One special case in the contract docs worth repeating: a
 complete call — the whole upload must be restarted (new create, all
 parts again), which counts as a new logical attempt upstream.
 
+## One contract, two implementations
+
+The `ObjectStore` trait has two production implementations, and the
+layers above cannot tell them apart:
+
+- `s3drive-provider-s3::S3Store` — one bucket behind the S3 adapter. A
+  single-bucket mount (`[mounts.<name>]`) talks to this directly.
+- `s3drive-chunk::ChunkStore` — the pool volume: every file cut into
+  immutable chunks, every chunk placed as pieces across the members, its
+  own manifest generations, block cache and multipart seam. Its answers
+  are built from the pool catalog and the control plane, not from one
+  bucket.
+
+Everything this page says about the contract — cancellation, the retry
+budget, capabilities, error classification — holds for both. What the
+chunk store adds (the piece protocol, the durability modes, garbage
+collection) is on [the chunk storage page](chunks.md); what follows here
+is the cache and the adapter rules both share.
+
 ## Capabilities
 
 `s3drive-storage::capabilities::Capabilities` records what an endpoint
@@ -83,6 +102,8 @@ actually supports, as probed — not as hoped:
 | Field | Meaning |
 | --- | --- |
 | `conditional_writes` | `Confirmed` / `Unavailable` / `Unknown`; `Unknown` is treated as unavailable for commit safety |
+| `conditional_complete` | the same three for `CompleteMultipartUpload`; `Unknown` follows `conditional_writes` |
+| `conditional_delete` | a separate axis, answered by `ObjectStore::conditional_delete` (default `Unknown`): a write answer is never taken as a delete answer, because a guarded delete a provider ignores is a piece whose bytes never go away. The pool's GC and mover defer a delete when the member's delete answer is not `Confirmed` |
 | `multipart` | the multipart lifecycle is supported at all |
 | `checksums` | algorithms the provider accepts on put/upload-part/complete |
 | `path_style` | requests must use `endpoint/bucket/key` |
@@ -237,6 +258,19 @@ checked at creation against a size hint the block path does not pass,
 and its cleanup is TTL/priority-driven while this cache wants an exact
 byte total. Eviction on insert is the only reclaimer; there are no
 background threads and no timers anywhere in the cache.
+
+### The chunk engine's own cache
+
+A pool volume adds a second, smaller cache inside the store:
+`ChunkStore` keeps verified **1 MiB blocks of chunks** in memory
+(`[pool.chunks].block_cache_mb`, default 64 MiB, 0 disables), keyed by
+the immutable chunk id and block index. It is not a rival to the cache
+above and never touches its disk layer: it exists because a chunk's
+blocks are content-addressed and immutable, so a block read back once
+can be served again with no re-verification and no invalidation — CoW
+and dedup reuse the same chunks, and the entries stay valid until GC
+frees the chunk. The filesystem's L1/L2 stays primary; this one removes
+repeat member GETs for blocks the layer above has already evicted.
 
 ### The read path
 

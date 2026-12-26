@@ -4,7 +4,11 @@ S3Drive writes can die in three places: the process is killed
 mid-upload, the network drops right before the commit, or Windows goes
 down with bytes still staged and nothing remote. This document is the
 story of how the system settles that wreckage — by policy, never by
-guessing.
+guessing. It covers the filesystem layer every volume shares (the
+staging journal, the commit, conflicts); a pool volume has its own
+journal underneath, and its recovery matrix, snapshots and catalog
+restore live on
+[the chunk storage page](chunks.md#recovery-what-a-crash-settles).
 
 The layers involved:
 
@@ -437,15 +441,22 @@ in what they can ask the bucket.
 `s3drive mount` runs recovery on the way up, before the drive letter
 exists, so a volume can never appear on top of a half-settled journal:
 
-1. **`RecoveryManager::recover`** on the raw `MetadataDb`, before the
+1. **the pool's chunk recovery**, when the volume is a pool: one pass
+   over the piece intents and chunk transactions the chunk engine wrote,
+   settled by what the members actually hold (see
+   [chunk-based pool storage](chunks.md#recovery-what-a-crash-settles)).
+   It runs first because a piece intent that never landed describes
+   bytes the filesystem side would otherwise ask for; `--sweep` also
+   clears stale chunk spool directories and uploads.
+2. **`RecoveryManager::recover`** on the raw `MetadataDb`, before the
    index is shared with the cache and the engine. Both halves of this
    pass mutate the journal and the staging registry, and that is the only
    moment a `&mut` handle exists. Policy is the default one (a minute of
    freshness, resume staged bytes, a day of upload grace); the mount's
    own age is irrelevant because nothing else is writing yet.
-2. **`OrphanCollector`** over the staging root — a dry run unless the
+3. **`OrphanCollector`** over the staging root — a dry run unless the
    command line asked for `--sweep`.
-3. **`FileEngine::recover`**, once the engine exists: it re-uploads the
+4. **`FileEngine::recover`**, once the engine exists: it re-uploads the
    operations the first pass resumed, rolls back the ones whose bytes are
    gone, and reports conflicts. This is the step that makes the size
    Windows shows the size the user wrote.
