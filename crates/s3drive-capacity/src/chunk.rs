@@ -14,12 +14,13 @@
 //!   ([`allocation_of_with_domains`]), and [`ChunkCapacity`] keeps every source
 //!   visible instead of inventing a total the provider never stated.
 //!
-//! `Protection` and `ChunkEncoding` live here for now because this crate cannot
-//! depend on the manifest crate yet; the wire names (`single`, `mirror-2`,
-//! `ec-4-2`, `raw`) are the catalog's, so a later re-export is a rename, not a
-//! migration.
+//! `Protection` and `ChunkEncoding` are the manifest crate's vocabulary,
+//! re-exported here; the wire names (`single`, `mirror-2`, `ec-4-2`, `raw`)
+//! are its own.
 
 use serde::{Deserialize, Serialize};
+
+pub use s3drive_manifest::{ChunkEncoding, Protection};
 
 use crate::error::CapacityError;
 use crate::totals::PoolTotals;
@@ -35,68 +36,6 @@ pub const MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 const DATA_SHARDS: u64 = 4;
 const PARITY_SHARDS: u64 = 2;
 const EC_SHARDS: u64 = DATA_SHARDS + PARITY_SHARDS;
-
-/// How a chunk is protected on the members.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Protection {
-    /// One raw piece.
-    #[serde(rename = "single")]
-    Single,
-    /// Two raw copies on distinct failure domains.
-    #[serde(rename = "mirror-2")]
-    Mirror2,
-    /// Six systematic RS shards (four data, two parity) on distinct domains.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl Protection {
-    /// The catalog and config spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Protection::Single => "single",
-            Protection::Mirror2 => "mirror-2",
-            Protection::Ec42 => "ec-4-2",
-        }
-    }
-
-    /// How many pieces one chunk writes under this protection.
-    pub const fn pieces(self) -> u8 {
-        match self {
-            Protection::Single => 1,
-            Protection::Mirror2 => 2,
-            Protection::Ec42 => 6,
-        }
-    }
-
-    /// How many distinct declared failure domains the protection needs: one per
-    /// piece (two mirror copies, six EC shards), so a pool with fewer domains
-    /// cannot satisfy it and allocates nothing.
-    pub const fn required_domains(self) -> u8 {
-        self.pieces()
-    }
-}
-
-/// How a chunk is encoded in the catalog (`chunks.encoding`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ChunkEncoding {
-    /// Whole content as raw bytes (single or mirror copies).
-    #[serde(rename = "raw")]
-    Raw,
-    /// Reed-Solomon 4+2 shards.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl ChunkEncoding {
-    /// The catalog spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ChunkEncoding::Raw => "raw",
-            ChunkEncoding::Ec42 => "ec-4-2",
-        }
-    }
-}
 
 /// `ceil(content_len / 4)` rounded up to an even number of bytes.
 ///

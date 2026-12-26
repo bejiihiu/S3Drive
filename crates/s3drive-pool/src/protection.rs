@@ -11,86 +11,14 @@
 //! `ec-4-2` on six members that all declared the same labels is refused here
 //! rather than at the first failed write.
 
-use std::fmt;
-use std::str::FromStr;
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use s3drive_manifest::Protection;
 
 use crate::failure_domain::FailureDomain;
 use crate::member_set::MemberSet;
 use crate::path::{RuleListError, path_is_under, validate_rule_paths};
-
-/// How many pieces a chunk is stored as, and what keeps them apart.
-#[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-)]
-pub enum Protection {
-    /// one raw chunk piece; no domain separation required.
-    #[default]
-    #[serde(rename = "single")]
-    Single,
-    /// two raw pieces (`primary` + `replica`) in distinct failure domains.
-    #[serde(rename = "mirror-2")]
-    Mirror2,
-    /// six systematic 4+2 Reed-Solomon shard pieces in six distinct domains.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl Protection {
-    /// The label used in config and in refusal messages.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Protection::Single => "single",
-            Protection::Mirror2 => "mirror-2",
-            Protection::Ec42 => "ec-4-2",
-        }
-    }
-
-    /// How many pieces one chunk needs.
-    pub fn piece_count(self) -> u8 {
-        match self {
-            Protection::Single => 1,
-            Protection::Mirror2 => 2,
-            Protection::Ec42 => 6,
-        }
-    }
-
-    /// How many distinct declared failure domains the pieces must sit in.
-    ///
-    /// Every domain `single` uses is trivially distinct, so only the multi-piece
-    /// protections can be short of domains.
-    pub fn required_domains(self) -> u32 {
-        u32::from(self.piece_count())
-    }
-
-    /// Whether the pieces are EC shards rather than whole raw chunks.
-    pub fn is_ec(self) -> bool {
-        self == Protection::Ec42
-    }
-}
-
-impl fmt::Display for Protection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Protection {
-    type Err = ProtectionError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim() {
-            "single" => Ok(Protection::Single),
-            "mirror-2" => Ok(Protection::Mirror2),
-            "ec-4-2" => Ok(Protection::Ec42),
-            _ => Err(ProtectionError::Shape {
-                raw: raw.to_owned(),
-            }),
-        }
-    }
-}
 
 /// One directory protection rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +129,7 @@ fn distinct_declared_domains(members: &MemberSet) -> u32 {
 }
 
 fn check_domains(protection: Protection, available: u32) -> Result<(), ProtectionError> {
-    let needed = protection.required_domains();
+    let needed = u32::from(protection.required_domains());
     if needed > 1 && available < needed {
         return Err(ProtectionError::Domains {
             protection,
@@ -217,8 +145,6 @@ fn check_domains(protection: Protection, available: u32) -> Result<(), Protectio
 #[allow(missing_docs)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtectionError {
-    #[error("protection must be one of \"single\", \"mirror-2\" or \"ec-4-2\", got {raw:?}")]
-    Shape { raw: String },
     #[error(transparent)]
     Path(#[from] RuleListError),
     #[error(
@@ -270,15 +196,17 @@ mod tests {
 
     #[test]
     fn labels_counts_and_serde_are_one_vocabulary() {
-        for (protection, label, pieces, ec) in [
+        let table: [(Protection, &str, u8, bool); 3] = [
             (Protection::Single, "single", 1, false),
             (Protection::Mirror2, "mirror-2", 2, false),
             (Protection::Ec42, "ec-4-2", 6, true),
-        ] {
+        ];
+        for (protection, label, pieces, ec) in table {
             assert_eq!(protection.as_str(), label);
             assert_eq!(protection.to_string(), label);
             assert_eq!(protection.piece_count(), pieces);
-            assert_eq!(protection.required_domains(), u32::from(pieces));
+            assert_eq!(protection.pieces(), pieces);
+            assert_eq!(protection.required_domains(), pieces);
             assert_eq!(protection.is_ec(), ec);
             assert_eq!(
                 serde_json::to_string(&protection).unwrap(),
@@ -291,10 +219,14 @@ mod tests {
             assert_eq!(label.parse::<Protection>().unwrap(), protection);
         }
         assert_eq!(Protection::default(), Protection::Single);
-        assert!(matches!(
-            "mirror".parse::<Protection>(),
-            Err(ProtectionError::Shape { .. })
-        ));
+        assert!("mirror".parse::<Protection>().is_err());
+        assert!(
+            "mirror"
+                .parse::<Protection>()
+                .unwrap_err()
+                .to_string()
+                .contains("single")
+        );
     }
 
     #[test]

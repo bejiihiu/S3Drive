@@ -2755,6 +2755,7 @@ name = "s3drive-capacity"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "s3drive-manifest",
  "s3drive-pool",
  "serde",
  "thiserror",
@@ -3077,6 +3078,7 @@ dependencies = [
  "blake3",
  "proptest",
  "s3drive-core",
+ "s3drive-manifest",
  "s3drive-utils",
  "serde",
  "serde_json",

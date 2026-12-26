@@ -33,8 +33,12 @@ mod head;
 mod ids;
 
 use std::collections::HashSet;
+use std::fmt;
+use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use thiserror::Error;
 
 pub use error::ManifestError;
 pub use head::HeadRecord;
@@ -65,24 +69,106 @@ pub const DIGEST_ALG_SHA256: u8 = 1;
 ///
 /// Wire form is a CBOR tag: 0 for `Raw`, 1 for `Ec42`; the `k=4, m=2` geometry
 /// of the erasure code is implied by the format and not stored per chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChunkEncoding {
     /// The chunk is one raw piece (or mirrored copies of the same bytes).
+    #[serde(rename = "raw")]
     Raw,
     /// The chunk is systematic Reed-Solomon 4+2: six shards, any four restore it.
+    #[serde(rename = "ec-4-2")]
     Ec42,
 }
 
+impl ChunkEncoding {
+    /// The catalog and config spelling: `raw` or `ec-4-2`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChunkEncoding::Raw => "raw",
+            ChunkEncoding::Ec42 => "ec-4-2",
+        }
+    }
+}
+
 /// Durability mode of a pool or a rule. One vocabulary, re-exported by the
-/// capacity and config crates; it never appears in a manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// capacity, pool and config crates; it never appears in a manifest.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum Protection {
     /// One raw piece per chunk.
+    #[default]
+    #[serde(rename = "single")]
     Single,
     /// Two raw pieces per chunk in distinct failure domains.
+    #[serde(rename = "mirror-2")]
     Mirror2,
     /// Six erasure-coded shards per chunk in distinct failure domains.
+    #[serde(rename = "ec-4-2")]
     Ec42,
+}
+
+impl Protection {
+    /// The label used in config, catalog rows and refusal messages.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Protection::Single => "single",
+            Protection::Mirror2 => "mirror-2",
+            Protection::Ec42 => "ec-4-2",
+        }
+    }
+
+    /// How many pieces one chunk is stored as: 1, 2 or 6.
+    pub const fn piece_count(self) -> u8 {
+        match self {
+            Protection::Single => 1,
+            Protection::Mirror2 => 2,
+            Protection::Ec42 => 6,
+        }
+    }
+
+    /// [`Protection::piece_count`] under the name the capacity crate uses.
+    pub const fn pieces(self) -> u8 {
+        self.piece_count()
+    }
+
+    /// How many distinct declared failure domains the pieces need: one each.
+    pub const fn required_domains(self) -> u8 {
+        self.piece_count()
+    }
+
+    /// Whether the pieces are EC shards rather than whole raw chunks.
+    pub const fn is_ec(self) -> bool {
+        matches!(self, Protection::Ec42)
+    }
+}
+
+impl fmt::Display for Protection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a protection label was refused.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("protection must be one of \"single\", \"mirror-2\" or \"ec-4-2\", got {raw:?}")]
+pub struct InvalidProtection {
+    /// The label as written.
+    pub raw: String,
+}
+
+impl FromStr for Protection {
+    type Err = InvalidProtection;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            "single" => Ok(Protection::Single),
+            "mirror-2" => Ok(Protection::Mirror2),
+            "ec-4-2" => Ok(Protection::Ec42),
+            _ => Err(InvalidProtection {
+                raw: raw.to_owned(),
+            }),
+        }
+    }
 }
 
 /// A digest with its algorithm tag. Format 1 only writes SHA-256

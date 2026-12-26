@@ -13,6 +13,7 @@ workspace = true
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 s3drive-core = { path = "../s3drive-core" }
+s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-utils = { path = "../s3drive-utils" }
 serde = { workspace = true }
 thiserror = { workspace = true }
