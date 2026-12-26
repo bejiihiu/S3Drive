@@ -32,6 +32,15 @@
 //! [`federation::PoolCatalog`]. Nothing here reuses the mount's index, and the
 //! discovery / mirror side above is untouched by it.
 //!
+//! ## The chunk catalog: rows and vocabulary of schema v3 ([`pool`])
+//!
+//! Schema v3 adds the chunk model (chunk files, generations, refs, chunks,
+//! pieces, the piece journal, transactions, uploads, snapshots, GC candidates)
+//! additively next to the whole-object tables. [`pool::model`] holds one row
+//! mapper per chunk table and the enum spellings; the chunk statements land on
+//! top of it and ride the same [`federation::PoolCatalog`] doors, never a second
+//! connection or open path.
+//!
 //! ## Adopting catalog keys into a pool's index ([`pool_index`])
 //!
 //! A pool mount's tree is its own index, and a managed entry names its data
@@ -63,6 +72,7 @@ mod entry;
 pub mod error;
 pub mod federation;
 pub mod mirror;
+pub mod pool;
 pub mod pool_index;
 pub mod restore;
 
