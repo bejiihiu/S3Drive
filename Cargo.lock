@@ -2810,6 +2810,8 @@ dependencies = [
  "s3drive-storage",
  "s3drive-testkit",
  "s3drive-transaction",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",
