@@ -14,9 +14,9 @@
 use std::sync::PoisonError;
 
 use s3drive_catalog::pool::snapshots::{
-    NewSnapshot, NewSnapshotRef, create_snapshot, new_snapshot_id, snapshot_add_ref,
-    snapshot_delete, snapshot_drop_refs, snapshot_find_by_name, snapshot_get, snapshot_list,
-    snapshot_mark_deleting, snapshot_refs,
+    NewSnapshot, NewSnapshotRef, check_generation_pin, create_snapshot, new_snapshot_id,
+    snapshot_add_ref, snapshot_delete, snapshot_drop_refs, snapshot_find_by_name, snapshot_get,
+    snapshot_list, snapshot_mark_deleting, snapshot_refs,
 };
 use s3drive_catalog::pool::{FileState, SnapshotRefRow, SnapshotRow, SnapshotState, file_get};
 use s3drive_manifest::FileRef as ManifestFileRef;
@@ -144,6 +144,17 @@ fn create(
             }
             out.sort();
             out.dedup();
+            // refuse a generation that cannot be pinned before the immutable
+            // control record is written: a GC pass between selecting the live
+            // generations and this transaction (or a catalog whose refs/chunks
+            // were already pruned behind it) must not leave an orphan record
+            for (key, generation, sha) in &out {
+                check_generation_pin(conn, key, *generation, sha).map_err(|error| {
+                    CliError::Pool(PoolError::ChunkRefusal(format!(
+                        "file {key:?} cannot be pinned into a snapshot: {error}"
+                    )))
+                })?;
+            }
             Ok(out)
         })
     }?;

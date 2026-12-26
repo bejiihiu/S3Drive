@@ -861,6 +861,52 @@ fn snapshot_create_list_show_delete_round_trips_refs() {
     assert_eq!(error.exit_code(), 1, "{error}");
 }
 
+#[test]
+fn snapshot_create_refuses_a_live_generation_whose_refs_are_gone() {
+    let world = World::new(
+        "snapshot-pruned",
+        &chunk_document("single", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    // a catalog whose current generation lost its refs: pinning it would make
+    // a later strict restore/verify fail on an active snapshot
+    catalog_write(
+        &world,
+        "DELETE FROM chunk_refs WHERE file_key = 's3drive/data/a' AND generation = 1",
+        [],
+    );
+    let before = world.fake(world.control_member()).object_count();
+    for (name, file) in [
+        ("pin-bad-all", Vec::new()),
+        ("pin-bad-one", vec!["s3drive/data/a".to_owned()]),
+    ] {
+        let error = run_world(
+            &world,
+            snapshot_command(SnapshotCommand::Create(SnapshotCreateArgs {
+                pool: "prod".to_owned(),
+                name: Some(name.to_owned()),
+                file,
+            })),
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 26, "{error}");
+        assert!(error.to_string().contains("cannot be pinned"), "{error}");
+    }
+    assert_eq!(
+        catalog_value(&world, "SELECT COUNT(*) FROM chunk_snapshots"),
+        "0"
+    );
+    assert_eq!(
+        catalog_value(&world, "SELECT COUNT(*) FROM chunk_snapshot_refs"),
+        "0"
+    );
+    assert_eq!(
+        world.fake(world.control_member()).object_count(),
+        before,
+        "a refused pin must not leave an orphan control record"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // import
 // ---------------------------------------------------------------------------

@@ -17,9 +17,12 @@
 //! enough to rerun; `delete` refuses an `active` snapshot (mark it first) and
 //! answers `false` for one that is already gone.
 //!
-//! A ref only pins a committed generation: `add_ref` checks that the generation
-//! row exists and that the manifest digest matches the one recorded there, and
-//! repeats of the same ref are idempotent while a different generation under the
+//! A ref only pins a generation that can still be restored: `check_generation_pin`
+//! verifies that the generation row exists, that the manifest digest matches the
+//! one recorded there, and that the refs, chunk rows and piece rows pinned
+//! restore/verify insists on are complete and agree (GC prunes refs and deletes
+//! chunks only from unpinned generations, so a swept generation is refused).
+//! Repeats of the same ref are idempotent while a different generation under the
 //! same file is a conflict.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -29,6 +32,7 @@ use super::model::{
     FileRef, SnapshotRefRow, SnapshotRow, SnapshotState, validate_file_key, validate_hex64,
     validate_key,
 };
+use super::snapshot_pin::{PinCheckError, check_generation_complete};
 use crate::federation::FederationError;
 use crate::federation::Result as CatalogResult;
 use crate::federation::model::shown;
@@ -77,6 +81,18 @@ pub enum SnapshotError {
         file_key: String,
         /// The generation number.
         generation: u64,
+    },
+    /// The generation exists but cannot be pinned: its refs were pruned, its
+    /// chunks/pieces are gone or disagree with the generation row. Pinning it
+    /// would make a strict restore/verify fail on a live snapshot.
+    #[error("{file_key} generation {generation} cannot be pinned: {detail}")]
+    GenerationIncomplete {
+        /// The file whose generation was asked for.
+        file_key: String,
+        /// The generation number.
+        generation: u64,
+        /// What is missing or disagrees.
+        detail: String,
     },
     /// The file row's `file_ref` is not `blake3(file_key)` (a tampered row).
     #[error(
@@ -224,18 +240,98 @@ pub fn create_snapshot(
     })
 }
 
+/// Check that generation `generation` of `file_key` may be pinned: it is a
+/// committed generation whose manifest digest matches, and every ref, chunk
+/// and piece row a pinned restore/verify insists on is still intact.
+///
+/// GC prunes refs of unreachable chunks from unpinned generations and deletes
+/// the chunks themselves; such a generation must not enter a snapshot after
+/// the fact. Zero-byte generations (no chunks, no refs) pass.
+///
+/// # Errors
+///
+/// [`SnapshotError::InvalidGeneration`], [`SnapshotError::GenerationNotFound`],
+/// [`SnapshotError::FileRefNotDerived`], [`SnapshotError::ManifestMismatch`],
+/// [`SnapshotError::GenerationIncomplete`], the catalog's key refusals, sqlite
+/// failures.
+pub fn check_generation_pin(
+    conn: &Connection,
+    file_key: &str,
+    generation: u64,
+    manifest_sha256: &str,
+) -> Result<(), SnapshotError> {
+    validate_file_key(file_key)?;
+    validate_hex64("manifest_sha256", manifest_sha256)?;
+    if generation == 0 {
+        return Err(SnapshotError::InvalidGeneration { generation: 0 });
+    }
+    let generation_i64 = stored("generation", generation)?;
+    let row: Option<(String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT g.manifest_sha256, f.file_ref, g.chunk_count, g.size
+               FROM chunk_generations g
+               JOIN chunk_files f ON f.file_key = g.file_key
+              WHERE g.file_key = ?1 AND g.generation = ?2",
+            params![file_key, generation_i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((committed, stored_ref, chunk_count, size)) = row else {
+        return Err(SnapshotError::GenerationNotFound {
+            file_key: file_key.to_owned(),
+            generation,
+        });
+    };
+    let expected_ref = FileRef::of_key(file_key);
+    if stored_ref != expected_ref.as_str() {
+        return Err(SnapshotError::FileRefNotDerived {
+            file_key: shown(file_key),
+            found: stored_ref,
+            expected: expected_ref.to_string(),
+        });
+    }
+    if committed != manifest_sha256 {
+        return Err(SnapshotError::ManifestMismatch {
+            file_key: file_key.to_owned(),
+            generation,
+            expected: committed,
+            found: manifest_sha256.to_owned(),
+        });
+    }
+    let corrupt = |field: &str, value: i64| {
+        SnapshotError::Catalog(FederationError::CorruptRow {
+            table: "chunk_generations",
+            id: format!("{file_key}@{generation}"),
+            reason: format!("negative {field}: {value}"),
+        })
+    };
+    let chunk_count =
+        u64::try_from(chunk_count).map_err(|_| corrupt("chunk_count", chunk_count))?;
+    let size = u64::try_from(size).map_err(|_| corrupt("size", size))?;
+    match check_generation_complete(conn, file_key, generation, chunk_count, size) {
+        Ok(()) => Ok(()),
+        Err(PinCheckError::Incomplete(detail)) => Err(SnapshotError::GenerationIncomplete {
+            file_key: file_key.to_owned(),
+            generation,
+            detail,
+        }),
+        Err(PinCheckError::Catalog(error)) => Err(SnapshotError::Catalog(error)),
+    }
+}
+
 /// Pin one committed generation into a snapshot.
 ///
-/// Checks the snapshot exists and is active, the generation exists and its
-/// manifest digest matches the ref. Repeating the identical ref is idempotent;
-/// a different generation/digest for the same file is a conflict.
+/// Checks the snapshot exists and is active, and that the generation can be
+/// pinned as-is (see [`check_generation_pin`]: committed, manifest digest
+/// matches, refs/chunks/pieces complete). Repeating the identical ref is
+/// idempotent; a different generation/digest for the same file is a conflict.
 ///
 /// # Errors
 ///
 /// [`SnapshotError::UnknownSnapshot`], [`SnapshotError::SnapshotDeleting`],
 /// [`SnapshotError::InvalidGeneration`], [`SnapshotError::GenerationNotFound`],
-/// [`SnapshotError::ManifestMismatch`], [`SnapshotError::RefConflict`], the
-/// catalog's key refusals, sqlite failures.
+/// [`SnapshotError::ManifestMismatch`], [`SnapshotError::GenerationIncomplete`],
+/// [`SnapshotError::RefConflict`], the catalog's key refusals, sqlite failures.
 pub fn snapshot_add_ref(
     tx: &Transaction<'_>,
     snapshot_id: &str,
@@ -256,39 +352,12 @@ pub fn snapshot_add_ref(
             snapshot_id: snapshot_id.to_owned(),
         });
     }
-    let generation = stored("generation", reference.generation)?;
-    let committed: Option<(String, String)> = tx
-        .query_row(
-            "SELECT g.manifest_sha256, f.file_ref
-               FROM chunk_generations g
-               JOIN chunk_files f ON f.file_key = g.file_key
-              WHERE g.file_key = ?1 AND g.generation = ?2",
-            params![reference.file_key, generation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((committed, stored_ref)) = committed else {
-        return Err(SnapshotError::GenerationNotFound {
-            file_key: reference.file_key,
-            generation: reference.generation,
-        });
-    };
-    let expected_ref = FileRef::of_key(&reference.file_key);
-    if stored_ref != expected_ref.as_str() {
-        return Err(SnapshotError::FileRefNotDerived {
-            file_key: shown(&reference.file_key),
-            found: stored_ref,
-            expected: expected_ref.to_string(),
-        });
-    }
-    if committed != reference.manifest_sha256 {
-        return Err(SnapshotError::ManifestMismatch {
-            file_key: reference.file_key,
-            generation: reference.generation,
-            expected: committed,
-            found: reference.manifest_sha256,
-        });
-    }
+    check_generation_pin(
+        tx,
+        &reference.file_key,
+        reference.generation,
+        &reference.manifest_sha256,
+    )?;
     if let Some(existing) = snapshot_ref_get(tx, snapshot_id, &reference.file_key)? {
         let same = existing.generation == reference.generation
             && existing.manifest_sha256 == reference.manifest_sha256;
@@ -306,7 +375,7 @@ pub fn snapshot_add_ref(
         params![
             snapshot_id,
             reference.file_key,
-            generation,
+            stored("generation", reference.generation)?,
             reference.manifest_sha256,
         ],
     )?;
