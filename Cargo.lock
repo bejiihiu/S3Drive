@@ -2787,6 +2787,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-chunk"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "s3drive-capacity",
+ "s3drive-config",
+ "s3drive-core",
+ "s3drive-erasure",
+ "s3drive-manifest",
+ "s3drive-storage",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "s3drive-cli"
 version = "0.1.0"
 dependencies = [
