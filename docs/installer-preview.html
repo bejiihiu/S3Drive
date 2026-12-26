@@ -112,9 +112,9 @@ html { background: #0c0c0c; }
   <span class="sel">&gt; Endpoint         </span>
     Region           auto
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -140,9 +140,9 @@ html { background: #0c0c0c; }
   <span class="sel">&gt; Endpoint         </span>
     Region           auto
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -169,9 +169,9 @@ html { background: #0c0c0c; }
     Endpoint         https://account.r2.cloudflarestorage.com
   <span class="sel">&gt; Region           auto</span>
     Bucket           
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -198,9 +198,9 @@ html { background: #0c0c0c; }
     Endpoint         https://account.r2.cloudflarestorage.com
     Region           auto
   <span class="sel">&gt; Bucket           </span>
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -226,9 +226,9 @@ html { background: #0c0c0c; }
     Endpoint         https://account.r2.cloudflarestorage.com
     Region           auto
     Bucket           my-bucket
-  <span class="sel">&gt; Prefix           (bucket root)</span>
+  <span class="sel">&gt; Prefix           s3drive</span>
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -238,9 +238,9 @@ html { background: #0c0c0c; }
     Autostart        logon-task
     Telemetry        info
   
-  Prefix: <span class="b">(bucket root)</span>
+  Prefix: <span class="b">s3drive</span>
 
-  <span class="d">Prefix: key prefix inside the bucket; empty means the bucket root</span>
+  <span class="d">Prefix: key prefix inside the bucket; managed needs a name, native may be empty (bucket root)</span>
   <span class="d">Enter keeps the value shown, or q to go back</span></pre>
 </div>
 </figure>
@@ -257,7 +257,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
   <span class="sel">&gt; Drive letter     S:</span>
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -286,7 +286,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-  <span class="sel">&gt; Namespace        managed</span>
+  <span class="sel">&gt; Namespace        managed (exclusive)</span>
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -299,7 +299,7 @@ html { background: #0c0c0c; }
     1. native
   <span class="sel">&gt; 2. managed</span>
 
-  <span class="d">Namespace: managed keeps S3Drive metadata in the bucket, native shows keys as they are</span>
+  <span class="d">Namespace: managed keeps S3Drive metadata in the bucket (one writer per bucket), native shows keys as they are (several writers allowed)</span>
   <span class="d">up/down moves, Enter picks, q quits</span></pre>
 </div>
 </figure>
@@ -316,7 +316,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
   <span class="sel">&gt; Cache folder     C:\ProgramData\S3Drive\cache</span>
     Cache size       10 GiB
     Cache mode       standard
@@ -345,7 +345,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
   <span class="sel">&gt; Cache size       10 GiB</span>
     Cache mode       standard
@@ -374,7 +374,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
   <span class="sel">&gt; Cache mode       standard</span>
@@ -406,7 +406,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -435,7 +435,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -464,7 +464,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -493,7 +493,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -524,7 +524,7 @@ html { background: #0c0c0c; }
     Bucket           my-bucket
     Prefix           workspace
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (exclusive)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -626,6 +626,7 @@ html { background: #0c0c0c; }
   Drive letter   S:
   Mount name     default
   Namespace      managed
+  Writers        readonly
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        128 MiB parts, 2 at a time
   Retries        5
@@ -656,6 +657,7 @@ html { background: #0c0c0c; }
   Drive letter   S:
   Mount name     default
   Namespace      managed
+  Writers        readonly
   Cache          C:\ProgramData\S3Drive\cache (10 GiB max, standard)
   Uploads        128 MiB parts, 2 at a time
   Retries        5
@@ -679,7 +681,7 @@ html { background: #0c0c0c; }
 
 <span class="b">Installing</span>
 
-  copying the binary and writing the configuration
+  copying the binary and the WinFsp runtime, writing the configuration
   storing the keys and registering the autostart
   starting the mount
 
@@ -694,7 +696,9 @@ html { background: #0c0c0c; }
 
 <span class="b">Installed</span>
 
+  <span class="ok">ok  </span> data directory C:\ProgramData\S3Drive was already there; SYSTEM and Administrators only and the user who mounts can read or write it (C:\ProgramData\S3Drive, C:\ProgramData\S3Drive\bin, C:\ProgramData\S3Drive\credentials)
   <span class="ok">ok  </span> binary       installed at C:\ProgramData\S3Drive\bin\s3drive.exe
+  <span class="ok">ok  </span> winfsp runtime C:\ProgramData\S3Drive\bin\winfsp-x64.dll (copied from the installed WinFsp runtime)
   <span class="ok">ok  </span> config       C:\ProgramData\S3Drive\config.toml
   <span class="ok">ok  </span> credentials  encrypted with DPAPI at C:\ProgramData\S3Drive\credentials.dpapi
   <span class="ok">ok  </span> manifest     C:\ProgramData\S3Drive\install-manifest.toml
@@ -713,7 +717,7 @@ html { background: #0c0c0c; }
 
 <span class="b">Repairing</span>
 
-  checking the binary, the configuration and the keys
+  checking the binary, the WinFsp runtime, the configuration and the keys
   putting back the autostart if it went missing
 
   <span class="d">this runs on its own; the result follows</span></pre>
@@ -728,6 +732,7 @@ html { background: #0c0c0c; }
 <span class="b">Repair</span>
 
   <span class="w">fix </span> binary       was missing, restored at C:\ProgramData\S3Drive\bin\s3drive.exe
+  <span class="ok">ok  </span> winfsp runtime C:\ProgramData\S3Drive\bin\winfsp-x64.dll
   <span class="e">FAIL</span> config       invalid TOML configuration: TOML parse error at line 1, column 6
   |
 1 | this is not a configuration
@@ -753,9 +758,9 @@ key with no value, expected `=`
   <span class="sel">&gt; Endpoint         https://account.r2.cloudflarestorage.com</span>
     Region           auto
     Bucket           my-bucket
-    Prefix           (bucket root)
+    Prefix           s3drive
     Drive letter     S:
-    Namespace        managed
+    Namespace        managed (readonly)
     Cache folder     C:\ProgramData\S3Drive\cache
     Cache size       10 GiB
     Cache mode       standard
@@ -894,6 +899,7 @@ key with no value, expected `=`
   <span class="d">skip</span> cache        kept
   <span class="ok">ok  </span> manifest     removed
   <span class="ok">ok  </span> binary       removed
+  <span class="ok">ok  </span> winfsp runtime removed the copy from bin
 
   <span class="d">press Enter to close</span></pre>
 </div>

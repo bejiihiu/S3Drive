@@ -73,7 +73,7 @@ struct UnattendedFile {
     region: String,
     bucket: String,
     #[serde(default)]
-    prefix: String,
+    prefix: Option<String>,
     #[serde(default = "default_drive_letter")]
     drive_letter: String,
     #[serde(default = "default_namespace")]
@@ -210,12 +210,20 @@ pub fn parse(
         None => consistency_for(namespace),
     };
 
+    let prefix = match file.prefix {
+        Some(raw) => parse_prefix(&raw)?,
+        None if namespace == s3drive_config::NamespaceMode::Managed => {
+            s3drive_config::DEFAULT_MANAGED_PREFIX.to_owned()
+        }
+        None => String::new(),
+    };
+
     let plan = InstallPlan {
         mount_name: parse_mount_name(&file.mount)?,
         endpoint: parse_endpoint(&file.endpoint)?,
         region: parse_region(&file.region)?,
         bucket: parse_bucket(&file.bucket)?,
-        prefix: parse_prefix(&file.prefix)?,
+        prefix,
         drive_letter: parse_drive_letter(&file.drive_letter)?,
         namespace,
         consistency,

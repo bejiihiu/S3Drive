@@ -3,13 +3,19 @@
 //! The background service autostarts through the SCM (`start= auto` at
 //! install). The mount agent cannot: it has to appear in the user's own
 //! session, at logon, with the user's credentials and network drives. So it
-//! gets a Task Scheduler entry with a logon trigger and `HIGHEST` run level.
+//! gets a Task Scheduler entry with a logon trigger.
 //!
-//! The registry `Run` key was the other candidate and is the wrong tool: it
-//! cannot request elevation (a mount that needs it silently fails at logon),
-//! it has no retry/policy knobs, and it is invisible to every admin tooling
-//! that lists startup tasks. `schtasks.exe` is the same code path the UI uses,
-//! needs no COM FFI, and its `/Query` gives us an honest installed/not answer.
+//! `HIGHEST` run level is requested only when the caller is elevated: some
+//! machines restrict on-logon tasks for standard users, and `schtasks /Create
+//! /RL HIGHEST` from a standard user fails with access denied. A per-user logon
+//! task runs in the user's own session and does not need the highest level.
+//!
+//! The registry `Run` key was the other candidate and is the wrong tool for the
+//! machines that do need elevation: it cannot request it (a mount that needs it
+//! silently fails at logon), it has no retry/policy knobs, and it is invisible
+//! to every admin tooling that lists startup tasks. `schtasks.exe` is the same
+//! code path the UI uses, needs no COM FFI, and its `/Query` gives us an honest
+//! installed/not answer.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +32,7 @@ pub const MOUNT_TASK_ARGS: &str = "mount --all";
 pub struct Autostart {
     task_name: String,
     runner: Arc<dyn CommandRunner>,
+    elevated: bool,
 }
 
 impl Autostart {
@@ -33,12 +40,23 @@ impl Autostart {
         Self {
             task_name: task_name.into(),
             runner,
+            elevated: false,
         }
+    }
+
+    /// Request the highest run level when the task is created. Only an
+    /// elevated caller can ask the scheduler for it; a non-elevated caller
+    /// gets a plain per-user logon task instead.
+    #[must_use]
+    pub fn with_elevation(mut self, elevated: bool) -> Self {
+        self.elevated = elevated;
+        self
     }
 
     #[cfg(windows)]
     pub fn system() -> Self {
         Self::new(MOUNT_TASK_NAME, Arc::new(crate::control::SystemRunner))
+            .with_elevation(is_elevated())
     }
 
     pub fn task_name(&self) -> &str {
@@ -52,8 +70,12 @@ impl Autostart {
     /// around the binary escaped: `schtasks` splits its own command line, and a
     /// bare `"binary" args` arrives as three separate arguments, which it
     /// rejects with "invalid argument -- 'mount'".
-    pub fn create_args(task: &str, binary: &Path, args: &str) -> Vec<String> {
-        vec![
+    ///
+    /// `/RL HIGHEST` is only for an elevated caller: the scheduler refuses
+    /// that request from a standard user with access denied, and a per-user
+    /// logon trigger does not need it to run in that user's session.
+    pub fn create_args(task: &str, binary: &Path, args: &str, elevated: bool) -> Vec<String> {
+        let mut argv = vec![
             "/Create".to_owned(),
             "/F".to_owned(),
             "/SC".to_owned(),
@@ -62,9 +84,12 @@ impl Autostart {
             task.to_owned(),
             "/TR".to_owned(),
             format!("\"\\\"{}\\\" {args}\"", binary.display()),
-            "/RL".to_owned(),
-            "HIGHEST".to_owned(),
-        ]
+        ];
+        if elevated {
+            argv.push("/RL".to_owned());
+            argv.push("HIGHEST".to_owned());
+        }
+        argv
     }
 
     fn run(&self, args: Vec<String>) -> Result<CommandOutput, ServiceError> {
@@ -101,7 +126,12 @@ impl Autostart {
                 path: binary.to_path_buf(),
             });
         }
-        let output = self.run(Self::create_args(&self.task_name, binary, args))?;
+        let output = self.run(Self::create_args(
+            &self.task_name,
+            binary,
+            args,
+            self.elevated,
+        ))?;
         if output.success {
             Ok(())
         } else {
@@ -156,6 +186,14 @@ impl Autostart {
     }
 }
 
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    #![allow(unsafe_code)]
+
+    // SAFETY: IsUserAnAdmin takes no arguments and returns a BOOL.
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -199,6 +237,7 @@ mod tests {
             MOUNT_TASK_NAME,
             Path::new("C:/Program Files/S3Drive/s3drive.exe"),
             MOUNT_TASK_ARGS,
+            true,
         );
         assert_eq!(args[0], "/Create");
         assert_eq!(args[1], "/F");
@@ -212,6 +251,28 @@ mod tests {
         );
         let level = args.iter().position(|a| a == "/RL").unwrap();
         assert_eq!(args[level + 1], "HIGHEST");
+    }
+
+    /// A standard user cannot ask `schtasks` for the highest run level: it
+    /// answers access denied. The per-user logon task runs in that user's own
+    /// session without it, so the request is dropped when the caller is not
+    /// elevated.
+    #[test]
+    fn a_non_elevated_caller_does_not_request_the_highest_run_level() {
+        let args = Autostart::create_args(
+            MOUNT_TASK_NAME,
+            Path::new("C:/Program Files/S3Drive/s3drive.exe"),
+            MOUNT_TASK_ARGS,
+            false,
+        );
+        assert_eq!(args[0], "/Create");
+        assert!(!args.iter().any(|arg| arg == "/RL"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "HIGHEST"), "{args:?}");
+        let trigger = args.iter().position(|a| a == "/TR").unwrap();
+        assert_eq!(
+            args[trigger + 1],
+            "\"\\\"C:/Program Files/S3Drive/s3drive.exe\\\" mount --all\""
+        );
     }
 
     #[test]

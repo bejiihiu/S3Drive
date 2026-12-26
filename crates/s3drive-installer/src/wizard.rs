@@ -28,6 +28,7 @@ use crate::report::{Report, State};
 use crate::secret;
 use crate::unattended;
 use crate::uninstall::{UninstallOptions, uninstall};
+use s3drive_config::BUCKET_ROOT_PLACEHOLDER;
 
 /// What the program was asked to do, or what the menu picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +139,10 @@ impl Field {
             }
             Self::Region => "auto for R2, a region name for AWS, anything the provider calls it",
             Self::Bucket => "the bucket name as the provider shows it",
-            Self::Prefix => "key prefix inside the bucket; empty means the bucket root",
+            Self::Prefix => {
+                "key prefix inside the bucket; managed needs a name, native may be empty \
+                 (bucket root)"
+            }
             Self::DriveLetter => "one letter; setup checks it is free before installing",
             Self::Namespace => {
                 "managed keeps S3Drive metadata in the bucket (one writer per bucket), native \
@@ -162,7 +166,7 @@ impl Field {
             Self::Bucket => plan.bucket.clone(),
             Self::Prefix => {
                 if plan.prefix.is_empty() {
-                    "(bucket root)".to_owned()
+                    BUCKET_ROOT_PLACEHOLDER.to_owned()
                 } else {
                     plan.prefix.clone()
                 }
@@ -437,11 +441,13 @@ impl<'a> Wizard<'a> {
 
     fn reconfigure_scenario(&mut self) -> Result<Report, InstallerError> {
         let config_path = self.ctx.layout.config();
-        let existing = s3drive_config::Config::load(&config_path).map_err(|_| {
-            InstallerError::NotInstalled {
+        let existing = if config_path.is_file() {
+            s3drive_config::Config::load(&config_path)?
+        } else {
+            return Err(InstallerError::NotInstalled {
                 path: self.ctx.layout.data_dir().to_path_buf(),
-            }
-        })?;
+            });
+        };
         let Some(mut base) = InstallPlan::from_config(&existing, None) else {
             return Err(InstallerError::invalid(
                 "configuration",
@@ -681,66 +687,87 @@ impl<'a> Wizard<'a> {
     ) -> Result<Option<InstallPlan>, InstallerError> {
         let mut index = 0;
         let mut error: Option<String> = None;
-        while index < Field::ALL.len() {
-            let field = Field::ALL[index];
-            let body = self.field_lines(&plan, index);
-            let header = format!("{title}  {}/{}", index + 1, Field::ALL.len());
-            let hint = format!("{}: {}", field.label(), field.hint());
-            let mut hints: Vec<String> = vec![hint];
-            if let Some(error) = &error {
-                hints.insert(0, self.theme.error(error));
-            }
-            let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
-            match field.choices() {
-                Some(choices) => {
-                    let options: Vec<String> =
-                        choices.iter().map(|choice| (*choice).to_owned()).collect();
-                    let pick =
-                        self.menu(&header, &body, &options, field.current(&plan), &hint_refs)?;
-                    let Some(pick) = pick else {
-                        return Ok(None);
-                    };
-                    field.choose(&mut plan, pick);
-                    // the service cannot be registered from an unelevated
-                    // console: say it here, where the choice is, instead of
-                    // failing at the end of the wizard
-                    if field == Field::Autostart
-                        && plan.autostart == AutostartMode::Service
-                        && !self.ctx.is_admin
-                    {
-                        error = Some(
-                            "this console is not elevated, so the service cannot be registered; \
-                             pick the logon task, or close this and run setup as administrator"
-                                .to_owned(),
-                        );
-                        continue;
-                    }
+        loop {
+            while index < Field::ALL.len() {
+                let field = Field::ALL[index];
+                let body = self.field_lines(&plan, index);
+                let header = format!("{title}  {}/{}", index + 1, Field::ALL.len());
+                let hint = format!("{}: {}", field.label(), field.hint());
+                let mut hints: Vec<String> = vec![hint];
+                if let Some(error) = &error {
+                    hints.insert(0, self.theme.error(error));
                 }
-                None => {
-                    let Some(answer) = self.ask_line(
-                        &header,
-                        &body,
-                        field.label(),
-                        &field.value(&plan),
-                        &hint_refs,
-                        false,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    match field.set(&mut plan, &answer) {
-                        Ok(()) => error = None,
-                        Err(failure) => {
-                            error = Some(failure.to_string());
+                let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+                match field.choices() {
+                    Some(choices) => {
+                        let options: Vec<String> =
+                            choices.iter().map(|choice| (*choice).to_owned()).collect();
+                        let pick =
+                            self.menu(&header, &body, &options, field.current(&plan), &hint_refs)?;
+                        let Some(pick) = pick else {
+                            return Ok(None);
+                        };
+                        field.choose(&mut plan, pick);
+                        // the service cannot be registered from an unelevated
+                        // console: say it here, where the choice is, instead of
+                        // failing at the end of the wizard
+                        if field == Field::Autostart
+                            && plan.autostart == AutostartMode::Service
+                            && !self.ctx.is_admin
+                        {
+                            error = Some(
+                                "this console is not elevated, so the service cannot be \
+                                 registered; pick the logon task, or close this and run setup as \
+                                 administrator"
+                                    .to_owned(),
+                            );
                             continue;
                         }
                     }
+                    None => {
+                        let Some(answer) = self.ask_line(
+                            &header,
+                            &body,
+                            field.label(),
+                            &field.value(&plan),
+                            &hint_refs,
+                            false,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        match field.set(&mut plan, &answer) {
+                            Ok(()) => error = None,
+                            Err(failure) => {
+                                error = Some(failure.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                }
+                index += 1;
+            }
+            match plan.validate() {
+                Ok(()) => return Ok(Some(plan)),
+                Err(failure) => {
+                    // managed refuses an empty prefix: put the user back on the
+                    // prefix question with the reason, rather than failing after
+                    // all fourteen screens with nothing written
+                    let prefix_field = matches!(
+                        &failure,
+                        InstallerError::InvalidField { field, .. } if *field == "prefix"
+                    );
+                    if prefix_field
+                        && let Some(position) = Field::ALL.iter().position(|f| *f == Field::Prefix)
+                    {
+                        error = Some(failure.to_string());
+                        index = position;
+                        continue;
+                    }
+                    return Err(failure);
                 }
             }
-            index += 1;
         }
-        plan.validate()?;
-        Ok(Some(plan))
     }
 
     fn field_lines(&self, plan: &InstallPlan, active: usize) -> Vec<String> {
@@ -1535,6 +1562,118 @@ mod tests {
         assert!(!*host.task_present.lock().unwrap());
         assert_eq!(report.state_of("autostart"), Some(crate::State::Skipped));
         assert!(terminal.drawn_text().contains("s3drive mount --all"));
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn managed_installs_with_the_default_named_prefix() {
+        let (_dir, layout, source) = temp_layout("wizard-managed-default");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[3] = ""; // Enter keeps the shown default: s3drive
+        answers[5] = "2"; // managed
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        let mount = &config.mounts["default"];
+        assert_eq!(mount.namespace, s3drive_config::NamespaceMode::Managed);
+        assert_eq!(mount.prefix, s3drive_config::DEFAULT_MANAGED_PREFIX);
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn managed_with_the_bucket_root_is_refused_at_the_prefix_question() {
+        let (_dir, layout, source) = temp_layout("wizard-managed-root");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[3] = "(bucket root)";
+        answers[5] = "2"; // managed
+        answers[6] = &cache_text;
+        answers.push("q"); // quit on the re-asked prefix question
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.lines().is_empty(), "{}", report.render());
+        assert!(!layout.config().exists(), "nothing was written");
+        let text = terminal.drawn_text();
+        assert!(text.contains("invalid prefix"), "{text}");
+        assert!(
+            text.contains("managed keeps its metadata in a named prefix"),
+            "{text}"
+        );
+        assert!(text.contains("native"), "{text}");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn native_accepts_the_bucket_root_label_as_an_empty_prefix() {
+        let (_dir, layout, source) = temp_layout("wizard-native-root");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, false);
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[3] = "(bucket root)";
+        answers[5] = "1"; // native
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(report.all_ok(), "{}", report.render());
+        let config_text = std::fs::read_to_string(layout.config()).unwrap();
+        assert!(config_text.contains("prefix = \"\""), "{config_text}");
+        assert!(!config_text.contains("(bucket root)"), "{config_text}");
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        assert_eq!(config.mounts["default"].prefix, "");
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn accepting_the_shown_bucket_root_default_stores_the_empty_prefix() {
+        let mut plan = InstallPlan::blank(
+            std::path::PathBuf::from("C:\\ProgramData\\S3Drive\\cache"),
+            AutostartMode::LogonTask,
+        );
+        plan.namespace = s3drive_config::NamespaceMode::Native;
+        plan.prefix = String::new();
+        let shown = Field::Prefix.value(&plan);
+        assert_eq!(shown, BUCKET_ROOT_PLACEHOLDER);
+        Field::Prefix.set(&mut plan, &shown).unwrap();
+        assert_eq!(plan.prefix, "");
+    }
+
+    #[test]
+    fn reconfigure_reports_an_existing_document_that_cannot_mount() {
+        let (_dir, layout, source) = temp_layout("wizard-reconfigure-broken");
+        let host = Arc::new(FakeHost::new());
+        let ctx = context(&layout, &source, &host, true);
+        let request = InstallRequest {
+            plan: crate::testkit::sample_plan(AutostartMode::LogonTask),
+            credentials: crate::testkit::credentials(),
+            replace_existing: true,
+        };
+        install(&ctx, &request).unwrap();
+        let config_text = std::fs::read_to_string(layout.config()).unwrap();
+        let broken = config_text.replace("prefix = \"s3drive\"", "prefix = \"\"");
+        assert_ne!(broken, config_text);
+        std::fs::write(layout.config(), broken).unwrap();
+
+        let mut terminal = write_lines(false, &[]);
+        let mut wizard = Wizard::new(&mut terminal, &ctx, false);
+        let error = wizard.run(Some(Scenario::Reconfigure)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("mounts.default.prefix"), "{text}");
+        assert!(text.contains("managed"), "{text}");
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }
 

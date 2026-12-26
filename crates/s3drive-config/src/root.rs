@@ -612,7 +612,10 @@ consistency = "optimistic"
         assert!(message.contains("exclusive"), "{message}");
 
         // the same table with one writer is the document the installer writes
-        let fixed = text.replace("\"optimistic\"", "\"exclusive\"");
+        let fixed = text.replace("\"optimistic\"", "\"exclusive\"").replace(
+            "bucket = \"my-projects\"\n",
+            "bucket = \"my-projects\"\nprefix = \"s3drive\"\n",
+        );
         let config = Config::from_toml_str(&fixed).unwrap_err();
         assert!(
             config.to_string().contains("conditional_writes"),

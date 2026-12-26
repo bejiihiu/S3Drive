@@ -187,9 +187,11 @@ the only session where a drive letter exists. `--all` mounts every enabled
 `[mounts.<name>]` in that one session: one process per volume, a supervisor
 holding them together, and one task to keep in sync with the document — add or
 rename a mount and the next logon picks it up. It needs no elevation on most
-machines — but some machines restrict on-logon tasks, and an elevated task
-always needs an administrator to create it. When the scheduler refuses, setup
-says so and names the fix.
+machines — but some machines restrict on-logon tasks, and when the scheduler
+refuses, setup says so and names the fix. An elevated caller gets the task
+with the highest run level; a non-elevated caller gets a plain per-user task
+(the scheduler refuses `/RL HIGHEST` from a standard user, and a logon trigger
+runs in that user's own session without it).
 
 After creating the task, setup also asks the scheduler to run it right away, so
 the drive is there after the install instead of after the next sign-in. A
@@ -221,7 +223,7 @@ logon task, for a machine that wants both entries.
 | Endpoint | — | `https://…`, no trailing slash. R2: `https://<account>.r2.cloudflarestorage.com` |
 | Region | `auto` | `auto` for R2; a region name for AWS |
 | Bucket | — | a plain bucket name, no slashes |
-| Prefix | bucket root | key prefix inside the bucket; leading `/` is dropped, `..` is refused |
+| Prefix | `s3drive` | key prefix inside the bucket; managed needs a named prefix and refuses the bucket root, native accepts empty (shown and typed as `(bucket root)`); a leading `/`, spaces, control characters and `..` are refused |
 | Drive letter | `S:` | one letter, upper-cased |
 | Namespace | `managed` | `managed` keeps S3Drive metadata in the bucket and makes the bucket dedicated to this mount (one writer), `native` shows keys as they are and allows several writers |
 | Cache folder | `%ProgramData%\S3Drive\cache` | must be a full path |
@@ -430,8 +432,10 @@ installer from an elevated prompt (right-click → Run as administrator), or pic
 the logon task.
 
 **"the Task Scheduler refused the logon task"** — this machine restricts
-on-logon tasks for a standard user, or the task would run elevated. Rerun as
-administrator.
+on-logon tasks for a standard user. The binary, configuration and keys are
+installed but the task is missing; run `s3drive setup install` from an
+administrator console to finish the install (or `s3drive setup repair` after
+elevating).
 
 **"DPAPI could not decrypt the keys"** — the blob was written by another account
 or on another machine. Rerun `s3drive setup reconfigure` as the account that runs
