@@ -114,6 +114,39 @@ jobs:
       - name: Gate the dependency graph
         run: cargo deny check
 
+  # Working notes are not part of this repository, and the tree must not point
+  # at them in any form: not the folder name, not a design document's name,
+  # not a `§12` section number. A plain grep for "notes/" misses every one of
+  # those, so the gate spells out the shapes that actually occurred.
+  hygiene:
+    name: Hygiene (no external references)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse references to working notes
+        shell: pwsh
+        run: |
+          $patterns = @(
+            'notes/',
+            'design\.md',
+            'plans/[A-Za-z]',
+            'gap-report',
+            'handoff\.md',
+            '§'
+          )
+          $hits = @()
+          foreach ($p in $patterns) {
+            $found = git grep -n -I -E $p -- 'crates' 'docs' 'README.md' 'CHANGELOG.md' 'Cargo.toml'
+            if ($LASTEXITCODE -eq 0) { $hits += $found }
+          }
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Host $_ }
+            Write-Error "the tree points at working notes (see the lines above)"
+            exit 1
+          }
+          Write-Host "no external references in the tree"
+
   # The feature-gated half of the tree: metrics facades and the Prometheus
   # exporter are off by default (a shipped binary pays nothing for them), which
   # also means a plain `--all-targets` run never compiles them. This job is the
