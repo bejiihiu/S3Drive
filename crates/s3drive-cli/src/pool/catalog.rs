@@ -144,6 +144,12 @@ impl Catalog {
         }))
     }
 
+    /// The read-write connection the report holds. Analytics' rollup writes its
+    /// per-day sample through it; everything else only reads.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// `PRAGMA user_version` as the file carries it.
     pub fn schema_version(&self) -> Result<u32, CliError> {
         let raw: i64 = self
