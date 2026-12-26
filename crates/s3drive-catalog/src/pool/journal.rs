@@ -36,6 +36,16 @@
 //! [`bump_seq`] is exported too, for a caller appending a control-journal record
 //! without a piece intent.
 //!
+//! ## The watermark belongs to the file commits
+//!
+//! `pool_state.seq` is the control-journal sequence: one `FileCommit` or
+//! `FileDelete` record per file operation, written at the seq the file commit
+//! bumped. Piece intents settle without touching it — a piece commit bumping
+//! the same counter would open seq holes the chained journal refuses (design
+//! §4.3; T7's `commit_generation` and `tombstone_file` are the bumpers).
+//! [`bump_seq`] stays exported for a caller that appends a control-journal
+//! record by itself.
+//!
 //! ## What the scan is asked, and what it is not
 //!
 //! [`open_piece_intents`] returns every non-terminal row whose `touched_at_ms`
