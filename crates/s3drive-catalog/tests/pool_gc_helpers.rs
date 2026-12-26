@@ -77,13 +77,17 @@ impl Fixture {
     }
 
     fn live_file(&self, key: &str, generation: i64) {
+        self.live_file_with_ref(key, generation, FILE_REF);
+    }
+
+    fn live_file_with_ref(&self, key: &str, generation: i64, file_ref: &str) {
         self.exec(
             "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size,
                  manifest_sha256, head_etag, state, created_at_ms, modified_at_ms)
              VALUES (?1, ?2, ?3, 4, 4, ?4, '\"h\"', 'live', 10, 10)",
             params![
                 key,
-                FILE_REF,
+                file_ref,
                 generation,
                 "2222222222222222222222222222222222222222222222222222222222222222"
             ],
@@ -212,6 +216,145 @@ fn delete_swept_chunk_refuses_pieces_and_live_refs_and_cascades_candidate() {
     let missing = f
         .catalog
         .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_B)))
+        .unwrap();
+    assert_eq!(missing, SweptChunk::Missing);
+}
+
+#[test]
+fn delete_swept_chunk_prunes_dead_refs_and_keeps_generation_rows_and_pins() {
+    let mut f = Fixture::new("pool-gc-prune-refs");
+    f.member("m1");
+    for chunk in [CHUNK_A, CHUNK_B, CHUNK_C, CHUNK_D] {
+        f.chunk(chunk, 4);
+    }
+    let sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let ref_of = |key: &str| s3drive_catalog::pool::model::FileRef::of_key(key).to_string();
+    // live file: gen1 references A (old), gen2 references B (current)
+    f.live_file_with_ref("s3drive/data/a", 2, &ref_of("s3drive/data/a"));
+    f.exec(
+        "INSERT INTO chunk_generations(file_key, generation, manifest_key, manifest_sha256,
+             size, chunk_size, chunk_count, parent_generation, created_at_ms)
+         VALUES ('s3drive/data/a', 1, ?1, ?2, 4, 4, 1, NULL, 10)",
+        params![MANIFEST, sha],
+    );
+    f.ref_row("s3drive/data/a", 1, CHUNK_A);
+    f.ref_row("s3drive/data/a", 2, CHUNK_B);
+    // tombstoned file: gen1 references C; the file row is deleted at gen2
+    f.live_file_with_ref("s3drive/data/dead", 1, &ref_of("s3drive/data/dead"));
+    f.exec(
+        "UPDATE chunk_files SET state = 'deleted', generation = 2, deleted_at_ms = 20
+          WHERE file_key = 's3drive/data/dead'",
+        [],
+    );
+    f.ref_row("s3drive/data/dead", 1, CHUNK_C);
+    // an active snapshot pins generation 1 of a third file: D stays reachable
+    f.live_file_with_ref("s3drive/data/pinned", 1, &ref_of("s3drive/data/pinned"));
+    f.ref_row("s3drive/data/pinned", 1, CHUNK_D);
+    f.exec(
+        "INSERT INTO chunk_snapshots(id, name, state, record_key, created_at_ms)
+         VALUES ('snap-1', NULL, 'active', 's3drive/chunks/snapshots/snap-1.json', 10)",
+        [],
+    );
+    f.exec(
+        "INSERT INTO chunk_snapshot_refs(snapshot_id, file_key, generation, manifest_sha256)
+         VALUES ('snap-1', 's3drive/data/pinned', 1, ?1)",
+        params![sha],
+    );
+
+    // old generation of a live file: its dead ref is pruned in the same delete
+    let deleted = f
+        .catalog
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_A)))
+        .unwrap();
+    assert_eq!(deleted, SweptChunk::Deleted);
+    assert!(
+        !f.catalog
+            .read(|conn| Ok(chunk_exists(conn, CHUNK_A)))
+            .unwrap()
+    );
+    assert_eq!(
+        f.catalog
+            .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, "s3drive/data/a", 1))
+            .unwrap()
+            .len(),
+        0
+    );
+    // the generation row itself stays
+    assert!(
+        f.catalog
+            .read(|conn| s3drive_catalog::pool::generation_get(conn, "s3drive/data/a", 1))
+            .unwrap()
+            .is_some()
+    );
+    // and the live current generation ref is untouched
+    let live = f
+        .catalog
+        .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, "s3drive/data/a", 2))
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].chunk_id, id(CHUNK_B));
+
+    // tombstoned file: its generation's dead ref is pruned, tombstone and
+    // generation row survive
+    let dead = f
+        .catalog
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_C)))
+        .unwrap();
+    assert_eq!(dead, SweptChunk::Deleted);
+    assert!(
+        !f.catalog
+            .read(|conn| Ok(chunk_exists(conn, CHUNK_C)))
+            .unwrap()
+    );
+    assert_eq!(
+        f.catalog
+            .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, "s3drive/data/dead", 1))
+            .unwrap()
+            .len(),
+        0
+    );
+    let file = f
+        .catalog
+        .read(|conn| s3drive_catalog::pool::file_get(conn, "s3drive/data/dead"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(file.generation, 2);
+    assert!(
+        f.catalog
+            .read(|conn| s3drive_catalog::pool::generation_get(conn, "s3drive/data/dead", 1))
+            .unwrap()
+            .is_some()
+    );
+
+    // live current ref and snapshot-pinned old ref both refuse the delete and
+    // keep their rows
+    for (chunk, key, generation) in [
+        (CHUNK_B, "s3drive/data/a", 2),
+        (CHUNK_D, "s3drive/data/pinned", 1),
+    ] {
+        let refused = f
+            .catalog
+            .write_immediate(|tx| delete_swept_chunk(tx, &id(chunk)))
+            .unwrap();
+        assert_eq!(refused, SweptChunk::Referenced);
+        assert!(
+            f.catalog
+                .read(|conn| Ok(chunk_exists(conn, chunk)))
+                .unwrap()
+        );
+        assert_eq!(
+            f.catalog
+                .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, key, generation))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // repeating a swept delete is a no-op
+    let missing = f
+        .catalog
+        .write_immediate(|tx| delete_swept_chunk(tx, &id(CHUNK_A)))
         .unwrap();
     assert_eq!(missing, SweptChunk::Missing);
 }
