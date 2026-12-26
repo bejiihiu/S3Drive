@@ -49,8 +49,8 @@ mod payload;
 
 use checks::{
     HeadAction, Validated, abort_explicit, check_catalog_txn, check_control_record,
-    control_refusal_is_explicit, decide_head, ensure_cancel, explicit_txn_error,
-    journal_failure_is_behind, validate_request,
+    check_manifest_chunks, control_refusal_is_explicit, decide_head, ensure_cancel,
+    explicit_txn_error, journal_failure_is_behind, validate_request,
 };
 pub use payload::{
     FILE_COMMIT_PAYLOAD_FORMAT, FILE_DELETE_PAYLOAD_FORMAT, FileCommitPayload, FileDeletePayload,
@@ -250,6 +250,22 @@ pub async fn publish(
             current_generation
         },
     ) {
+        abort_explicit(
+            catalog,
+            plane,
+            req.txn_id,
+            Some((&control_record, &control_etag)),
+            req.now_ms,
+            &cancel,
+        )
+        .await;
+        return Err(error);
+    }
+
+    // the manifest's refs must name ready chunks that are really in the
+    // catalog: the head is the visibility point and must never name a chunk
+    // the local commit would refuse
+    if let Err(error) = check_manifest_chunks(&*catalog, req.file_key, &refs) {
         abort_explicit(
             catalog,
             plane,

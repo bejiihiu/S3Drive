@@ -2,7 +2,7 @@
 //! validation, control record and catalog row agreement, head decision and
 //! the abort/behind classification.
 
-use s3drive_catalog::pool::{NewChunkRef, PoolCatalog};
+use s3drive_catalog::pool::{FilesError, NewChunkRef, PoolCatalog, chunk_get, shown};
 use s3drive_core::Etag;
 use s3drive_manifest::{FileRef, HeadRecord, Manifest};
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,96 @@ pub(super) fn validate_request(
         manifest_sha256,
         refs,
         committed_at_ms,
+    })
+}
+
+/// Pre-flight check of the manifest's refs against the catalog: every ref has
+/// to name a ready chunk row that agrees on size, checksum and encoding, and
+/// the ref set itself has to be the shape `commit_generation` accepts (dense
+/// unique indices, non-zero sizes, 64-hex anchors). The head is published
+/// before the local commit, so a manifest the commit would refuse must be
+/// stopped here — nothing is published after this refusal.
+pub(super) fn check_manifest_chunks(
+    catalog: &PoolCatalog,
+    file_key: &str,
+    refs: &[NewChunkRef],
+) -> Result<(), TxnError> {
+    let invalid = |reason: String| {
+        TxnError::Files(FilesError::InvalidRef {
+            file_key: shown(file_key),
+            reason,
+        })
+    };
+    catalog.read_with(|conn| -> Result<(), TxnError> {
+        let count = refs.len() as u64;
+        let mut seen_index = vec![false; refs.len()];
+        let mut seen_chunks = std::collections::HashSet::new();
+        for reference in refs {
+            if reference.chunk_index >= count {
+                return Err(invalid(format!(
+                    "chunk_index {} is outside 0..{count}",
+                    reference.chunk_index
+                )));
+            }
+            let slot = &mut seen_index[reference.chunk_index as usize];
+            if *slot {
+                return Err(invalid(format!(
+                    "chunk_index {} appears twice",
+                    reference.chunk_index
+                )));
+            }
+            *slot = true;
+            if reference.size == 0 {
+                return Err(invalid(format!(
+                    "chunk {} has size zero",
+                    reference.chunk_id
+                )));
+            }
+            if !seen_chunks.insert(reference.chunk_id.clone()) {
+                return Err(invalid(format!(
+                    "chunk {} is referenced more than once",
+                    reference.chunk_id
+                )));
+            }
+            if s3drive_catalog::pool::validate_hex64("blocks_digest", &reference.blocks_digest)
+                .is_err()
+            {
+                return Err(invalid(format!(
+                    "chunk {} has a blocks_digest that is not 64 lowercase hex",
+                    reference.chunk_id
+                )));
+            }
+            let chunk = chunk_get(conn, &reference.chunk_id)
+                .map_err(TxnError::Catalog)?
+                .ok_or_else(|| {
+                    TxnError::Files(FilesError::ChunkNotFound(reference.chunk_id.clone()))
+                })?;
+            if reference.size != chunk.size {
+                return Err(invalid(format!(
+                    "chunk {} is {} bytes in the catalog, the ref says {}",
+                    reference.chunk_id, chunk.size, reference.size
+                )));
+            }
+            if reference.checksum != chunk.checksum {
+                return Err(invalid(format!(
+                    "chunk {} checksum disagrees with the chunks row",
+                    reference.chunk_id
+                )));
+            }
+            if reference.encoding != chunk.encoding {
+                return Err(invalid(format!(
+                    "chunk {} encoding disagrees with the chunks row",
+                    reference.chunk_id
+                )));
+            }
+            if !chunk.ready {
+                return Err(invalid(format!(
+                    "chunk {} is not ready; only a verified chunk can back a head",
+                    reference.chunk_id
+                )));
+            }
+        }
+        Ok(())
     })
 }
 
