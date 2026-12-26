@@ -27,14 +27,16 @@ use s3drive_federation::{
 };
 use s3drive_placement::PlacementEngine;
 use s3drive_pool::{
-    ConditionalWriteSupport, DomainScope, Endpoint, FailureDomain, HostPolicy, MemberHealth,
-    MemberId, MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, Pool, PoolId, ProviderKind,
+    ConditionalWriteSupport, DomainScope, Endpoint, FailureDomain, HealthOutcome, HostPolicy,
+    MemberHealth, MemberId, MemberLifecycle, MemberSet, MemberSpec, MetadataPolicy, Pool, PoolId,
+    ProviderKind,
 };
 use s3drive_rebalancer::{
-    DropError, DropRequest, MoveCtx, MoveOptions, Throttle, ThrottleConfig, execute_drop,
+    CallObserver, CallOutcome, DropError, DropRequest, MoveCtx, MoveOptions, Throttle,
+    ThrottleConfig, execute_drop,
 };
 use s3drive_replication::{CopyStatus, MemberHealthMap, status_of};
-use s3drive_storage::{DeleteRequest, ObjectStore, StorageError};
+use s3drive_storage::{BoxFuture, DeleteRequest, ObjectStore, StorageError};
 use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
@@ -96,8 +98,7 @@ impl World {
         );
         let mut builder =
             FederatedStoreBuilder::new(self.pool.clone(), handle, capacity, placement);
-        let mut ctx =
-            MoveCtx::new(Arc::clone(&shared), MoveOptions::default()).with_pool(self.pool.clone());
+        let mut wired = Vec::new();
         for (id, store) in self.fleet.stores() {
             let spec = self
                 .specs
@@ -105,21 +106,54 @@ impl World {
                 .find(|spec| spec.id.as_str() == id)
                 .cloned()
                 .unwrap();
-            ctx = ctx.with_member(id.clone(), Arc::clone(&store));
+            wired.push((id, Arc::clone(&store)));
             builder = builder.member(spec, store);
+        }
+        let store = Arc::new(builder.build(OPENED).unwrap());
+        let mut ctx = MoveCtx::new(Arc::clone(&shared), MoveOptions::default())
+            .with_pool(self.pool.clone())
+            .with_observer(Arc::new(StoreObserver {
+                store: Arc::clone(&store),
+            }));
+        for (id, store) in wired {
+            ctx = ctx.with_member(id, store);
         }
         Session {
             ctx,
-            store: builder.build(OPENED).unwrap(),
+            store,
             shared,
             fleet: Arc::clone(&self.fleet),
         }
     }
 }
 
+/// The bridge the CLI wires: every member call a drop makes goes through the store's
+/// own `note_call` / `note_failure`, so the test checks the real tracker and row.
+struct StoreObserver {
+    store: Arc<FederatedStore>,
+}
+
+impl CallObserver for StoreObserver {
+    fn observe<'a>(&'a self, member: &'a MemberId, outcome: CallOutcome<'a>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let now = now_ms();
+            match outcome {
+                CallOutcome::Answered { latency } => {
+                    self.store
+                        .note_call(member, HealthOutcome::Ok { latency }, now)
+                        .await;
+                }
+                CallOutcome::Failed(error) => {
+                    self.store.note_failure(member, error, now).await;
+                }
+            }
+        })
+    }
+}
+
 struct Session {
     ctx: MoveCtx,
-    store: FederatedStore,
+    store: Arc<FederatedStore>,
     shared: Arc<Mutex<PoolCatalog>>,
     fleet: Arc<Fleet>,
 }
@@ -198,6 +232,21 @@ impl Session {
             use rusqlite::OptionalExtension as _;
             conn.query_row(
                 "SELECT indexed_used FROM capacity WHERE member_id = ?1",
+                [member],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+        })
+    }
+
+    /// A member's health as the catalog row spells it.
+    fn health(&self, member: &str) -> String {
+        let member = member.to_owned();
+        self.query(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            conn.query_row(
+                "SELECT health FROM members WHERE id = ?1",
                 [member],
                 |row| row.get(0),
             )
@@ -820,6 +869,47 @@ async fn a_two_copy_single_promise_object_drops_one_and_stops_at_one() {
     assert_eq!(session.locations(KEY).len(), 1);
     assert!(session.member(R2).object(KEY).is_some());
     assert!(session.is_reconciled());
+}
+
+/// A drop talks to the member too: when that call fails the member, the failure reaches
+/// the same health tracker and row a failed read or put would.
+#[tokio::test]
+async fn a_drop_feeds_the_member_that_failed_its_delete() {
+    let world = World::new();
+    let session = world.session();
+    let etags = session.seed_copies(KEY, PAYLOAD, &[AWS, R2], 1);
+    let request = drop_request(KEY, PAYLOAD, AWS, &etags[0]);
+
+    session.member(AWS).set_offline(true);
+    assert_eq!(session.health(AWS), "healthy", "nobody measured it yet");
+
+    for _ in 0..25 {
+        let answer = execute_drop(
+            &session.ctx,
+            &request,
+            &throttle(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(DropError::Storage(StorageError::Unavailable { .. }))
+            ),
+            "the member did not answer: {answer:?}"
+        );
+    }
+
+    assert_eq!(
+        session.health(AWS),
+        "offline",
+        "the failed delete took its row offline"
+    );
+    assert_eq!(
+        session.health(R2),
+        "healthy",
+        "nobody asked the other member, so its row did not move"
+    );
 }
 
 /// The domain the first member sits in is not hard-coded in the refusal: it is

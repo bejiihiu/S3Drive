@@ -37,6 +37,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
+use std::time::Instant;
 
 use s3drive_catalog::federation::journal::{self, IntentOutcome, NewIntent};
 use s3drive_catalog::federation::objects;
@@ -301,7 +302,10 @@ pub async fn execute_drop(
         key: physical,
         condition,
     };
-    match member.delete(delete, cancel.clone()).await {
+    let started = Instant::now();
+    let answer = member.delete(delete, cancel.clone()).await;
+    ctx.observe(&request.member, started, &answer).await;
+    match answer {
         Ok(()) | Err(StorageError::NotFound { .. }) => {
             commit_deleted(ctx, &request.key, request.member.as_str(), seq).await?;
             Ok(DropOutcome {
