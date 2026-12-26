@@ -43,6 +43,14 @@
 //! conditional while overwriting somebody else's version. `Unknown`
 //! therefore behaves as unavailable for commit safety, by design.
 //!
+//! Conditional deletes (`DeleteObject` with `If-Match`) are a separate axis
+//! (`ObjectStore::conditional_delete`): a provider that honours conditions
+//! on `PutObject` may not honour them on a delete. With no explicit probe
+//! answer, only an Amazon S3 endpoint is `Confirmed`; custom endpoints are
+//! `Unknown` and a guarded delete is refused with `InvalidRequest` rather
+//! than sent unconditionally. `S3StoreConfig::with_conditional_delete`
+//! carries a measured answer.
+//!
 //! Known SDK surface limits, handled loudly rather than silently:
 //!
 //! - `DeleteObject` in 1.166.0 has `if_match` but no `if_none_match`

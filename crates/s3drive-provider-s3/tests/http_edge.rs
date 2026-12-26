@@ -359,8 +359,87 @@ async fn a_short_whole_object_with_an_announced_length_is_refused() {
     );
 }
 
-// 3xx, conditional delete and deadlines are covered below in their own task
-// commits. Keep `ReadCondition`, `DeleteRequest`, `HeadRequest` imported for
-// those sections; silence the unused warnings until then.
+// ---------------------------------------------------------------------------
+// M4: a guarded delete is refused unless conditional deletes are confirmed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_guarded_delete_on_an_unconfirmed_endpoint_is_refused_before_the_network() {
+    let (endpoint, hits) = spawn_server(|mut socket, _| async move {
+        let _ = read_head(&mut socket).await;
+        let _ = write_raw(&mut socket, b"HTTP/1.1 204 No Content\r\n\r\n").await;
+    })
+    .await;
+    let capabilities = s3drive_storage::Capabilities {
+        conditional_writes: s3drive_storage::ConditionalWriteSupport::Confirmed,
+        ..s3drive_storage::Capabilities::default()
+    };
+    let store = config(&endpoint)
+        .with_capabilities(capabilities)
+        .build()
+        .unwrap();
+    let mut request = DeleteRequest::new(key("piece.bin"));
+    request.condition = ReadCondition::new(Some(s3drive_core::Etag::new("\"e1\"").unwrap()), None);
+    let error = store
+        .delete(request, CancellationToken::new())
+        .await
+        .expect_err("a custom endpoint has not confirmed conditional deletes");
+    assert!(
+        matches!(error, StorageError::InvalidRequest(_)),
+        "expected a pre-flight refusal, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("conditional_delete"),
+        "the refusal must name the missing axis: {error}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no request may leave the adapter for an unconfirmed guarded delete"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_guarded_delete_sends_if_match_to_the_endpoint() {
+    let seen: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen);
+    let (endpoint, hits) = spawn_server(move |mut socket, _| {
+        let seen = Arc::clone(&seen_server);
+        async move {
+            let head = read_head(&mut socket).await;
+            if let Ok(head) = head {
+                seen.lock().unwrap().push((
+                    head.method.clone(),
+                    head.header("if-match").map(str::to_owned),
+                ));
+            }
+            let _ = write_raw(&mut socket, b"HTTP/1.1 204 No Content\r\n\r\n").await;
+        }
+    })
+    .await;
+    let capabilities = s3drive_storage::Capabilities {
+        conditional_writes: s3drive_storage::ConditionalWriteSupport::Confirmed,
+        ..s3drive_storage::Capabilities::default()
+    };
+    let store = config(&endpoint)
+        .with_capabilities(capabilities)
+        .with_conditional_delete(s3drive_storage::ConditionalWriteSupport::Confirmed)
+        .build()
+        .unwrap();
+    let mut request = DeleteRequest::new(key("piece.bin"));
+    request.condition = ReadCondition::new(Some(s3drive_core::Etag::new("\"e1\"").unwrap()), None);
+    store
+        .delete(request, CancellationToken::new())
+        .await
+        .expect("an explicitly confirmed conditional delete goes through");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "DELETE");
+    assert_eq!(calls[0].1.as_deref(), Some("\"e1\""));
+}
+
+// M6 and M7 sections land in their own commits below.
 #[allow(dead_code)]
-fn _unused_imports(_: ReadCondition, _: DeleteRequest, _: HeadRequest) {}
+fn _unused_imports(_: HeadRequest) {}

@@ -17,7 +17,9 @@ use s3drive_storage::{
 use tokio_util::sync::CancellationToken;
 
 use crate::checksum::{apply_checksum, locally_verifiable, reported_checksum, verify_checksum};
-use crate::conditions::{require_read_condition, require_write_condition};
+use crate::conditions::{
+    require_delete_condition, require_read_condition, require_write_condition,
+};
 use crate::convert::{
     copy_source, core_u64, invalid, provider_unexpected, read_condition_headers,
     revision_from_provider, sdk_i64, system_time_from, write_condition_headers,
@@ -388,7 +390,7 @@ pub(crate) fn delete<'a>(
                  field; use if_match for a guarded delete",
             ));
         }
-        require_read_condition(&store.capabilities, &request.condition, "delete")?;
+        require_delete_condition(store.conditional_delete, &request.condition, "delete")?;
 
         let key = request.key.clone();
         let if_match = if_match.clone();

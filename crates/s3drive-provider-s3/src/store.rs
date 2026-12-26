@@ -45,6 +45,7 @@ pub struct S3Store {
     pub(crate) client: aws_sdk_s3::Client,
     pub(crate) bucket: String,
     pub(crate) capabilities: Capabilities,
+    pub(crate) conditional_delete: s3drive_storage::ConditionalWriteSupport,
     semaphore: Arc<tokio::sync::Semaphore>,
     max_concurrent_requests: usize,
     retry_policy: s3drive_utils::RetryPolicy,
@@ -56,6 +57,7 @@ impl Clone for S3Store {
             client: self.client.clone(),
             bucket: self.bucket.clone(),
             capabilities: self.capabilities.clone(),
+            conditional_delete: self.conditional_delete,
             semaphore: Arc::clone(&self.semaphore),
             max_concurrent_requests: self.max_concurrent_requests,
             retry_policy: self.retry_policy.clone(),
@@ -69,6 +71,7 @@ impl S3Store {
         client: aws_sdk_s3::Client,
         bucket: String,
         capabilities: Capabilities,
+        conditional_delete: s3drive_storage::ConditionalWriteSupport,
         max_concurrent_requests: usize,
         retry_policy: s3drive_utils::RetryPolicy,
     ) -> Self {
@@ -76,6 +79,7 @@ impl S3Store {
             client,
             bucket,
             capabilities,
+            conditional_delete,
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             max_concurrent_requests,
             retry_policy,
@@ -185,6 +189,10 @@ impl S3Store {
 impl ObjectStore for S3Store {
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    fn conditional_delete(&self) -> s3drive_storage::ConditionalWriteSupport {
+        self.conditional_delete
     }
 
     fn get_range<'a>(
