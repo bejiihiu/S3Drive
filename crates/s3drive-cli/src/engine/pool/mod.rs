@@ -52,7 +52,7 @@ use crate::provider;
 mod capacity;
 mod paths;
 
-pub(crate) use capacity::Capacity;
+pub(crate) use capacity::{Capacity, declared_domains};
 pub(crate) use paths::IndexPaths;
 
 /// How old the numbers Explorer sees may be before a query goes back to the

@@ -40,6 +40,18 @@ fn config_error(error: s3drive_config::ConfigError) -> CliError {
     document_error(error)
 }
 
+/// A document refusal that is a chunk-model precondition (a protection needing
+/// more declared failure domains than the pool has) is exit 26, not 20: the
+/// document itself is readable, the pool just cannot promise that durability.
+fn validation_error(error: s3drive_config::ConfigError) -> CliError {
+    let text = error.to_string();
+    if text.contains("domain") && text.contains("pool.chunks") {
+        CliError::Pool(PoolError::ChunkRefusal(text))
+    } else {
+        document_error(error)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // create
 // ---------------------------------------------------------------------------
@@ -64,6 +76,12 @@ pub(crate) fn create(
         .control_member
         .clone()
         .unwrap_or_else(|| member.id.clone());
+    let chunks = s3drive_config::pool::ChunksSection {
+        chunk_size: chunk_size_of(args.chunk_size.as_deref())?,
+        protection: protection_of(&args.protection)?,
+        dedup: dedup_of(&args.dedup)?,
+        ..Default::default()
+    };
     let pool = PoolConfig {
         name: args.name.clone(),
         drive_letter: args.drive_letter.clone(),
@@ -74,7 +92,7 @@ pub(crate) fn create(
         capacity: Default::default(),
         placement: Default::default(),
         replication: Default::default(),
-        chunks: Default::default(),
+        chunks,
         metadata: MetadataSection {
             member: control,
             journal: true,
@@ -84,7 +102,89 @@ pub(crate) fn create(
         rules: Vec::new(),
         members: vec![member],
     };
-    write(context, &config, &pool, "")
+    // validate against the declared failure domains before touching the config:
+    // the model also feeds the fresh v3 catalog create writes next
+    let model = pool.to_pool().map_err(config_error)?;
+    if let Err(error) = pool.chunks.validate(&model.members) {
+        return Err(validation_error(error));
+    }
+    let report = write(context, &config, &pool, "")?;
+    // a fresh chunk catalog (v3), created straight at the chunk format stamp:
+    // no v2 file is ever written for a new pool
+    let catalog_path = context.catalog_path(&pool.name);
+    let catalog = crate::engine::pool::open_catalog(&catalog_path, &pool.name, context.now_ms)
+        .map_err(|error| match error {
+            crate::engine::pool::AssemblyError::Document(text) => {
+                CliError::Pool(PoolError::Document(text))
+            }
+            crate::engine::pool::AssemblyError::Refused(text) => {
+                CliError::Pool(PoolError::ChunkRefusal(text))
+            }
+            crate::engine::pool::AssemblyError::Unavailable(text) => CliError::message(text),
+        })?;
+    {
+        let mut guard = catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .sync_members(&model.members, context.now_ms)
+            .map_err(|error| {
+                CliError::message(format!(
+                    "the new chunk catalog at {} could not register its members: {error}",
+                    shown(&catalog_path)
+                ))
+            })?;
+    }
+    let mut text = report.text;
+    text.push_str(&format!(
+        "catalog:  {} (fresh chunk catalog, schema v{}, format {})\n",
+        shown(&catalog_path),
+        s3drive_catalog::federation::schema::SCHEMA_VERSION,
+        crate::engine::pool::CHUNK_FORMAT_VERSION
+    ));
+    Ok(Report {
+        text,
+        outcome: report.outcome,
+    })
+}
+
+/// `--chunk-size SIZE`: one of the five profiles; anything else names the key.
+fn chunk_size_of(raw: Option<&str>) -> Result<s3drive_config::ByteSize, CliError> {
+    let Some(raw) = raw else {
+        return Ok(s3drive_config::pool::ChunksSection::default().chunk_size);
+    };
+    let bytes = s3drive_utils::parse_byte_size(raw)
+        .map_err(|error| document_error(format!("pool.chunks.chunk_size: {error}")))?;
+    if !s3drive_chunk::ALLOWED_CHUNK_SIZES.contains(&bytes) {
+        return Err(document_error(format!(
+            "pool.chunks.chunk_size: {raw:?} is not one of the supported profiles: 4MiB, 8MiB, \
+             16MiB, 32MiB or 64MiB"
+        )));
+    }
+    Ok(s3drive_config::ByteSize::from_bytes(bytes))
+}
+
+/// `--protection MODE`: `single`, `mirror-2` or `ec-4-2`.
+fn protection_of(raw: &str) -> Result<s3drive_config::pool::ChunkProtection, CliError> {
+    match raw {
+        "single" => Ok(s3drive_config::pool::ChunkProtection::Single),
+        "mirror-2" => Ok(s3drive_config::pool::ChunkProtection::Mirror2),
+        "ec-4-2" => Ok(s3drive_config::pool::ChunkProtection::Ec42),
+        other => Err(document_error(format!(
+            "pool.chunks.protection: {other:?} is not a protection; use single, mirror-2 or ec-4-2"
+        ))),
+    }
+}
+
+/// `--dedup MODE`: `off` or `pool`.
+fn dedup_of(raw: &str) -> Result<s3drive_config::pool::ChunkDedup, CliError> {
+    match raw {
+        "off" => Ok(s3drive_config::pool::ChunkDedup::Off),
+        "pool" => Ok(s3drive_config::pool::ChunkDedup::Pool),
+        other => Err(document_error(format!(
+            "pool.chunks.dedup: {other:?} is not a dedup mode; use off or pool"
+        ))),
+    }
 }
 
 fn consistency_of(raw: &str) -> Result<s3drive_config::ConsistencyMode, CliError> {
@@ -209,6 +309,10 @@ pub(crate) fn update(context: &Context, args: &UpdateArgs) -> Result<Report, Cli
                 )
             };
         }
+        if let Some(raw) = &args.conditional_delete {
+            member.capabilities.conditional_delete =
+                capability_state_of(raw, &args.id, "capabilities.conditional_delete")?;
+        }
     }
     write(
         context,
@@ -234,14 +338,13 @@ pub(crate) fn remove(context: &Context, pool_name: &str, id: &str) -> Result<Rep
     let mut sealed = String::new();
     if let Some(catalog) = Catalog::open(&path)? {
         let facts = catalog.facts()?;
-        let (copies, bytes) = facts.held_by(id);
-        if copies > 0 {
+        let (pieces, bytes) = facts.held_by(id);
+        if pieces > 0 {
             return Err(CliError::Pool(PoolError::MemberHoldsLocations(format!(
-                "member {id:?} still holds {copies} {} ({}) in the pool catalog at {}; dropping it \
-                 from the document would drop the only record of where those bytes are. \
-                 `pool member drain {} {id}` moves them, and `detach` lets the member go once the \
-                 catalog says it is empty",
-                if copies == 1 { "copy" } else { "copies" },
+                "member {id:?} still holds {pieces} piece(s) ({}) in the pool catalog at {}; \
+                 dropping it from the document would drop the only record of where those pieces \
+                 are. `pool member drain {} {id}` moves them, and `detach` lets the member go \
+                 once the catalog says it is empty",
                 crate::cache::human_bytes(bytes),
                 shown(&path),
                 pool.name
@@ -548,10 +651,10 @@ fn write(
 ) -> Result<Report, CliError> {
     // the table first, then the whole document: a pool name or a drive letter
     // that collides with a mount is the document's refusal, not the table's
-    pool.validate().map_err(config_error)?;
+    pool.validate().map_err(validation_error)?;
     let mut candidate = config.clone();
     candidate.pool = Some(pool.clone());
-    candidate.validate().map_err(config_error)?;
+    candidate.validate().map_err(validation_error)?;
 
     let original = std::fs::read_to_string(&context.config_path)?;
     let edited = document::apply(&original, pool).map_err(config_error)?;
@@ -621,7 +724,16 @@ fn member_of(new: &NewMember) -> Result<PoolMember, CliError> {
         allow_insecure: new.allow_insecure,
         allow_private_addresses: new.allow_private_addresses,
         capabilities: s3drive_config::CapabilitiesConfig {
-            conditional_writes: condition_of(&new.conditional_writes, &new.id)?,
+            conditional_writes: capability_state_of(
+                &new.conditional_writes,
+                &new.id,
+                "capabilities.conditional_writes",
+            )?,
+            conditional_delete: capability_state_of(
+                &new.conditional_delete,
+                &new.id,
+                "capabilities.conditional_delete",
+            )?,
             ..s3drive_config::CapabilitiesConfig::default()
         },
         usage: s3drive_config::UsageSection::default(),
@@ -629,15 +741,19 @@ fn member_of(new: &NewMember) -> Result<PoolMember, CliError> {
     })
 }
 
-/// The operator's statement about conditional writes, in the document's words.
-fn condition_of(raw: &str, id: &str) -> Result<s3drive_config::CapabilityState, CliError> {
+/// The operator's statement about one capability, in the document's words.
+fn capability_state_of(
+    raw: &str,
+    id: &str,
+    field: &str,
+) -> Result<s3drive_config::CapabilityState, CliError> {
     match raw {
         "confirmed" => Ok(s3drive_config::CapabilityState::Confirmed),
         "unavailable" => Ok(s3drive_config::CapabilityState::Unavailable),
         "unknown" => Ok(s3drive_config::CapabilityState::Unknown),
         other => Err(member_error(
             id,
-            "capabilities.conditional_writes",
+            field,
             &format!(
                 "{other:?} is not a state; use confirmed, unavailable or unknown (`pool member \
                  probe` measures it)"

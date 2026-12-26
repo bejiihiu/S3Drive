@@ -1,30 +1,32 @@
 //! Reading the pool catalog with no mount behind it.
 //!
-//! `pool status`, `members`, `capacity` and `analytics` all answer "what does the
-//! pool hold right now", and a mount does not have to be running to ask: the
-//! catalog is a SQLite file under the data directory, and WAL is what lets a
-//! short-lived CLI read it while the writer works.
+//! `pool status`, `members`, `capacity` and `member remove` all answer "what
+//! does the pool hold right now", and a mount does not have to be running to
+//! ask: the catalog is a SQLite file under the data directory, and WAL is what
+//! lets a short-lived CLI read it while the writer works.
 //!
 //! This module opens it with a plain connection on purpose. The crate's
 //! `PoolCatalog` handle creates and migrates a file, which a report must never
 //! do -- a `pool status` on a machine that has never mounted the pool prints what
 //! the document says and "no catalog yet", and leaves the disk alone. Everything
-//! read here goes through the catalog's own row mappers, so a schema change
-//! breaks this file's compile instead of silently shifting a column.
+//! read here goes through the catalog's own row mappers and the analytics
+//! crate's chunk queries, so a schema change breaks this file's compile instead
+//! of silently shifting a column.
 //!
-//! One pass over the live objects is what under-replication needs: the number
-//! `pool status` prints is exact, and a pool with a million objects makes the
-//! command slow rather than wrong.
+//! Only the chunk model is read: `chunk_files`/`chunk_refs`/`chunks`/
+//! `chunk_pieces`/`chunk_gc_candidates`. The old whole-object tables are
+//! ignored; a v2 catalog is refused with the `pool migrate` hint.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::Connection;
-use s3drive_catalog::federation::model::{
-    CapacityRow, JournalOp, JournalRow, JournalState, LocationRow, MemberRow, MultipartRow,
-    ObjectRow, ReservationRow,
+use s3drive_analytics::{
+    ChunkAnalytics, chunk_gc_candidates, chunk_generations, chunk_open_transactions, chunk_view,
 };
+use s3drive_catalog::federation::model::MemberRow;
+use s3drive_catalog::pool::ledger::MemberCapacityRow;
 use s3drive_pool::{MemberHealth, MemberLifecycle};
 
 use crate::error::CliError;
@@ -34,51 +36,80 @@ use crate::error::CliError;
 /// report nobody can run on a working pool.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The catalog as one report needs it.
-#[derive(Debug, Default)]
+/// The schema version a chunk catalog has.
+const CHUNK_SCHEMA: u32 = 3;
+
+/// The chunk catalog as one report needs it.
+#[derive(Debug)]
 pub struct Facts {
-    /// The member set the catalog records, in id order.
-    pub members: Vec<MemberRow>,
-    /// Per member, the ledger's own numbers, keyed by member id.
-    pub capacities: BTreeMap<String, CapacityRow>,
-    /// Per member, Σ `reservations.bytes`.
-    pub reserved: BTreeMap<String, u64>,
-    /// Per member, Σ `multipart.bytes_reserved`.
-    pub uploads: BTreeMap<String, u64>,
-    /// Journal rows that are not `committed` or `abandoned`.
-    pub journal_open: u64,
-    /// Journal rows in the file.
-    pub journal_rows: u64,
-    /// The object keys an unfinished journal row names: a placement, move or
-    /// replicate is in flight for each, so a plan leaves them alone.
-    #[allow(dead_code)]
-    pub open_keys: BTreeSet<String>,
-    /// The highest committed seq.
+    /// `PRAGMA user_version` the file carries (3 for a chunk catalog).
+    pub schema_version: u32,
+    /// The catalog identity (`pool_state.epoch`).
+    pub epoch: String,
+    /// The chunk format stamp (`pool_state.format_version`).
+    pub format_version: u32,
+    /// The highest committed control-journal seq (the snapshot watermark).
     pub seq: u64,
-    /// Every live object with its copies, in key order.
-    pub objects: Vec<(ObjectRow, Vec<LocationRow>)>,
+    /// The member rows, in id order.
+    pub members: Vec<MemberRow>,
+    /// Per member, the chunk ledger's own numbers, keyed by member id.
+    pub capacities: BTreeMap<String, MemberCapacityRow>,
+    /// Per member, how many pieces it holds and their accounted bytes.
+    pub held: BTreeMap<String, (u64, u64)>,
+    /// Logical / unique / physical / files / chunks / pieces and pending work.
+    pub analytics: ChunkAnalytics,
+    /// Committed generations in the catalog.
+    pub generations: u64,
+    /// Non-terminal chunk transactions.
+    pub open_transactions: u64,
+    /// Non-terminal piece journal intents (all four ops).
+    pub open_piece_intents: u64,
+    /// Marked GC candidates.
+    pub gc_candidates: u64,
+    /// Their summed logical-byte estimate.
+    pub gc_candidate_bytes: u64,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self {
+            schema_version: 0,
+            epoch: String::new(),
+            format_version: 0,
+            seq: 0,
+            members: Vec::new(),
+            capacities: BTreeMap::new(),
+            held: BTreeMap::new(),
+            analytics: ChunkAnalytics {
+                logical: 0,
+                unique: 0,
+                physical: 0,
+                data_stored: 0,
+                parity_stored: 0,
+                files: 0,
+                chunks: 0,
+                pieces: 0,
+                pending_uploads: 0,
+                pending_migrations: 0,
+                degraded_members: 0,
+                cached_locally: None,
+            },
+            generations: 0,
+            open_transactions: 0,
+            open_piece_intents: 0,
+            gc_candidates: 0,
+            gc_candidate_bytes: 0,
+        }
+    }
 }
 
 impl Facts {
-    /// How many copies a member holds, and how many bytes they account for.
+    /// How many pieces a member holds, and how many bytes they account for.
     ///
     /// This is the number `pool member remove` refuses on: a member that still
-    /// holds a location cannot leave, whatever its health says.
+    /// holds pieces cannot leave, whatever its health says.
     pub fn held_by(&self, member: &str) -> (u64, u64) {
-        let mut copies = 0u64;
-        let mut bytes = 0u64;
-        for (object, locations) in &self.objects {
-            for location in locations.iter().filter(|row| row.member_id == member) {
-                copies += 1;
-                bytes = bytes.saturating_add(location.accounted_size(object.size));
-            }
-        }
-        (copies, bytes)
-    }
-
-    /// How many live objects there are.
-    pub fn live_objects(&self) -> u64 {
-        u64::try_from(self.objects.len()).unwrap_or(u64::MAX)
+        self.held.get(member).copied().unwrap_or((0, 0))
     }
 
     /// The member row for this id, when the catalog has one.
@@ -113,205 +144,163 @@ impl Catalog {
         }))
     }
 
-    /// The connection, for the crates that read it directly (`analytics`, the
-    /// snapshot writer).
-    #[allow(dead_code)]
-    pub fn connection(&self) -> &Connection {
-        &self.conn
+    /// `PRAGMA user_version` as the file carries it.
+    pub fn schema_version(&self) -> Result<u32, CliError> {
+        let raw: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|error| unreadable(&self.path, &error))?;
+        u32::try_from(raw).map_err(|error| unreadable(&self.path, &error))
+    }
+
+    /// Refuse any schema that is not the chunk catalog, naming the migration.
+    pub fn require_chunk_schema(&self) -> Result<(), CliError> {
+        let version = self.schema_version()?;
+        if version == CHUNK_SCHEMA {
+            return Ok(());
+        }
+        let message = match version {
+            1 => format!(
+                "the pool catalog at {} is schema v1. First create a v2 backup with the 0.1.0 \
+                 build, then run `s3drive pool migrate` to convert it to the chunk catalog (v3)",
+                self.path.display()
+            ),
+            2 => format!(
+                "the pool catalog at {} is schema v2 (whole-object); chunk storage needs schema \
+                 v3. Run `s3drive pool migrate` once, offline and with no mount running, to \
+                 convert it; then run this command again",
+                self.path.display()
+            ),
+            other => format!(
+                "the pool catalog at {} is schema v{other}; this build reads schema v{CHUNK_SCHEMA}",
+                self.path.display()
+            ),
+        };
+        Err(CliError::Pool(super::PoolError::ChunkRefusal(message)))
     }
 
     /// Everything a report needs, in one pass per table.
     ///
     /// # Errors
     ///
-    /// sqlite failures, and a row this build cannot read (the catalog's own
-    /// refusal, with the table and the id it was about).
+    /// A v1/v2 catalog (with the `pool migrate` hint), sqlite failures, and a
+    /// row this build cannot read (the catalog's own refusal, with the table and
+    /// the id it was about).
     pub fn facts(&self) -> Result<Facts, CliError> {
-        let members = rows::<MemberRow>(
-            &self.conn,
-            "SELECT * FROM members ORDER BY id",
-            MemberRow::from_row,
-        )?;
-        let capacities = rows::<CapacityRow>(
-            &self.conn,
-            "SELECT * FROM capacity ORDER BY member_id",
-            CapacityRow::from_row,
-        )?
-        .into_iter()
-        .map(|row| (row.member_id.clone(), row))
-        .collect();
-        let reserved = sums(
-            &self.conn,
-            "SELECT * FROM reservations",
-            ReservationRow::from_row,
-            |row| (row.member_id.clone(), row.bytes),
-        )?;
-        let upload_rows = rows::<MultipartRow>(
-            &self.conn,
-            "SELECT * FROM multipart ORDER BY upload_key",
-            MultipartRow::from_row,
-        )?;
-        let mut uploads: BTreeMap<String, u64> = BTreeMap::new();
-        for row in &upload_rows {
-            let entry = uploads.entry(row.member_id.clone()).or_insert(0);
-            *entry = entry.saturating_add(row.bytes_reserved);
+        let schema_version = self.schema_version()?;
+        if schema_version != CHUNK_SCHEMA {
+            self.require_chunk_schema()?;
         }
-
-        let journal_rows = count(&self.conn, "SELECT COUNT(*) FROM journal", &[])?;
-        let committed = JournalState::Committed.as_str();
-        let abandoned = JournalState::Abandoned.as_str();
-        let journal_open = count(
+        let (_name, epoch, seq, format_version) = self.pool_state()?;
+        let members = self.members()?;
+        let capacities = s3drive_catalog::pool::ledger::member_capacities(&self.conn)
+            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?
+            .into_iter()
+            .map(|row| (row.member_id.clone(), row))
+            .collect();
+        let held = self.held_by_member()?;
+        let analytics = chunk_view(&self.conn, None)
+            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
+        let generations = chunk_generations(&self.conn)
+            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
+        let open_transactions = chunk_open_transactions(&self.conn)
+            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
+        let gc = chunk_gc_candidates(&self.conn)
+            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
+        let open_piece_intents = count(
             &self.conn,
-            "SELECT COUNT(*) FROM journal WHERE state NOT IN (?1, ?2)",
-            &[&committed as &dyn rusqlite::ToSql, &abandoned],
+            "SELECT COUNT(*) FROM piece_journal WHERE state NOT IN ('committed', 'abandoned')",
+            &self.path,
         )?;
-        let open_keys = self.open_keys()?;
-        let seq = self.seq()?;
-
-        let objects = self.objects()?;
         Ok(Facts {
+            schema_version,
+            epoch,
+            format_version,
+            seq,
             members,
             capacities,
-            reserved,
-            uploads,
-            journal_open,
-            journal_rows,
-            open_keys,
-            seq,
-            objects,
+            held,
+            analytics,
+            generations,
+            open_transactions,
+            open_piece_intents,
+            gc_candidates: gc.candidates,
+            gc_candidate_bytes: gc.bytes_estimate,
         })
     }
 
-    /// The object keys an unfinished journal row names.
-    fn open_keys(&self) -> Result<BTreeSet<String>, CliError> {
-        let committed = JournalState::Committed.as_str();
-        let abandoned = JournalState::Abandoned.as_str();
+    fn pool_state(&self) -> Result<(String, String, u64, u32), CliError> {
+        self.conn
+            .query_row(
+                "SELECT name, epoch, seq, format_version FROM pool_state WHERE id = 1",
+                [],
+                |row| {
+                    let seq: i64 = row.get(2)?;
+                    let format_version: i64 = row.get(3)?;
+                    Ok((row.get(0)?, row.get(1)?, seq, format_version))
+                },
+            )
+            .map_err(|error| unreadable(&self.path, &error))
+            .and_then(|(name, epoch, seq, format_version)| {
+                let seq = u64::try_from(seq).map_err(|error| unreadable(&self.path, &error))?;
+                let format_version = u32::try_from(format_version)
+                    .map_err(|error| unreadable(&self.path, &error))?;
+                Ok((name, epoch, seq, format_version))
+            })
+    }
+
+    fn members(&self) -> Result<Vec<MemberRow>, CliError> {
         let mut statement = self
             .conn
-            .prepare("SELECT DISTINCT object_key FROM journal WHERE state NOT IN (?1, ?2)")
+            .prepare("SELECT * FROM members ORDER BY id")
             .map_err(|error| unreadable(&self.path, &error))?;
         let mut cursor = statement
-            .query(rusqlite::params![committed, abandoned])
+            .query([])
             .map_err(|error| unreadable(&self.path, &error))?;
-        let mut keys = BTreeSet::new();
+        let mut out = Vec::new();
         while let Some(row) = cursor
             .next()
             .map_err(|error| unreadable(&self.path, &error))?
         {
-            keys.insert(
-                row.get::<_, String>(0)
-                    .map_err(|error| unreadable(&self.path, &error))?,
+            out.push(
+                MemberRow::from_row(row)
+                    .map_err(|error| CliError::message(format!("pool catalog: {error}")))?,
             );
         }
-        Ok(keys)
+        Ok(out)
     }
 
-    /// How many unfinished journal rows name this member, as source or destination.
-    ///
-    /// A drain counts these before it calls the member empty: a move mid-flight is
-    /// a byte that is neither here nor gone yet.
-    #[allow(dead_code)]
-    pub fn open_intents_for(&self, member: &str) -> Result<u64, CliError> {
-        let committed = JournalState::Committed.as_str();
-        let abandoned = JournalState::Abandoned.as_str();
-        let raw: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM journal
-                  WHERE state NOT IN (?1, ?2) AND (src_member = ?3 OR dst_member = ?3)",
-                rusqlite::params![committed, abandoned, member],
-                |row| row.get(0),
-            )
-            .map_err(|error| unreadable(&self.path, &error))?;
-        u64::try_from(raw).map_err(|error| unreadable(&self.path, &error))
-    }
-
-    /// The moves an earlier run left open, oldest first.
-    ///
-    /// `--resume` continues these instead of planning from scratch: the journal row
-    /// is the authority on what was in flight, and re-planning would lose the
-    /// upload id and the parts a streamed move already landed.
-    #[allow(dead_code)]
-    pub fn open_moves(&self) -> Result<Vec<JournalRow>, CliError> {
-        let pending = JournalState::Pending.as_str();
-        let applied = JournalState::Applied.as_str();
-        let moving = JournalOp::Move.as_str();
+    /// Pieces and their accounted bytes per member, from the chunk tables.
+    fn held_by_member(&self) -> Result<BTreeMap<String, (u64, u64)>, CliError> {
+        // raw piece = whole chunk; EC shard = ceil(size/4) rounded up to even,
+        // the same formula the ledger uses for indexed_used
+        let sql = "SELECT p.member_id, COUNT(*),
+                          COALESCE(SUM(CASE WHEN c.encoding = 'ec-4-2'
+                              THEN ((c.size + 3) / 4 + 1) / 2 * 2
+                              ELSE c.size END), 0)
+                     FROM chunk_pieces p
+                     JOIN chunks c ON c.id = p.chunk_id
+                    GROUP BY p.member_id";
         let mut statement = self
             .conn
-            .prepare("SELECT * FROM journal WHERE state IN (?1, ?2) AND op = ?3 ORDER BY seq")
+            .prepare(sql)
             .map_err(|error| unreadable(&self.path, &error))?;
         let mut cursor = statement
-            .query(rusqlite::params![pending, applied, moving])
+            .query([])
             .map_err(|error| unreadable(&self.path, &error))?;
-        let mut out = Vec::new();
+        let mut out = BTreeMap::new();
         while let Some(row) = cursor
             .next()
             .map_err(|error| unreadable(&self.path, &error))?
         {
-            out.push(JournalRow::from_row(row).map_err(|error| unreadable(&self.path, &error))?);
+            let member: String = row.get(0).map_err(|error| unreadable(&self.path, &error))?;
+            let pieces: i64 = row.get(1).map_err(|error| unreadable(&self.path, &error))?;
+            let bytes: i64 = row.get(2).map_err(|error| unreadable(&self.path, &error))?;
+            let pieces = u64::try_from(pieces).map_err(|error| unreadable(&self.path, &error))?;
+            let bytes = u64::try_from(bytes).map_err(|error| unreadable(&self.path, &error))?;
+            out.insert(member, (pieces, bytes));
         }
         Ok(out)
-    }
-
-    /// The highest committed journal seq, which is also the snapshot watermark.
-    pub fn seq(&self) -> Result<u64, CliError> {
-        let raw: i64 = self
-            .conn
-            .query_row("SELECT seq FROM pool_state WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| unreadable(&self.path, &error))?;
-        u64::try_from(raw).map_err(|error| unreadable(&self.path, &error))
-    }
-
-    /// The journal rows at or before `seq`, oldest first.
-    ///
-    /// This is the journal side of "snapshot and journal disagree": a restore
-    /// compares every row its document carries against the row this machine's
-    /// journal holds at the same seq.
-    #[allow(dead_code)]
-    pub fn journal_upto(&self, seq: u64) -> Result<Vec<JournalRow>, CliError> {
-        let seq = i64::try_from(seq)
-            .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
-        let mut statement = self
-            .conn
-            .prepare("SELECT * FROM journal WHERE seq <= ?1 ORDER BY seq")
-            .map_err(|error| unreadable(&self.path, &error))?;
-        let mut cursor = statement
-            .query(rusqlite::params![seq])
-            .map_err(|error| unreadable(&self.path, &error))?;
-        let mut out = Vec::new();
-        while let Some(row) = cursor
-            .next()
-            .map_err(|error| unreadable(&self.path, &error))?
-        {
-            out.push(JournalRow::from_row(row).map_err(|error| unreadable(&self.path, &error))?);
-        }
-        Ok(out)
-    }
-
-    fn objects(&self) -> Result<Vec<(ObjectRow, Vec<LocationRow>)>, CliError> {
-        let objects = rows::<ObjectRow>(
-            &self.conn,
-            "SELECT * FROM objects WHERE state = 'live' ORDER BY key",
-            ObjectRow::from_row,
-        )?;
-        let locations = rows::<LocationRow>(
-            &self.conn,
-            "SELECT * FROM locations ORDER BY object_key, member_id",
-            LocationRow::from_row,
-        )?;
-        let mut by_key: BTreeMap<&str, Vec<LocationRow>> = BTreeMap::new();
-        for row in &locations {
-            by_key.entry(&row.object_key).or_default().push(row.clone());
-        }
-        Ok(objects
-            .into_iter()
-            .map(|object| {
-                let copies = by_key.remove(object.key.as_str()).unwrap_or_default();
-                (object, copies)
-            })
-            .collect())
     }
 }
 
@@ -356,47 +345,11 @@ fn unknown(row: &MemberRow, field: &str, value: &str) -> CliError {
     ))
 }
 
-fn rows<T>(
-    conn: &Connection,
-    sql: &str,
-    map: fn(&rusqlite::Row<'_>) -> s3drive_catalog::federation::Result<T>,
-) -> Result<Vec<T>, CliError> {
-    let mut statement = conn
-        .prepare(sql)
-        .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
-    let mut cursor = statement
-        .query([])
-        .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
-    let mut out = Vec::new();
-    while let Some(row) = cursor
-        .next()
-        .map_err(|error| CliError::message(format!("pool catalog: {error}")))?
-    {
-        out.push(map(row).map_err(|error| CliError::message(format!("pool catalog: {error}")))?);
-    }
-    Ok(out)
-}
-
-fn sums<T>(
-    conn: &Connection,
-    sql: &str,
-    map: fn(&rusqlite::Row<'_>) -> s3drive_catalog::federation::Result<T>,
-    key: fn(&T) -> (String, u64),
-) -> Result<BTreeMap<String, u64>, CliError> {
-    let mut out: BTreeMap<String, u64> = BTreeMap::new();
-    for row in rows(conn, sql, map)? {
-        let (member, bytes) = key(&row);
-        let entry = out.entry(member).or_insert(0);
-        *entry = entry.saturating_add(bytes);
-    }
-    Ok(out)
-}
-
-fn count(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<u64, CliError> {
+fn count(conn: &Connection, sql: &str, path: &Path) -> Result<u64, CliError> {
     let raw: i64 = conn
-        .query_row(sql, args, |row| row.get(0))
-        .map_err(|error| CliError::message(format!("pool catalog: {error}")))?;
-    u64::try_from(raw).map_err(|error| CliError::message(format!("pool catalog: {error}")))
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(|error| unreadable(path, &error))?;
+    u64::try_from(raw).map_err(|error| unreadable(path, &error))
 }
 
 fn unreadable(path: &Path, error: &dyn std::fmt::Display) -> CliError {
@@ -445,5 +398,21 @@ mod tests {
         assert!(error.to_string().contains("hibernating"), "{error}");
         assert!(error.to_string().contains("r2"), "{error}");
         assert!(lifecycle_of(&row).is_ok());
+    }
+
+    #[test]
+    fn a_v1_or_v2_catalog_is_refused_with_the_migrate_hint() {
+        for version in [1i64, 2] {
+            let dir = s3drive_testkit::TestDir::new("cli-pool-catalog-old");
+            let path = dir.join("pools/prod/catalog.db");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let catalog = Catalog::open(&path).unwrap().unwrap();
+            let error = catalog.facts().unwrap_err();
+            assert_eq!(error.exit_code(), 26, "{error}");
+            assert!(error.to_string().contains("pool migrate"), "{error}");
+        }
     }
 }

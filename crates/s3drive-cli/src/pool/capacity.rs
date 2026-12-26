@@ -1,10 +1,18 @@
-//! `s3drive pool capacity`: the four numbers, with where each one comes from.
+//! `s3drive pool capacity`: the four numbers, with where each one comes from,
+//! plus the allocation numbers Windows sees.
 //!
-//! `Total` is a claim the mode states, `Used` is the larger of our ledger and the
-//! provider's figure, `Reserved` is what writes have promised and not landed, and
-//! `Free` is the admission budget the pool enforces -- never a claim about what a
-//! provider has left. No provider in the survey states free space at all, so the
-//! only honest thing to print when a number does not exist is words.
+//! `Total` is a claim the mode states, `Used` is the larger of our chunk ledger
+//! and the provider's figure, `Reserved` is what piece writes have promised and
+//! not landed, and `Free` is the admission budget the pool enforces -- never a
+//! claim about what a provider has left. No provider in the survey states free
+//! space at all, so the only honest thing to print when a number does not exist
+//! is words.
+//!
+//! The allocation numbers are the same two (`total`, `free`) passed through the
+//! default protection and the declared-domain guard:
+//! `single = free; mirror-2 = free / 2; ec-4-2 = free * 4 / 6`. A pool short of
+//! the domains its protection needs promises zero, not a durability it cannot
+//! place.
 //!
 //! `--refresh` is accepted and documented against what this build can do: the
 //! provider figures in the catalog are *reports with an age*, and nothing here
@@ -12,10 +20,12 @@
 //! flag therefore re-reads the stored figures and prints each with its age; it
 //! never turns "nobody said" into a number.
 
+use s3drive_capacity::chunk::{Protection, allocation_of_with_domains};
 use s3drive_capacity::{
     CapacityInfo, Confidence, MemberCapacity, PoolLimits, PoolMember as CapacityMember, PoolTotals,
     ReportedUsage, UsageSource, capacity_info, pool_totals,
 };
+use s3drive_chunk::{ChunkPolicy, protection_to_capacity};
 use s3drive_config::PoolConfig;
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
 use serde::Serialize;
@@ -24,6 +34,12 @@ use super::catalog::{self, Facts};
 use super::error::PoolError;
 use super::{Context, Report, bytes_of, pool_of_document, shown};
 use crate::error::CliError;
+
+/// The allocation formula, in words, printed beside the numbers.
+pub(crate) const ALLOCATION_FORMULA: &str =
+    "single = free; mirror-2 = free / 2; ec-4-2 = free * 4 / 6";
+/// The allocation rule that guards against a domain shortfall.
+pub(crate) const ALLOCATION_NOTE: &str = "allocation is zero when the pool declares fewer distinct failure domains than the protection needs";
 
 /// One member's numbers, as the capacity arithmetic sees them.
 #[derive(Debug, Clone)]
@@ -40,9 +56,9 @@ pub(crate) struct Line {
     pub limit: Option<u64>,
     /// What our ledger says this pool put there.
     pub indexed_used: u64,
-    /// Reservations that are not multipart parts.
+    /// Reservations that are not upload parts.
     pub reserved: u64,
-    /// Bytes held by unfinished multipart uploads.
+    /// Bytes held by unfinished uploads (zero for the chunk ledger).
     pub pending_uploads: u64,
     /// Bytes kept back on purpose.
     pub reserve_floor: u64,
@@ -55,15 +71,15 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    /// May a new object land here? Both axes have to agree, and a member the
+    /// May a new piece land here? Both axes have to agree, and a member the
     /// catalog does not know is not a candidate.
-    fn write_eligible(&self) -> bool {
+    pub(crate) fn write_eligible(&self) -> bool {
         matches!(self.health, Some(health) if health.accepts_placement())
             && matches!(self.lifecycle, Some(lifecycle) if lifecycle.accepts_placements())
     }
 
     /// The used side: the larger of our ledger and the provider's figure.
-    fn claimed_used(&self) -> Option<u64> {
+    pub(crate) fn claimed_used(&self) -> Option<u64> {
         self.info.as_ref().map(|info| {
             info.reported_usage.map_or(info.indexed_usage, |report| {
                 info.indexed_usage.max(report.value)
@@ -85,11 +101,32 @@ pub(crate) fn source_of(mode: s3drive_pool::CapacityMode) -> &'static str {
 
 /// The limits the document states, in the shape the arithmetic takes.
 ///
-/// The conversion lives in one place (`crate::engine::pool::limits_of`) because the
-/// store's admission budget comes from the same three keys: a report that computed
-/// its own would be a second arithmetic to keep in sync.
+/// The conversion lives in one place (`crate::engine::pool::limits_of`) because
+/// the piece writer's admission budget comes from the same keys: a report that
+/// computed its own would be a second arithmetic to keep in sync.
 pub(crate) fn limits(pool: &PoolConfig) -> PoolLimits {
     crate::engine::pool::limits_of(pool)
+}
+
+/// The default protection the allocation numbers are computed for.
+pub(crate) fn default_protection(pool: &PoolConfig) -> Protection {
+    protection_to_capacity(ChunkPolicy::from_section(&pool.chunks).protection)
+}
+
+/// A protection as the document spells it.
+pub(crate) fn protection_label(protection: Protection) -> &'static str {
+    match protection {
+        Protection::Single => "single",
+        Protection::Mirror2 => "mirror-2",
+        Protection::Ec42 => "ec-4-2",
+    }
+}
+
+/// Distinct declared failure domains among the pool's members.
+pub(crate) fn declared_domains(pool: &PoolConfig) -> usize {
+    pool.to_pool()
+        .map(|pool| crate::engine::pool::declared_domains(&pool))
+        .unwrap_or(0)
 }
 
 /// One line per member: the document's members, then any the catalog still holds.
@@ -105,20 +142,13 @@ pub(crate) fn lines(
         let id = member_id(&member.id)?;
         let row = facts.and_then(|facts| facts.capacities.get(&member.id));
         let member_row = facts.and_then(|facts| facts.member(&member.id));
-        let capacity = MemberCapacity {
-            id: id.clone(),
-            limit: member
+        let capacity = chunk_capacity(
+            id.clone(),
+            member
                 .capacity_limit
                 .map(s3drive_config::ByteSize::as_bytes),
-            // a provider total is a runtime fact the mount measures (only MinIO
-            // states one); a report that cannot ask the provider leaves it out
-            provider_total: None,
-            indexed_used: row.map_or(0, |row| row.indexed_used),
-            reported_usage: row.and_then(reported_of),
-            reserved: held(facts, &member.id, Side::Reserved),
-            pending_uploads: held(facts, &member.id, Side::Uploads),
-            reserve_floor: row.map_or(0, |row| row.reserve_floor),
-        };
+            row,
+        );
         lines.push(Line {
             id,
             documented: true,
@@ -140,19 +170,10 @@ pub(crate) fn lines(
         if pool.members.iter().any(|member| member.id == row.id) {
             continue;
         }
-        // a member the catalog holds and the document dropped: its bytes still
+        // a member the catalog holds and the document dropped: its pieces still
         // count in Used, and it takes nothing new
         let stored = facts.and_then(|facts| facts.capacities.get(&row.id));
-        let capacity = MemberCapacity {
-            id: member_id(&row.id)?,
-            limit: row.capacity_limit,
-            provider_total: None,
-            indexed_used: stored.map_or(0, |row| row.indexed_used),
-            reported_usage: stored.and_then(reported_of),
-            reserved: held(facts, &row.id, Side::Reserved),
-            pending_uploads: held(facts, &row.id, Side::Uploads),
-            reserve_floor: stored.map_or(0, |row| row.reserve_floor),
-        };
+        let capacity = chunk_capacity(member_id(&row.id)?, row.capacity_limit, stored);
         lines.push(Line {
             id: capacity.id.clone(),
             documented: false,
@@ -171,20 +192,29 @@ pub(crate) fn lines(
     Ok(lines)
 }
 
-/// Which of the two ledger sides a member's bytes belong to.
-#[derive(Debug, Clone, Copy)]
-enum Side {
-    Reserved,
-    Uploads,
-}
-
-fn held(facts: Option<&Facts>, member: &str, side: Side) -> u64 {
-    let Some(facts) = facts else {
-        return 0;
-    };
-    match side {
-        Side::Reserved => facts.reserved.get(member).copied().unwrap_or(0),
-        Side::Uploads => facts.uploads.get(member).copied().unwrap_or(0),
+/// One member's chunk ledger row in the arithmetic's shape.
+fn chunk_capacity(
+    id: MemberId,
+    limit: Option<u64>,
+    row: Option<&s3drive_catalog::pool::ledger::MemberCapacityRow>,
+) -> MemberCapacity {
+    MemberCapacity {
+        id,
+        limit,
+        provider_total: None,
+        indexed_used: row.map_or(0, |row| row.indexed_used),
+        reported_usage: row
+            .map(|row| ReportedUsage {
+                value: row.reported_used.unwrap_or(0),
+                source: label_of(&row.reported_source),
+                at_ms: row.reported_at_ms.unwrap_or(0),
+            })
+            .filter(|_| row.and_then(|row| row.reported_used).is_some()),
+        reserved: row.map_or(0, |row| {
+            row.reserved_bytes.saturating_sub(row.pending_uploads)
+        }),
+        pending_uploads: row.map_or(0, |row| row.pending_uploads),
+        reserve_floor: row.map_or(0, |row| row.reserve_floor),
     }
 }
 
@@ -196,7 +226,7 @@ fn member_id(raw: &str) -> Result<MemberId, CliError> {
 /// The pool's four numbers, from the same lines the member table prints.
 ///
 /// A member the document dropped and the catalog still holds is `detached` for
-/// this arithmetic: its bytes count in `Used`, it takes nothing new, and its
+/// this arithmetic: its pieces count in `Used`, it takes nothing new, and its
 /// limit is not part of the pool's claim.
 pub(crate) fn totals(
     pool: &PoolConfig,
@@ -232,7 +262,7 @@ pub(crate) fn totals(
         .map_err(|error| CliError::Pool(PoolError::RefusedForCapacity(error.to_string())))
 }
 
-/// A stored provider figure, when the catalog holds one.
+#[allow(dead_code)]
 pub(crate) fn reported_of(
     row: &s3drive_catalog::federation::model::CapacityRow,
 ) -> Option<ReportedUsage> {
@@ -261,7 +291,8 @@ fn label_of(source: &str) -> UsageSource {
 // the verb
 // ---------------------------------------------------------------------------
 
-/// `pool capacity`: the four numbers per member and for the pool.
+/// `pool capacity`: the four numbers per member and for the pool, plus the
+/// allocation numbers and their formulas.
 pub(crate) fn run(
     context: &Context,
     name: Option<&str>,
@@ -290,6 +321,8 @@ pub(crate) fn run(
         (None, s3drive_pool::CapacityMode::Provider) => None,
         (None, _) => Some(pool.static_capacity_claim()).filter(|claim| *claim > 0),
     };
+    let pool_total = totals.as_ref().and_then(|totals| totals.total).or(claim);
+    let allocation = allocation_of(&pool, totals.as_ref(), pool_total);
 
     let report = CapacityReport {
         schema: super::STATUS_SCHEMA,
@@ -303,7 +336,7 @@ pub(crate) fn run(
             .iter()
             .map(|line| MemberNumbers::of(line, context.now_ms))
             .collect(),
-        pool_total: totals.as_ref().and_then(|totals| totals.total).or(claim),
+        pool_total,
         pool_used: totals.as_ref().map(|totals| totals.used),
         pool_reserved: totals.as_ref().map(|totals| totals.reserved),
         pool_pending_uploads: totals.as_ref().map(|totals| totals.pending_uploads),
@@ -325,12 +358,48 @@ pub(crate) fn run(
                     .collect()
             })
             .unwrap_or_default(),
+        allocation,
     };
 
     if json {
         return Ok(Report::done(super::json(&report)?));
     }
     Ok(Report::done(text(&report, context.now_ms)))
+}
+
+/// The allocation numbers and the sentences that keep them honest.
+pub(crate) fn allocation_of(
+    pool: &PoolConfig,
+    totals: Option<&PoolTotals>,
+    pool_total: Option<u64>,
+) -> AllocationBlock {
+    let protection = default_protection(pool);
+    let domains = declared_domains(pool);
+    let label = protection_label(protection);
+    let total_alloc = pool_total.map_or(0, |total| {
+        allocation_of_with_domains(total, protection, domains)
+    });
+    let free_alloc =
+        totals.map(|totals| allocation_of_with_domains(totals.free, protection, domains));
+    AllocationBlock {
+        protection: label.to_owned(),
+        declared_domains: domains,
+        total: total_alloc,
+        free: free_alloc,
+        formula_total: format!(
+            "total = allocation_of(pool_total={}, {label}) with {domains} declared domain(s)",
+            pool_total.map_or_else(|| "not stated".to_owned(), |v| v.to_string())
+        ),
+        formula_free: totals.map_or_else(
+            || "free = allocation_of(pool_free, protection): not measured (no catalog)".to_owned(),
+            |totals| {
+                format!(
+                    "free = allocation_of(pool_free={}, {label}) with {domains} declared domain(s)",
+                    totals.free
+                )
+            },
+        ),
+    }
 }
 
 /// The four numbers for one member, in the document's own spelling.
@@ -350,9 +419,9 @@ pub struct MemberNumbers {
     pub indexed_used: Option<u64>,
     /// the used side the pool enforces: the larger of ledger and provider.
     pub used: Option<u64>,
-    /// reservations plus unfinished multipart parts.
+    /// reservations plus unfinished upload parts.
     pub reserved: Option<u64>,
-    /// the unfinished-multipart part of `reserved`.
+    /// the unfinished-upload part of `reserved`.
     pub pending_uploads: Option<u64>,
     /// bytes kept back on purpose.
     pub reserve_floor: u64,
@@ -362,7 +431,7 @@ pub struct MemberNumbers {
     pub free: Option<u64>,
     /// how far the numbers can be trusted.
     pub confidence: Option<String>,
-    /// may a new object land here.
+    /// may a new piece land here.
     pub write_eligible: bool,
 }
 
@@ -410,6 +479,24 @@ impl MemberNumbers {
     }
 }
 
+/// The allocation numbers `pool capacity` prints beside the four numbers.
+#[derive(Debug, Clone, Serialize)]
+pub struct AllocationBlock {
+    /// the default protection the numbers were computed for.
+    pub protection: String,
+    /// distinct declared failure domains among the pool's members.
+    pub declared_domains: usize,
+    /// usable total: `allocation_of(pool_total, protection, domains)`.
+    pub total: u64,
+    /// usable free: `allocation_of(pool_free, protection, domains)`; `None`
+    /// when there is no catalog to measure it.
+    pub free: Option<u64>,
+    /// the formula with the raw total substituted.
+    pub formula_total: String,
+    /// the formula with the raw free substituted.
+    pub formula_free: String,
+}
+
 /// The JSON document `pool capacity --json` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct CapacityReport {
@@ -429,15 +516,15 @@ pub struct CapacityReport {
     pub refresh: bool,
     /// one line per member.
     pub members: Vec<MemberNumbers>,
-    /// the pool's total, `None` when nothing states one.
+    /// the pool's raw total, `None` when nothing states one.
     pub pool_total: Option<u64>,
     /// the pool's used side.
     pub pool_used: Option<u64>,
-    /// reservations plus unfinished multipart parts.
+    /// reservations plus unfinished upload parts.
     pub pool_reserved: Option<u64>,
-    /// the unfinished-multipart part of it.
+    /// the unfinished-upload part of it.
     pub pool_pending_uploads: Option<u64>,
-    /// what the pool will still admit.
+    /// what the pool will still admit (raw bytes).
     pub pool_free: Option<u64>,
     /// how much of the total sits on members that can serve a read.
     pub pool_reachable: Option<u64>,
@@ -447,6 +534,8 @@ pub struct CapacityReport {
     pub confidence: String,
     /// members that state no limit in quota mode.
     pub members_without_limit: Vec<String>,
+    /// the allocation numbers Windows sees under the default protection.
+    pub allocation: AllocationBlock,
 }
 
 fn text(report: &CapacityReport, now_ms: u64) -> String {
@@ -479,6 +568,7 @@ fn text(report: &CapacityReport, now_ms: u64) -> String {
                  says where one would come from\n",
             );
         }
+        out.push_str(&allocation_text(report));
         out.push_str(&members_text(report, now_ms, true));
         return out;
     }
@@ -533,7 +623,31 @@ fn text(report: &CapacityReport, now_ms: u64) -> String {
              nothing was refreshed and nothing was invented\n",
         );
     }
+    out.push_str(&allocation_text(report));
     out.push_str(&members_text(report, now_ms, false));
+    out
+}
+
+fn allocation_text(report: &CapacityReport) -> String {
+    let allocation = &report.allocation;
+    let mut out = format!(
+        "allocation: usable total {} ({} protection, {} declared domain(s))\n",
+        crate::cache::human_bytes(allocation.total),
+        allocation.protection,
+        allocation.declared_domains
+    );
+    match allocation.free {
+        Some(free) => out.push_str(&format!(
+            "            usable free {} (what Windows shows as free)\n",
+            crate::cache::human_bytes(free)
+        )),
+        None => out.push_str("            usable free not measured (no catalog)\n"),
+    }
+    out.push_str(&format!("            {}\n", allocation.formula_total));
+    out.push_str(&format!("            {}\n", allocation.formula_free));
+    out.push_str(&format!(
+        "            formula: {ALLOCATION_FORMULA}; {ALLOCATION_NOTE}\n"
+    ));
     out
 }
 
@@ -582,7 +696,7 @@ fn members_text(report: &CapacityReport, now_ms: u64, unmeasured: bool) -> Strin
             notes.push(format!("confidence {confidence}"));
         }
         if !member.write_eligible {
-            notes.push("takes no new objects".to_owned());
+            notes.push("takes no new pieces".to_owned());
         }
         if !member.documented {
             notes.push("no longer in the document".to_owned());

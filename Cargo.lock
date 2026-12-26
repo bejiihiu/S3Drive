@@ -2828,6 +2828,7 @@ dependencies = [
  "bytes",
  "clap",
  "rusqlite",
+ "s3drive-analytics",
  "s3drive-cache",
  "s3drive-capacity",
  "s3drive-catalog",

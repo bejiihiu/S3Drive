@@ -30,6 +30,9 @@ fn create_writes_a_valid_pool_and_keeps_the_rest_of_the_document() {
             drive_letter: "S:".to_owned(),
             consistency: "exclusive".to_owned(),
             control_member: None,
+            chunk_size: None,
+            protection: "single".to_owned(),
+            dedup: "off".to_owned(),
             member: new_member("aws"),
         })),
     )
@@ -68,6 +71,9 @@ fn create_writes_a_valid_pool_and_keeps_the_rest_of_the_document() {
             drive_letter: "T:".to_owned(),
             consistency: "exclusive".to_owned(),
             control_member: None,
+            chunk_size: None,
+            protection: "single".to_owned(),
+            dedup: "off".to_owned(),
             member: new_member("r2"),
         })),
     )
@@ -89,6 +95,9 @@ fn an_optimistic_pool_is_refused_by_its_key() {
             drive_letter: "S:".to_owned(),
             consistency: "optimistic".to_owned(),
             control_member: None,
+            chunk_size: None,
+            protection: "single".to_owned(),
+            dedup: "off".to_owned(),
             member: new_member("aws"),
         })),
     )
@@ -182,6 +191,7 @@ fn member_update_moves_only_what_it_was_given() {
             capacity_limit: Some("250GiB".to_owned()),
             weight: Some(4),
             failure_domain: Some("named:cold".to_owned()),
+            conditional_delete: None,
         }))),
     )
     .unwrap();
@@ -206,7 +216,7 @@ fn member_update_moves_only_what_it_was_given() {
 fn removing_a_member_that_holds_copies_is_exit_23() {
     let fixture = Fixture::new("member-remove-held");
     let context = fixture.document(&pool_document());
-    seed_catalog(&context, &fixture_doc());
+    seed_chunk_catalog(&context);
 
     let error = run_report(
         &context,
@@ -217,7 +227,7 @@ fn removing_a_member_that_holds_copies_is_exit_23() {
     )
     .unwrap_err();
     assert_eq!(error.exit_code(), 23);
-    assert!(error.to_string().contains("still holds 1 copy"), "{error}");
+    assert!(error.to_string().contains("still holds 1 piece"), "{error}");
     assert!(error.to_string().contains("drain"), "{error}");
     assert_eq!(
         fixture.text(),
@@ -230,7 +240,7 @@ fn removing_a_member_that_holds_copies_is_exit_23() {
 fn removing_a_member_with_no_copies_rewrites_the_document() {
     let fixture = Fixture::new("member-remove-free");
     let context = fixture.document(&pool_document());
-    seed_catalog(&context, &fixture_doc());
+    seed_chunk_catalog(&context);
 
     // b2 is in the document and holds nothing in the catalog
     run_report(

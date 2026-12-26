@@ -1,5 +1,8 @@
-//! The `s3drive pool` clap tree. Parsing only: no IO, no clock, so the shape of
-//! the command line can be asserted without a document or a catalog.
+//! The `s3drive pool` clap tree, flat on the chunk storage model.
+//!
+//! Parsing only: no IO, no clock, so the shape of the command line can be
+//! asserted without a document or a catalog. There is no `pool chunks` subtree:
+//! the storage is the pool, so its verbs live directly on `s3drive pool`.
 
 use std::path::PathBuf;
 
@@ -8,12 +11,19 @@ use clap::{Args, Subcommand};
 /// `s3drive pool`: the pool document and the pool catalog.
 #[derive(Debug, Subcommand)]
 pub enum PoolCommand {
-    /// Write a `[pool]` table into the configuration document.
+    /// Write a `[pool]` table into the configuration document and create the
+    /// fresh v3 chunk catalog.
     ///
     /// A pool needs at least one member, so the first one is described here;
     /// the rest arrive with `pool member add`.
     Create(Box<CreateArgs>),
-    /// Members, capacity, journal and replication on one screen.
+    /// Convert an existing whole-object (v2) pool to the chunk catalog (v3).
+    ///
+    /// Offline and resumable: reads the old objects, writes chunked
+    /// generations, verifies them, deletes the old copies and renames the
+    /// catalog.
+    Migrate(MigrateArgs),
+    /// Chunk usage, capacity, journal and member state on one screen.
     Status {
         /// Pool to look at; optional because a document holds one.
         name: Option<String>,
@@ -32,7 +42,8 @@ pub enum PoolCommand {
         #[arg(long)]
         json: bool,
     },
-    /// The four capacity numbers per member and for the pool.
+    /// The four capacity numbers per member and for the pool, plus the
+    /// allocation numbers Windows sees under the default protection.
     Capacity {
         /// Pool to look at; optional because a document holds one.
         name: Option<String>,
@@ -60,40 +71,49 @@ pub enum PoolCommand {
     /// Add, change, probe or drop one member of the document.
     #[command(subcommand)]
     Member(MemberCommand),
-    /// The pool catalog: a snapshot document, or a catalog rebuilt from one.
+    /// Move pieces between members to even the pool out.
+    Rebalance(RebalanceArgs),
+    /// Put the promised pieces back where they are missing.
+    Repair(RepairArgs),
+    /// Check the control plane, the catalog and the members' pieces against
+    /// each other. Writes nothing.
+    Verify(VerifyArgs),
+    /// Mark unreachable chunks and collect them after the grace period.
+    Gc(GcArgs),
+    /// Pin live generations into snapshots, list them, show one or drop one.
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
+    /// The head record of one logical file: file_ref, generation, manifest
+    /// key/sha, etag and state.
+    Head(RefArgs),
+    /// Decode one manifest generation of a logical file: chunk table, sizes,
+    /// encodings and the verified manifest digest.
+    Manifest(ManifestArgs),
+    /// The pool catalog: a chunk catalog snapshot envelope, or a catalog
+    /// rebuilt from the control plane.
     #[command(subcommand)]
     Catalog(CatalogCommand),
-    /// Move objects between members to even the pool out.
-    ///
-    /// Plans against the capacity ledger and the catalog, prints the plan with a
-    /// reason for every object it leaves alone, and — unless `--dry-run` — runs
-    /// the moves under the byte throttle.
-    Rebalance(RebalanceArgs),
-    /// Put the promised copies back where they are missing.
-    ///
-    /// Replicates a missing copy from a verified one, in a different failure
-    /// domain, through the same mover a rebalance uses.
-    Repair(RepairArgs),
-    /// Ask the members what they really hold and compare it with the catalog.
-    ///
-    /// Reports copies that are gone, copies that changed, calls that got no
-    /// answer and keys the catalog does not know. Writes nothing.
-    Verify(VerifyArgs),
-    /// Take an existing bucket into the pool's layout.
-    ///
-    /// Scans a member, creates the catalog rows and reports every path two
-    /// members both hold. The member's mode in the document changes to `import`;
-    /// the document is only written with `--write-config`.
+    /// Ingest foreign whole objects into chunked pool files.
     Import(ImportArgs),
-    /// Adopt what the pool catalog holds into the volume's index.
-    ///
-    /// A pool mount lists its own index, and an object the catalog knows by a
-    /// member key (imported, attached, restored, written from another host)
-    /// has no entry there. This pass walks the catalog and binds every key to
-    /// an entry at its logical path, without moving a byte. Idempotent, bounded
-    /// and local: a second run adopts nothing, and a path the index already
-    /// holds for a different key is reported, never overwritten.
+    /// Adopt `chunk_files` live rows into the mount index and refresh sizes
+    /// and revisions.
     RebuildIndex(RebuildIndexArgs),
+}
+
+/// `s3drive pool migrate <name>`.
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// The pool to convert; a document holds one.
+    pub name: String,
+    /// Report what would migrate and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Stop between files once this many source bytes have been read.
+    #[arg(long, value_name = "BYTES", value_parser = size_arg)]
+    pub max_bytes: Option<u64>,
+    /// Continue a run an earlier invocation left unfinished.
+    #[arg(long)]
+    pub resume: bool,
 }
 
 /// `s3drive pool rebalance <name>`.
@@ -108,59 +128,197 @@ pub struct RebalanceArgs {
     /// planning from the catalog.
     #[arg(long)]
     pub resume: bool,
-    /// Byte budget for this run; the default is 50 GiB of egress. There is no
-    /// `[pool.rebalancer]` section in the document: these two flags are the only home
-    /// for the budget, and one run's numbers never describe another's.
+    /// Byte budget for this run.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
-    /// Operation budget for this run (moves plus drops); the default is 1000. A flag
-    /// rather than a document key for the same reason as `--max-bytes`.
+    /// Operation budget for this run (moves plus drops).
     #[arg(long, value_name = "N")]
     pub max_moves: Option<usize>,
+    /// Byte-rate cap for this run, e.g. `50MB/s`, `50MiB/s` or bytes/s.
+    #[arg(long, value_name = "RATE", value_parser = bandwidth_arg)]
+    pub max_bandwidth: Option<u64>,
+    /// Simultaneous piece operations for this run.
+    #[arg(long, value_name = "N")]
+    pub max_concurrency: Option<usize>,
 }
 
 /// `s3drive pool repair <name>`.
 #[derive(Debug, Args)]
 pub struct RepairArgs {
-    /// The pool whose copies are checked.
+    /// The pool whose pieces are checked.
     pub name: String,
     /// Print the repair tasks and change nothing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Repair this object only.
-    #[arg(long, value_name = "KEY")]
-    pub object: Option<String>,
+    /// Repair this chunk only.
+    #[arg(long, value_name = "ID")]
+    pub chunk: Option<String>,
     /// Byte budget for this run.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
     /// Operation budget for this run.
     #[arg(long, value_name = "N")]
     pub max_moves: Option<usize>,
+    /// Byte-rate cap for this run.
+    #[arg(long, value_name = "RATE", value_parser = bandwidth_arg)]
+    pub max_bandwidth: Option<u64>,
+    /// Simultaneous piece operations for this run.
+    #[arg(long, value_name = "N")]
+    pub max_concurrency: Option<usize>,
+    /// Print the report as JSON on one stable schema.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// `s3drive pool verify <name>`.
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
-    /// The pool whose member is checked; a document holds one.
+    /// The pool whose pieces are checked.
     pub name: String,
-    /// The member to ask; every member of the pool otherwise.
-    #[arg(long, value_name = "ID")]
-    pub member: Option<String>,
-    /// Check at most this many of the member's copies, drawn by a fixed rule.
-    #[arg(long, value_name = "N", conflicts_with = "full")]
-    pub sample: Option<u32>,
-    /// Walk the member's whole bucket as well, which is the only scope a detach
-    /// may rest on. The default.
-    #[arg(long)]
-    pub full: bool,
-    /// Read every copy whole and compare the digest the catalog recorded. Off by
-    /// default because a full pass then reads every object; only this depth can
-    /// back a detach, since size and etag are not the bytes.
+    /// Re-read every chunk and shard whole and verify its digest.
     #[arg(long)]
     pub deep: bool,
+    /// Check at most this many chunks, drawn by a fixed rule.
+    #[arg(long, value_name = "N")]
+    pub sample: Option<u32>,
+    /// Verify this chunk only.
+    #[arg(long, value_name = "ID")]
+    pub chunk: Option<String>,
+    /// Restrict the check to one member.
+    #[arg(long, value_name = "ID")]
+    pub member: Option<String>,
     /// Print the report as JSON on one stable schema.
     #[arg(long)]
     pub json: bool,
+}
+
+/// `s3drive pool gc <name>`.
+#[derive(Debug, Args)]
+pub struct GcArgs {
+    /// The pool whose garbage is collected.
+    pub name: String,
+    /// Mark only; print what a sweep would delete and change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Override the grace period, in hours.
+    #[arg(long, value_name = "HOURS")]
+    pub grace: Option<u32>,
+    /// Byte budget for this run.
+    #[arg(long, value_name = "BYTES", value_parser = size_arg)]
+    pub max_bytes: Option<u64>,
+    /// Print the report as JSON on one stable schema.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `s3drive pool snapshot ...`.
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommand {
+    /// Pin live generations into a snapshot.
+    Create(SnapshotCreateArgs),
+    /// List the snapshots of a pool.
+    List(SnapshotListArgs),
+    /// Show one snapshot's pinned generations.
+    Show(SnapshotShowArgs),
+    /// Drop a snapshot; its chunks become GC candidates after the grace.
+    Delete(SnapshotDeleteArgs),
+}
+
+/// `s3drive pool snapshot create <pool>`.
+#[derive(Debug, Args)]
+pub struct SnapshotCreateArgs {
+    /// Pool to snapshot.
+    pub pool: String,
+    /// Human-readable name for the snapshot.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Pin the current generation of this file key; repeatable.
+    #[arg(long, value_name = "KEY")]
+    pub file: Vec<String>,
+}
+
+/// `s3drive pool snapshot list <pool>`.
+#[derive(Debug, Args)]
+pub struct SnapshotListArgs {
+    /// Pool whose snapshots are listed.
+    pub pool: String,
+    /// Print the list as JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `s3drive pool snapshot show <pool> <id|name>`.
+#[derive(Debug, Args)]
+pub struct SnapshotShowArgs {
+    /// Pool the snapshot belongs to.
+    pub pool: String,
+    /// Snapshot id or name.
+    pub id: String,
+    /// Print the snapshot as JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `s3drive pool snapshot delete <pool> <id|name>`.
+#[derive(Debug, Args)]
+pub struct SnapshotDeleteArgs {
+    /// Pool the snapshot belongs to.
+    pub pool: String,
+    /// Snapshot id or name.
+    pub id: String,
+}
+
+/// `s3drive pool head <name?> <KEY>`.
+#[derive(Debug, Args)]
+pub struct RefArgs {
+    /// The pool name and then the file key, or just the file key when the
+    /// document holds one pool.
+    #[arg(value_name = "NAME_OR_KEY")]
+    pub first: String,
+    /// The file key, when a pool name was given before it.
+    #[arg(value_name = "KEY")]
+    pub second: Option<String>,
+    /// Print the head record as JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl RefArgs {
+    /// Split the two positional forms: `<name> <key>` or just `<key>`.
+    pub fn name_and_key(&self) -> (Option<&str>, &str) {
+        match &self.second {
+            Some(key) => (Some(self.first.as_str()), key.as_str()),
+            None => (None, self.first.as_str()),
+        }
+    }
+}
+
+/// `s3drive pool manifest <name?> <KEY> [--generation N]`.
+#[derive(Debug, Args)]
+pub struct ManifestArgs {
+    /// The pool name and then the file key, or just the file key when the
+    /// document holds one pool.
+    #[arg(value_name = "NAME_OR_KEY")]
+    pub first: String,
+    /// The file key, when a pool name was given before it.
+    #[arg(value_name = "KEY")]
+    pub second: Option<String>,
+    /// Generation to decode; the current generation otherwise.
+    #[arg(long, value_name = "N")]
+    pub generation: Option<u64>,
+    /// Print the manifest summary as JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl ManifestArgs {
+    /// Split the two positional forms: `<name> <key>` or just `<key>`.
+    pub fn name_and_key(&self) -> (Option<&str>, &str) {
+        match &self.second {
+            Some(key) => (Some(self.first.as_str()), key.as_str()),
+            None => (None, self.first.as_str()),
+        }
+    }
 }
 
 /// `s3drive pool import <pool> <member>`.
@@ -168,38 +326,27 @@ pub struct VerifyArgs {
 pub struct ImportArgs {
     /// Pool the member belongs to.
     pub pool: String,
-    /// Member whose keys become pool objects.
+    /// Member whose foreign keys are ingested into chunked pool files.
     pub member: String,
-    /// Adopt a managed member's foreign prefix, which turns the pass into an
-    /// import. Without it a managed member with foreign keys is refused.
+    /// Only keys under this prefix are ingested.
+    #[arg(long, value_name = "PREFIX")]
+    pub prefix: Option<String>,
+    /// Delete the source object under its etag after the chunked commit.
     #[arg(long)]
-    pub adopt: bool,
-    /// Copy the bytes into the pool layout instead of adopting them where they
-    /// lie (costs the network once).
-    #[arg(long)]
-    pub copy: bool,
-    /// How a path two members both hold is resolved.
-    #[arg(
-        long,
-        value_name = "POLICY",
-        default_value = "namespace",
-        value_parser = ["namespace", "rename", "conflict-area"]
-    )]
-    pub policy: String,
-    /// Report what would be imported and write nothing.
+    pub remove_source: bool,
+    /// Report what would be ingested and write nothing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Write the member's new mode into the document. Without it the change is
-    /// printed and nothing is edited.
+    /// Print the report as JSON on one stable schema.
     #[arg(long)]
-    pub write_config: bool,
+    pub json: bool,
 }
 
 /// `s3drive pool rebuild-index <pool>`.
 #[derive(Debug, Args)]
 pub struct RebuildIndexArgs {
     /// Pool whose namespace index is rebuilt; a document holds one.
-    pub pool: String,
+    pub name: String,
 }
 
 /// A byte figure on the command line (`8MiB`, `50GiB`, `1048576`).
@@ -207,13 +354,20 @@ fn size_arg(raw: &str) -> Result<u64, String> {
     s3drive_utils::parse_byte_size(raw).map_err(|error| error.to_string())
 }
 
+/// A bandwidth rate on the command line (`50MB/s`, `50MiB/s`, `50MB` or
+/// bytes per second).
+fn bandwidth_arg(raw: &str) -> Result<u64, String> {
+    s3drive_utils::parse_bandwidth(raw).map_err(|error| error.to_string())
+}
+
+/// `s3drive pool member ...`.
 #[derive(Debug, Subcommand)]
 pub enum MemberCommand {
     /// Describe one more member. Validates always, writes with --write-config.
     Add(Box<MemberArgs>),
     /// Change what the document says about a member that is already there.
     Update(Box<UpdateArgs>),
-    /// Drop a member from the document. Refused while it still holds copies.
+    /// Drop a member from the document. Refused while it still holds pieces.
     Remove {
         /// Pool to edit.
         pool: String,
@@ -224,12 +378,12 @@ pub enum MemberCommand {
     Probe(ProbeArgs),
     /// Change a member's lifecycle from attached to draining.
     ///
-    /// Moves every object off the member, verifies it, and stops at `verifying`:
+    /// Moves every piece off the member, verifies it, and stops at `verifying`:
     /// `detach` is the step that lets it go.
     Drain(DrainArgs),
     /// Let an emptied, verified member go.
     ///
-    /// Refused while the member still holds locations (exit 23).
+    /// Refused while the member still holds pieces (exit 23).
     Detach(DetachArgs),
 }
 
@@ -240,14 +394,18 @@ pub struct DrainArgs {
     pub pool: String,
     /// Member to empty.
     pub id: String,
-    /// Byte budget for this run; the member stops draining when it is spent and
-    /// the next run continues. A flag, not a document key: like `pool rebalance`,
-    /// the drain budget is this run's, and the document has no `[pool.rebalancer]`.
+    /// Byte budget for this run.
     #[arg(long, value_name = "BYTES", value_parser = size_arg)]
     pub max_bytes: Option<u64>,
-    /// Operation budget for this run; the default is 1000. A flag for the same reason.
+    /// Operation budget for this run.
     #[arg(long, value_name = "N")]
     pub max_moves: Option<usize>,
+    /// Byte-rate cap for this run.
+    #[arg(long, value_name = "RATE", value_parser = bandwidth_arg)]
+    pub max_bandwidth: Option<u64>,
+    /// Simultaneous piece operations for this run.
+    #[arg(long, value_name = "N")]
+    pub max_concurrency: Option<usize>,
     /// Print the plan and what would move, and change nothing.
     #[arg(long)]
     pub dry_run: bool,
@@ -262,27 +420,30 @@ pub struct DetachArgs {
     pub id: String,
 }
 
+/// `s3drive pool catalog ...`.
 #[derive(Debug, Subcommand)]
 pub enum CatalogCommand {
-    /// Write the catalog as a snapshot document to a local file.
+    /// Write the chunk catalog snapshot envelope to a local file.
     Snapshot {
         /// Pool whose catalog is read.
         name: String,
-        /// Where the document goes; defaults to `snapshot-<seq>.json` next to
+        /// Where the envelope goes; defaults to `snapshot-<seq>.json` next to
         /// the catalog.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
     },
-    /// Rebuild a catalog file from a snapshot document. Writes a fresh file
-    /// only; an existing catalog is replaced only with `--force`.
+    /// Rebuild a chunk catalog file from the signed snapshot and records on the
+    /// control member. Writes a fresh file only; an existing catalog is
+    /// replaced only with `--force`.
     Restore {
         /// Pool the catalog belongs to.
         name: String,
-        /// A snapshot document on this machine to read, instead of the bucket.
+        /// A snapshot envelope file on this machine. The chunk restore rebuilds
+        /// from the control plane; a local envelope is not a restore source.
         #[arg(long, value_name = "PATH", conflicts_with = "from_bucket")]
         from: Option<PathBuf>,
-        /// Read the snapshot and the records past it from the control area in
-        /// the bucket. This is the default when `--from` is not given.
+        /// Read the signed snapshot and the records past it from the control
+        /// area in the bucket. This is the default when `--from` is not given.
         #[arg(long, conflicts_with = "from")]
         from_bucket: bool,
         /// Where the catalog file goes; defaults to the one `mount` uses.
@@ -297,7 +458,7 @@ pub enum CatalogCommand {
     },
 }
 
-/// `s3drive pool create`: the pool and its first member.
+/// `s3drive pool create`: the pool, its first member and its chunk policy.
 #[derive(Debug, Args)]
 pub struct CreateArgs {
     /// The pool's name; also its catalog directory and its volume label.
@@ -309,10 +470,19 @@ pub struct CreateArgs {
     /// id, so `optimistic` is not a pool setting.
     #[arg(long, value_name = "MODE", default_value = "exclusive")]
     pub consistency: String,
-    /// Member that holds the control area (the lock and the off-machine
-    /// recovery records); defaults to the member described here.
+    /// Member that holds the control area (the lock and the chunk control
+    /// plane); defaults to the member described here.
     #[arg(long, value_name = "ID")]
     pub control_member: Option<String>,
+    /// Chunk size profile: 4MiB, 8MiB, 16MiB (default), 32MiB or 64MiB.
+    #[arg(long, value_name = "SIZE")]
+    pub chunk_size: Option<String>,
+    /// Default protection: single (default), mirror-2 or ec-4-2.
+    #[arg(long, value_name = "MODE", default_value = "single")]
+    pub protection: String,
+    /// Content dedup inside this pool: off (default) or pool.
+    #[arg(long, value_name = "MODE", default_value = "off")]
+    pub dedup: String,
     #[command(flatten)]
     pub member: NewMember,
 }
@@ -357,10 +527,16 @@ pub struct NewMember {
     #[arg(long)]
     pub allow_private_addresses: bool,
     /// What this endpoint was confirmed to do with `If-Match` /
-    /// `If-None-Match`: `confirmed`, `unavailable`, or `unknown` (default).
-    /// `pool member probe` measures it; this is the operator's statement.
+    /// `If-None-Match` on a put: `confirmed`, `unavailable`, or `unknown`
+    /// (default). `pool member probe` measures it; this is the operator's
+    /// statement.
     #[arg(long, value_name = "STATE", default_value = "unknown")]
     pub conditional_writes: String,
+    /// What this endpoint was confirmed to do with `If-Match` on a delete:
+    /// `confirmed`, `unavailable`, or `unknown` (default). A separate axis
+    /// from conditional writes; an explicit `confirmed` is an operator opt-in.
+    #[arg(long, value_name = "STATE", default_value = "unknown")]
+    pub conditional_delete: String,
 }
 
 /// `s3drive pool member add`: the member, and whether to write it.
@@ -410,6 +586,9 @@ pub struct UpdateArgs {
     /// A declared failure domain, or `derive` to go back to the provider's.
     #[arg(long, value_name = "DOMAIN")]
     pub failure_domain: Option<String>,
+    /// The conditional-delete answer: `confirmed`, `unavailable` or `unknown`.
+    #[arg(long, value_name = "STATE")]
+    pub conditional_delete: Option<String>,
 }
 
 /// `s3drive pool member probe`: measure one member, or every member.
@@ -440,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn create_takes_a_member_and_the_pool_s_flags() {
+    fn create_takes_a_member_and_the_chunk_flags() {
         let command = pool(&[
             "create",
             "prod",
@@ -453,6 +632,14 @@ mod tests {
             "assets",
             "--capacity-limit",
             "500GB",
+            "--chunk-size",
+            "32MiB",
+            "--protection",
+            "mirror-2",
+            "--dedup",
+            "pool",
+            "--conditional-delete",
+            "confirmed",
         ]);
         match command {
             PoolCommand::Create(args) => {
@@ -460,9 +647,13 @@ mod tests {
                 assert_eq!(args.drive_letter, "S:", "the documented default");
                 assert_eq!(args.consistency, "exclusive");
                 assert!(args.control_member.is_none());
+                assert_eq!(args.chunk_size.as_deref(), Some("32MiB"));
+                assert_eq!(args.protection, "mirror-2");
+                assert_eq!(args.dedup, "pool");
                 assert_eq!(args.member.id, "aws");
                 assert_eq!(args.member.capacity_limit.as_deref(), Some("500GB"));
                 assert_eq!(args.member.weight, 1);
+                assert_eq!(args.member.conditional_delete, "confirmed");
                 assert!(!args.member.allow_insecure);
             }
             other => panic!("expected create, got {other:?}"),
@@ -488,6 +679,7 @@ mod tests {
                 assert_eq!(args.pool, "prod");
                 assert_eq!(args.member.id, "r2");
                 assert!(!args.write_config, "writing is opt-in");
+                assert_eq!(args.member.conditional_delete, "unknown");
             }
             other => panic!("expected member add, got {other:?}"),
         }
@@ -577,6 +769,62 @@ mod tests {
         ));
     }
 
+    /// There is no second command tree: `pool chunks ...` is not a verb.
+    #[test]
+    fn there_is_no_pool_chunks_subtree() {
+        let error = Cli::try_parse_from(["s3drive", "pool", "chunks", "status"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// `head` and `manifest` take `<name?> <KEY>`: the pool name is optional
+    /// when the document holds one pool.
+    #[test]
+    fn head_and_manifest_take_an_optional_pool_name() {
+        match pool(&["head", "s3drive/data/a"]) {
+            PoolCommand::Head(args) => {
+                assert_eq!(args.name_and_key(), (None, "s3drive/data/a"));
+                assert!(!args.json);
+            }
+            other => panic!("expected head, got {other:?}"),
+        }
+        match pool(&["head", "prod", "s3drive/data/a", "--json"]) {
+            PoolCommand::Head(args) => {
+                assert_eq!(args.name_and_key(), (Some("prod"), "s3drive/data/a"));
+                assert!(args.json);
+            }
+            other => panic!("expected head, got {other:?}"),
+        }
+        assert_eq!(
+            Cli::try_parse_from(["s3drive", "pool", "head"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        match pool(&[
+            "manifest",
+            "prod",
+            "s3drive/data/a",
+            "--generation",
+            "2",
+            "--json",
+        ]) {
+            PoolCommand::Manifest(args) => {
+                assert_eq!(args.name_and_key(), (Some("prod"), "s3drive/data/a"));
+                assert_eq!(args.generation, Some(2));
+                assert!(args.json);
+            }
+            other => panic!("expected manifest, got {other:?}"),
+        }
+        match pool(&["manifest", "s3drive/data/a"]) {
+            PoolCommand::Manifest(args) => {
+                assert_eq!(args.name_and_key(), (None, "s3drive/data/a"));
+                assert_eq!(args.generation, None, "current generation by default");
+            }
+            other => panic!("expected manifest, got {other:?}"),
+        }
+    }
+
     #[test]
     fn the_catalog_verbs_take_a_file_each() {
         match pool(&["catalog", "snapshot", "prod", "--out", "d:/snap.json"]) {
@@ -662,12 +910,24 @@ mod tests {
     /// refusal sentence.
     #[test]
     fn the_store_verbs_take_their_documented_flags() {
-        match pool(&["rebalance", "prod", "--dry-run", "--max-moves", "5"]) {
+        match pool(&[
+            "rebalance",
+            "prod",
+            "--dry-run",
+            "--max-moves",
+            "5",
+            "--max-bandwidth",
+            "50MB/s",
+            "--max-concurrency",
+            "2",
+        ]) {
             PoolCommand::Rebalance(args) => {
                 assert_eq!(args.name, "prod");
                 assert!(args.dry_run);
                 assert!(!args.resume);
                 assert_eq!(args.max_moves, Some(5));
+                assert_eq!(args.max_bandwidth, Some(50_000_000));
+                assert_eq!(args.max_concurrency, Some(2));
                 assert_eq!(args.max_bytes, None, "the default applies");
             }
             other => panic!("expected rebalance, got {other:?}"),
@@ -679,57 +939,135 @@ mod tests {
             }
             other => panic!("expected rebalance, got {other:?}"),
         }
-        match pool(&["repair", "prod", "--object", "a/b.bin"]) {
+        match pool(&[
+            "repair",
+            "prod",
+            "--chunk",
+            "ab",
+            "--json",
+            "--max-bandwidth",
+            "1MiB/s",
+        ]) {
             PoolCommand::Repair(args) => {
                 assert!(!args.dry_run);
-                assert_eq!(args.object.as_deref(), Some("a/b.bin"));
+                assert_eq!(args.chunk.as_deref(), Some("ab"));
+                assert!(args.json);
+                assert_eq!(args.max_bandwidth, Some(1024 * 1024));
             }
             other => panic!("expected repair, got {other:?}"),
         }
-        match pool(&["verify", "prod", "--member", "r2", "--json"]) {
+        match pool(&["verify", "prod", "--member", "r2", "--deep", "--json"]) {
             PoolCommand::Verify(args) => {
                 assert_eq!(args.member.as_deref(), Some("r2"));
                 assert!(args.json);
-                assert!(!args.full);
-                assert_eq!(args.sample, None, "the full pass is the default");
+                assert!(args.deep);
+                assert_eq!(args.sample, None);
+                assert_eq!(args.chunk, None);
             }
             other => panic!("expected verify, got {other:?}"),
         }
         assert!(matches!(
-            pool(&["verify", "prod", "--sample", "10"]),
+            pool(&["verify", "prod", "--sample", "10", "--chunk", "abcd"]),
             PoolCommand::Verify(VerifyArgs {
                 sample: Some(10),
-                full: false,
                 ..
             })
         ));
         match pool(&[
+            "gc",
+            "prod",
+            "--dry-run",
+            "--grace",
+            "48",
+            "--max-bytes",
+            "1GiB",
+        ]) {
+            PoolCommand::Gc(args) => {
+                assert!(args.dry_run);
+                assert_eq!(args.grace, Some(48));
+                assert_eq!(args.max_bytes, Some(1 << 30));
+                assert!(!args.json);
+            }
+            other => panic!("expected gc, got {other:?}"),
+        }
+        match pool(&[
+            "snapshot", "create", "prod", "--name", "before", "--file", "a", "--file", "b",
+        ]) {
+            PoolCommand::Snapshot(SnapshotCommand::Create(args)) => {
+                assert_eq!(args.pool, "prod");
+                assert_eq!(args.name.as_deref(), Some("before"));
+                assert_eq!(args.file, vec!["a".to_owned(), "b".to_owned()]);
+            }
+            other => panic!("expected snapshot create, got {other:?}"),
+        }
+        match pool(&["snapshot", "show", "prod", "before", "--json"]) {
+            PoolCommand::Snapshot(SnapshotCommand::Show(args)) => {
+                assert_eq!(args.pool, "prod");
+                assert_eq!(args.id, "before");
+                assert!(args.json);
+            }
+            other => panic!("expected snapshot show, got {other:?}"),
+        }
+        assert!(matches!(
+            pool(&["snapshot", "list", "prod"]),
+            PoolCommand::Snapshot(SnapshotCommand::List(_))
+        ));
+        assert!(matches!(
+            pool(&["snapshot", "delete", "prod", "before"]),
+            PoolCommand::Snapshot(SnapshotCommand::Delete(_))
+        ));
+        match pool(&[
+            "migrate",
+            "prod",
+            "--dry-run",
+            "--max-bytes",
+            "10MiB",
+            "--resume",
+        ]) {
+            PoolCommand::Migrate(args) => {
+                assert_eq!(args.name, "prod");
+                assert!(args.dry_run && args.resume);
+                assert_eq!(args.max_bytes, Some(10 << 20));
+            }
+            other => panic!("expected migrate, got {other:?}"),
+        }
+        match pool(&[
             "import",
             "prod",
             "r2",
-            "--adopt",
-            "--policy",
-            "conflict-area",
+            "--prefix",
+            "media/",
+            "--remove-source",
             "--dry-run",
+            "--json",
         ]) {
             PoolCommand::Import(args) => {
                 assert_eq!(args.pool, "prod");
                 assert_eq!(args.member, "r2");
-                assert!(args.adopt && args.dry_run && !args.copy);
-                assert_eq!(args.policy, "conflict-area");
-                assert!(!args.write_config, "editing the document is opt-in");
+                assert_eq!(args.prefix.as_deref(), Some("media/"));
+                assert!(args.remove_source && args.dry_run && args.json);
             }
             other => panic!("expected import, got {other:?}"),
         }
         assert!(matches!(
-            pool(&["member", "drain", "prod", "aws", "--max-moves", "2"]),
+            pool(&[
+                "member",
+                "drain",
+                "prod",
+                "aws",
+                "--max-moves",
+                "2",
+                "--max-bandwidth",
+                "5MB/s"
+            ]),
             PoolCommand::Member(MemberCommand::Drain(DrainArgs {
                 max_moves: Some(2),
+                max_bandwidth: Some(5_000_000),
                 ..
             }))
         ));
         match pool(&["rebuild-index", "prod"]) {
-            PoolCommand::RebuildIndex(args) => assert_eq!(args.pool, "prod"),
+            PoolCommand::RebuildIndex(args) => assert_eq!(args.name, "prod"),
             other => panic!("expected rebuild-index, got {other:?}"),
         }
         assert_eq!(
@@ -747,18 +1085,6 @@ mod tests {
         }
     }
 
-    /// `--full` and `--sample N` are two answers to one question, and a command
-    /// line that gives both is refused before anything is read.
-    #[test]
-    fn a_sample_and_a_full_pass_do_not_combine() {
-        let error = Cli::try_parse_from([
-            "s3drive", "pool", "verify", "prod", "--sample", "5", "--full",
-        ])
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
-        assert_eq!(error.exit_code(), 2);
-    }
-
     /// A byte figure a person mistyped is a usage error (2), the same as any
     /// other argument clap cannot read.
     #[test]
@@ -774,6 +1100,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_mistyped_bandwidth_rate_is_a_usage_error() {
+        let error_rate = Cli::try_parse_from([
+            "s3drive",
+            "pool",
+            "rebalance",
+            "prod",
+            "--max-bandwidth",
+            "fast",
+        ])
+        .unwrap_err();
+        assert_eq!(error_rate.kind(), ErrorKind::ValueValidation);
+        assert_eq!(error_rate.exit_code(), 2);
+        let zero = Cli::try_parse_from(["s3drive", "pool", "gc", "prod", "--max-bytes", "lots"])
+            .unwrap_err();
+        assert_eq!(zero.kind(), ErrorKind::ValueValidation);
     }
 
     #[test]

@@ -25,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 rusqlite = { workspace = true }
+s3drive-analytics = { path = "../s3drive-analytics" }
 s3drive-cache = { path = "../s3drive-cache" }
 s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-catalog = { path = "../s3drive-catalog" }
