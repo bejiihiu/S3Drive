@@ -385,6 +385,7 @@ jobs:
             --test provider_it_objects \
             --test provider_it_listing \
             --test provider_it_multipart \
+            --test provider_it_federation \
             -- --nocapture | tee "$RUNNER_TEMP/provider-it.log"
 
       # A green skip is not a green suite, and "the suite ran" is a claim this
@@ -400,9 +401,12 @@ jobs:
             echo "::error::the suite skipped for lack of an endpoint, so nothing was verified"
             exit 1
           fi
-          if grep -q '^SKIP ' "$log"; then
+          # The mounted-volume row cannot run on this runner (it needs WinFsp), so
+          # exactly that one skip is expected and every other skip is a failure.
+          unexpected=$(grep '^SKIP ' "$log" | grep -v '^SKIP fed_live\[row=6\]' || true)
+          if [ -n "$unexpected" ]; then
             echo "::error::a scenario skipped on an endpoint that is expected to support it:"
-            grep '^SKIP ' "$log"
+            echo "$unexpected"
             exit 1
           fi
           if ! grep -q 'PROBE \[provider=seaweedfs' "$log"; then
@@ -411,8 +415,8 @@ jobs:
           fi
           passed=$(awk -F'[ ;]+' '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")
           echo "live scenarios passed: $passed"
-          if [ "$passed" -lt 18 ]; then
-            echo "::error::expected at least 18 live scenarios, saw $passed"
+          if [ "$passed" -lt 24 ]; then
+            echo "::error::expected at least 24 live scenarios, saw $passed"
             exit 1
           fi
 
