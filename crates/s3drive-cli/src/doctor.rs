@@ -267,6 +267,24 @@ fn capabilities_check(name: &str, mount: &MountConfig) -> Check {
     let label = format!("capabilities ({name})");
     let profile = &mount.capabilities;
     if !profile.is_unproven() {
+        // a guarded delete is its own axis: garbage collection, piece moves and
+        // releasing an exclusive lock all send If-Match on DeleteObject
+        if mount.consistency != s3drive_config::ConsistencyMode::Readonly
+            && profile.conditional_delete != s3drive_config::CapabilityState::Confirmed
+        {
+            return Check::warn(
+                label,
+                format!(
+                    "conditional writes {}: a commit can be guarded, but conditional delete is {}: \
+                     guarded deletes (garbage collection, piece moves, releasing an exclusive lock) \
+                     are refused on this endpoint. Run `s3drive probe --mount {name} --write` to \
+                     measure the delete condition, or set `capabilities.conditional_delete = \
+                     \"confirmed\"` there once it is proven",
+                    profile.conditional_writes.as_str(),
+                    profile.conditional_delete.as_str(),
+                ),
+            );
+        }
         return Check::pass(
             label,
             format!(

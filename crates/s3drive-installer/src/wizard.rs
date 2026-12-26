@@ -579,6 +579,7 @@ impl<'a> Wizard<'a> {
         };
         match self.ctx.probe.probe(&question) {
             Ok(answer) => {
+                let conditional_delete = answer.capabilities.conditional_delete;
                 plan.capabilities = answer.capabilities.clone();
                 let confirms = answer.confirms_writes();
                 if !confirms {
@@ -600,6 +601,19 @@ impl<'a> Wizard<'a> {
                                 .to_owned(),
                         );
                     }
+                }
+                // a guarded delete is a separate axis from the put conditions:
+                // the install still works, but the exclusive lock's release (and
+                // garbage collection on a pool member) is refused without it
+                if confirms && conditional_delete != s3drive_config::CapabilityState::Confirmed {
+                    body.push(format!(
+                        "Conditional delete is {}: releasing an exclusive lock (or garbage \
+                         collection on a pool member) is refused until `s3drive probe --mount {} \
+                         --write` confirms it, or `conditional_delete = \"confirmed\"` is set \
+                         once it is proven.",
+                        conditional_delete.as_str(),
+                        plan.mount_name
+                    ));
                 }
                 self.terminal
                     .draw(&frame(&self.theme, "Endpoint check", &body, &[]))?;
@@ -1199,6 +1213,47 @@ mod tests {
             terminal.drawn_text().contains("conditional create"),
             "{}",
             terminal.drawn_text()
+        );
+        let _ = std::fs::remove_dir_all(layout.data_dir());
+    }
+
+    #[test]
+    fn the_endpoint_check_notes_an_unconfirmed_conditional_delete_without_blocking() {
+        let (_dir, layout, source) = temp_layout("wizard-cdel");
+        let host = Arc::new(FakeHost::new());
+        let probe = Arc::new(FakeProber::confirming());
+        let ctx = context_with_probe(&layout, &source, &host, false, Arc::clone(&probe));
+        let cache_text = layout.default_cache_dir().display().to_string();
+        let mut answers: Vec<&str> = ANSWERS.to_vec();
+        answers[6] = &cache_text;
+        answers.push("AKIAEXAMPLE");
+        answers.push("secret-value");
+        let mut terminal = write_lines(false, &answers);
+
+        let mut wizard = Wizard::new(&mut terminal, &ctx, true);
+        let report = wizard.run(Some(Scenario::Install)).unwrap();
+        assert!(
+            report.all_ok(),
+            "an unconfirmed delete does not block the install: {}",
+            report.render()
+        );
+        let config = s3drive_config::Config::load(&layout.config()).unwrap();
+        let profile = &config.mounts["default"].capabilities;
+        assert!(!profile.is_unproven(), "the volume can save");
+        assert_eq!(
+            profile.conditional_delete,
+            s3drive_config::CapabilityState::Unknown,
+            "the read-side probe did not ask the delete question"
+        );
+        let drawn = terminal.drawn_text();
+        assert!(drawn.contains("Conditional delete is unknown"), "{drawn}");
+        assert!(
+            drawn.contains("s3drive probe --mount default --write"),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains("conditional delete unknown"),
+            "the provider line shows the real value: {drawn}"
         );
         let _ = std::fs::remove_dir_all(layout.data_dir());
     }

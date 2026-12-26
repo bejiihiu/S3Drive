@@ -953,6 +953,12 @@ pub(crate) fn open_store(
         provider::capabilities(&mount.capabilities),
         mount.retry.to_policy(),
     );
+    // conditional deletes are a separate axis from the put conditions: only an
+    // explicit answer in the document overrides the adapter default (Amazon S3
+    // confirmed, every other endpoint unknown until probed)
+    if let Some(support) = provider::conditional_delete(&mount.capabilities) {
+        builder = builder.with_conditional_delete(support);
+    }
     if mount.use_installer_credentials {
         // the keys the install wrote; a missing file is an error, never a
         // silent fall back to the SDK chain -- that would sign as a different

@@ -270,6 +270,17 @@ mod tests {
     }
 
     #[test]
+    fn only_conditional_delete_does_not_make_a_profile_proven() {
+        // the delete axis guards garbage collection and lock release, not a
+        // commit: a profile that states only that still mounts read-only
+        let profile = CapabilitiesConfig {
+            conditional_delete: CapabilityState::Confirmed,
+            ..CapabilitiesConfig::default()
+        };
+        assert!(profile.is_unproven());
+    }
+
+    #[test]
     fn only_the_put_answer_decides_whether_a_profile_is_unproven() {
         // `unproven` guards the sentence "the volume will mount and refuse to
         // write", and what refuses a write is conditional_writes alone. every

@@ -441,16 +441,20 @@ pub(crate) fn probe(
             bucket: pool.members[index].bucket.clone(),
             prefix: pool.members[index].prefix.clone(),
             credentials,
-            // a member probe measures the read side: a capability check that
-            // writes megabytes into a member nobody asked to fill is not this
-            write: false,
+            // without --write a member probe measures the read side only: a
+            // checksum/multipart/conditional-delete pass writes megabytes into a
+            // member nobody asked to fill
+            write: args.write,
         };
         match prober(&request) {
             Ok(report) => {
                 let mut profile = crate::probe::profile(&report);
-                // the probe has nothing to say about conditional deletes; keep
-                // whatever the operator already confirmed (or denied) there
-                profile.conditional_delete = pool.members[index].capabilities.conditional_delete;
+                // a read-only probe has nothing to say about conditional deletes;
+                // keep whatever the operator already confirmed (or denied) there
+                if report.conditional_delete == s3drive_provider_s3::probe::ProbeState::Unknown {
+                    profile.conditional_delete =
+                        pool.members[index].capabilities.conditional_delete;
+                }
                 lines.push_str(&format!("{id}: measured {}\n", verdict(&report)));
                 pool.members[index].capabilities = profile;
                 measured += 1;
@@ -505,19 +509,25 @@ pub(crate) fn probe(
 
 /// One sentence per member about what its endpoint answered.
 fn verdict(report: &s3drive_provider_s3::probe::ProbeReport) -> String {
+    use s3drive_provider_s3::probe::ProbeState;
     let writes = match report.conditional_writes {
-        s3drive_provider_s3::probe::ProbeState::Confirmed => "conditional writes confirmed",
-        s3drive_provider_s3::probe::ProbeState::Unavailable => {
+        ProbeState::Confirmed => "conditional writes confirmed",
+        ProbeState::Unavailable => {
             "conditional writes unavailable: this member can hold copies but will take none"
         }
-        s3drive_provider_s3::probe::ProbeState::Unknown => "conditional writes not answered",
+        ProbeState::Unknown => "conditional writes not answered",
     };
     let multipart = match report.multipart {
-        s3drive_provider_s3::probe::ProbeState::Confirmed => "multipart confirmed",
-        s3drive_provider_s3::probe::ProbeState::Unavailable => "multipart unavailable",
-        s3drive_provider_s3::probe::ProbeState::Unknown => "multipart not answered",
+        ProbeState::Confirmed => "multipart confirmed",
+        ProbeState::Unavailable => "multipart unavailable",
+        ProbeState::Unknown => "multipart not answered",
     };
-    format!("{writes}, {multipart}")
+    let deletes = match report.conditional_delete {
+        ProbeState::Confirmed => ", conditional delete confirmed",
+        ProbeState::Unavailable => ", conditional delete unavailable",
+        ProbeState::Unknown => "",
+    };
+    format!("{writes}, {multipart}{deletes}")
 }
 
 /// The member's keys, when the document points at a sealed file.

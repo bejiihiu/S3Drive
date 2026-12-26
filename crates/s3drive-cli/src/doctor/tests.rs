@@ -17,6 +17,7 @@ namespace = "native"
 
 [mounts.production.capabilities]
 conditional_writes = "confirmed"
+conditional_delete = "confirmed"
 "#;
 
 /// The same mount with nobody having probed it.
@@ -157,6 +158,47 @@ fn an_unproven_profile_is_a_warning_with_the_recipe() {
             .contains("s3drive probe --mount production --write"),
         "{check:?}"
     );
+}
+
+#[test]
+fn an_unconfirmed_conditional_delete_is_a_warning_with_the_recipe() {
+    let (_dir, path) = temp_config(
+        "no-cdel",
+        "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         drive_letter = \"S:\"\nnamespace = \"native\"\n\
+         [mounts.production.capabilities]\nconditional_writes = \"confirmed\"\n",
+    );
+    let report = run(
+        &path,
+        &probes(&free_letters, &reachable, &untouched, no_pool_dir()),
+    );
+    assert!(report.all_ok(), "{}", report.render());
+    assert_eq!(report.warnings(), 1, "{}", report.render());
+    let check = check_named(&report, "capabilities");
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(
+        check.detail.contains("conditional delete is unknown"),
+        "{check:?}"
+    );
+    assert!(
+        check
+            .detail
+            .contains("s3drive probe --mount production --write"),
+        "{check:?}"
+    );
+
+    // a read-only mount never sends a guarded delete, so it is not warned about
+    let (_ro_dir, ro_path) = temp_config(
+        "no-cdel-readonly",
+        "[mounts.production]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\n\
+         drive_letter = \"S:\"\nnamespace = \"native\"\nconsistency = \"readonly\"\n\
+         [mounts.production.capabilities]\nconditional_writes = \"confirmed\"\n",
+    );
+    let report = run(
+        &ro_path,
+        &probes(&free_letters, &reachable, &untouched, no_pool_dir()),
+    );
+    assert_eq!(report.warnings(), 0, "{}", report.render());
 }
 
 #[test]
@@ -488,9 +530,11 @@ fn pool_doc(protection: &str) -> String {
          [[pool.members]]\nid = \"aws\"\nprovider = \"s3\"\nendpoint = \"https://aws.example.com\"\n\
          bucket = \"aws-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = true\n\
          [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n\
+         conditional_delete = \"confirmed\"\n\
          [[pool.members]]\nid = \"r2\"\nprovider = \"r2\"\nendpoint = \"https://r2.example.com\"\n\
          bucket = \"r2-bucket\"\ncapacity_limit = \"100GiB\"\nuse_installer_credentials = false\n\
-         [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n"
+         [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n\
+         conditional_delete = \"confirmed\"\n"
     )
 }
 
@@ -565,13 +609,14 @@ fn a_healthy_pool_passes_every_chunk_check() {
     );
     assert!(report.all_ok(), "{}", report.render());
     assert_eq!(report.warnings(), 0, "{}", report.render());
-    // version, config, then the ten pool checks (the document has no mounts)
-    assert_eq!(report.checks.len(), 12, "{}", report.render());
+    // version, config, then the eleven pool checks (the document has no mounts)
+    assert_eq!(report.checks.len(), 13, "{}", report.render());
     for prefix in [
         "pool catalog",
         "pool registry",
         "pool control key",
         "pool control writes",
+        "pool conditional delete",
         "pool domains",
         "pool journal",
         "pool gc",
@@ -674,6 +719,31 @@ fn an_unconfirmed_control_write_fails_with_the_probe_recipe() {
         "{check:?}"
     );
     assert!(check.detail.contains("unknown"), "{check:?}");
+}
+
+#[test]
+fn an_unconfirmed_pool_conditional_delete_warns_with_the_recipe() {
+    let config = Config::from_toml_str(&pool_doc("single")).expect("the document loads");
+    let mut pool = config.pool.clone().unwrap();
+    pool.members[1].capabilities.conditional_delete = s3drive_config::CapabilityState::Unknown;
+    let data = PathBuf::from(".");
+    let checks = pool::checks(&pool, &data, NOW, &no_legacy(&config, &pool, &data));
+    let check = checks
+        .iter()
+        .find(|check| check.name.starts_with("pool conditional delete"))
+        .unwrap();
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("r2 (unknown)"), "{check:?}");
+    assert!(
+        check
+            .detail
+            .contains("s3drive pool member probe prod r2 --write"),
+        "{check:?}"
+    );
+    assert!(
+        check.detail.contains("--conditional-delete confirmed"),
+        "{check:?}"
+    );
 }
 
 #[test]
