@@ -125,13 +125,26 @@ async fn source() -> Source {
                 piece_upsert(
                     tx,
                     NewPiece {
-                        chunk_id,
+                        chunk_id: chunk_id.clone(),
                         piece_index: 0,
                         role: s3drive_catalog::pool::model::PieceRole::Primary,
                         member_id: "m1".to_owned(),
-                        physical_key: format!("s3drive/chunks/r/00/{}", chunk_id_hex()),
-                        key_digest: "kd1".to_owned(),
-                        endpoint_fingerprint: "fp1".to_owned(),
+                        physical_key: s3drive_catalog::pool::model::canonical_piece_key(
+                            &chunk_id, None,
+                        )
+                        .unwrap(),
+                        key_digest: s3drive_pool::piece_key_digest(
+                            "",
+                            "restore-pool",
+                            chunk_id.as_str(),
+                            None,
+                        ),
+                        endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                            "m1",
+                            "http://m1",
+                            "b1",
+                            "",
+                        ),
                         checksum,
                         member_etag: Some("\"e1\"".to_owned()),
                         member_size: Some(CONTENT.len() as u64),

@@ -47,6 +47,12 @@ fn chunk_hex(tag: char) -> String {
     std::iter::repeat_n(nibble, 64).collect()
 }
 
+/// The canonical physical key of a raw chunk: `s3drive/chunks/r/<2>/<hex>`.
+fn raw_key(chunk: &CatalogChunkId) -> String {
+    let hex = chunk.as_str();
+    format!("s3drive/chunks/r/{}/{}", &hex[..2], hex)
+}
+
 fn checksum_of(content: &[u8]) -> (CatalogChecksum, [u8; 32]) {
     use sha2::{Digest as _, Sha256};
     let digest: [u8; 32] = Sha256::digest(content).into();
@@ -152,8 +158,13 @@ impl World {
             role: PieceRole::Primary,
             member_id: member.to_owned(),
             physical_key: physical.to_owned(),
-            key_digest: "kd1".to_owned(),
-            endpoint_fingerprint: "fp1".to_owned(),
+            key_digest: s3drive_pool::piece_key_digest("", "recovery-pool", chunk.as_str(), None),
+            endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                member,
+                &format!("http://{member}"),
+                &format!("b-{member}"),
+                "",
+            ),
             checksum: checksum.clone(),
             member_etag: etag.map(str::to_owned),
             member_size: Some(size),
@@ -448,10 +459,10 @@ fn open_txn_for(
 async fn write_piece_adopts_existing_bytes_and_second_pass_is_idempotent() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('a', CONTENT, true);
-    let physical = "s3drive/chunks/r/00/aaaa";
-    let etag = w.m1.put_external(physical, CONTENT);
+    let physical = raw_key(&chunk);
+    let etag = w.m1.put_external(physical.as_str(), CONTENT);
     let seq = w.begin_intent(
-        write_intent(&chunk, &checksum, CONTENT.len() as u64, "m1", physical),
+        write_intent(&chunk, &checksum, CONTENT.len() as u64, "m1", &physical),
         Some("m1"),
     );
     w.age_intent(seq, NOW - 120_000);
@@ -591,15 +602,15 @@ async fn write_piece_unreachable_member_stays_pending() {
 async fn future_stamp_is_stale_and_live_intent_is_skipped() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('d', CONTENT, true);
-    let future_physical = "s3drive/chunks/r/00/dddd";
-    w.m1.put_external(future_physical, CONTENT);
+    let future_physical = raw_key(&chunk);
+    w.m1.put_external(future_physical.as_str(), CONTENT);
     let future = w.begin_intent(
         write_intent(
             &chunk,
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            future_physical,
+            &future_physical,
         ),
         None,
     );
@@ -633,15 +644,15 @@ async fn future_stamp_is_stale_and_live_intent_is_skipped() {
 async fn move_piece_finishes_swap_and_deletes_source_under_its_etag() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('e', CONTENT, true);
-    let src = "s3drive/chunks/r/00/eeee";
-    let dst = "s3drive/chunks/r/00/eeef";
-    let src_etag = w.m1.put_external(src, CONTENT);
-    let dst_etag = w.m2.put_external(dst, CONTENT);
+    let src = raw_key(&chunk);
+    let dst = raw_key(&chunk);
+    let src_etag = w.m1.put_external(src.as_str(), CONTENT);
+    let dst_etag = w.m2.put_external(dst.as_str(), CONTENT);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        src,
+        &src,
         Some(&src_etag),
         CONTENT.len() as u64,
     );
@@ -651,10 +662,10 @@ async fn move_piece_finishes_swap_and_deletes_source_under_its_etag() {
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            src,
+            &src,
             &src_etag,
             "m2",
-            dst,
+            &dst,
         ),
         Some("m2"),
     );
@@ -674,8 +685,8 @@ async fn move_piece_finishes_swap_and_deletes_source_under_its_etag() {
     assert_eq!(pieces.len(), 1);
     assert_eq!(pieces[0].member_id, "m2");
     assert_eq!(pieces[0].member_etag.as_deref(), Some(dst_etag.as_str()));
-    assert!(w.m1.object(src).is_none(), "source deleted under its etag");
-    assert!(w.m2.object(dst).is_some());
+    assert!(w.m1.object(&src).is_none(), "source deleted under its etag");
+    assert!(w.m2.object(&dst).is_some());
     assert_eq!(w.reservations(), 0);
 }
 
@@ -683,13 +694,13 @@ async fn move_piece_finishes_swap_and_deletes_source_under_its_etag() {
 async fn move_piece_absent_destination_rolls_back_and_etag_mismatch_flags() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('f', CONTENT, true);
-    let src = "s3drive/chunks/r/00/ffff";
-    let src_etag = w.m1.put_external(src, CONTENT);
+    let src = raw_key(&chunk);
+    let src_etag = w.m1.put_external(&src, CONTENT);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        src,
+        &src,
         Some(&src_etag),
         CONTENT.len() as u64,
     );
@@ -700,7 +711,7 @@ async fn move_piece_absent_destination_rolls_back_and_etag_mismatch_flags() {
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            src,
+            &src,
             &src_etag,
             "m2",
             "s3drive/chunks/r/00/fff0",
@@ -744,7 +755,7 @@ async fn move_piece_absent_destination_rolls_back_and_etag_mismatch_flags() {
     };
     assert_eq!(by_seq(absent).outcome, IntentRecoveryOutcome::RolledBack);
     assert_eq!(by_seq(moved_seq).outcome, IntentRecoveryOutcome::Flagged);
-    assert!(w.m1.object(src).is_some(), "source untouched on rollback");
+    assert!(w.m1.object(&src).is_some(), "source untouched on rollback");
     assert!(
         w.m1.object(moved_src).is_some(),
         "moved-etag source never deleted"
@@ -757,16 +768,16 @@ async fn move_piece_absent_destination_rolls_back_and_etag_mismatch_flags() {
 async fn move_piece_source_gone_adopts_destination_and_offline_source_left_pending() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('g', CONTENT, true);
-    let src = "s3drive/chunks/r/00/gggg";
-    let src_etag = w.m1.put_external(src, CONTENT);
-    w.m1.remove(src);
-    let dst = "s3drive/chunks/r/00/gggh";
-    w.m2.put_external(dst, CONTENT);
+    let src = raw_key(&chunk);
+    let src_etag = w.m1.put_external(&src, CONTENT);
+    w.m1.remove(&src);
+    let dst = raw_key(&chunk);
+    w.m2.put_external(&dst, CONTENT);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        src,
+        &src,
         Some(&src_etag),
         CONTENT.len() as u64,
     );
@@ -776,10 +787,10 @@ async fn move_piece_source_gone_adopts_destination_and_offline_source_left_pendi
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            src,
+            &src,
             &src_etag,
             "m2",
-            dst,
+            &dst,
         ),
         Some("m2"),
     );
@@ -800,27 +811,27 @@ async fn move_piece_source_gone_adopts_destination_and_offline_source_left_pendi
 
     // offline source: destination matches, source member not registered
     let (chunk2, checksum2) = w.insert_chunk('o', CONTENT, true);
-    let offline_src = "s3drive/chunks/r/00/gggi";
+    let offline_src = raw_key(&chunk2);
     w.insert_piece(
         &chunk2,
         &checksum2,
         "m1",
-        offline_src,
+        &offline_src,
         Some("\"e-off\""),
         CONTENT.len() as u64,
     );
-    let offline_dst = "s3drive/chunks/r/00/gggj";
-    w.m2.put_external(offline_dst, CONTENT);
+    let offline_dst = raw_key(&chunk2);
+    w.m2.put_external(&offline_dst, CONTENT);
     let seq = w.begin_intent(
         move_intent(
             &chunk2,
             &checksum2,
             CONTENT.len() as u64,
             "m3",
-            offline_src,
+            &offline_src,
             "\"e-off\"",
             "m2",
-            offline_dst,
+            &offline_dst,
         ),
         Some("m2"),
     );
@@ -843,12 +854,12 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('h', CONTENT, true);
     // source already gone from the member -> the row delete commits
-    let gone = "s3drive/chunks/r/00/hhhh";
+    let gone = raw_key(&chunk);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        gone,
+        &gone,
         Some("\"e-g\""),
         CONTENT.len() as u64,
     );
@@ -858,7 +869,7 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            gone,
+            &gone,
             "\"e-g\"",
         ),
         None,
@@ -880,18 +891,25 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
 
     // matching etag -> conditional delete runs and the row goes
     let (chunk2, checksum2) = w.insert_chunk('i', CONTENT, true);
-    let live = "s3drive/chunks/r/00/iiii";
-    let etag = w.m1.put_external(live, CONTENT);
+    let live = raw_key(&chunk2);
+    let etag = w.m1.put_external(&live, CONTENT);
     w.insert_piece(
         &chunk2,
         &checksum2,
         "m1",
-        live,
+        &live,
         Some(&etag),
         CONTENT.len() as u64,
     );
     let seq = w.begin_intent(
-        delete_intent(&chunk2, &checksum2, CONTENT.len() as u64, "m1", live, &etag),
+        delete_intent(
+            &chunk2,
+            &checksum2,
+            CONTENT.len() as u64,
+            "m1",
+            &live,
+            &etag,
+        ),
         None,
     );
     w.age_intent(seq, NOW - 120_000);
@@ -900,7 +918,7 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
         .await
         .unwrap();
     assert_eq!(report.intents[0].outcome, IntentRecoveryOutcome::Settled);
-    assert!(w.m1.object(live).is_none());
+    assert!(w.m1.object(&live).is_none());
     assert!(
         w.catalog
             .read(|conn| pieces_of_chunk(conn, &chunk2))
@@ -910,14 +928,14 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
 
     // moved etag -> flagged, object and row stay
     let (chunk3, checksum3) = w.insert_chunk('j', CONTENT, true);
-    let moved = "s3drive/chunks/r/00/jjjj";
-    let old_etag = w.m1.put_external(moved, CONTENT);
-    w.m1.put_external(moved, CONTENT);
+    let moved = raw_key(&chunk3);
+    let old_etag = w.m1.put_external(&moved, CONTENT);
+    w.m1.put_external(&moved, CONTENT);
     w.insert_piece(
         &chunk3,
         &checksum3,
         "m1",
-        moved,
+        &moved,
         Some(&old_etag),
         CONTENT.len() as u64,
     );
@@ -927,7 +945,7 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
             &checksum3,
             CONTENT.len() as u64,
             "m1",
-            moved,
+            &moved,
             &old_etag,
         ),
         None,
@@ -940,7 +958,7 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
     assert_eq!(report.intents[0].outcome, IntentRecoveryOutcome::Flagged);
     assert_eq!(w.intent(seq).state, PieceIntentState::Failed);
     assert!(
-        w.m1.object(moved).is_some(),
+        w.m1.object(&moved).is_some(),
         "foreign etag is never deleted"
     );
     assert_eq!(
@@ -956,13 +974,13 @@ async fn delete_piece_absents_source_confirms_delete_and_etag_mismatch_never_del
 async fn delete_piece_offline_member_left_pending() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('k', CONTENT, true);
-    let physical = "s3drive/chunks/r/00/kkkk";
-    let etag = w.m1.put_external(physical, CONTENT);
+    let physical = raw_key(&chunk);
+    let etag = w.m1.put_external(&physical, CONTENT);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        physical,
+        &physical,
         Some(&etag),
         CONTENT.len() as u64,
     );
@@ -972,7 +990,7 @@ async fn delete_piece_offline_member_left_pending() {
             &checksum,
             CONTENT.len() as u64,
             "m1",
-            physical,
+            &physical,
             &etag,
         ),
         None,
@@ -987,7 +1005,7 @@ async fn delete_piece_offline_member_left_pending() {
         IntentRecoveryOutcome::LeftPending
     );
     assert_eq!(w.intent(seq).state, PieceIntentState::Pending);
-    assert!(w.m1.object(physical).is_some());
+    assert!(w.m1.object(&physical).is_some());
 }
 
 #[tokio::test]
@@ -1209,13 +1227,13 @@ async fn multipart_with_open_upload_is_left_for_fs() {
 async fn commit_head_ours_rolls_forward_and_settles_control_and_journal() {
     let mut w = World::new();
     let (chunk, checksum) = w.insert_chunk('n', CONTENT, true);
-    let physical = "s3drive/chunks/r/00/nnnn";
-    let etag1 = w.m1.put_external(physical, CONTENT);
+    let physical = raw_key(&chunk);
+    let etag1 = w.m1.put_external(&physical, CONTENT);
     w.insert_piece(
         &chunk,
         &checksum,
         "m1",
-        physical,
+        &physical,
         Some(&etag1),
         CONTENT.len() as u64,
     );

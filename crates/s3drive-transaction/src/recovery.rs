@@ -71,8 +71,10 @@ pub struct RecoveryOptions {
     pub stale_before_ms: u64,
     /// Member adapters by member id.
     pub members: BTreeMap<String, Arc<dyn ObjectStore>>,
-    /// Optional endpoint fingerprints by member id; recovered piece rows carry
-    /// `recovered` when a member has no entry here.
+    /// Optional endpoint fingerprints by member id. When a member has no entry
+    /// here, recovery derives the fingerprint from the member's catalog row
+    /// (id, endpoint, bucket, prefix); the key digest is always derived from
+    /// the member prefix, the pool name, the chunk and the shard.
     pub fingerprints: BTreeMap<String, String>,
     /// How many open piece intents one pass visits.
     pub max_intents: usize,
@@ -131,13 +133,6 @@ impl RecoveryOptions {
 
     pub(crate) fn member(&self, id: &str) -> Option<&Arc<dyn ObjectStore>> {
         self.members.get(id)
-    }
-
-    pub(crate) fn fingerprint(&self, member: &str) -> String {
-        self.fingerprints
-            .get(member)
-            .cloned()
-            .unwrap_or_else(|| "recovered".to_owned())
     }
 
     pub(crate) fn now_i64(&self) -> Result<i64, TxnError> {

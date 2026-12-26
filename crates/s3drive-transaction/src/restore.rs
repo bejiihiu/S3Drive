@@ -140,9 +140,11 @@ pub struct RestoreReport {
 ///
 /// A catalog read/validation refusal or a body that does not hold together.
 pub fn catalog_snapshot_body(catalog: &PoolCatalog) -> Result<Vec<u8>, TxnError> {
+    let pool_name = catalog.pool_state()?.name;
     let bytes = wire::build_body(catalog)?;
     let body = wire::parse_body(&bytes)?;
     wire::validate_body(&body)?;
+    wire::validate_piece_provenance(&body, &pool_name)?;
     Ok(bytes)
 }
 
@@ -190,6 +192,7 @@ pub async fn restore(
     }
     let body = wire::parse_body(&snapshot.body)?;
     wire::validate_body(&body)?;
+    wire::validate_piece_provenance(&body, &opts.pool_name)?;
     let prepared = prepare_records(snapshot, &reading.records, plane, &cancel).await?;
 
     // validate + replay + cross-check in memory before touching the target

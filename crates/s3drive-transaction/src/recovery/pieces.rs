@@ -6,11 +6,11 @@
 //! recorded at intent time, and an intent without that etag is refused by the
 //! catalog before it can reach this code.
 
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension as _, Transaction};
 use s3drive_catalog::pool::journal::{IntentOutcome, finish_piece_intent, piece_intent_at};
 use s3drive_catalog::pool::ledger::release_for_piece;
 use s3drive_catalog::pool::model::{
-    ChunkRow, PieceIntentRow, PieceIntentState, PieceOp, PieceRole, PieceState,
+    ChunkEncoding, ChunkRow, PieceIntentRow, PieceIntentState, PieceOp, PieceRole, PieceState,
 };
 use s3drive_catalog::pool::{
     NewPiece, PieceSwap, PoolCatalog, chunk_get, piece_delete_confirmed, piece_swap_member,
@@ -476,14 +476,30 @@ fn settle_piece(
         });
     };
     let rows = pieces_of_chunk(tx, &row.chunk_id)?;
-    let Some(role) = role_for(&chunk, &rows, row.piece_index, member) else {
-        release_for_piece(tx, &row.chunk_id, row.piece_index, member)?;
-        let changed = settle_failed(tx, row, now)?;
-        return Ok(Applied {
-            outcome: IntentRecoveryOutcome::Flagged,
-            note: format!("piece slot {} is already held", row.piece_index),
-            changes: u32::from(changed),
-        });
+    let role = match role_for(&chunk, &rows, row.piece_index, member) {
+        Some(role) => role,
+        None => {
+            release_for_piece(tx, &row.chunk_id, row.piece_index, member)?;
+            let changed = settle_failed(tx, row, now)?;
+            return Ok(Applied {
+                outcome: IntentRecoveryOutcome::Flagged,
+                note: format!("piece slot {} is already held", row.piece_index),
+                changes: u32::from(changed),
+            });
+        }
+    };
+    let provenance = match derived_provenance(tx, &chunk, row.piece_index, member, opts) {
+        Ok(provenance) => provenance,
+        Err(error @ TxnError::Chunks(s3drive_catalog::pool::ChunksError::UnknownMember(_))) => {
+            release_for_piece(tx, &row.chunk_id, row.piece_index, member)?;
+            let changed = settle_failed(tx, row, now)?;
+            return Ok(Applied {
+                outcome: IntentRecoveryOutcome::Flagged,
+                note: format!("piece row refused: {error}"),
+                changes: u32::from(changed),
+            });
+        }
+        Err(error) => return Err(error),
     };
     let piece = NewPiece {
         chunk_id: row.chunk_id.clone(),
@@ -491,8 +507,8 @@ fn settle_piece(
         role,
         member_id: member.to_owned(),
         physical_key: physical.to_owned(),
-        key_digest: key_digest(member, physical, row.piece_index),
-        endpoint_fingerprint: opts.fingerprint(member),
+        key_digest: provenance.key_digest,
+        endpoint_fingerprint: provenance.endpoint_fingerprint,
         checksum: row.checksum.clone(),
         member_etag: etag,
         member_size: Some(size),
@@ -502,8 +518,12 @@ fn settle_piece(
     };
     match piece_upsert(tx, piece) {
         Ok(()) => {}
-        Err(error @ s3drive_catalog::pool::ChunksError::PieceExists { .. })
-        | Err(error @ s3drive_catalog::pool::ChunksError::InvalidPiece { .. }) => {
+        Err(
+            error @ (s3drive_catalog::pool::ChunksError::PieceExists { .. }
+            | s3drive_catalog::pool::ChunksError::InvalidPiece { .. }
+            | s3drive_catalog::pool::ChunksError::InvalidProvenance { .. }
+            | s3drive_catalog::pool::ChunksError::UnknownMember(_)),
+        ) => {
             release_for_piece(tx, &row.chunk_id, row.piece_index, member)?;
             let changed = settle_failed(tx, row, now)?;
             return Ok(Applied {
@@ -559,6 +579,19 @@ fn settle_move(
         .iter()
         .find(|piece| piece.piece_index == row.piece_index && piece.member_id == src_member)
         .cloned();
+    let provenance = match derived_provenance(tx, &chunk, row.piece_index, dst_member, opts) {
+        Ok(provenance) => provenance,
+        Err(error @ TxnError::Chunks(s3drive_catalog::pool::ChunksError::UnknownMember(_))) => {
+            release_for_piece(tx, &row.chunk_id, row.piece_index, dst_member)?;
+            let changed = settle_failed(tx, row, now)?;
+            return Ok(Applied {
+                outcome: IntentRecoveryOutcome::Flagged,
+                note: format!("piece row refused: {error}"),
+                changes: u32::from(changed),
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let swap_result = if let Some(source) = source_row {
         let swap = PieceSwap {
             chunk_id: row.chunk_id.clone(),
@@ -566,8 +599,8 @@ fn settle_move(
             from_member: src_member.to_owned(),
             to_member: dst_member.to_owned(),
             physical_key: dst_physical.to_owned(),
-            key_digest: key_digest(dst_member, dst_physical, row.piece_index),
-            endpoint_fingerprint: opts.fingerprint(dst_member),
+            key_digest: provenance.key_digest,
+            endpoint_fingerprint: provenance.endpoint_fingerprint,
             checksum: row.checksum.clone(),
             member_etag: dst_etag,
             member_size: Some(dst_size),
@@ -591,8 +624,8 @@ fn settle_move(
             role,
             member_id: dst_member.to_owned(),
             physical_key: dst_physical.to_owned(),
-            key_digest: key_digest(dst_member, dst_physical, row.piece_index),
-            endpoint_fingerprint: opts.fingerprint(dst_member),
+            key_digest: provenance.key_digest,
+            endpoint_fingerprint: provenance.endpoint_fingerprint,
             checksum: row.checksum.clone(),
             member_etag: dst_etag,
             member_size: Some(dst_size),
@@ -611,6 +644,8 @@ fn settle_move(
             error,
             s3drive_catalog::pool::ChunksError::PieceExists { .. }
                 | s3drive_catalog::pool::ChunksError::InvalidPiece { .. }
+                | s3drive_catalog::pool::ChunksError::InvalidProvenance { .. }
+                | s3drive_catalog::pool::ChunksError::UnknownMember(_)
                 | s3drive_catalog::pool::ChunksError::ChunkNotFound(_)
                 | s3drive_catalog::pool::ChunksError::PieceNotFound { .. }
         ) {
@@ -846,20 +881,60 @@ fn role_for(
     }
 }
 
-/// A deterministic digest placeholder for recovered rows until the writer's
-/// derivation is the single source; catalog only requires a usable key here.
-fn key_digest(member: &str, physical: &str, piece_index: u8) -> String {
-    let input = format!("{member}|{physical}|{piece_index}");
-    let digest: [u8; 32] = {
-        use sha2::{Digest as _, Sha256};
-        Sha256::digest(input.as_bytes()).into()
+/// The canonical provenance a recovered piece row has to carry: the key digest
+/// derives from the member prefix, pool name, chunk and shard; the endpoint
+/// fingerprint comes from the options when the caller supplied one and is
+/// otherwise derived from the member's catalog row.
+struct Provenance {
+    key_digest: String,
+    endpoint_fingerprint: String,
+}
+
+fn derived_provenance(
+    tx: &Transaction<'_>,
+    chunk: &ChunkRow,
+    piece_index: u8,
+    member: &str,
+    opts: &RecoveryOptions,
+) -> Result<Provenance, TxnError> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT prefix, endpoint, bucket FROM members WHERE id = ?1",
+            rusqlite::params![member],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((prefix, endpoint, bucket)) = row else {
+        return Err(TxnError::Chunks(
+            s3drive_catalog::pool::ChunksError::UnknownMember(member.to_owned()),
+        ));
     };
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    let name: Option<String> = tx
+        .query_row("SELECT name FROM pool_state WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(name) = name else {
+        return Err(TxnError::Catalog(
+            s3drive_catalog::pool::FederationError::CorruptRow {
+                table: "pool_state",
+                id: "1".to_owned(),
+                reason: "the row is missing".to_owned(),
+            },
+        ));
+    };
+    let shard = match chunk.encoding {
+        ChunkEncoding::Raw => None,
+        ChunkEncoding::Ec42 => Some(piece_index),
+    };
+    let key_digest = s3drive_pool::piece_key_digest(&prefix, &name, chunk.id.as_str(), shard);
+    let endpoint_fingerprint = opts.fingerprints.get(member).cloned().unwrap_or_else(|| {
+        s3drive_pool::member_endpoint_fingerprint(member, &endpoint, &bucket, &prefix)
+    });
+    Ok(Provenance {
+        key_digest,
+        endpoint_fingerprint,
+    })
 }
 
 /// The catalog's wire checksum spelling of `bytes`.
