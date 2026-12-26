@@ -492,3 +492,38 @@ fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
         ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
     }
 }
+
+#[cfg(test)]
+mod snapshot_payload_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn snapshot_payloads_round_trip_and_refuse_bad_values() {
+        let created = SnapshotCreatedPayload {
+            format: SNAPSHOT_CREATED_PAYLOAD_FORMAT,
+            id: "01900000-0000-4000-8000-000000000001".to_owned(),
+            name: "pin".to_owned(),
+            record_key: ".s3drive/chunks/snapshots/01900000-0000-4000-8000-000000000001.json"
+                .to_owned(),
+            created_at_ms: 10,
+            refs: vec![SnapshotCreatedRef {
+                file_key: "s3drive/data/a".to_owned(),
+                generation: 1,
+                manifest_sha256: "a".repeat(64),
+            }],
+        };
+        let bytes = created.to_json().unwrap();
+        assert_eq!(SnapshotCreatedPayload::from_json(&bytes).unwrap(), created);
+        let mut bad = created.clone();
+        bad.refs[0].generation = 0;
+        assert!(bad.to_json().is_err(), "generation 0 is refused");
+        let deleted = SnapshotDeletedPayload {
+            format: SNAPSHOT_DELETED_PAYLOAD_FORMAT,
+            id: created.id.clone(),
+        };
+        let bytes = deleted.to_json().unwrap();
+        assert_eq!(SnapshotDeletedPayload::from_json(&bytes).unwrap(), deleted);
+    }
+}
