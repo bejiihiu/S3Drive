@@ -282,7 +282,8 @@ pub(crate) fn run(
                     row.file_key == generation.file_key && row.generation == generation.generation
                 })
                 .collect::<Vec<_>>();
-            if stored.len() != manifest.chunks.len() {
+            let pinned = generation_is_pinned(&state, &generation.file_key, generation.generation);
+            if pinned && stored.len() != manifest.chunks.len() {
                 report.finding(
                     "refs",
                     Some(&generation.file_key),
@@ -297,7 +298,24 @@ pub(crate) fn run(
                 );
                 continue;
             }
-            for (manifest_chunk, reference) in manifest.chunks.iter().zip(&stored) {
+            for reference in &stored {
+                let Some(manifest_chunk) = manifest
+                    .chunks
+                    .iter()
+                    .find(|chunk| chunk.index == reference.chunk_index)
+                else {
+                    report.finding(
+                        "refs",
+                        Some(&generation.file_key),
+                        Some(reference.chunk_id.as_str()),
+                        None,
+                        format!(
+                            "generation {} ref {} is not in the manifest",
+                            generation.generation, reference.chunk_index
+                        ),
+                    );
+                    continue;
+                };
                 let expected_wire = s3drive_core::Checksum::from_digest(
                     s3drive_core::ChecksumAlgorithm::Sha256,
                     &manifest_chunk.checksum.bytes,
@@ -517,6 +535,26 @@ fn read_rows<T>(
         );
     }
     Ok(out)
+}
+
+/// Is this generation kept complete by a live file's current generation or an
+/// active snapshot pin? GC prunes refs of unreachable chunks only from
+/// generations no live file or active snapshot reads.
+fn generation_is_pinned(state: &CatalogState, file_key: &str, generation: u64) -> bool {
+    let live_current = state.files.iter().any(|file| {
+        file.file_key == file_key && file.state == FileState::Live && file.generation == generation
+    });
+    if live_current {
+        return true;
+    }
+    state.snapshots.iter().any(|snapshot| {
+        snapshot.state == SnapshotState::Active
+            && state.snapshot_refs.iter().any(|reference| {
+                reference.snapshot_id == snapshot.id
+                    && reference.file_key == file_key
+                    && reference.generation == generation
+            })
+    })
 }
 
 fn check_chunk(

@@ -42,34 +42,42 @@ fn chunk_id_hex() -> String {
 }
 
 fn digest32() -> Digest32 {
+    digest32_of(CONTENT)
+}
+
+fn manifest(generation: u64, parent: Option<u64>) -> (Vec<u8>, String) {
+    manifest_for(CONTENT, generation, parent)
+}
+
+fn digest32_of(content: &[u8]) -> Digest32 {
     use sha2::{Digest as _, Sha256};
-    let digest: [u8; 32] = Sha256::digest(CONTENT).into();
+    let digest: [u8; 32] = Sha256::digest(content).into();
     Digest32::sha256(digest)
 }
 
-fn manifest_chunk() -> ManifestChunk {
+fn manifest_chunk_of(content: &[u8]) -> ManifestChunk {
     use sha2::{Digest as _, Sha256};
-    let digest: [u8; 32] = Sha256::digest(CONTENT).into();
+    let digest: [u8; 32] = Sha256::digest(content).into();
     ManifestChunk {
         index: 0,
-        id: ChunkId::parse(&chunk_id_hex()).unwrap(),
-        size: CONTENT.len() as u32,
-        checksum: digest32(),
+        id: ChunkId::parse(&sha256_hex(content)).unwrap(),
+        size: content.len() as u32,
+        checksum: Digest32::sha256(digest),
         encoding: ChunkEncoding::Raw,
         blocks_digest: blocks_digest_anchor(&[digest]),
     }
 }
 
-fn manifest(generation: u64, parent: Option<u64>) -> (Vec<u8>, String) {
+fn manifest_for(content: &[u8], generation: u64, parent: Option<u64>) -> (Vec<u8>, String) {
     let manifest = Manifest {
         format: 1,
         file_ref: FileRef::of_key(KEY),
         generation,
         parent_generation: parent,
-        size: CONTENT.len() as u64,
+        size: content.len() as u64,
         chunk_size: CHUNK_SIZE,
         block_size: BLOCK_SIZE,
-        chunks: vec![manifest_chunk()],
+        chunks: vec![manifest_chunk_of(content)],
         created_at_ms: NOW as i64,
         enc: None,
     };
@@ -734,6 +742,137 @@ async fn head_manifest_key_and_create_new_generation_invariants() {
     assert!(
         matches!(error, ControlError::PreconditionFailed { .. }),
         "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn restore_accepts_generations_whose_dead_refs_gc_pruned() {
+    const REPLACEMENT: &[u8] = b"hello replace";
+    assert_eq!(REPLACEMENT.len(), CONTENT.len());
+    let dir = s3drive_testkit::TestDir::new("restore-gc-pruned");
+    let path = target(&dir);
+    let mut src = source().await;
+
+    // the replacement chunk of generation 2, with its piece on m1
+    let new_id = CatalogChunkId::parse(&sha256_hex(REPLACEMENT)).unwrap();
+    {
+        let core =
+            Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest32_of(REPLACEMENT).bytes)
+                .unwrap();
+        let checksum = CatalogChecksum::from_core(&core);
+        let new = NewChunk::new(
+            new_id.clone(),
+            REPLACEMENT.len() as u64,
+            checksum.clone(),
+            CatalogEncoding::Raw,
+            1,
+            digest32_of(REPLACEMENT).bytes.to_vec(),
+            NOW,
+        )
+        .with_ready(true);
+        src.catalog
+            .write_immediate(|tx| -> Result<(), TxnError> {
+                s3drive_catalog::pool::chunk_insert(tx, new)?;
+                piece_upsert(
+                    tx,
+                    NewPiece {
+                        chunk_id: new_id.clone(),
+                        piece_index: 0,
+                        role: s3drive_catalog::pool::model::PieceRole::Primary,
+                        member_id: "m1".to_owned(),
+                        physical_key: s3drive_catalog::pool::model::canonical_piece_key(
+                            &new_id, None,
+                        )
+                        .unwrap(),
+                        key_digest: s3drive_pool::piece_key_digest(
+                            "",
+                            "restore-pool",
+                            new_id.as_str(),
+                            None,
+                        ),
+                        endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                            "m1",
+                            "http://m1",
+                            "b1",
+                            "",
+                        ),
+                        checksum,
+                        member_etag: Some("\"e2\"".to_owned()),
+                        member_size: Some(REPLACEMENT.len() as u64),
+                        state: s3drive_catalog::pool::model::PieceState::Present,
+                        verified_at_ms: Some(NOW),
+                        written_at_ms: NOW,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let (bytes2, sha2) = manifest_for(REPLACEMENT, 2, Some(1));
+    commit_generation(
+        &mut src.catalog,
+        &src.plane,
+        2,
+        "txn-gen2",
+        1,
+        Some(etag(&src.etag1)),
+        &bytes2,
+        &sha2,
+    )
+    .await;
+
+    // GC pruned generation 1's dead ref and removed the old chunk (its piece
+    // cascades); the generation row and manifest stay, exactly as sweep leaves it
+    let old_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    src.catalog
+        .write_immediate(|tx| -> Result<(), TxnError> {
+            tx.execute(
+                "DELETE FROM chunk_refs WHERE chunk_id = ?1",
+                rusqlite::params![old_id.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM chunks WHERE id = ?1",
+                rusqlite::params![old_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // the snapshot body validates and the restore cross-checks accept the pruned
+    // old generation while the live one stays complete
+    snapshot_at(&mut src, 2).await;
+    let report = restore(
+        &path,
+        &src.plane,
+        &RestoreOptions::new("restore-pool", NOW),
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.generations, 2);
+    assert_eq!(report.refs, 1);
+    assert_eq!(report.chunks, 1);
+    assert_eq!(report.pieces, 1);
+
+    let restored = PoolCatalog::open(&path, PoolMeta::new("restore-pool"), NOW + 10).unwrap();
+    assert!(
+        restored
+            .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, KEY, 1))
+            .unwrap()
+            .is_empty(),
+        "the pruned old generation stays empty after restore"
+    );
+    let live = restored
+        .read(|conn| s3drive_catalog::pool::refs_of_generation(conn, KEY, 2))
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].chunk_id, new_id);
+    assert!(
+        restored
+            .read(|conn| s3drive_catalog::pool::generation_get(conn, KEY, 1))
+            .unwrap()
+            .is_some(),
+        "the old generation row survives"
     );
 }
 
