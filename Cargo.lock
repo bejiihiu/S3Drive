@@ -3177,9 +3177,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "rusqlite",
  "s3drive-catalog",
  "s3drive-core",
  "s3drive-manifest",
+ "s3drive-pool",
  "s3drive-storage",
  "serde",
  "serde_json",
@@ -3187,6 +3189,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

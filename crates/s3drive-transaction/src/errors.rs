@@ -1,8 +1,13 @@
 //! Everything the control plane can refuse, and the short safe spelling a
 //! hostile value gets in a message.
 
+use s3drive_catalog::pool::model::PieceOp;
+use s3drive_catalog::pool::{FederationError as CatalogError, FilesError};
 use s3drive_manifest::ManifestError;
 use s3drive_storage::StorageError;
+
+use crate::records::TxnState;
+use crate::state::TxnChunkState;
 
 /// Shorthand for the fallible control-plane operations.
 pub type Result<T> = std::result::Result<T, ControlError>;
@@ -149,4 +154,148 @@ pub(crate) fn preview(value: &str) -> String {
         out.push_str(&escaped);
     }
     out
+}
+
+/// Everything the chunk transaction protocol can refuse: FSM edges, piece
+/// intents, generation conflicts and the planes underneath.
+#[derive(Debug, thiserror::Error)]
+pub enum TxnError {
+    /// The control plane refused.
+    #[error(transparent)]
+    Control(#[from] ControlError),
+    /// A manifest did not parse or validate.
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    /// A chunk file statement refused (`commit_generation`, `tombstone_file`).
+    #[error(transparent)]
+    Files(#[from] FilesError),
+    /// The catalog refused a value or a row.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    /// The storage layer refused.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// The transaction FSM has no edge from `from` to `to`.
+    #[error("illegal transaction transition {from:?} -> {to:?}")]
+    IllegalTransition {
+        /// Where the transaction is.
+        from: TxnState,
+        /// Where it was asked to go.
+        to: TxnState,
+    },
+    /// A planned chunk has no edge from `from` to `to`.
+    #[error("illegal transition for chunk {chunk_index}: {from:?} -> {to:?}")]
+    IllegalChunkTransition {
+        /// Chunk position in the generation.
+        chunk_index: u64,
+        /// Where the chunk is.
+        from: TxnChunkState,
+        /// Where it was asked to go.
+        to: TxnChunkState,
+    },
+    /// A planned chunk violates the catalog constraints.
+    #[error("invalid planned chunk {chunk_index}: {reason}")]
+    InvalidChunk {
+        /// Chunk position in the generation.
+        chunk_index: u64,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A piece intent would not survive recovery or breaks the piece rules.
+    #[error("invalid {op:?} intent: {reason}")]
+    InvalidIntent {
+        /// The op the intent claimed.
+        op: PieceOp,
+        /// Why the intent was refused.
+        reason: String,
+    },
+    /// A request (publish, transaction start) does not hold together.
+    #[error("invalid transaction request: {reason}")]
+    InvalidRequest {
+        /// What does not add up.
+        reason: String,
+    },
+    /// No transaction with this id is recorded (in the catalog or on the
+    /// control plane).
+    #[error("transaction {id} is not recorded")]
+    UnknownTxn {
+        /// The id that was looked up.
+        id: String,
+    },
+    /// A `chunk_transactions` row with this id already exists.
+    #[error("transaction {id} already exists")]
+    TxnExists {
+        /// The id that is taken.
+        id: String,
+    },
+    /// Another transaction already holds the one active slot for this file
+    /// generation (`chunk_txn_one_active`).
+    #[error(
+        "file {file_key} generation {new_generation} already has an active transaction {existing}"
+    )]
+    ActiveTxnExists {
+        /// The logical file key.
+        file_key: String,
+        /// The generation the active transaction is creating.
+        new_generation: u64,
+        /// The transaction id that holds the slot.
+        existing: String,
+    },
+    /// The transaction was aborted and cannot be driven further.
+    #[error("transaction {id} is aborted")]
+    Aborted {
+        /// The aborted transaction.
+        id: String,
+    },
+    /// The file moved to another generation under the writer.
+    #[error("file {file_key} is at generation {current}, not base generation {base}")]
+    Conflict {
+        /// The logical file key.
+        file_key: String,
+        /// The base generation the transaction expected.
+        base: u64,
+        /// The generation the file actually holds.
+        current: u64,
+    },
+    /// A precondition (head `If-Match`/`CreateNew`, stored record) did not
+    /// hold and no better classification is known.
+    #[error("precondition failed: {reason}")]
+    PreconditionFailed {
+        /// What the object looked like instead.
+        reason: String,
+    },
+    /// A `u64` argument does not fit sqlite's signed 64-bit integer.
+    #[error("{field} {value} does not fit the catalog's integer")]
+    OutOfRange {
+        /// Which argument it was.
+        field: &'static str,
+        /// The value that did not fit.
+        value: u64,
+    },
+    /// A journal payload or record names a format newer than this build reads.
+    #[error("format {found} is newer than the supported format {supported}")]
+    FormatTooNew {
+        /// Version found.
+        found: u32,
+        /// Highest version this build knows.
+        supported: u32,
+    },
+}
+
+impl From<rusqlite::Error> for TxnError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Catalog(CatalogError::from(error))
+    }
+}
+
+impl TxnError {
+    /// Is this refusal a lost race or a broken condition, the two answers the
+    /// store layer turns into a conflict?
+    #[must_use]
+    pub fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Conflict { .. } | Self::PreconditionFailed { .. }
+        )
+    }
 }

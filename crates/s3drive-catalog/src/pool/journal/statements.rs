@@ -61,8 +61,11 @@ pub fn begin_piece_intent(
 
 /// Move one intent to `outcome`, refusing every edge the table does not have.
 ///
-/// `committed` and `abandoned` are terminal. A transition into `committed` bumps
-/// `pool_state.seq` in the same transaction (see the module docs).
+/// `committed` and `abandoned` are terminal. A committed piece intent does
+/// **not** move `pool_state.seq`: that watermark is the control-journal
+/// sequence (one record per file commit or delete, never per piece), so a
+/// piece commit bumping it would leave holes the chained journal refuses to
+/// close.
 ///
 /// # Errors
 ///
@@ -86,9 +89,6 @@ pub fn finish_piece_intent(
         "UPDATE piece_journal SET state = ?2, touched_at_ms = ?3 WHERE seq = ?1",
         params![row_seq, to.as_str(), now],
     )?;
-    if to == PieceIntentState::Committed {
-        bump_seq(tx, now_ms)?;
-    }
     Ok(())
 }
 
@@ -147,9 +147,10 @@ pub fn bump_piece_intent_attempts(tx: &Transaction<'_>, seq: u64, now_ms: u64) -
 
 /// Bump `pool_state.seq` by one and return the new value.
 ///
-/// `finish_piece_intent` calls this on every commit; a caller writing a control
-/// journal record without a piece intent calls it directly, in the transaction
-/// that writes the record, so the watermark never lags what a restore reads.
+/// A caller writing a control-journal record without a file commit calls
+/// this directly, in the transaction that writes the record, so the watermark
+/// never lags what a restore reads. Piece intents do not call it: the
+/// watermark is the journal seq (see the module docs).
 ///
 /// # Errors
 ///

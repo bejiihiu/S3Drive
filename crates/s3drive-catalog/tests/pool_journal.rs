@@ -1,7 +1,7 @@
 //! Piece journal through its public surface: `begin_piece_intent`,
 //! `finish_piece_intent`, `open_piece_intents`, the transition table, the
-//! future-stamp rule, attempts/detail, and the `pool_state.seq` bump a commit
-//! makes.
+//! future-stamp rule, attempts/detail, and the rule that a piece commit never
+//! moves the control-journal watermark (`pool_state.seq`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -84,7 +84,7 @@ fn seq_of(catalog: &PoolCatalog) -> u64 {
 }
 
 #[test]
-fn a_committed_intent_bumps_the_watermark_and_applied_does_not() {
+fn piece_intents_leave_the_journal_watermark_alone() {
     let mut f = Fixture::new("pool-journal-seq");
     assert_eq!(seq_of(&f.catalog), 0);
 
@@ -105,8 +105,8 @@ fn a_committed_intent_bumps_the_watermark_and_applied_does_not() {
         .unwrap();
     assert_eq!(
         seq_of(&f.catalog),
-        1,
-        "a committed piece moves pool_state.seq (security W9)"
+        0,
+        "the watermark is the control-journal seq: one bump per file commit, never per piece"
     );
 
     let second = begin(&mut f.catalog, write_piece(CHUNK_B), NOW);
@@ -116,13 +116,13 @@ fn a_committed_intent_bumps_the_watermark_and_applied_does_not() {
             finish_piece_intent(tx, second, IntentOutcome::Committed, NOW + 2)
         })
         .unwrap();
-    assert_eq!(seq_of(&f.catalog), 2);
+    assert_eq!(seq_of(&f.catalog), 0);
 
     // and the explicit bump used by a caller writing a control-journal record
     f.catalog
         .write_immediate(|tx| bump_seq(tx, NOW + 20))
         .unwrap();
-    assert_eq!(seq_of(&f.catalog), 3);
+    assert_eq!(seq_of(&f.catalog), 1);
 }
 
 #[test]

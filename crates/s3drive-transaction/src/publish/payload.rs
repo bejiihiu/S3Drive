@@ -1,0 +1,181 @@
+//! The `file-commit` journal payload and the manifest -> catalog ref
+//! conversion publish uses (and restore can reuse).
+
+use s3drive_catalog::pool::{
+    Checksum as CatalogChecksum, ChunkEncoding as CatalogEncoding, ChunkId as CatalogChunkId,
+    NewChunkRef,
+};
+use s3drive_core::{Checksum, ChecksumAlgorithm};
+use s3drive_manifest::{ChunkEncoding, Manifest, ManifestChunk};
+use serde::{Deserialize, Serialize};
+
+use crate::MAX_JOURNAL_PAYLOAD_BYTES;
+use crate::errors::TxnError;
+use crate::validate::check_format;
+
+/// The payload format a `file-commit` journal record carries.
+pub const FILE_COMMIT_PAYLOAD_FORMAT: u32 = 1;
+
+/// The compact payload of a `file-commit` journal record.
+///
+/// The generation row itself; its refs are derivable from the manifest the
+/// record names (`manifest_key` + `manifest_sha256`), which restore fetches
+/// and sha-verifies anyway. One record per file commit, never per chunk or
+/// piece (design §4.3/§5.3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileCommitPayload {
+    /// Payload format; this build reads [`FILE_COMMIT_PAYLOAD_FORMAT`].
+    pub format: u32,
+    /// Logical file key.
+    pub file_key: String,
+    /// `blake3(file_key)` as 64 lowercase hex.
+    pub file_ref: String,
+    /// Committed generation.
+    pub generation: u64,
+    /// Generation the commit replaced, absent for generation 1.
+    pub parent_generation: Option<u64>,
+    /// Control-plane key of the manifest.
+    pub manifest_key: String,
+    /// SHA-256 of the manifest (64 lowercase hex).
+    pub manifest_sha256: String,
+    /// Logical file size.
+    pub size: u64,
+    /// Chunk size profile.
+    pub chunk_size: u64,
+    /// When the commit happened, ms since the Unix epoch.
+    pub committed_at_ms: u64,
+}
+
+impl FileCommitPayload {
+    /// Check the payload's own invariants.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::FormatTooNew`] for a newer format,
+    /// [`TxnError::InvalidRequest`] for a bad field.
+    pub fn validate(&self) -> Result<(), TxnError> {
+        if self.format > FILE_COMMIT_PAYLOAD_FORMAT {
+            return Err(TxnError::FormatTooNew {
+                found: self.format,
+                supported: FILE_COMMIT_PAYLOAD_FORMAT,
+            });
+        }
+        check_format(
+            "file commit payload",
+            self.format,
+            FILE_COMMIT_PAYLOAD_FORMAT,
+        )?;
+        s3drive_catalog::pool::validate_file_key(&self.file_key)?;
+        s3drive_catalog::pool::validate_hex64("file_ref", &self.file_ref)?;
+        s3drive_catalog::pool::validate_hex64("manifest_sha256", &self.manifest_sha256)?;
+        s3drive_catalog::pool::validate_key("manifest_key", &self.manifest_key)?;
+        if self.generation == 0 {
+            return Err(TxnError::InvalidRequest {
+                reason: "a file commit names a committed generation (at least 1)".to_owned(),
+            });
+        }
+        if let Some(parent) = self.parent_generation
+            && parent >= self.generation
+        {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "parent_generation {parent} must be below generation {}",
+                    self.generation
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Encode as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] when the encoding fails or is over the
+    /// journal payload cap.
+    pub fn to_json(&self) -> Result<Vec<u8>, TxnError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|error| TxnError::InvalidRequest {
+            reason: format!("cannot encode the file commit payload: {error}"),
+        })?;
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the file commit payload is {} bytes, over the {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Strict parse of a `file-commit` journal payload.
+    ///
+    /// # Errors
+    ///
+    /// [`TxnError::InvalidRequest`] over the payload cap or for a bad shape,
+    /// plus whatever [`FileCommitPayload::validate`] refuses.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, TxnError> {
+        if bytes.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(TxnError::InvalidRequest {
+                reason: format!(
+                    "the file commit payload is {} bytes, over the {MAX_JOURNAL_PAYLOAD_BYTES}-byte journal cap",
+                    bytes.len()
+                ),
+            });
+        }
+        let payload: Self =
+            serde_json::from_slice(bytes).map_err(|error| TxnError::InvalidRequest {
+                reason: format!("cannot parse the file commit payload: {error}"),
+            })?;
+        payload.validate()?;
+        Ok(payload)
+    }
+}
+
+/// Build the catalog refs of a manifest: closed ids re-parsed as the
+/// catalog's own, SHA-256 digests in the catalog's wire form, the block-digest
+/// anchor in hex.
+///
+/// # Errors
+///
+/// [`TxnError::Catalog`] when a manifest id or digest cannot be converted
+/// (the manifest already validated, so this is a shape mismatch between the
+/// two vocabularies) and [`TxnError::InvalidRequest`] for a non-SHA-256
+/// checksum tag.
+pub fn refs_from_manifest(manifest: &Manifest) -> Result<Vec<NewChunkRef>, TxnError> {
+    manifest
+        .chunks
+        .iter()
+        .map(new_chunk_ref)
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn new_chunk_ref(chunk: &ManifestChunk) -> Result<NewChunkRef, TxnError> {
+    let checksum = manifest_checksum(chunk)?;
+    Ok(NewChunkRef {
+        chunk_index: chunk.index,
+        chunk_id: CatalogChunkId::parse(&chunk.id.to_hex())?,
+        size: u64::from(chunk.size),
+        checksum,
+        encoding: catalog_encoding(chunk.encoding),
+        blocks_digest: chunk.blocks_digest.to_hex(),
+    })
+}
+
+fn manifest_checksum(chunk: &ManifestChunk) -> Result<CatalogChecksum, TxnError> {
+    let core = Checksum::from_digest(ChecksumAlgorithm::Sha256, &chunk.checksum.bytes).map_err(
+        |error| TxnError::InvalidRequest {
+            reason: format!("chunk {} checksum is unusable: {error}", chunk.index),
+        },
+    )?;
+    Ok(CatalogChecksum::from_core(&core))
+}
+
+fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
+    match encoding {
+        ChunkEncoding::Raw => CatalogEncoding::Raw,
+        ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
+    }
+}
