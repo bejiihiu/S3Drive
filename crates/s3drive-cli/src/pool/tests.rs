@@ -758,16 +758,16 @@ fn create_refuses_an_unknown_chunk_size_by_key() {
 }
 
 // ---------------------------------------------------------------------------
-// verbs not converted yet
+// every verb runs on the chunk model
 // ---------------------------------------------------------------------------
 
-/// Every verb whose store half still talks the removed whole-object model is
-/// refused with 26 and says nothing changed: never a fake success.
+/// The store verbs converted in this step reach the real chunk assembly; the
+/// ones still on the old path keep their explicit 26 refusal.
 #[test]
-fn verbs_not_yet_on_chunks_are_refused_with_exit_26() {
+fn converted_verbs_reach_the_chunk_assembly_others_stay_pending() {
     let fixture = Fixture::new("pending");
     let context = fixture.document(&pool_document());
-    let commands = [
+    let commands = vec![
         PoolCommand::Verify(super::command::VerifyArgs {
             name: "prod".to_owned(),
             deep: false,
@@ -808,6 +808,22 @@ fn verbs_not_yet_on_chunks_are_refused_with_exit_26() {
             max_concurrency: None,
             json: false,
         }),
+    ];
+    for command in commands {
+        let error = run_report(&context, command).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            !text.contains("has not been converted to the chunk storage model"),
+            "a converted verb fell back to the removed pending refusal: {text}"
+        );
+        assert!(
+            text.contains("control member")
+                || text.contains("sealed")
+                || text.contains("pool catalog"),
+            "the verb did not reach the chunk assembly's real precondition: {text}"
+        );
+    }
+    let pending = vec![
         PoolCommand::Import(super::command::ImportArgs {
             pool: "prod".to_owned(),
             member: "r2".to_owned(),
@@ -837,7 +853,7 @@ fn verbs_not_yet_on_chunks_are_refused_with_exit_26() {
             },
         )),
     ];
-    for command in commands {
+    for command in pending {
         let error = run_report(&context, command).unwrap_err();
         assert_eq!(error.exit_code(), 26, "{error}");
         assert!(error.to_string().contains("nothing was changed"), "{error}");

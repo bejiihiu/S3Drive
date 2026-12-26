@@ -34,7 +34,9 @@ s3drive-config = { path = "../s3drive-config" }
 s3drive-consistency = { path = "../s3drive-consistency" }
 s3drive-core = { path = "../s3drive-core" }
 s3drive-credentials = { path = "../s3drive-credentials" }
+s3drive-erasure = { path = "../s3drive-erasure" }
 s3drive-fleet = { path = "../s3drive-fleet" }
+s3drive-gc = { path = "../s3drive-gc" }
 s3drive-fs = { path = "../s3drive-fs" }
 s3drive-installer = { path = "../s3drive-installer", optional = true }
 s3drive-manifest = { path = "../s3drive-manifest" }
@@ -43,6 +45,7 @@ s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-provider-s3 = { path = "../s3drive-provider-s3" }
+s3drive-rebalancer = { path = "../s3drive-rebalancer" }
 s3drive-replication = { path = "../s3drive-replication" }
 s3drive-service = { path = "../s3drive-service" }
 s3drive-storage = { path = "../s3drive-storage" }
