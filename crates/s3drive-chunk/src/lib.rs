@@ -32,6 +32,7 @@ pub mod chunking;
 pub mod digests;
 pub mod errors;
 pub mod migrate;
+mod observe;
 pub mod piece_read;
 pub mod piece_write;
 pub mod plan;

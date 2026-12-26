@@ -239,6 +239,55 @@ fn every_cache_counter_reaches_the_recorder() {
 }
 
 #[test]
+fn every_chunk_counter_reaches_the_recorder() {
+    let got = record(|| {
+        let metrics = Metrics::new();
+        metrics.chunks_write(100);
+        metrics.chunks_write(0);
+        metrics.chunks_read(40);
+        metrics.chunks_reused(2);
+        metrics.chunks_block_cache_hit();
+        metrics.chunks_block_cache_hit();
+        metrics.chunks_block_cache_miss();
+        metrics.chunks_erasure_encode();
+        metrics.chunks_erasure_reconstruct();
+        metrics.chunks_integrity_failure();
+        metrics.chunks_transaction(ChunkTxnOutcome::Committed);
+        metrics.chunks_transaction(ChunkTxnOutcome::Aborted);
+        metrics.chunks_gc_deleted(3, 300);
+        metrics.chunks_gc_candidates(7);
+        metrics.chunks_rebalance_bytes_moved(50);
+        metrics.chunks_manifest_fetched();
+        metrics.chunks_manifest_failed();
+    });
+
+    assert_eq!(got.counter(names::chunks::WRITES), 2);
+    assert_eq!(got.counter(names::chunks::BYTES_WRITTEN), 100);
+    assert_eq!(got.counter(names::chunks::READS), 1);
+    assert_eq!(got.counter(names::chunks::BYTES_READ), 40);
+    assert_eq!(got.counter(names::chunks::REUSED), 2);
+    assert_eq!(got.counter(names::chunks::BLOCK_CACHE_HITS), 2);
+    assert_eq!(got.counter(names::chunks::BLOCK_CACHE_MISSES), 1);
+    assert_eq!(got.counter(names::chunks::ERASURE_ENCODES), 1);
+    assert_eq!(got.counter(names::chunks::ERASURE_RECONSTRUCTS), 1);
+    assert_eq!(got.counter(names::chunks::INTEGRITY_FAILURES), 1);
+    assert_eq!(
+        got.counter_with(names::chunks::TRANSACTIONS, "outcome=committed"),
+        1
+    );
+    assert_eq!(
+        got.counter_with(names::chunks::TRANSACTIONS, "outcome=aborted"),
+        1
+    );
+    assert_eq!(got.counter(names::chunks::GC_DELETED), 3);
+    assert_eq!(got.counter(names::chunks::GC_BYTES_FREED), 300);
+    assert_eq!(got.gauge(names::chunks::GC_CANDIDATES), 7.0);
+    assert_eq!(got.counter(names::chunks::REBALANCE_BYTES_MOVED), 50);
+    assert_eq!(got.counter(names::chunks::MANIFEST_FETCHES), 1);
+    assert_eq!(got.counter(names::chunks::MANIFEST_ERRORS), 1);
+}
+
+#[test]
 fn failures_are_split_by_class() {
     let got = record(|| {
         let metrics = Metrics::new();

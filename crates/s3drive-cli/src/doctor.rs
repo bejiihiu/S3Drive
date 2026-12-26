@@ -16,21 +16,58 @@
 //! something"; a failure means something is damaged or unreadable, and that is
 //! the only thing that makes the command exit 1.
 //!
-//! The pool checks answer the same question for a storage pool, and they never
-//! touch a bucket: the document and the catalog file are the whole input. They
-//! are the invariants a mount relies on -- the schema this build reads, a
-//! registry row per declared member, a ledger that agrees with its locations, a
-//! journal nobody left behind, claims that did not outlive their TTL, a write
-//! path that is guarded on every member that can take one, a watermark that is
-//! not behind the catalog, and a control member that can still record.
+//! The pool checks answer the same question for a storage pool on the chunk
+//! model, in [`pool`]: the document and the local catalog are the whole input
+//! (the one bucket question, old `.s3drive/journal/` records, goes through an
+//! injected probe). They cover the schema this build reads (v2 fails naming
+//! `pool migrate`), the control member's sealed key and confirmed conditional
+//! writes, the declared domains against the protection, open chunk
+//! transactions/piece intents, GC candidates past grace, `indexed_used` against
+//! the piece rows, the local ref chain, and legacy journal records (harmless,
+//! warned).
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use s3drive_config::{Config, MountConfig};
+use s3drive_config::{Config, MountConfig, PoolConfig};
 
 use crate::engine_state::{self, MountState, STALE_STAGING};
+
+mod pool;
+
+pub(crate) use pool::probe_legacy_journal;
+
+/// What the injected legacy-journal probe found (or why it could not ask).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyJournalProbe {
+    /// Whether the control member's bucket was actually listed.
+    pub checked: bool,
+    /// Old `.s3drive/journal/` records are there; only meaningful when checked.
+    pub present: bool,
+    /// One phrase for the report: what was listed, or why it was not.
+    pub detail: String,
+}
+
+impl LegacyJournalProbe {
+    /// The probe could not ask; the report says "not checked" and why.
+    pub fn unchecked(detail: impl Into<String>) -> Self {
+        Self {
+            checked: false,
+            present: false,
+            detail: detail.into(),
+        }
+    }
+
+    /// The probe listed the prefix and knows whether anything is there.
+    pub fn checked(present: bool, detail: impl Into<String>) -> Self {
+        Self {
+            checked: true,
+            present,
+            detail: detail.into(),
+        }
+    }
+}
 
 /// How serious one finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,9 +180,13 @@ pub struct Probes<'a> {
     /// checks read that file directly: it is local, so nothing has to be
     /// injected to keep a test off the network.
     pub data_dir: &'a Path,
-    /// Milliseconds since the unix epoch, for the ages of journal rows, claims
-    /// and provider figures.
+    /// Milliseconds since the unix epoch, for the ages of journal rows and GC
+    /// candidates.
     pub now_ms: u64,
+    /// Whether the control member's bucket still holds old `.s3drive/journal/`
+    /// records. Injected because the check is the one pool question that needs
+    /// the network; production lists one page with a timeout.
+    pub legacy_journal: &'a dyn Fn(&Config, &PoolConfig, &Path) -> LegacyJournalProbe,
 }
 
 pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
@@ -205,6 +246,11 @@ pub fn run(config_path: &Path, probes: &Probes<'_>) -> Report {
     for (name, mount) in &config.mounts {
         let state = (probes.engine_state)(name, mount, &config.cache.directory);
         checks.extend(engine_checks(name, &state));
+    }
+
+    if let Some(pool) = &config.pool {
+        let legacy = (probes.legacy_journal)(&config, pool, probes.data_dir);
+        checks.extend(pool::checks(pool, probes.data_dir, probes.now_ms, &legacy));
     }
 
     Report { checks }

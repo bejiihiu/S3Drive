@@ -74,6 +74,14 @@ fn no_engine(_: &str, _: &MountConfig, _: &Path) -> MountState {
     MountState::default()
 }
 
+fn no_legacy(
+    _: &s3drive_config::Config,
+    _: &s3drive_config::PoolConfig,
+    _: &Path,
+) -> doctor::LegacyJournalProbe {
+    doctor::LegacyJournalProbe::checked(false, "nothing under .s3drive/journal/")
+}
+
 fn inputs<'a>(
     config_path: &'a Path,
     data_dir: &'a Path,
@@ -89,6 +97,7 @@ fn inputs<'a>(
         drive_letter_free: &free,
         probe_endpoint: endpoint,
         engine_state: &no_engine,
+        legacy_journal: &no_legacy,
     }
 }
 
@@ -129,6 +138,7 @@ fn a_bundle_holds_its_files_and_no_secret() {
         "logs.txt",
         "metrics.txt",
         "install-manifest.toml",
+        "pool.json",
         "bundle.json",
     ] {
         assert!(
@@ -165,6 +175,14 @@ fn a_bundle_holds_its_files_and_no_secret() {
     let listed = index["files"].as_array().unwrap().len();
     let on_disk = std::fs::read_dir(&out).unwrap().count();
     assert_eq!(listed + 1, on_disk, "{index}");
+
+    // a document with no [pool] still gets a pool.json, saying so
+    let pool_text = std::fs::read_to_string(out.join("pool.json")).unwrap();
+    let pool: serde_json::Value = serde_json::from_str(&pool_text).unwrap();
+    assert_eq!(pool["schema"], POOL_FILE_SCHEMA);
+    assert!(pool["pool"].is_null(), "{pool}");
+    let note = pool["notes"]["fields"].as_str().unwrap();
+    assert!(note.contains("no [pool] table"), "{note}");
 
     assert!(!bundle.render().is_empty());
     assert_no_secret(&out);
@@ -327,6 +345,127 @@ error: unknown field `access_key`, expected one of `endpoint`, `bucket`
     assert!(out.contains("use_installer_credentials = true"), "{out}");
     assert!(out.contains("credentials_file"), "{out}");
     assert!(out.contains("bucket = \"b\""), "{out}");
+}
+
+/// The pool block, on an allowlist: the chunk numbers and member rows are in
+/// it, and no endpoint, bucket, key prefix, file key or sealed value is.
+#[test]
+fn pool_json_is_an_allowlist_on_the_chunk_model() {
+    use crate::pool::fixtures::World;
+
+    let doc = crate::pool::fixtures::chunk_document("mirror-2", "4MiB")
+        .replace(
+            "[pool.metadata]",
+            "[[pool.chunks.rules]]\npath = \"media/\"\nprotection = \"mirror-2\"\n\n[pool.metadata]",
+        )
+        .replacen(
+            "use_installer_credentials = false",
+            "use_installer_credentials = true",
+            1,
+        );
+    let mut world = World::new("bundle-pool", &doc, &[("s3drive/data/a", 1 << 20)]);
+    seal_control(&world.context.data_dir, "aws", "https://aws.example.com");
+    let layout = Layout::under(world.context.data_dir.clone());
+    let service = service();
+    let out = world.context.data_dir.join("report");
+    write(
+        &out,
+        &Inputs {
+            config_path: &world.context.config_path,
+            data_dir: &world.context.data_dir,
+            layout: &layout,
+            service: &service,
+            drive_letter_free: &free,
+            probe_endpoint: &reachable,
+            engine_state: &no_engine,
+            legacy_journal: &no_legacy,
+        },
+    )
+    .unwrap();
+
+    let text = std::fs::read_to_string(out.join("pool.json")).unwrap();
+    assert!(text.ends_with("}\n"), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["schema"], POOL_FILE_SCHEMA);
+    assert_eq!(json["pool"]["name"], "prod");
+    assert_eq!(json["pool"]["protection"], "mirror-2");
+    assert_eq!(json["pool"]["mode"], "quota");
+    assert_eq!(json["pool"]["state"], "healthy");
+    assert_eq!(json["pool"]["reasons"].as_array().unwrap().len(), 0);
+    assert_eq!(json["catalog"]["schema"], 3);
+    assert_eq!(json["catalog"]["schema_expected"], 3);
+    assert_eq!(json["catalog"]["present"], true);
+    assert_eq!(json["catalog"]["measured"], true);
+    assert_eq!(json["usage"]["logical"], 1 << 20);
+    assert_eq!(json["usage"]["unique"], 1 << 20);
+    assert_eq!(json["usage"]["data_stored"], 2 << 20);
+    assert_eq!(json["usage"]["physical"], 2 << 20);
+    assert_eq!(json["usage"]["files"], 1);
+    assert_eq!(json["usage"]["chunks"], 1);
+    assert_eq!(json["usage"]["pieces"], 2);
+    assert_eq!(json["usage"]["generations"], 1);
+    assert_eq!(json["usage"]["open_transactions"], 0);
+    assert_eq!(json["usage"]["allocation_protection"], "mirror-2");
+    assert_eq!(json["usage"]["declared_domains"], 2);
+    assert_eq!(json["usage"]["allocation_total"], 100 * (1_u64 << 30));
+    assert_eq!(json["capacity"]["mode"], "quota");
+    assert_eq!(json["capacity"]["total"], 200 * (1_u64 << 30));
+    assert_eq!(json["capacity"]["used"], 2 << 20);
+    assert_eq!(json["domains"].as_array().unwrap().len(), 2);
+    assert!(json["domains"][0]["members"].as_u64().unwrap() >= 1);
+    assert_eq!(json["rules"][0]["path"], "media/");
+    assert_eq!(json["rules"][0]["protection"], "mirror-2");
+    assert_eq!(json["config"]["chunk_size"], 4 << 20);
+    assert_eq!(json["config"]["block_cache_mb"], 64);
+    assert_eq!(json["config"]["read_concurrency"], 4);
+    assert_eq!(json["config"]["write_concurrency"], 2);
+    assert_eq!(json["config"]["gc_grace_hours"], 24);
+    assert_eq!(json["config"]["rule_count"], 1);
+    let members = json["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["id"], "aws");
+    assert_eq!(members[0]["documented"], true);
+    assert_eq!(members[0]["health"], "healthy");
+    assert_eq!(members[0]["lifecycle"], "attached");
+    assert_eq!(members[0]["failure_domain"], "provider:aws");
+    assert_eq!(members[0]["limit"], 100 * (1_u64 << 30));
+
+    // the allowlist, checked by the things that must not be in the file
+    let lowered = text.to_ascii_lowercase();
+    for leak in [
+        "aws.example.com",
+        "r2.example.com",
+        "aws-bucket",
+        "r2-bucket",
+        "use_installer_credentials",
+        "credentials_file",
+        "https://",
+        "secret",
+        "s3drive/data",
+        "s3drive/chunks",
+    ] {
+        assert!(
+            !lowered.contains(leak),
+            "{leak} leaked into pool.json:\n{text}"
+        );
+    }
+    assert_no_secret(&out);
+    world.close_and_drop();
+}
+
+/// Seal the control member's keys into the data directory the way setup does.
+fn seal_control(data_dir: &Path, id: &str, endpoint: &str) {
+    let path = s3drive_credentials::member_file_path(data_dir, id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let keys = s3drive_credentials::Keys::new("AKIAEXAMPLEKEY", "top-secret-value");
+    let blob = s3drive_credentials::encrypt_for_member(
+        &keys,
+        id,
+        endpoint,
+        s3drive_credentials::Scope::CurrentUser,
+    )
+    .unwrap();
+    std::fs::write(&path, blob).unwrap();
 }
 
 /// Every file in the directory, one at a time: the check a reviewer would do by

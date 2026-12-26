@@ -229,13 +229,6 @@ fn hex32(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// The local envelope file a restore will not read: kept only so the error
-/// message can name the format it refused.
-#[allow(dead_code)]
-fn envelope_format() -> u32 {
-    ENVELOPE_FORMAT
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

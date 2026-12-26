@@ -337,7 +337,7 @@ pub(crate) fn remove(context: &Context, pool_name: &str, id: &str) -> Result<Rep
     let path = context.catalog_path(&pool.name);
     let mut sealed = String::new();
     if let Some(catalog) = Catalog::open(&path)? {
-        let facts = catalog.facts()?;
+        let facts = catalog.facts(context.now_ms)?;
         let (pieces, bytes) = facts.held_by(id);
         if pieces > 0 {
             return Err(CliError::Pool(PoolError::MemberHoldsLocations(format!(

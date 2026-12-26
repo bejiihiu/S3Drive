@@ -54,6 +54,7 @@ mod errors;
 mod head;
 mod journal;
 mod manifest;
+mod observe;
 mod records;
 mod snapshot;
 mod snapshot_types;

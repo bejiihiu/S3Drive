@@ -196,7 +196,7 @@ pub fn mark_txn_complete(
     control_etag: Option<&str>,
     now_ms: u64,
 ) -> Result<bool, TxnError> {
-    txns::mark_txn_complete(
+    let outcome = txns::mark_txn_complete(
         tx,
         txn_id,
         manifest_key,
@@ -204,7 +204,11 @@ pub fn mark_txn_complete(
         control_etag,
         now_ms,
     )
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if outcome {
+        crate::observe::committed();
+    }
+    Ok(outcome)
 }
 
 /// Abort one transaction row inside the caller's transaction: any non-terminal
@@ -216,7 +220,11 @@ pub fn mark_txn_complete(
 ///
 /// Catalog/sqlite failures.
 pub fn abort_txn_tx(tx: &Transaction<'_>, txn_id: &str, now_ms: u64) -> Result<bool, TxnError> {
-    txns::abort_txn_tx(tx, txn_id, now_ms).map_err(map_err)
+    let moved = txns::abort_txn_tx(tx, txn_id, now_ms).map_err(map_err)?;
+    if moved {
+        crate::observe::aborted();
+    }
+    Ok(moved)
 }
 
 /// Abort one transaction row in its own `BEGIN IMMEDIATE` transaction.
@@ -225,7 +233,11 @@ pub fn abort_txn_tx(tx: &Transaction<'_>, txn_id: &str, now_ms: u64) -> Result<b
 ///
 /// Catalog/sqlite failures.
 pub fn abort_txn(catalog: &mut PoolCatalog, txn_id: &str, now_ms: u64) -> Result<bool, TxnError> {
-    txns::abort_txn(catalog, txn_id, now_ms).map_err(map_err)
+    let moved = txns::abort_txn(catalog, txn_id, now_ms).map_err(map_err)?;
+    if moved {
+        crate::observe::aborted();
+    }
+    Ok(moved)
 }
 
 /// Commit one generation and mark its transaction `complete` in the same
@@ -254,7 +266,12 @@ pub fn commit_transaction(
         now_ms: txn.now_ms,
     };
     match txns::commit_transaction(catalog, commit, &complete) {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            if !outcome.replayed {
+                crate::observe::committed();
+            }
+            Ok(outcome)
+        }
         Err(TxnTableError::Files(FilesError::VersionConflict {
             expected, found, ..
         })) => Err(TxnError::Conflict {

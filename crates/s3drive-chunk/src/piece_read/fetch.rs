@@ -113,6 +113,7 @@ pub(super) async fn fetch_piece_range(
     };
     let got = outcome.data.len() as u64;
     if got != len {
+        crate::observe::integrity_failure();
         return Err(AttemptError::Integrity {
             what: format!("range {start}+{len} length from member {member}"),
             expected: len.to_string(),
@@ -122,6 +123,7 @@ pub(super) async fn fetch_piece_range(
     if let Some(total) = outcome.total_size
         && total != expected_object_size
     {
+        crate::observe::integrity_failure();
         return Err(AttemptError::Integrity {
             what: format!("object total size from member {member}"),
             expected: expected_object_size.to_string(),
@@ -212,7 +214,10 @@ pub(super) async fn fetch_raw_block(
         };
         match verify_block(shape.size, block_index, &bytes, &shape.digests) {
             Ok(()) => return Ok(bytes),
-            Err(error) => last_integrity = Some(error),
+            Err(error) => {
+                crate::observe::integrity_failure();
+                last_integrity = Some(error);
+            }
         }
     }
 

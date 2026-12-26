@@ -32,8 +32,8 @@
 //! lets a test replace the member adapters with a fake fleet.
 
 mod analytics;
-mod capacity;
-mod catalog;
+pub(crate) mod capacity;
+pub(crate) mod catalog;
 mod command;
 mod document;
 mod drain;
@@ -41,7 +41,7 @@ mod drain;
 mod edit_tests;
 mod error;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 mod gc;
 mod head;
 mod import;
@@ -55,7 +55,7 @@ mod rebuild;
 mod repair;
 mod restore;
 mod snapshot;
-mod status;
+pub(crate) mod status;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -67,7 +67,10 @@ pub use command::{CatalogCommand, MemberCommand, PoolCommand};
 pub use error::PoolError;
 pub use head::HeadReport;
 pub use manifest::ManifestSummary;
-pub use status::STATUS_SCHEMA;
+
+/// Schema of the `pool capacity` / `pool members` reports; `pool status`
+/// carries its own number because its shape moved with the chunk model.
+pub const STATUS_SCHEMA: u32 = 2;
 
 pub(crate) use crate::engine::pool::{Adapters, Providers};
 
@@ -146,7 +149,6 @@ impl Context {
 /// # Errors
 ///
 /// the runtime could not start.
-#[allow(dead_code)]
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

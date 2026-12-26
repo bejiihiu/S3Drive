@@ -290,6 +290,7 @@ impl PieceWriter {
                     // chunk stays not ready and the caller aborts its
                     // transaction. Never delete on a verify mismatch: the
                     // object may not be ours any more.
+                    crate::observe::integrity_failure();
                     catalog::mark_stale(
                         &self.catalog,
                         &write.chunk_id,

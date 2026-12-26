@@ -10,7 +10,6 @@ use sha2::{Digest as _, Sha256};
 use super::command::{CatalogCommand, ManifestArgs, NewMember, PoolCommand, RefArgs};
 use super::fixtures::*;
 use super::{Context, PoolError, run_report, run_report_with};
-use crate::error::CliError;
 
 fn status(context: &Context, json: bool, verbose: bool) -> String {
     let report = run_report(
@@ -82,7 +81,8 @@ fn status_reports_chunk_numbers_domains_and_rules() {
 
     let text = status(&world.context, true, false);
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["schema"], 2);
+    assert_eq!(json["schema"], 3);
+    assert_eq!(json["state"], "healthy");
     assert_eq!(json["pool"]["name"], "prod");
     assert_eq!(json["pool"]["chunk_size"], 4 << 20);
     assert_eq!(json["pool"]["default_protection"], "single");
@@ -946,9 +946,4 @@ fn the_pool_codes_are_their_own() {
         assert_eq!(error.exit_code(), code);
         assert_eq!(crate::error::CliError::from(error).exit_code(), code);
     }
-}
-
-#[allow(dead_code)]
-fn unused_cli_error() -> CliError {
-    CliError::integrity("probe")
 }

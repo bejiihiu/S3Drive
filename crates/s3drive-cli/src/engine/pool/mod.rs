@@ -575,9 +575,7 @@ pub(crate) fn control_chain_key(
 /// [`fleet`](Self::fleet)) come out of the same assembly, so a CLI that moves
 /// pieces and a volume Explorer writes to cannot disagree about the catalog,
 /// the fleet or the numbers.
-#[allow(dead_code)]
 pub(crate) struct Assembly {
-    catalog_path: PathBuf,
     catalog: Arc<Mutex<PoolCatalog>>,
     pool: Pool,
     members: Vec<Member>,
@@ -587,19 +585,12 @@ pub(crate) struct Assembly {
     capacity: Arc<Capacity>,
     paths: Arc<IndexPaths>,
     limits: PoolLimits,
-    policy: ChunkPolicy,
 }
 
-#[allow(dead_code)]
 impl Assembly {
     /// The pool's own model of the document.
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
-    }
-
-    /// The catalog file the store reads and writes.
-    pub(crate) fn catalog_path(&self) -> &Path {
-        &self.catalog_path
     }
 
     /// The one catalog connection this pool has while the caller is open.
@@ -630,11 +621,6 @@ impl Assembly {
     /// The capacity limits the document states, in the arithmetic's shape.
     pub(crate) fn limits(&self) -> &PoolLimits {
         &self.limits
-    }
-
-    /// The chunk policy in force.
-    pub(crate) fn policy(&self) -> &ChunkPolicy {
-        &self.policy
     }
 
     /// The directory rules' source of truth: the mount's own index.
@@ -746,10 +732,8 @@ pub(crate) fn assemble(
     })?;
 
     Ok(Assembly {
-        catalog_path,
         catalog,
         limits,
-        policy,
         pool: built.pool,
         members: built.members,
         fleet: built.fleet,

@@ -31,6 +31,7 @@
 
 mod errors;
 mod mark;
+mod observe;
 mod orphans;
 mod sweep;
 

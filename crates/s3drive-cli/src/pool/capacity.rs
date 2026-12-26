@@ -262,17 +262,6 @@ pub(crate) fn totals(
         .map_err(|error| CliError::Pool(PoolError::RefusedForCapacity(error.to_string())))
 }
 
-#[allow(dead_code)]
-pub(crate) fn reported_of(
-    row: &s3drive_catalog::pool::model::CapacityRow,
-) -> Option<ReportedUsage> {
-    row.reported_used.map(|value| ReportedUsage {
-        value,
-        source: label_of(&row.reported_source),
-        at_ms: row.reported_at_ms.unwrap_or(0),
-    })
-}
-
 /// The catalog's spelling of a usage source, in the arithmetic crate's words.
 ///
 /// The catalog keeps provider names so a new source needs no schema migration;
@@ -302,7 +291,7 @@ pub(crate) fn run(
     let pool = pool_of_document(context, name)?;
     let path = context.catalog_path(&pool.name);
     let facts = match catalog::Catalog::open(&path)? {
-        Some(catalog) => Some(catalog.facts()?),
+        Some(catalog) => Some(catalog.facts(context.now_ms)?),
         None => None,
     };
     let lines = lines(&pool, facts.as_ref(), context.now_ms)?;

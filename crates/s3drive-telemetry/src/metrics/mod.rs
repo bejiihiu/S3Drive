@@ -31,7 +31,9 @@ pub mod names;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 
-pub use facade::{ConsistencyOutcome, ErrorClass, GaugeGuard, Metrics, RecoveryOutcome};
+pub use facade::{
+    ChunkTxnOutcome, ConsistencyOutcome, ErrorClass, GaugeGuard, Metrics, RecoveryOutcome,
+};
 
 #[cfg(feature = "prometheus")]
 pub use prometheus::{Prometheus, PrometheusError};

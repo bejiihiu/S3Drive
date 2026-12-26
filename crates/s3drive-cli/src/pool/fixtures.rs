@@ -21,35 +21,35 @@ use s3drive_storage::{ObjectStore, PutRequest};
 use s3drive_testkit::TestDir;
 use tokio_util::sync::CancellationToken;
 
-use super::Context;
-use super::command::NewMember;
 use crate::engine::Layout;
 use crate::engine::pool::{Adapters, Assembly};
 use crate::error::CliError;
+use crate::pool::Context;
+use crate::pool::command::NewMember;
 
-pub(super) const NOW: u64 = 1_700_000_000_000;
-pub(super) const GIB: u64 = 1 << 30;
+pub(crate) const NOW: u64 = 1_700_000_000_000;
+pub(crate) const GIB: u64 = 1 << 30;
 
 /// A scratch document plus a scratch data directory, both under one guard.
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     pub(super) dir: TestDir,
 }
 
 impl Fixture {
-    pub(super) fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         Self {
             dir: TestDir::new(&format!("cli-pool-{tag}")),
         }
     }
 
     /// Write the document and answer with a context for it.
-    pub(super) fn document(&self, text: &str) -> Context {
+    pub(crate) fn document(&self, text: &str) -> Context {
         let path = self.dir.join("config.toml");
         std::fs::write(&path, text).unwrap();
         self.context()
     }
 
-    pub(super) fn context(&self) -> Context {
+    pub(crate) fn context(&self) -> Context {
         Context {
             config_path: self.dir.join("config.toml"),
             data_dir: self.dir.join("data"),
@@ -57,14 +57,14 @@ impl Fixture {
         }
     }
 
-    pub(super) fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         std::fs::read_to_string(self.dir.join("config.toml")).unwrap()
     }
 }
 
 /// The document every read verb is run against: two members in two derived
 /// failure domains, no sealed keys (the tests use fake adapters).
-pub(super) fn pool_document() -> String {
+pub(crate) fn pool_document() -> String {
     "\
 # my own machine
 [global]
@@ -114,7 +114,7 @@ conditional_writes = \"confirmed\"
 }
 
 /// The same document with a `[pool.chunks]` section.
-pub(super) fn chunk_document(protection: &str, chunk_size: &str) -> String {
+pub(crate) fn chunk_document(protection: &str, chunk_size: &str) -> String {
     pool_document().replace(
         "[pool.metadata]",
         &format!(
@@ -124,7 +124,7 @@ pub(super) fn chunk_document(protection: &str, chunk_size: &str) -> String {
     )
 }
 
-pub(super) const EMPTY_DOCUMENT: &str = "\
+pub(crate) const EMPTY_DOCUMENT: &str = "\
 # the machine's own document
 [global]
 log_level = \"info\"
@@ -138,7 +138,7 @@ namespace = \"native\"
 ";
 
 /// Member adapters and the control chain secret, looked up by id.
-pub(super) struct FakeAdapters {
+pub(crate) struct FakeAdapters {
     by_id: BTreeMap<String, Arc<dyn ObjectStore>>,
     secret: Option<Vec<u8>>,
 }
@@ -182,13 +182,13 @@ impl Adapters for FakeAdapters {
 
 /// One assembled pool world: document, fake members, chunk store and catalog.
 #[allow(dead_code)]
-pub(super) struct World {
-    pub(super) context: Context,
-    pub(super) config: Config,
-    pub(super) document: PoolConfig,
-    pub(super) members: BTreeMap<String, Arc<FakeMember>>,
-    pub(super) adapters: Arc<FakeAdapters>,
-    pub(super) assembly: Option<Assembly>,
+pub(crate) struct World {
+    pub(crate) context: Context,
+    pub(crate) config: Config,
+    pub(crate) document: PoolConfig,
+    pub(crate) members: BTreeMap<String, Arc<FakeMember>>,
+    pub(crate) adapters: Arc<FakeAdapters>,
+    pub(crate) assembly: Option<Assembly>,
     /// Last field on purpose: the catalog connection drops before the
     /// directory can be removed on Windows.
     dir: Option<TestDir>,
@@ -198,7 +198,7 @@ pub(super) struct World {
 impl World {
     /// A fresh world in its own directory, with `files` written through the
     /// chunk store.
-    pub(super) fn new(tag: &str, document: &str, files: &[(&str, usize)]) -> Self {
+    pub(crate) fn new(tag: &str, document: &str, files: &[(&str, usize)]) -> Self {
         let dir = TestDir::new(&format!("cli-pool-chunk-{tag}"));
         let context = Context {
             config_path: dir.join("config.toml"),
@@ -254,18 +254,18 @@ impl World {
         world
     }
 
-    pub(super) fn runtime() -> tokio::runtime::Runtime {
+    pub(crate) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Runtime::new().unwrap()
     }
 
-    pub(super) fn store(&self) -> &Arc<s3drive_chunk::ChunkStore> {
+    pub(crate) fn store(&self) -> &Arc<s3drive_chunk::ChunkStore> {
         self.assembly
             .as_ref()
             .expect("assembly is still open")
             .store()
     }
 
-    pub(super) fn put(&self, key: &str, bytes: &[u8]) {
+    pub(crate) fn put(&self, key: &str, bytes: &[u8]) {
         let mut request =
             PutRequest::new(ObjectKey::new(key).unwrap(), Bytes::copy_from_slice(bytes));
         request.condition = WriteCondition::CreateNew;
@@ -277,7 +277,7 @@ impl World {
         });
     }
 
-    pub(super) fn read(&self, key: &str) -> Vec<u8> {
+    pub(crate) fn read(&self, key: &str) -> Vec<u8> {
         Self::runtime()
             .block_on(async {
                 self.store()
@@ -295,20 +295,20 @@ impl World {
             .to_vec()
     }
 
-    pub(super) fn fake(&self, member: &str) -> &FakeMember {
+    pub(crate) fn fake(&self, member: &str) -> &FakeMember {
         self.members
             .get(member)
             .unwrap_or_else(|| panic!("the world has no member {member}"))
             .as_ref()
     }
 
-    pub(super) fn control_member(&self) -> &str {
+    pub(crate) fn control_member(&self) -> &str {
         self.document.metadata.member.as_str()
     }
 
     /// Close the store (signed catalog snapshot) and drop the assembly, so the
     /// catalog file is free for a restore or a rename.
-    pub(super) fn close_and_drop(&mut self) {
+    pub(crate) fn close_and_drop(&mut self) {
         if let Some(assembly) = self.assembly.take() {
             Self::runtime()
                 .block_on(assembly.store().close(NOW, CancellationToken::new()))
@@ -318,7 +318,7 @@ impl World {
     }
 
     /// The catalog file path for the pool.
-    pub(super) fn catalog_path(&self) -> std::path::PathBuf {
+    pub(crate) fn catalog_path(&self) -> std::path::PathBuf {
         self.context.catalog_path(&self.document.name)
     }
 }
@@ -326,7 +326,7 @@ impl World {
 /// Seed a chunk catalog for `context` (the edit tests have their own fixture
 /// document and context): a mirror-2 pool with one 1 MiB file so both members
 /// hold a piece.
-pub(super) fn seed_chunk_catalog(context: &Context) {
+pub(crate) fn seed_chunk_catalog(context: &Context) {
     let text = chunk_document("mirror-2", "4MiB");
     let config = Config::from_toml_str(&text).unwrap();
     let document = config.pool.clone().unwrap();
@@ -364,7 +364,7 @@ pub(super) fn seed_chunk_catalog(context: &Context) {
     drop(assembly);
 }
 
-pub(super) fn adapters_without_secret(document_text: &str) -> Arc<FakeAdapters> {
+pub(crate) fn adapters_without_secret(document_text: &str) -> Arc<FakeAdapters> {
     let config = Config::from_toml_str(document_text).unwrap();
     let document = config.pool.clone().unwrap();
     let mut adapters = FakeAdapters::new(None);
@@ -379,7 +379,7 @@ pub(super) fn adapters_without_secret(document_text: &str) -> Arc<FakeAdapters> 
 
 /// One member as the command line would describe it, with the control member's
 /// statement about conditional writes already made.
-pub(super) fn new_member(id: &str) -> NewMember {
+pub(crate) fn new_member(id: &str) -> NewMember {
     NewMember {
         id: id.to_owned(),
         provider: if id == "r2" { "r2" } else { "s3" }.to_owned(),

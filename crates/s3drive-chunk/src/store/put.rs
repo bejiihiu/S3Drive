@@ -254,6 +254,8 @@ pub(super) async fn put(
         .await;
         return Err(convert::storage_error(error));
     }
+    let reused = plan.chunks.iter().filter(|chunk| chunk.is_reused()).count() as u64;
+    crate::observe::reused(reused);
     let planned_rows: Vec<txns::PlannedRow<'_>> = plan
         .chunks
         .iter()

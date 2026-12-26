@@ -17,7 +17,7 @@ use super::command::{
     SnapshotDeleteArgs, SnapshotListArgs, SnapshotShowArgs, VerifyArgs,
 };
 use super::fixtures::*;
-use super::{Context, run_report_with};
+use super::run_report_with;
 use crate::error::CliError;
 
 fn run_world(world: &World, command: PoolCommand) -> Result<super::Report, CliError> {
@@ -1299,7 +1299,3 @@ fn migrate_refuses_missing_control_credentials_with_exit_26() {
         "{error}"
     );
 }
-
-/// Keeps the `Context` import used by the helper signatures above.
-#[allow(dead_code)]
-fn _context_anchor(_: &Context) {}

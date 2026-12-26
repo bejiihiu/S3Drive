@@ -36,6 +36,11 @@ use crate::error::CliError;
 /// report nobody can run on a working pool.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// An open chunk transaction or piece intent nobody has touched for longer
+/// than this is a leftover, not work in flight. The same window the mount's
+/// recovery pass assumes (`now - 60_000`).
+pub(crate) const INTENT_GRACE_MS: u64 = 60_000;
+
 /// The schema version a chunk catalog has.
 const CHUNK_SCHEMA: u32 = s3drive_catalog::pool::SCHEMA_VERSION;
 
@@ -64,10 +69,21 @@ pub struct Facts {
     pub open_transactions: u64,
     /// Non-terminal piece journal intents (all four ops).
     pub open_piece_intents: u64,
+    /// Open piece intents untouched for longer than [`INTENT_GRACE_MS`].
+    pub stale_intents: u64,
+    /// Open chunk transactions untouched for longer than [`INTENT_GRACE_MS`].
+    pub stale_transactions: u64,
+    /// Age of the oldest open piece intent or chunk transaction, ms.
+    pub oldest_open_age_ms: Option<u64>,
     /// Marked GC candidates.
     pub gc_candidates: u64,
     /// Their summed logical-byte estimate.
     pub gc_candidate_bytes: u64,
+    /// Age of the oldest marked GC candidate, ms.
+    pub gc_oldest_marked_age_ms: Option<u64>,
+    /// Local reference-chain disagreements (`chunk_refs` vs `chunks` and
+    /// `chunk_generations`), one sentence each; empty when clean.
+    pub ref_problems: Vec<String>,
 }
 
 impl Default for Facts {
@@ -97,8 +113,13 @@ impl Default for Facts {
             generations: 0,
             open_transactions: 0,
             open_piece_intents: 0,
+            stale_intents: 0,
+            stale_transactions: 0,
+            oldest_open_age_ms: None,
             gc_candidates: 0,
             gc_candidate_bytes: 0,
+            gc_oldest_marked_age_ms: None,
+            ref_problems: Vec::new(),
         }
     }
 }
@@ -187,12 +208,15 @@ impl Catalog {
 
     /// Everything a report needs, in one pass per table.
     ///
+    /// `now_ms` is only used to judge which open rows are older than
+    /// [`INTENT_GRACE_MS`]; the row numbers themselves do not depend on it.
+    ///
     /// # Errors
     ///
     /// A v1/v2 catalog (with the `pool migrate` hint), sqlite failures, and a
     /// row this build cannot read (the catalog's own refusal, with the table and
     /// the id it was about).
-    pub fn facts(&self) -> Result<Facts, CliError> {
+    pub fn facts(&self, now_ms: u64) -> Result<Facts, CliError> {
         let schema_version = self.schema_version()?;
         if schema_version != CHUNK_SCHEMA {
             self.require_chunk_schema()?;
@@ -218,6 +242,37 @@ impl Catalog {
             "SELECT COUNT(*) FROM piece_journal WHERE state NOT IN ('committed', 'abandoned')",
             &self.path,
         )?;
+        let cutoff = now_ms.saturating_sub(INTENT_GRACE_MS);
+        let stale_intents = count_params(
+            &self.conn,
+            "SELECT COUNT(*) FROM piece_journal \
+              WHERE state NOT IN ('committed', 'abandoned') AND touched_at_ms <= ?1",
+            cutoff,
+            &self.path,
+        )?;
+        let stale_transactions = count_params(
+            &self.conn,
+            "SELECT COUNT(*) FROM chunk_transactions \
+              WHERE state NOT IN ('complete', 'aborted') AND touched_at_ms <= ?1",
+            cutoff,
+            &self.path,
+        )?;
+        let oldest_open_ms = optional_ms(
+            &self.conn,
+            "SELECT MIN(touched_at_ms) FROM (
+                 SELECT touched_at_ms FROM piece_journal
+                  WHERE state NOT IN ('committed', 'abandoned')
+                 UNION ALL
+                 SELECT touched_at_ms FROM chunk_transactions
+                  WHERE state NOT IN ('complete', 'aborted')
+             )",
+            &self.path,
+        )?;
+        let gc_oldest_marked_ms = optional_ms(
+            &self.conn,
+            "SELECT MIN(marked_at_ms) FROM chunk_gc_candidates",
+            &self.path,
+        )?;
         Ok(Facts {
             schema_version,
             epoch,
@@ -230,8 +285,13 @@ impl Catalog {
             generations,
             open_transactions,
             open_piece_intents,
+            stale_intents,
+            stale_transactions,
+            oldest_open_age_ms: oldest_open_ms.map(|at| now_ms.saturating_sub(at)),
             gc_candidates: gc.candidates,
             gc_candidate_bytes: gc.bytes_estimate,
+            gc_oldest_marked_age_ms: gc_oldest_marked_ms.map(|at| now_ms.saturating_sub(at)),
+            ref_problems: self.ref_problems()?,
         })
     }
 
@@ -274,6 +334,54 @@ impl Catalog {
             );
         }
         Ok(out)
+    }
+
+    /// Local reference-chain checks: every live file's current generation has
+    /// a generation row whose counts and sizes match its refs, every ref names
+    /// a chunk row of the same size and encoding. No manifest or piece is read
+    /// here (`pool verify` is the deep pass).
+    fn ref_problems(&self) -> Result<Vec<String>, CliError> {
+        let checks = [
+            (
+                "chunk ref(s) naming a chunk row that is gone",
+                "SELECT COUNT(*) FROM chunk_refs r \
+                   LEFT JOIN chunks c ON c.id = r.chunk_id WHERE c.id IS NULL",
+            ),
+            (
+                "live file(s) whose current generation row is missing",
+                "SELECT COUNT(*) FROM chunk_files f \
+                   LEFT JOIN chunk_generations g \
+                     ON g.file_key = f.file_key AND g.generation = f.generation \
+                  WHERE f.state = 'live' AND f.generation > 0 AND g.file_key IS NULL",
+            ),
+            (
+                "live file(s) whose generation disagrees with its refs",
+                "SELECT COUNT(*) FROM chunk_files f \
+                   JOIN chunk_generations g \
+                     ON g.file_key = f.file_key AND g.generation = f.generation \
+                  WHERE f.state = 'live' AND ( \
+                     g.chunk_count <> (SELECT COUNT(*) FROM chunk_refs r \
+                                        WHERE r.file_key = g.file_key \
+                                          AND r.generation = g.generation) \
+                     OR g.size <> (SELECT COALESCE(SUM(r.size), 0) FROM chunk_refs r \
+                                    WHERE r.file_key = g.file_key \
+                                      AND r.generation = g.generation))",
+            ),
+            (
+                "chunk ref(s) whose size or encoding disagrees with the chunk row",
+                "SELECT COUNT(*) FROM chunk_refs r \
+                   JOIN chunks c ON c.id = r.chunk_id \
+                  WHERE r.size <> c.size OR r.encoding <> c.encoding",
+            ),
+        ];
+        let mut problems = Vec::new();
+        for (what, sql) in checks {
+            let count = count(&self.conn, sql, &self.path)?;
+            if count > 0 {
+                problems.push(format!("{count} {what}"));
+            }
+        }
+        Ok(problems)
     }
 
     /// Pieces and their accounted bytes per member, from the chunk tables.
@@ -358,6 +466,28 @@ fn count(conn: &Connection, sql: &str, path: &Path) -> Result<u64, CliError> {
     u64::try_from(raw).map_err(|error| unreadable(path, &error))
 }
 
+fn count_params(
+    conn: &Connection,
+    sql: &str,
+    cutoff_ms: u64,
+    path: &Path,
+) -> Result<u64, CliError> {
+    let cutoff = i64::try_from(cutoff_ms).map_err(|error| unreadable(path, &error))?;
+    let raw: i64 = conn
+        .query_row(sql, [cutoff], |row| row.get(0))
+        .map_err(|error| unreadable(path, &error))?;
+    u64::try_from(raw).map_err(|error| unreadable(path, &error))
+}
+
+/// One `MIN(...)` over a timestamp column: `None` when the table is empty.
+fn optional_ms(conn: &Connection, sql: &str, path: &Path) -> Result<Option<u64>, CliError> {
+    let raw: Option<i64> = conn
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(|error| unreadable(path, &error))?;
+    raw.map(|value| u64::try_from(value).map_err(|error| unreadable(path, &error)))
+        .transpose()
+}
+
 fn unreadable(path: &Path, error: &dyn std::fmt::Display) -> CliError {
     CliError::message(format!(
         "the pool catalog at {} could not be read: {error}",
@@ -416,7 +546,7 @@ mod tests {
             conn.pragma_update(None, "user_version", version).unwrap();
             drop(conn);
             let catalog = Catalog::open(&path).unwrap().unwrap();
-            let error = catalog.facts().unwrap_err();
+            let error = catalog.facts(1_700_000_000_000).unwrap_err();
             assert_eq!(error.exit_code(), 26, "{error}");
             assert!(error.to_string().contains("pool migrate"), "{error}");
         }

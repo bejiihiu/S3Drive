@@ -419,7 +419,13 @@ impl ObjectStore for ChunkStore {
         'a,
         Result<s3drive_storage::GetRangeOutcome, s3drive_storage::StorageError>,
     > {
-        Box::pin(read::get_range(self, request, cancel))
+        Box::pin(async move {
+            let result = read::get_range(self, request, cancel).await;
+            if let Ok(outcome) = &result {
+                crate::observe::read(outcome.data.len() as u64);
+            }
+            result
+        })
     }
 
     fn put<'a>(
@@ -430,7 +436,13 @@ impl ObjectStore for ChunkStore {
         'a,
         Result<s3drive_storage::PutOutcome, s3drive_storage::StorageError>,
     > {
-        Box::pin(put::put(self, request, cancel))
+        Box::pin(async move {
+            let result = put::put(self, request, cancel).await;
+            if let Ok(outcome) = &result {
+                crate::observe::write(outcome.size);
+            }
+            result
+        })
     }
 
     fn head<'a>(

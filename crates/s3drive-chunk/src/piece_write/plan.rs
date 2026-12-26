@@ -254,6 +254,7 @@ pub(super) fn place_pieces(
     let mut pieces = Vec::with_capacity(placed.len());
     if matches!(protection, Protection::Ec42) {
         let set = s3drive_erasure::encode(chunk.content).map_err(ChunkError::from)?;
+        crate::observe::erasure_encode();
         for (position, (piece_index, role, shard, member, spec, physical_key)) in
             placed.into_iter().enumerate()
         {

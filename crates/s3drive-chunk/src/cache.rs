@@ -113,6 +113,8 @@ impl BlockCache {
         let key = (*chunk, block_index);
         if !inner.entries.contains_key(&key) {
             inner.misses += 1;
+            drop(inner);
+            crate::observe::block_cache_miss();
             return None;
         }
         inner.tick = inner.tick.wrapping_add(1);
@@ -124,6 +126,8 @@ impl BlockCache {
         };
         inner.order.push_back((key, tick));
         inner.hits += 1;
+        drop(inner);
+        crate::observe::block_cache_hit();
         Some(data)
     }
 

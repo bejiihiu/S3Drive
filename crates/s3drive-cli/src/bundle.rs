@@ -19,6 +19,10 @@
 //! - `metrics.txt` -- the metric surface, or the sentence saying the build has
 //!   no such feature;
 //! - `install-manifest.toml` -- what setup put on the machine, when setup did;
+//! - `pool.json` -- the pool's own diagnosis on an allowlist of fields: the
+//!   chunk numbers, capacity, an allowlisted row per member, domains, rules
+//!   and the `[pool.chunks]` knobs. No endpoint, bucket, prefix, key path or
+//!   sealed value has a field to land in;
 //! - `bundle.json` -- the list of the files above, so a reader can tell a
 //!   missing file from a file nobody asked for.
 //!
@@ -44,7 +48,12 @@ use crate::status;
 /// Schema of `bundle.json`. Bump it when a file is added or renamed: a reader
 /// that knows the number can tell "this bundle is from an older build" from
 /// "this bundle is incomplete".
-pub const BUNDLE_SCHEMA: u32 = 1;
+///
+/// Two: `pool.json` (the chunk-model allowlist) is part of the bundle again.
+pub const BUNDLE_SCHEMA: u32 = 2;
+
+mod pool;
+pub use pool::POOL_FILE_SCHEMA;
 
 /// A directory of files, as it was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +85,10 @@ pub struct Inputs<'a> {
     pub drive_letter_free: &'a dyn Fn(&str) -> bool,
     pub probe_endpoint: &'a dyn Fn(&str) -> EndpointProbe,
     pub engine_state: &'a dyn Fn(&str, &MountConfig, &Path) -> MountState,
+    /// The legacy `.s3drive/journal/` question for `doctor.txt`, injected the
+    /// same way `doctor` takes it.
+    pub legacy_journal:
+        &'a dyn Fn(&Config, &s3drive_config::PoolConfig, &Path) -> doctor::LegacyJournalProbe,
 }
 
 /// Write the bundle into `dir`, creating it (and its parents) if needed.
@@ -101,6 +114,7 @@ pub fn write(dir: &Path, inputs: &Inputs<'_>) -> Result<Bundle, CliError> {
         ("logs.txt".to_owned(), LOGS_NOTE.to_owned()),
         ("metrics.txt".to_owned(), metrics::snapshot()?),
         install_manifest(inputs.data_dir),
+        pool_report(inputs),
     ];
 
     let written = files
@@ -280,6 +294,7 @@ fn doctor_report(inputs: &Inputs<'_>) -> String {
             engine_state: inputs.engine_state,
             data_dir: inputs.data_dir,
             now_ms: crate::pool::now_ms(),
+            legacy_journal: inputs.legacy_journal,
         },
     );
     redacted(&report.render())
@@ -303,6 +318,36 @@ This build reports through the Windows event log (`global.log_level` in the \
 configuration sets how much), not into a file on disk, so there are no lines to \
 attach. If the event log has entries for S3Drive, collect them with Event Viewer \
 and add them to the report.\n";
+
+/// `pool.json`, or the sentence saying the document has no pool.
+fn pool_report(inputs: &Inputs<'_>) -> (String, String) {
+    let text = match Config::load(inputs.config_path) {
+        // a document that does not load is already a finding in
+        // `config.error.txt`; this file says where to look instead of repeating it
+        Err(_) => serde_json::to_string_pretty(&pool::PoolFile::absent(
+            "the document does not load, so no pool was read: `config.error.txt` says why",
+        )),
+        Ok(config) => match &config.pool {
+            None => serde_json::to_string_pretty(&pool::PoolFile::absent(
+                "the document holds no [pool] table: this machine has no storage pool",
+            )),
+            Some(document) => {
+                let block = status::pool::collect(document, inputs.data_dir, crate::pool::now_ms());
+                serde_json::to_string_pretty(&pool::PoolFile::of(&block, document))
+            }
+        },
+    };
+    match text {
+        Ok(mut text) => {
+            text.push('\n');
+            ("pool.json".to_owned(), text)
+        }
+        Err(error) => (
+            "pool.json".to_owned(),
+            format!("{{\"error\":\"the pool report does not serialize: {error}\"}}\n"),
+        ),
+    }
+}
 
 fn install_manifest(data_dir: &Path) -> (String, String) {
     let path = data_dir.join(s3drive_service::INSTALL_MANIFEST_FILE_NAME);
