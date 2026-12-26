@@ -494,6 +494,7 @@ fn the_detail_column_carries_the_decision_and_refuses_what_it_cannot_read() {
         checksum: Some("sha256:abc123".to_owned()),
         upload_id: Some("fed1:aws:raw".to_owned()),
         error: None,
+        epoch: Some(3),
     };
     let seq = begin(
         &mut conn,
