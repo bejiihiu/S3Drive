@@ -32,7 +32,7 @@ branch on them:
 | `21` | a `pool` verb needed a member and the member did not answer |
 | `22` | a `pool` verb was refused for capacity: the pool would over-account, or cannot state a total at all |
 | `23` | `pool member remove` / `drain` / `detach` refused: the member still holds copies, so dropping it would drop the only record of where those bytes are |
-| `24` | `pool catalog restore` refused: the snapshot document and the journal this machine holds disagree |
+| `24` | `pool catalog restore` refused: the snapshot document and the journal it is checked against disagree — the local file's journal for `--from PATH`, or the control records in the bucket for a restore from the control area |
 
 `2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
 from "it ran and something failed". `setup` uses `0` for "everything done" and
@@ -670,7 +670,7 @@ s3drive pool member probe <pool> [ID]
 s3drive pool member drain <pool> <id> [--max-bytes B] [--max-moves N] [--dry-run]
 s3drive pool member detach <pool> <id>
 s3drive pool catalog snapshot <name> [--out PATH]
-s3drive pool catalog restore <name> --from PATH [--into PATH]
+s3drive pool catalog restore <name> [--from PATH | --from-bucket] [--into PATH] [--dry-run] [--force]
 s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N]
 s3drive pool repair <name> [--dry-run] [--object KEY] [--max-bytes B] [--max-moves N]
 s3drive pool verify <name> [--member ID] [--sample N | --full] [--deep] [--json]
@@ -690,8 +690,10 @@ matters for a script or a careful operator:
   catalog: before `analytics` reads, it takes the pool's daily sample and
   prunes the history window (its row below says exactly what).
 - **moving bytes** — `rebalance`, `repair`, `member drain`, `import
-  --copy`, and `catalog restore` (a local file, see below). These are the
-  verbs that spend network and time.
+  --copy`, and `catalog restore` when it reads the bucket (the default
+  when no `--from PATH` is given, see below). These are the verbs that
+  spend network and time; `catalog restore --from PATH` reads a local
+  file and asks no member.
 
 ### Editing the document
 
@@ -742,10 +744,31 @@ both screens, and they are the reason the output looks the way it does:
 | `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | today's sample — per member, the three figures a day is kept for (objects, logical bytes, physical bytes) — and nothing else; rows older than the 90-day retention window are pruned on the way in. Nothing runs on a timer: a mount samples nothing and prunes nothing, so history only exists where this command is run |
 | `pool catalog snapshot` | the whole catalog | one local snapshot document (default `snapshot-<seq>.json` next to the catalog) |
 
-`s3drive pool catalog restore <name> --from PATH` rebuilds a catalog file
-from a snapshot document. It writes a fresh file only — an existing catalog
-is never overwritten — and refuses with exit `24` when the snapshot and the
-journal the file would adopt disagree.
+`s3drive pool catalog restore <name>` rebuilds a catalog file from a
+snapshot document. With `--from PATH` it reads that local file; with
+`--from-bucket` — or with no source flag, the default — it reads the
+control area the pool's control member holds: the newest snapshot at
+`<reserved prefix>/snapshot.json`, then the signed control records above
+its watermark, verified under the chain key derived from the control
+member's sealed secret. The snapshot's format, epoch and watermark are
+checked against those records before anything is written, so a record
+that contradicts the snapshot refuses with exit `24`. The snapshot is
+restored into a fresh file, then each replayed record is settled row by
+row with the recovery pass's own decision table: bytes whose digest
+matches are adopted or committed, a record whose digest disagrees or
+whose copy is missing is refused (reported as `abandoned`, exit `1`), and
+a chain that does not verify — a wrong key, a rotated sealed secret, an
+edited or removed record — fails as a broken chain naming the record's
+seq before any file exists. A control member signed by the SDK chain has
+no sealed secret and writes no control records; the verb says that
+instead of deriving a key. The output names the replayed rows and their
+decisions; `--dry-run` runs every check and prints what would be restored
+and replayed without writing a file, a row or a member object.
+
+It writes a fresh file only — an existing catalog is refused without
+`--force`. With `--force` the new file is built beside the old one and
+swapped in only after the replay finishes; the old file is kept as
+`catalog.db.bak`.
 
 ### Moving bytes
 

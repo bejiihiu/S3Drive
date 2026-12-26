@@ -85,7 +85,13 @@ version bump and the tag ship together — see
   landed in place for the next run to finish.
 - `s3drive pool catalog snapshot|restore` write the pool catalog as a
   snapshot document and rebuild a catalog file from one — a fresh file
-  only, refused when the snapshot and the journal disagree.
+  only (an existing one needs `--force`), refused when the snapshot and the
+  journal disagree. A restore with no `--from` (or `--from-bucket`) reads
+  the control area in the bucket: the newest snapshot plus the MAC-chained
+  records above its watermark, verified with the key derived from the
+  control member's sealed secret and replayed onto the restored catalog
+  with the recovery pass's settle decision; `--dry-run` writes nothing and
+  a wrong key or tampered record stops at the first record's seq.
 - Pool commands have their own exit codes (`20`-`24`), so a script can
   tell a wrong document from an unreachable member from an out-of-room
   refusal without parsing prose; see [docs/cli.md](docs/cli.md).
