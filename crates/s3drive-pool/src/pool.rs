@@ -21,8 +21,9 @@ use crate::ids::{MemberId, PoolId};
 use crate::member::MemberSpec;
 use crate::member_set::MemberSet;
 use crate::metadata::MetadataPolicy;
-use crate::path::{DEFAULT_RESERVED_PREFIX, is_normalized, path_is_under};
+use crate::path::{CHUNK_KEY_PREFIX, DEFAULT_RESERVED_PREFIX, is_normalized, path_is_under};
 use crate::placement::{PlacementPolicy, RuleRef, Strategy};
+use crate::protection::{Protection, ProtectionPolicy};
 use crate::replication::{ReplicationPolicy, ResolvedReplication};
 use crate::runtime::MemberRuntime;
 
@@ -49,6 +50,13 @@ pub struct Pool {
     pub placement: PlacementPolicy,
     /// how many copies a path keeps.
     pub replication: ReplicationPolicy,
+    /// chunk protection: piece count and domain separation, per directory.
+    ///
+    /// Additive during the build waves: the old whole-object replication policy
+    /// stays until the cutover, and a pool document without this section gets
+    /// the `single` default.
+    #[serde(default)]
+    pub protection: ProtectionPolicy,
     /// which member holds the control objects.
     pub metadata: MetadataPolicy,
     /// bumped whenever membership or any policy changes. A placement decision
@@ -74,6 +82,7 @@ impl Pool {
             capacity: CapacityPolicy::default(),
             placement: PlacementPolicy::new(Strategy::default()),
             replication: ReplicationPolicy::default(),
+            protection: ProtectionPolicy::default(),
             metadata,
             epoch: 0,
             reserved_prefix: default_reserved_prefix(),
@@ -87,6 +96,7 @@ impl Pool {
             capacity: repr.capacity,
             placement: repr.placement,
             replication: repr.replication,
+            protection: repr.protection,
             metadata: repr.metadata,
             epoch: repr.epoch,
             reserved_prefix: repr.reserved_prefix,
@@ -120,6 +130,8 @@ impl Pool {
         }
         self.replication.validate(&self.members)?;
         self.metadata.validate(&self.members)?;
+        self.protection
+            .validate(&self.reserved_prefix, &self.members)?;
         Ok(())
     }
 
@@ -154,6 +166,21 @@ impl Pool {
     /// How many copies a path keeps, and what keeps them apart.
     pub fn resolve_replication(&self, path: Option<&str>) -> ResolvedReplication {
         self.replication.resolve(path)
+    }
+
+    /// Which chunk protection a logical path gets. Longest matching
+    /// `[[pool.chunks.rules]]` prefix wins; the default applies otherwise.
+    pub fn resolve_protection(&self, path: Option<&str>) -> Protection {
+        self.protection.resolve(path)
+    }
+
+    /// Whether a key is a chunk data object (`s3drive/chunks/...`).
+    ///
+    /// Chunk data never lives under the reserved control prefix: a control key
+    /// such as `.s3drive/chunks/r/...` is not a chunk key, and import / namespace
+    /// adoption skip everything this returns `true` for.
+    pub fn is_chunk_key(&self, key: &str) -> bool {
+        key.starts_with(CHUNK_KEY_PREFIX) && !self.is_reserved(key)
     }
 
     /// The next epoch, or a refusal at `u64::MAX`.
@@ -260,6 +287,8 @@ struct PoolRepr {
     placement: PlacementPolicy,
     #[serde(default)]
     replication: ReplicationPolicy,
+    #[serde(default)]
+    protection: ProtectionPolicy,
     metadata: MetadataPolicy,
     #[serde(default)]
     epoch: u64,

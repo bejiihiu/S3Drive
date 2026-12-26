@@ -54,4 +54,7 @@ pub enum PlacementError {
     /// Placement would land a key inside the reserved control prefix.
     #[error("path {0:?} is inside the reserved control prefix; those keys never follow placement")]
     ReservedPath(String),
+    /// A piece request names a chunk id or piece index that cannot form a key.
+    #[error("the piece request has no valid chunk key: {0}")]
+    InvalidChunkKey(#[from] crate::path::ChunkKeyError),
 }

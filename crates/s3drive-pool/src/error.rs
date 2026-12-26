@@ -46,6 +46,12 @@ pub enum PoolError {
          control keys never follow policy"
     )]
     ReplicationRuleReserved { path: String, prefix: String },
+    /// a chunk object key could not be derived from its id and shard.
+    #[error(transparent)]
+    ChunkKey(#[from] crate::path::ChunkKeyError),
+    /// the chunk protection policy is malformed or the pool cannot keep it.
+    #[error(transparent)]
+    Protection(#[from] crate::protection::ProtectionError),
 }
 
 /// Why a pool epoch could not be bumped.

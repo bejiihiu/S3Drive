@@ -2,11 +2,17 @@
 //! and the directory rules.
 //!
 //! `s3drive-pool` owns the vocabulary and the policy document; this crate is the
-//! one implementation of its [`Placement`](s3drive_pool::Placement) trait. The
-//! decision is a pure function of the request, the candidate list and the
-//! engine's own configuration (policy, reserved prefix, control member, epoch):
-//! no clock, no I/O, no database, no RNG, no counter behind an atomic. The same
-//! three inputs give the same member twice, on this host and on any other.
+//! one implementation of its [`Placement`](s3drive_pool::Placement) and
+//! [`PiecePlacement`](s3drive_pool::PiecePlacement) traits. The decision is a
+//! pure function of the request, the candidate list and the engine's own
+//! configuration (policy, reserved prefix, control member, epoch): no clock, no
+//! I/O, no database, no RNG, no counter behind an atomic. The same three inputs
+//! give the same member twice, on this host and on any other.
+//!
+//! The piece chooser (`choose_piece`) shares the filters, score, strategies and
+//! tie-breaks with the object chooser; its spread key is the derived chunk key
+//! (so EC shards spread differently) and its domain guard refuses a candidate
+//! whose failure domain is in `exclude_domains` as `Filter::DomainExcluded`.
 //!
 //! # The order of operations
 //!
@@ -136,6 +142,7 @@
 
 mod engine;
 mod filter;
+mod piece;
 mod score;
 mod spread;
 
@@ -143,6 +150,6 @@ mod spread;
 mod tests_support;
 
 pub use engine::PlacementEngine;
-pub use filter::{FilterReport, apply_filters};
+pub use filter::{FilterReport, apply_filters, apply_piece_filters};
 pub use score::SCORE_SCALE;
 pub use spread::spread_hash;

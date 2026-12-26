@@ -54,10 +54,87 @@
 
 use std::cmp::Ordering;
 
-use s3drive_pool::{MemberId, PlacementCandidate, Strategy};
+use s3drive_pool::{
+    ConditionalWriteSupport, MemberHealth, MemberId, MemberLifecycle, PieceCandidate,
+    PlacementCandidate, Strategy,
+};
 
 /// One millionth: the scale every norm is expressed in.
 pub const SCORE_SCALE: u64 = 1_000_000;
+
+/// The facts the filters, the score and the tie-break read, shared by the
+/// object and the piece candidate shapes so the arithmetic has one home.
+pub(crate) trait CandidateFacts {
+    fn member_id(&self) -> &MemberId;
+    fn health(&self) -> MemberHealth;
+    fn lifecycle(&self) -> MemberLifecycle;
+    fn free(&self) -> u64;
+    fn max_object_bytes(&self) -> u64;
+    fn conditional_writes(&self) -> ConditionalWriteSupport;
+    fn weight(&self) -> u32;
+    fn latency_ema_micros(&self) -> Option<u32>;
+    fn cost_micros_per_gib_month(&self) -> Option<u64>;
+}
+
+impl CandidateFacts for PlacementCandidate {
+    fn member_id(&self) -> &MemberId {
+        &self.id
+    }
+    fn health(&self) -> MemberHealth {
+        self.health
+    }
+    fn lifecycle(&self) -> MemberLifecycle {
+        self.lifecycle
+    }
+    fn free(&self) -> u64 {
+        self.free
+    }
+    fn max_object_bytes(&self) -> u64 {
+        self.max_object_bytes
+    }
+    fn conditional_writes(&self) -> ConditionalWriteSupport {
+        self.conditional_writes
+    }
+    fn weight(&self) -> u32 {
+        self.weight
+    }
+    fn latency_ema_micros(&self) -> Option<u32> {
+        self.latency_ema_micros
+    }
+    fn cost_micros_per_gib_month(&self) -> Option<u64> {
+        self.cost_micros_per_gib_month
+    }
+}
+
+impl CandidateFacts for PieceCandidate {
+    fn member_id(&self) -> &MemberId {
+        &self.id
+    }
+    fn health(&self) -> MemberHealth {
+        self.health
+    }
+    fn lifecycle(&self) -> MemberLifecycle {
+        self.lifecycle
+    }
+    fn free(&self) -> u64 {
+        self.free
+    }
+    fn max_object_bytes(&self) -> u64 {
+        self.max_object_bytes
+    }
+    fn conditional_writes(&self) -> ConditionalWriteSupport {
+        self.conditional_writes
+    }
+    fn weight(&self) -> u32 {
+        self.weight
+    }
+    fn latency_ema_micros(&self) -> Option<u32> {
+        self.latency_ema_micros
+    }
+    fn cost_micros_per_gib_month(&self) -> Option<u64> {
+        self.cost_micros_per_gib_month
+    }
+}
 
 /// The norms of one surviving candidate set, computed once and shared.
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +149,7 @@ pub(crate) struct Norms {
 
 impl Norms {
     /// Measure the surviving set.
-    pub(crate) fn of(candidates: &[&PlacementCandidate]) -> Self {
+    pub(crate) fn of<C: CandidateFacts>(candidates: &[&C]) -> Self {
         let mut max_free = 0u64;
         let mut total_free = 0u128;
         let mut total_weight = 0u64;
@@ -80,13 +157,13 @@ impl Norms {
         let mut max_cost: Option<u64> = None;
 
         for candidate in candidates {
-            max_free = max_free.max(candidate.free);
-            total_free = total_free.saturating_add(u128::from(candidate.free));
-            total_weight = total_weight.saturating_add(u64::from(candidate.weight));
-            if let Some(latency) = measured(candidate) {
+            max_free = max_free.max(candidate.free());
+            total_free = total_free.saturating_add(u128::from(candidate.free()));
+            total_weight = total_weight.saturating_add(u64::from(candidate.weight()));
+            if let Some(latency) = measured(*candidate) {
                 samples.push(latency);
             }
-            if let Some(cost) = candidate.cost_micros_per_gib_month {
+            if let Some(cost) = candidate.cost_micros_per_gib_month() {
                 max_cost = Some(max_cost.map_or(cost, |known: u64| known.max(cost)));
             }
         }
@@ -105,22 +182,22 @@ impl Norms {
     }
 
     /// How much headroom this member has next to the fattest one, `0..=SCORE_SCALE`.
-    fn free_norm(&self, candidate: &PlacementCandidate) -> u64 {
-        scale(u128::from(candidate.free), u128::from(self.max_free))
+    fn free_norm<C: CandidateFacts>(&self, candidate: &C) -> u64 {
+        scale(u128::from(candidate.free()), u128::from(self.max_free))
     }
 
     /// This member's slice of the pool's remaining room, `0..=SCORE_SCALE`.
-    fn headroom_share(&self, candidate: &PlacementCandidate) -> u64 {
-        scale(u128::from(candidate.free), self.total_free)
+    fn headroom_share<C: CandidateFacts>(&self, candidate: &C) -> u64 {
+        scale(u128::from(candidate.free()), self.total_free)
     }
 
     /// The latency this member is scored with: its own, else the median.
-    fn latency_micros(&self, candidate: &PlacementCandidate) -> Option<u32> {
+    fn latency_micros<C: CandidateFacts>(&self, candidate: &C) -> Option<u32> {
         measured(candidate).or(self.median_micros)
     }
 
     /// How fast this member is next to the fastest measured one, `0..=SCORE_SCALE`.
-    fn speed_norm(&self, candidate: &PlacementCandidate) -> u64 {
+    fn speed_norm<C: CandidateFacts>(&self, candidate: &C) -> u64 {
         match (self.latency_micros(candidate), self.fastest_micros) {
             (Some(latency), Some(fastest)) => scale(u128::from(fastest), u128::from(latency)),
             // nobody was ever measured: every member is equally fast, which is the
@@ -130,8 +207,8 @@ impl Norms {
     }
 
     /// How expensive this member is next to the priciest stated price.
-    fn cost_norm(&self, candidate: &PlacementCandidate) -> u64 {
-        match (candidate.cost_micros_per_gib_month, self.max_cost) {
+    fn cost_norm<C: CandidateFacts>(&self, candidate: &C) -> u64 {
+        match (candidate.cost_micros_per_gib_month(), self.max_cost) {
             (Some(cost), Some(max)) => scale(u128::from(cost), u128::from(max)),
             // unscored cost (the engine dropped it) or every price is zero
             _ => 0,
@@ -139,14 +216,17 @@ impl Norms {
     }
 
     /// This member's share of the declared weight.
-    fn weight_norm(&self, candidate: &PlacementCandidate) -> u64 {
-        scale(u128::from(candidate.weight), u128::from(self.total_weight))
+    fn weight_norm<C: CandidateFacts>(&self, candidate: &C) -> u64 {
+        scale(
+            u128::from(candidate.weight()),
+            u128::from(self.total_weight),
+        )
     }
 }
 
 /// A member's measured latency, when it has one.
-fn measured(candidate: &PlacementCandidate) -> Option<u32> {
-    candidate.latency_ema_micros.filter(|micros| *micros > 0)
+fn measured<C: CandidateFacts>(candidate: &C) -> Option<u32> {
+    candidate.latency_ema_micros().filter(|micros| *micros > 0)
 }
 
 /// `value` as a fraction of `of`, in millionths, clamped to `0..=SCORE_SCALE`.
@@ -187,10 +267,10 @@ fn times(left: u64, right: u64) -> u64 {
 
 /// One score for one surviving candidate. `jitter` is zero for every strategy
 /// that does not spread (see [`crate::spread`]).
-pub(crate) fn score(
+pub(crate) fn score<C: CandidateFacts>(
     strategy: Strategy,
     norms: &Norms,
-    candidate: &PlacementCandidate,
+    candidate: &C,
     jitter: u64,
 ) -> u64 {
     let free = norms.free_norm(candidate);
@@ -223,12 +303,12 @@ pub(crate) struct Ranked<'a> {
 
 impl<'a> Ranked<'a> {
     /// Rank a candidate by its score and the facts the tie-break reads.
-    pub(crate) fn of(candidate: &'a PlacementCandidate, score: u64) -> Self {
+    pub(crate) fn of<C: CandidateFacts>(candidate: &'a C, score: u64) -> Self {
         Self {
             score,
-            free: candidate.free,
+            free: candidate.free(),
             latency: measured(candidate),
-            id: &candidate.id,
+            id: candidate.member_id(),
         }
     }
 }

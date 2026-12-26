@@ -11,7 +11,7 @@ use s3drive_pool::{
 };
 
 use crate::filter::apply_filters;
-use crate::score::{Norms, Ranked, ranked_order, score};
+use crate::score::{CandidateFacts, Norms, Ranked, ranked_order, score};
 use crate::spread::{pick, spread_hash};
 
 /// The one implementation of [`Placement`].
@@ -93,12 +93,18 @@ impl PlacementEngine {
     ///
     /// Total: every path answers something. The reserved prefix wins over every
     /// rule, a matching rule wins over the default, and a request with no path is
-    /// the default with the strategy the caller already resolved.
-    fn resolve(&self, request: &PlacementRequest<'_>) -> Result<Resolution, PlacementError> {
-        let Some(path) = request.path else {
+    /// the default with the strategy the caller already resolved. Shared by the
+    /// object and the piece chooser: both read the same policy over the owning
+    /// file's logical path.
+    pub(crate) fn resolve_path(
+        &self,
+        path: Option<&str>,
+        fallback: Strategy,
+    ) -> Result<Resolution, PlacementError> {
+        let Some(path) = path else {
             return Ok(Resolution {
                 rule: RuleRef::Default,
-                strategy: request.strategy,
+                strategy: fallback,
                 affinity: None,
             });
         };
@@ -135,20 +141,19 @@ impl PlacementEngine {
     }
 
     /// The scored winner of a strategy that ranks members.
-    fn best<'a>(
+    fn best<'a, C: CandidateFacts>(
         &self,
         strategy: Strategy,
-        request: &PlacementRequest<'_>,
-        survivors: &[&'a PlacementCandidate],
-    ) -> Option<&'a PlacementCandidate> {
+        key: &str,
+        survivors: &[&'a C],
+    ) -> Option<&'a C> {
         let norms = Norms::of(survivors);
-        let key = request.key.as_str();
-        let scored: Vec<(u64, &'a PlacementCandidate)> = survivors
+        let scored: Vec<(u64, &'a C)> = survivors
             .iter()
             .copied()
             .map(|candidate| {
                 let jitter = if strategy == Strategy::Balanced {
-                    crate::spread::jitter(key, self.epoch, &candidate.id)
+                    crate::spread::jitter(key, self.epoch, candidate.member_id())
                 } else {
                     0
                 };
@@ -165,15 +170,71 @@ impl PlacementEngine {
     }
 
     /// The member the hash's slot belongs to, walking the survivors in id order.
-    fn rotation<'a>(
-        &self,
-        request: &PlacementRequest<'_>,
-        survivors: &[&'a PlacementCandidate],
-    ) -> Option<&'a PlacementCandidate> {
-        let mut order: Vec<&'a PlacementCandidate> = survivors.to_vec();
-        order.sort_by(|left, right| left.id.cmp(&right.id));
-        let hash = spread_hash(request.key.as_str(), self.epoch, None);
+    fn rotation<'a, C: CandidateFacts>(&self, key: &str, survivors: &[&'a C]) -> Option<&'a C> {
+        let mut order: Vec<&'a C> = survivors.to_vec();
+        order.sort_by(|left, right| left.member_id().cmp(right.member_id()));
+        let hash = spread_hash(key, self.epoch, None);
         pick(&order, self.policy.spread, hash)
+    }
+
+    /// The one decision path both choosers share: price skip, affinity,
+    /// rotation, score and tie-break. `key` is the object key for an object
+    /// request and the derived chunk key for a piece request; it is also what
+    /// the spread hash is taken over.
+    pub(crate) fn select<'a, C: CandidateFacts>(
+        &self,
+        resolution: &Resolution,
+        key: &str,
+        considered: u16,
+        mask: FilterMask,
+        survivors: &[&'a C],
+    ) -> Result<(&'a C, u16), PlacementError> {
+        // `cost-aware` scores only the members whose price it was given; every
+        // other strategy scores exactly the survivors.
+        let scored: Vec<&'a C> = if resolution.strategy == Strategy::CostAware {
+            let priced: Vec<&'a C> = survivors
+                .iter()
+                .copied()
+                .filter(|candidate| candidate.cost_micros_per_gib_month().is_some())
+                .collect();
+            if priced.is_empty() {
+                let unpriced = survivors
+                    .iter()
+                    .map(|candidate| candidate.member_id().clone())
+                    .min();
+                let Some(named) = unpriced else {
+                    return Err(PlacementError::NoCandidate {
+                        reason: mask,
+                        considered,
+                    });
+                };
+                // the pool refuses to pretend a price it was never given
+                return Err(PlacementError::CostDataMissing(named));
+            }
+            priced
+        } else {
+            survivors.to_vec()
+        };
+        let candidates_scored = u16::try_from(scored.len()).unwrap_or(u16::MAX);
+
+        let winner = match resolution.strategy {
+            Strategy::Affinity => {
+                if resolution.affinity.is_none() {
+                    return Err(PlacementError::AffinityWithoutBackend);
+                }
+                // the affinity filter left exactly the member the rule named
+                scored.first().copied()
+            }
+            Strategy::RoundRobin => self.rotation(key, survivors),
+            strategy => self.best(strategy, key, &scored),
+        };
+        let Some(winner) = winner else {
+            return Err(PlacementError::NoCandidate {
+                reason: mask,
+                considered,
+            });
+        };
+        Ok((winner, candidates_scored))
     }
 
     /// An overwrite is not a placement decision: it goes back to the
@@ -221,7 +282,7 @@ impl Placement for PlacementEngine {
         candidates: &[PlacementCandidate],
     ) -> Result<PlacementDecision, PlacementError> {
         let considered = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
-        let resolution = self.resolve(request)?;
+        let resolution = self.resolve_path(request.path, request.strategy)?;
         let (report, survivors) = apply_filters(request, resolution.affinity.as_ref(), candidates);
         if survivors.is_empty() {
             return Err(PlacementError::NoCandidate {
@@ -234,49 +295,13 @@ impl Placement for PlacementEngine {
             return self.overwrite(&survivors, resolution.rule, considered);
         }
 
-        // `cost-aware` scores only the members whose price it was given; every
-        // other strategy scores exactly the survivors.
-        let scored: Vec<&PlacementCandidate> = if resolution.strategy == Strategy::CostAware {
-            let priced: Vec<&PlacementCandidate> = survivors
-                .iter()
-                .copied()
-                .filter(|candidate| candidate.cost_micros_per_gib_month.is_some())
-                .collect();
-            if priced.is_empty() {
-                let unpriced = survivors.iter().map(|candidate| candidate.id.clone()).min();
-                let Some(named) = unpriced else {
-                    return Err(PlacementError::NoCandidate {
-                        reason: report.mask(),
-                        considered,
-                    });
-                };
-                // the pool refuses to pretend a price it was never given
-                return Err(PlacementError::CostDataMissing(named));
-            }
-            priced
-        } else {
-            survivors.clone()
-        };
-        let candidates_scored = u16::try_from(scored.len()).unwrap_or(u16::MAX);
-
-        let winner = match resolution.strategy {
-            Strategy::Affinity => {
-                if resolution.affinity.is_none() {
-                    return Err(PlacementError::AffinityWithoutBackend);
-                }
-                // the affinity filter left exactly the member the rule named
-                scored.first().copied()
-            }
-            Strategy::RoundRobin => self.rotation(request, &survivors),
-            strategy => self.best(strategy, request, &scored),
-        };
-        let Some(winner) = winner else {
-            return Err(PlacementError::NoCandidate {
-                reason: report.mask(),
-                considered,
-            });
-        };
-
+        let (winner, candidates_scored) = self.select(
+            &resolution,
+            request.key.as_str(),
+            considered,
+            report.mask(),
+            &survivors,
+        )?;
         Ok(PlacementDecision {
             member: winner.id.clone(),
             strategy: resolution.strategy,
@@ -288,8 +313,8 @@ impl Placement for PlacementEngine {
 }
 
 /// What a request's path resolved to.
-struct Resolution {
-    rule: RuleRef,
-    strategy: Strategy,
-    affinity: Option<MemberId>,
+pub(crate) struct Resolution {
+    pub(crate) rule: RuleRef,
+    pub(crate) strategy: Strategy,
+    pub(crate) affinity: Option<MemberId>,
 }

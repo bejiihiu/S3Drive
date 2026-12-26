@@ -22,7 +22,9 @@
 //! which epoch it was taken under, and a stale decision is refused by
 //! `Pool::accepts_decision` rather than silently reused.
 
-use s3drive_pool::{MemberId, PlacementCandidate, SpreadAxis};
+use s3drive_pool::{MemberId, SpreadAxis};
+
+use crate::score::CandidateFacts;
 
 /// The most `balanced` may add to a score to break a tie.
 ///
@@ -69,9 +71,9 @@ pub(crate) fn jitter(key: &str, epoch: u64, member: &MemberId) -> u64 {
 /// one byte so a member with no headroom left still gets its turn in the walk
 /// instead of making the slot arithmetic skip it silently — it would have been
 /// removed by the capacity filter anyway.
-fn weight(candidate: &PlacementCandidate, spread: SpreadAxis) -> u128 {
+fn weight<C: CandidateFacts>(candidate: &C, spread: SpreadAxis) -> u128 {
     match spread {
-        SpreadAxis::Capacity => u128::from(candidate.free.max(1)),
+        SpreadAxis::Capacity => u128::from(candidate.free().max(1)),
         SpreadAxis::Count => 1,
     }
 }
@@ -81,11 +83,11 @@ fn weight(candidate: &PlacementCandidate, spread: SpreadAxis) -> u128 {
 /// The caller passes the survivors **in member-id order**, which is what makes
 /// the walk independent of the order the candidate list arrived in: the same set
 /// of members always produces the same bands.
-pub(crate) fn pick<'a>(
-    order: &[&'a PlacementCandidate],
+pub(crate) fn pick<'a, C: CandidateFacts>(
+    order: &[&'a C],
     spread: SpreadAxis,
     hash: u64,
-) -> Option<&'a PlacementCandidate> {
+) -> Option<&'a C> {
     let total: u128 = order
         .iter()
         .copied()
