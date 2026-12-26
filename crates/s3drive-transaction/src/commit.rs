@@ -1,32 +1,22 @@
-//! Local catalog writes of a chunk transaction: opening its row at PREPARE,
-//! advancing and aborting it against the stored FSM state, and the one
-//! transaction that commits a generation and marks the transaction complete
-//! together.
+//! Local catalog writes of a chunk transaction: the thin engine-facing layer
+//! over `s3drive_catalog::pool::txns`.
 //!
-//! The catalog's `pool` module owns row readers for `chunk_transactions` but
-//! has no statement module for them yet (T7/T9 covered files/chunks/journal/
-//! uploads, not transaction rows). Until a `pool::txns` module lands these
-//! statements live here and ride the same `PoolCatalog::write_immediate` door;
-//! the schema is the one in `federation/schema.rs` (v3), so moving them later
-//! is a cut-and-paste, not a format change.
-//!
-//! ## One commit, one transaction
-//!
-//! [`commit_transaction`] runs `commit_generation` and the transaction row's
-//! move to `complete` inside one `BEGIN IMMEDIATE` transaction. If either
-//! refuses, neither lands: an unknown chunk or a moved generation rolls the
-//! transaction row back to `commit` and the file row stays where it was.
+//! The SQL for `chunk_transactions` and `chunk_txn_chunks` lives in the catalog
+//! crate now; this module keeps the transaction crate's own API (its `TxnError`,
+//! `TxnState`, `TxnComplete` and `TxnStart`) and translates at the seam.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction};
 
-use s3drive_catalog::pool::model::{ChunkTxnRow, TxnChunkRow};
+use s3drive_catalog::pool::txns::{
+    self, NewTxnStart, TxnComplete as CatalogComplete, TxnTableError,
+};
 use s3drive_catalog::pool::{
-    CommitOutcome, FilesError, GenerationCommit, PoolCatalog, commit_generation, validate_file_key,
-    validate_hex64, validate_key,
+    ChunkTxnRow, CommitOutcome, FileRef as CatalogFileRef, FilesError, GenerationCommit,
+    PoolCatalog, TxnChunkRow, TxnKind as CatalogTxnKind, TxnState as CatalogTxnState,
 };
 
 use crate::errors::TxnError;
-use crate::records::TxnState;
+use crate::records::{TxnKind, TxnState};
 use crate::state::TxnStart;
 
 /// What the local generation commit writes over the transaction row
@@ -44,10 +34,6 @@ pub struct TxnComplete<'a> {
 
 /// Open a `chunk_transactions` row at PREPARE.
 ///
-/// Refuses a second active transaction for the same `(file_key,
-/// new_generation)` slot before the insert (the schema's partial unique index
-/// `chunk_txn_one_active` is the backstop), and refuses a duplicate id.
-///
 /// # Errors
 ///
 /// [`TxnError::ActiveTxnExists`] naming the transaction already holding the
@@ -55,37 +41,20 @@ pub struct TxnComplete<'a> {
 /// refusals, and catalog/sqlite failures.
 pub fn begin_txn(tx: &Transaction<'_>, start: &TxnStart) -> Result<(), TxnError> {
     start.validate()?;
-    if txn_state(tx, &start.id)?.is_some() {
-        return Err(TxnError::TxnExists {
-            id: start.id.clone(),
-        });
-    }
-    check_active_uniqueness(tx, &start.file_key, start.new_generation, Some(&start.id))?;
-    let base = to_i64("base_generation", start.base_generation)?;
-    let new = to_i64("new_generation", start.new_generation)?;
-    let chunk_size = to_i64("chunk_size", start.chunk_size)?;
-    let size = to_i64("size", start.size)?;
-    let now = to_i64("created_at_ms", start.created_at_ms)?;
-    tx.execute(
-        "INSERT INTO chunk_transactions
-            (id, kind, file_key, file_ref, upload_id, base_generation, new_generation,
-             state, chunk_size, size, manifest_key, manifest_sha256, control_etag,
-             detail, created_at_ms, touched_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'prepare', ?8, ?9, NULL, NULL, NULL, NULL, ?10, ?10)",
-        params![
-            start.id,
-            start.kind.as_str(),
-            start.file_key,
-            start.file_ref.as_str(),
-            start.upload_id,
-            base,
-            new,
-            chunk_size,
-            size,
-            now,
-        ],
-    )?;
-    Ok(())
+    let file_ref = CatalogFileRef::parse(start.file_ref.as_str())?;
+    let new = NewTxnStart {
+        id: &start.id,
+        kind: kind_to_catalog(start.kind),
+        file_key: &start.file_key,
+        file_ref: &file_ref,
+        upload_id: start.upload_id.as_deref(),
+        base_generation: start.base_generation,
+        new_generation: start.new_generation,
+        chunk_size: start.chunk_size,
+        size: start.size,
+        created_at_ms: start.created_at_ms,
+    };
+    txns::begin_txn(tx, &new).map_err(map_err)
 }
 
 /// One `chunk_transactions` row, read through the catalog's row mapper.
@@ -95,61 +64,25 @@ pub fn begin_txn(tx: &Transaction<'_>, start: &TxnStart) -> Result<(), TxnError>
 /// [`TxnError::Catalog`] for a row this build cannot interpret or a sqlite
 /// failure.
 pub fn txn_get(conn: &Connection, txn_id: &str) -> Result<Option<ChunkTxnRow>, TxnError> {
-    let mut statement = conn.prepare("SELECT * FROM chunk_transactions WHERE id = ?1")?;
-    let mut rows = statement.query(params![txn_id])?;
-    match rows.next()? {
-        Some(row) => Ok(Some(ChunkTxnRow::from_row(row)?)),
-        None => Ok(None),
-    }
+    txns::txn_get(conn, txn_id).map_err(map_err)
 }
 
 /// Ids of every non-terminal transaction row, oldest first, capped at `limit`.
-///
-/// Recovery walks these; a row whose state text is not one of the seven
-/// spellings still shows up here (sqlite's `NOT IN` keeps it) and is then
-/// reported by [`txn_get`] as a corrupt row instead of vanishing from recovery.
 ///
 /// # Errors
 ///
 /// sqlite failures.
 pub fn open_txn_ids(conn: &Connection, limit: usize) -> Result<Vec<String>, TxnError> {
-    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-    let mut statement = conn.prepare(
-        "SELECT id FROM chunk_transactions
-          WHERE state NOT IN ('complete', 'aborted')
-          ORDER BY created_at_ms ASC, id ASC
-          LIMIT ?1",
-    )?;
-    let mut rows = statement.query(params![limit])?;
-    let mut ids = Vec::new();
-    while let Some(row) = rows.next()? {
-        ids.push(row.get(0)?);
-    }
-    Ok(ids)
+    txns::open_txn_ids(conn, limit).map_err(map_err)
 }
 
 /// The most recently touched complete transaction rows, newest first.
-///
-/// The journal debt pass uses this to find the commits whose `file-commit`
-/// record never reached the control chain when no open control record remains.
 ///
 /// # Errors
 ///
 /// sqlite failures or a corrupt row.
 pub fn recent_complete_txns(conn: &Connection, limit: usize) -> Result<Vec<ChunkTxnRow>, TxnError> {
-    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-    let mut statement = conn.prepare(
-        "SELECT * FROM chunk_transactions
-          WHERE state = 'complete'
-          ORDER BY touched_at_ms DESC, id DESC
-          LIMIT ?1",
-    )?;
-    let mut rows = statement.query(params![limit])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(ChunkTxnRow::from_row(row)?);
-    }
-    Ok(out)
+    txns::recent_complete_txns(conn, limit).map_err(map_err)
 }
 
 /// The planned chunks of one transaction, in chunk order.
@@ -158,14 +91,7 @@ pub fn recent_complete_txns(conn: &Connection, limit: usize) -> Result<Vec<Chunk
 ///
 /// sqlite failures or a corrupt row.
 pub fn txn_chunks(conn: &Connection, txn_id: &str) -> Result<Vec<TxnChunkRow>, TxnError> {
-    let mut statement =
-        conn.prepare("SELECT * FROM chunk_txn_chunks WHERE txn_id = ?1 ORDER BY chunk_index ASC")?;
-    let mut rows = statement.query(params![txn_id])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(TxnChunkRow::from_row(row)?);
-    }
-    Ok(out)
+    txns::txn_chunks(conn, txn_id).map_err(map_err)
 }
 
 /// The stored FSM state of one transaction row.
@@ -175,21 +101,13 @@ pub fn txn_chunks(conn: &Connection, txn_id: &str) -> Result<Vec<TxnChunkRow>, T
 /// [`TxnError::Catalog`] for a row whose state is not one of the seven
 /// spellings, or a sqlite failure.
 pub fn txn_state(conn: &Connection, txn_id: &str) -> Result<Option<TxnState>, TxnError> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT state FROM chunk_transactions WHERE id = ?1",
-            params![txn_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    stored.map(|text| parse_state(txn_id, &text)).transpose()
+    Ok(txns::txn_state(conn, txn_id)
+        .map_err(map_err)?
+        .map(state_from_catalog))
 }
 
 /// Refuse when another non-terminal transaction already holds the one active
 /// slot for `(file_key, new_generation)`.
-///
-/// Terminal rows (`complete`, `aborted`) do not hold the slot, so the next
-/// attempt at the same generation can open after an abort.
 ///
 /// # Errors
 ///
@@ -201,27 +119,7 @@ pub fn check_active_uniqueness(
     new_generation: u64,
     excluding_id: Option<&str>,
 ) -> Result<(), TxnError> {
-    validate_file_key(file_key)?;
-    let new = to_i64("new_generation", new_generation)?;
-    let exclude = excluding_id.unwrap_or("");
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT id FROM chunk_transactions
-              WHERE file_key = ?1 AND new_generation = ?2
-                AND state NOT IN ('complete', 'aborted') AND id != ?3
-              LIMIT 1",
-            params![file_key, new, exclude],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(existing) = existing {
-        return Err(TxnError::ActiveTxnExists {
-            file_key: file_key.to_owned(),
-            new_generation,
-            existing,
-        });
-    }
-    Ok(())
+    txns::check_active_uniqueness(conn, file_key, new_generation, excluding_id).map_err(map_err)
 }
 
 /// Advance one transaction row to `next`, validated against the stored state.
@@ -238,28 +136,13 @@ pub fn advance_txn(
     next: TxnState,
     now_ms: u64,
 ) -> Result<TxnState, TxnError> {
-    let current = txn_state(tx, txn_id)?.ok_or_else(|| TxnError::UnknownTxn {
-        id: txn_id.to_owned(),
-    })?;
-    let reached = current.advance(next)?;
-    if reached != current {
-        let now = to_i64("now_ms", now_ms)?;
-        tx.execute(
-            "UPDATE chunk_transactions SET state = ?2, touched_at_ms = ?3 WHERE id = ?1",
-            params![txn_id, reached.as_str(), now],
-        )?;
-    }
-    Ok(reached)
+    txns::advance_txn(tx, txn_id, state_to_catalog(next), now_ms)
+        .map(state_from_catalog)
+        .map_err(map_err)
 }
 
 /// Record COMMIT on one transaction row: `verify -> commit`, persisting the
 /// manifest key, digest and size.
-///
-/// A row already at `commit` is fine (idempotent retry) as long as it names
-/// the same manifest digest; a row already `complete` with the same digest is
-/// a replay and writes nothing. Any other state is refused: an aborted row is
-/// [`TxnError::Aborted`], a row still in PREPARE/GENERATE/UPLOAD is an
-/// [`TxnError::IllegalTransition`].
 ///
 /// # Errors
 ///
@@ -273,49 +156,7 @@ pub fn mark_txn_commit(
     size: u64,
     now_ms: u64,
 ) -> Result<(), TxnError> {
-    validate_key("manifest key", manifest_key)?;
-    validate_hex64("manifest_sha256", manifest_sha256)?;
-    let (state, stored_sha) = read_state_and_sha(tx, txn_id)?;
-    match state {
-        TxnState::Aborted => Err(TxnError::Aborted {
-            id: txn_id.to_owned(),
-        }),
-        TxnState::Complete => check_sha(txn_id, stored_sha.as_deref(), manifest_sha256),
-        TxnState::Verify | TxnState::Commit => {
-            if let Some(stored) = stored_sha.as_deref()
-                && stored != manifest_sha256
-            {
-                return Err(TxnError::PreconditionFailed {
-                    reason: format!(
-                        "transaction {txn_id} already names manifest {stored}, not {manifest_sha256}"
-                    ),
-                });
-            }
-            let reached = state.advance(TxnState::Commit)?;
-            let now = to_i64("now_ms", now_ms)?;
-            let size = to_i64("size", size)?;
-            tx.execute(
-                "UPDATE chunk_transactions
-                    SET state = ?2, manifest_key = ?3, manifest_sha256 = ?4, size = ?5,
-                        touched_at_ms = ?6
-                  WHERE id = ?1",
-                params![
-                    txn_id,
-                    reached.as_str(),
-                    manifest_key,
-                    manifest_sha256,
-                    size,
-                    now
-                ],
-            )?;
-            Ok(())
-        }
-        other => {
-            // Prepare / Generate / Upload: commit does not follow those
-            let _ = other.advance(TxnState::Commit)?;
-            Ok(())
-        }
-    }
+    txns::mark_txn_commit(tx, txn_id, manifest_key, manifest_sha256, size, now_ms).map_err(map_err)
 }
 
 /// Record COMMIT on one transaction row through its own `BEGIN IMMEDIATE`
@@ -332,15 +173,14 @@ pub fn mark_txn_commit_in(
     size: u64,
     now_ms: u64,
 ) -> Result<(), TxnError> {
-    catalog.write_immediate(|tx| {
-        mark_txn_commit(tx, txn_id, manifest_key, manifest_sha256, size, now_ms)
-    })
+    txns::mark_txn_commit_in(catalog, txn_id, manifest_key, manifest_sha256, size, now_ms)
+        .map_err(map_err)
 }
 
 /// Record COMPLETE on one transaction row inside the caller's transaction.
 ///
-/// Returns `Ok(true)` when the row moved to `complete`, `Ok(false)` when it
-/// was already `complete` with the same manifest digest (a replay).
+/// Returns `Ok(true)` when the row moved to `complete`, `Ok(false)` when it was
+/// already `complete` with the same manifest digest (a replay).
 ///
 /// # Errors
 ///
@@ -356,53 +196,15 @@ pub fn mark_txn_complete(
     control_etag: Option<&str>,
     now_ms: u64,
 ) -> Result<bool, TxnError> {
-    validate_key("manifest key", manifest_key)?;
-    validate_hex64("manifest_sha256", manifest_sha256)?;
-    if let Some(etag) = control_etag {
-        validate_key("control etag", etag)?;
-    }
-    let (state, stored_sha) = read_state_and_sha(tx, txn_id)?;
-    match state {
-        TxnState::Aborted => Err(TxnError::Aborted {
-            id: txn_id.to_owned(),
-        }),
-        TxnState::Complete => {
-            check_sha(txn_id, stored_sha.as_deref(), manifest_sha256)?;
-            Ok(false)
-        }
-        TxnState::Commit => {
-            if let Some(stored) = stored_sha.as_deref()
-                && stored != manifest_sha256
-            {
-                return Err(TxnError::PreconditionFailed {
-                    reason: format!(
-                        "transaction {txn_id} already names manifest {stored}, not {manifest_sha256}"
-                    ),
-                });
-            }
-            let reached = state.advance(TxnState::Complete)?;
-            let now = to_i64("now_ms", now_ms)?;
-            tx.execute(
-                "UPDATE chunk_transactions
-                    SET state = ?2, manifest_key = ?3, manifest_sha256 = ?4,
-                        control_etag = COALESCE(?5, control_etag), touched_at_ms = ?6
-                  WHERE id = ?1",
-                params![
-                    txn_id,
-                    reached.as_str(),
-                    manifest_key,
-                    manifest_sha256,
-                    control_etag,
-                    now
-                ],
-            )?;
-            Ok(true)
-        }
-        other => {
-            let _ = other.advance(TxnState::Complete)?;
-            Ok(false)
-        }
-    }
+    txns::mark_txn_complete(
+        tx,
+        txn_id,
+        manifest_key,
+        manifest_sha256,
+        control_etag,
+        now_ms,
+    )
+    .map_err(map_err)
 }
 
 /// Abort one transaction row inside the caller's transaction: any non-terminal
@@ -414,21 +216,7 @@ pub fn mark_txn_complete(
 ///
 /// Catalog/sqlite failures.
 pub fn abort_txn_tx(tx: &Transaction<'_>, txn_id: &str, now_ms: u64) -> Result<bool, TxnError> {
-    let Some(state) = txn_state(tx, txn_id)? else {
-        return Ok(false);
-    };
-    if state.is_terminal() {
-        return Ok(false);
-    }
-    let reached = state.advance(TxnState::Aborted)?;
-    let now = to_i64("now_ms", now_ms)?;
-    let changed = tx.execute(
-        "UPDATE chunk_transactions
-            SET state = ?2, touched_at_ms = ?3
-          WHERE id = ?1 AND state NOT IN ('complete', 'aborted')",
-        params![txn_id, reached.as_str(), now],
-    )?;
-    Ok(changed == 1)
+    txns::abort_txn_tx(tx, txn_id, now_ms).map_err(map_err)
 }
 
 /// Abort one transaction row in its own `BEGIN IMMEDIATE` transaction.
@@ -437,7 +225,7 @@ pub fn abort_txn_tx(tx: &Transaction<'_>, txn_id: &str, now_ms: u64) -> Result<b
 ///
 /// Catalog/sqlite failures.
 pub fn abort_txn(catalog: &mut PoolCatalog, txn_id: &str, now_ms: u64) -> Result<bool, TxnError> {
-    catalog.write_immediate(|tx| abort_txn_tx(tx, txn_id, now_ms))
+    txns::abort_txn(catalog, txn_id, now_ms).map_err(map_err)
 }
 
 /// Commit one generation and mark its transaction `complete` in the same
@@ -446,100 +234,92 @@ pub fn abort_txn(catalog: &mut PoolCatalog, txn_id: &str, now_ms: u64) -> Result
 /// The two writes are one unit: `commit_generation` writes the file row, the
 /// generation row, every ref and the `pool_state.seq` bump;
 /// [`mark_txn_complete`] moves the transaction row from `commit` to `complete`.
-/// An error from either rolls both back. A replay (the row already at
-/// `base + 1` with the same manifest and refs, the transaction already
-/// `complete`) answers `CommitOutcome { replayed: true, .. }` and writes
-/// nothing.
+/// An error from either rolls both back.
 ///
 /// # Errors
 ///
 /// [`TxnError::Conflict`] when the file moved to another generation,
 /// [`TxnError::UnknownTxn`]/[`TxnError::Aborted`]/[`TxnError::IllegalTransition`]
 /// for the transaction row, [`TxnError::Files`] for the other generation
-/// refusals (missing chunk row, mismatched ref, tombstone condition), and
-/// catalog/sqlite failures.
+/// refusals, and catalog/sqlite failures.
 pub fn commit_transaction(
     catalog: &mut PoolCatalog,
     commit: GenerationCommit,
     txn: &TxnComplete<'_>,
 ) -> Result<CommitOutcome, TxnError> {
-    let manifest_key = commit.manifest_key.clone();
-    let manifest_sha256 = commit.manifest_sha256.clone();
     let file_key = commit.file_key.clone();
-    catalog.write_immediate(move |tx| -> Result<CommitOutcome, TxnError> {
-        mark_txn_complete(
-            tx,
-            txn.txn_id,
-            &manifest_key,
-            &manifest_sha256,
-            txn.control_etag,
-            txn.now_ms,
-        )?;
-        match commit_generation(tx, commit) {
-            Ok(outcome) => Ok(outcome),
-            Err(FilesError::VersionConflict {
-                expected, found, ..
-            }) => Err(TxnError::Conflict {
-                file_key,
-                base: expected,
-                current: found,
-            }),
-            Err(other) => Err(TxnError::Files(other)),
-        }
-    })
-}
-
-fn read_state_and_sha(
-    conn: &Connection,
-    txn_id: &str,
-) -> Result<(TxnState, Option<String>), TxnError> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT state, manifest_sha256 FROM chunk_transactions WHERE id = ?1",
-            params![txn_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (state, sha) = row.ok_or_else(|| TxnError::UnknownTxn {
-        id: txn_id.to_owned(),
-    })?;
-    Ok((parse_state(txn_id, &state)?, sha))
-}
-
-fn check_sha(txn_id: &str, stored: Option<&str>, given: &str) -> Result<(), TxnError> {
-    match stored {
-        Some(sha) if sha == given => Ok(()),
-        Some(sha) => Err(TxnError::PreconditionFailed {
-            reason: format!("transaction {txn_id} already names manifest {sha}, not {given}"),
+    let complete = CatalogComplete {
+        txn_id: txn.txn_id,
+        control_etag: txn.control_etag,
+        now_ms: txn.now_ms,
+    };
+    match txns::commit_transaction(catalog, commit, &complete) {
+        Ok(outcome) => Ok(outcome),
+        Err(TxnTableError::Files(FilesError::VersionConflict {
+            expected, found, ..
+        })) => Err(TxnError::Conflict {
+            file_key,
+            base: expected,
+            current: found,
         }),
-        None => Err(TxnError::PreconditionFailed {
-            reason: format!("transaction {txn_id} is complete but names no manifest"),
-        }),
+        Err(other) => Err(map_err(other)),
     }
 }
 
-fn parse_state(txn_id: &str, text: &str) -> Result<TxnState, TxnError> {
-    let states = [
-        TxnState::Prepare,
-        TxnState::Generate,
-        TxnState::Upload,
-        TxnState::Verify,
-        TxnState::Commit,
-        TxnState::Complete,
-        TxnState::Aborted,
-    ];
-    states
-        .into_iter()
-        .find(|state| state.as_str() == text)
-        .ok_or_else(|| {
-            TxnError::Catalog(s3drive_catalog::pool::CatalogError::CorruptRow {
-                table: "chunk_transactions",
-                id: txn_id.to_owned(),
-                reason: format!("unknown transaction state {text:?}"),
-            })
-        })
+fn map_err(error: TxnTableError) -> TxnError {
+    match error {
+        TxnTableError::Catalog(error) => TxnError::Catalog(error),
+        TxnTableError::TxnExists { id } => TxnError::TxnExists { id },
+        TxnTableError::ActiveTxnExists {
+            file_key,
+            new_generation,
+            existing,
+        } => TxnError::ActiveTxnExists {
+            file_key,
+            new_generation,
+            existing,
+        },
+        TxnTableError::UnknownTxn { id } => TxnError::UnknownTxn { id },
+        TxnTableError::IllegalTransition { from, to } => TxnError::IllegalTransition {
+            from: state_from_catalog(from),
+            to: state_from_catalog(to),
+        },
+        TxnTableError::Aborted { id } => TxnError::Aborted { id },
+        TxnTableError::PreconditionFailed { reason } => TxnError::PreconditionFailed { reason },
+        TxnTableError::OutOfRange { field, value } => TxnError::OutOfRange { field, value },
+        TxnTableError::Files(error) => TxnError::Files(error),
+    }
 }
 
-fn to_i64(field: &'static str, value: u64) -> Result<i64, TxnError> {
-    i64::try_from(value).map_err(|_| TxnError::OutOfRange { field, value })
+fn state_from_catalog(state: CatalogTxnState) -> TxnState {
+    match state {
+        CatalogTxnState::Prepare => TxnState::Prepare,
+        CatalogTxnState::Generate => TxnState::Generate,
+        CatalogTxnState::Upload => TxnState::Upload,
+        CatalogTxnState::Verify => TxnState::Verify,
+        CatalogTxnState::Commit => TxnState::Commit,
+        CatalogTxnState::Complete => TxnState::Complete,
+        CatalogTxnState::Aborted => TxnState::Aborted,
+    }
+}
+
+fn state_to_catalog(state: TxnState) -> CatalogTxnState {
+    match state {
+        TxnState::Prepare => CatalogTxnState::Prepare,
+        TxnState::Generate => CatalogTxnState::Generate,
+        TxnState::Upload => CatalogTxnState::Upload,
+        TxnState::Verify => CatalogTxnState::Verify,
+        TxnState::Commit => CatalogTxnState::Commit,
+        TxnState::Complete => CatalogTxnState::Complete,
+        TxnState::Aborted => CatalogTxnState::Aborted,
+    }
+}
+
+fn kind_to_catalog(kind: TxnKind) -> CatalogTxnKind {
+    match kind {
+        TxnKind::Put => CatalogTxnKind::Put,
+        TxnKind::Multipart => CatalogTxnKind::Multipart,
+        TxnKind::Delete => CatalogTxnKind::Delete,
+        TxnKind::Copy => CatalogTxnKind::Copy,
+    }
 }
