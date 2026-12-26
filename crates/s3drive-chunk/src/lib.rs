@@ -39,6 +39,9 @@ pub mod plan;
 pub mod policy;
 pub mod store;
 
+mod multipart;
+mod spool;
+
 pub use cache::{BlockCache, CacheStats, ChunkBlockCache};
 pub use chunking::{
     ChunkPlan, ChunkSpan, ChunkSpans, ChunkSplitter, plan_chunks, split_bytes, split_slice,
@@ -54,6 +57,7 @@ pub use migrate::{
     MigrateError, MigrateEstimate, MigrateFailure, MigrateIncomplete, MigrateOptions, MigratePaths,
     MigrateReport, MigrateRequest, migrate_v2,
 };
+pub use multipart::StaleUploadSweep;
 pub use piece_read::{
     ChunkReader, LatencyFn, PieceReader, ReadMembers, chunk_range, fleet_health_map,
 };

@@ -2811,6 +2811,7 @@ dependencies = [
  "s3drive-storage",
  "s3drive-testkit",
  "s3drive-transaction",
+ "s3drive-utils",
  "serde",
  "serde_json",
  "sha2",

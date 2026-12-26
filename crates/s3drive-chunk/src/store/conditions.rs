@@ -18,7 +18,7 @@ use crate::errors::ChunkError;
 
 /// The unquoted revision text of a committed file row: `c<gen>-<sha16>`, or
 /// `None` for a row that never had a manifest.
-pub(super) fn revision_text(row: &FileRow) -> Result<Option<String>, ChunkError> {
+pub(crate) fn revision_text(row: &FileRow) -> Result<Option<String>, ChunkError> {
     match (row.generation, row.manifest_sha256.as_deref()) {
         (0, _) | (_, None) => Ok(None),
         (generation, Some(sha)) => Ok(Some(s3drive_catalog::pool::file_revision(generation, sha)?)),
@@ -26,7 +26,7 @@ pub(super) fn revision_text(row: &FileRow) -> Result<Option<String>, ChunkError>
 }
 
 /// The seam revision (quoted etag) of a committed file row.
-pub(super) fn revision_of(row: &FileRow) -> Result<Option<Revision>, ChunkError> {
+pub(crate) fn revision_of(row: &FileRow) -> Result<Option<Revision>, ChunkError> {
     let Some(text) = revision_text(row)? else {
         return Ok(None);
     };
@@ -35,7 +35,7 @@ pub(super) fn revision_of(row: &FileRow) -> Result<Option<Revision>, ChunkError>
 }
 
 /// Turn the catalog's unquoted revision into the seam's quoted etag.
-pub(super) fn quoted_etag(text: &str) -> Result<Etag, ChunkError> {
+pub(crate) fn quoted_etag(text: &str) -> Result<Etag, ChunkError> {
     Etag::new(format!("\"{text}\"")).map_err(ChunkError::Core)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn quoted_etag(text: &str) -> Result<Etag, ChunkError> {
 /// that does both answer `PreconditionFailed`; a condition naming a provider
 /// etag is simply not the current revision and fails the same way (the store
 /// never forwards a provider etag).
-pub(super) fn check_read_condition(
+pub(crate) fn check_read_condition(
     condition: &ReadCondition,
     revision: Option<&Revision>,
 ) -> Result<(), StorageError> {
@@ -65,7 +65,7 @@ pub(super) fn check_read_condition(
 
 /// A delete's read condition: `if-none-match` is not a statement about an
 /// object leaving and is refused; `if-match` must name the current revision.
-pub(super) fn check_delete_condition(
+pub(crate) fn check_delete_condition(
     condition: &ReadCondition,
     revision: Option<&Revision>,
 ) -> Result<(), StorageError> {
@@ -82,7 +82,7 @@ pub(super) fn check_delete_condition(
 /// Pools force unconditional commits off, so `Unconditional` is refused with
 /// `InvalidRequest`; `CreateNew` needs no live file; `MatchEtag` /
 /// `MatchRevision` must equal the current revision etag.
-pub(super) fn check_write_condition(
+pub(crate) fn check_write_condition(
     condition: &WriteCondition,
     row: Option<&FileRow>,
 ) -> Result<(), StorageError> {
@@ -108,13 +108,13 @@ pub(super) fn check_write_condition(
 
 /// Does this range ask for the whole file? An open-ended range from zero does;
 /// a closed one when it reaches at least the file's last byte.
-pub(super) fn covers_whole_object(size: u64, range: ByteRange) -> bool {
+pub(crate) fn covers_whole_object(size: u64, range: ByteRange) -> bool {
     range.start() == 0 && range.len().is_none_or(|len| len >= size)
 }
 
 /// Verify the bytes against the caller's `expected_checksum` (design §5.2
 /// step 6): only called when the range covers the whole file.
-pub(super) fn verify_expected_checksum(
+pub(crate) fn verify_expected_checksum(
     expected: &Checksum,
     data: &[u8],
 ) -> Result<(), StorageError> {

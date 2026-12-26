@@ -154,16 +154,30 @@ async fn capabilities_are_the_chunk_stores_own_promise() {
 }
 
 #[tokio::test]
-async fn multipart_methods_answer_a_typed_refusal() {
-    let fixture = StoreFixture::new("store-multipart-todo", &[("a", "d1")]);
-    let request = s3drive_storage::ListUploadsRequest::default();
+async fn multipart_listings_start_empty_and_refuse_bad_ids() {
+    use s3drive_storage::{ListPartsRequest, ListUploadsRequest};
+    let fixture = StoreFixture::new("store-multipart-empty", &[("a", "d1")]);
+    let token = || tokio_util::sync::CancellationToken::new();
+    let empty = fixture
+        .store
+        .list_uploads(ListUploadsRequest::default(), token())
+        .await
+        .unwrap();
+    assert!(empty.uploads.is_empty());
+    assert!(empty.common_prefixes.is_empty());
+    assert!(!empty.is_truncated);
+    assert!(empty.next_key_marker.is_none());
+    assert!(empty.next_upload_id_marker.is_none());
+
+    let bad_upload = s3drive_core::UploadId::new("not-a-chk1-id").unwrap();
+    let request = ListPartsRequest::new(store_support::storage_key("f"), bad_upload);
     let error = fixture
         .store
-        .list_uploads(request, tokio_util::sync::CancellationToken::new())
+        .list_parts(request, token())
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, StorageError::InvalidRequest(message) if message.contains("multipart")),
+        matches!(&error, StorageError::InvalidRequest(message) if message.contains("upload id")),
         "{error:?}"
     );
 }

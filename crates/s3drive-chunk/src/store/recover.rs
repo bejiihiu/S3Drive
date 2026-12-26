@@ -38,6 +38,12 @@ impl ChunkStore {
         if cancel.is_cancelled() {
             return Err(ChunkError::Cancelled);
         }
+        // stale multipart uploads are torn down before the T21 matrix: an
+        // aborted upload takes its transaction to `aborted` locally, so the
+        // matrix does not keep it for fs recovery
+        let _ = self
+            .sweep_stale_uploads(now_ms, stale_before_ms, cancel.clone())
+            .await?;
         let mut options = RecoveryOptions::new(now_ms).with_stale_before(stale_before_ms);
         for member in self.fleet.members() {
             if member.lifecycle() == MemberLifecycle::Detached {
@@ -113,7 +119,7 @@ impl ChunkStore {
     /// A failed snapshot does not fail the commit that triggered it: the
     /// behind counter records it and the next commit or [`Self::close`] tries
     /// again.
-    pub(super) async fn note_mutation(&self, _now_ms: u64, cancel: &CancellationToken) {
+    pub(crate) async fn note_mutation(&self, _now_ms: u64, cancel: &CancellationToken) {
         let count = self
             .mutations
             .fetch_add(1, Ordering::SeqCst)

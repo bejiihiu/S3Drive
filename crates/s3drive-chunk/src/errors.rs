@@ -95,6 +95,10 @@ pub enum ChunkError {
         key: String,
     },
 
+    /// A request this build refuses as malformed (bad upload id, bad part list).
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// A request or feature this build does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),
