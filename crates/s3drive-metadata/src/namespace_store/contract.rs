@@ -201,7 +201,7 @@ pub trait NamespaceStore {
     ///
     /// # Errors
     ///
-    /// [`MetadataError::AdoptRequiresManaged`] in native mode,
+    /// [`crate::MetadataError::AdoptRequiresManaged`] in native mode,
     /// [`IndexError::Validation`] for a bad name,
     /// [`IndexError::ParentNotFound`] / [`IndexError::NotDirectory`] /
     /// [`IndexError::InvalidState`] for the parent,

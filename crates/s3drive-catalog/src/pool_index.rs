@@ -324,13 +324,13 @@ pub struct PoolRebuildReport {
     pub already_known: u64,
     /// Paths left alone because another entry holds them.
     pub conflicts: u64,
-    /// Up to [`EXAMPLES`] of those keys, escaped and shortened.
+    /// Up to ten of those keys, escaped and shortened.
     pub conflict_examples: Vec<String>,
     /// Keys under the managed service prefix, skipped as the pool's own layout.
     pub service: u64,
     /// Keys Windows (or the key rules) cannot represent, skipped.
     pub unsafe_names: u64,
-    /// Up to [`EXAMPLES`] of those keys, escaped and shortened.
+    /// Up to ten of those keys, escaped and shortened.
     pub unsafe_examples: Vec<String>,
     /// The pass stopped early because the token tripped.
     pub cancelled: bool,
