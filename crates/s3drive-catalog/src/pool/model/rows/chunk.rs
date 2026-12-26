@@ -38,7 +38,7 @@ impl ChunkRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/encoding,
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/encoding,
     /// a size or digest list outside the schema's windows, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let raw_id: String = row.get("id")?;
@@ -129,7 +129,7 @@ impl PieceRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, an
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/enum, an
     /// index outside 0..=5, a raw piece at a non-zero index, an unusable member
     /// id or key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {

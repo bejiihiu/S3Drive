@@ -52,7 +52,7 @@ impl PieceIntentRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// piece index outside 0..=5, an unusable member id or key, zero bytes, or a
     /// sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -167,7 +167,7 @@ impl ChunkTxnRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/file_ref/checksum,
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/file_ref/checksum,
     /// an unknown kind or state, a `new_generation` that is not `base + 1`, an
     /// unusable key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -273,7 +273,7 @@ impl TxnChunkRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// zero size, copies outside 1..=2, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let txn_id: String = row.get("txn_id")?;

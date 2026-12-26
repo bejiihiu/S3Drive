@@ -5,7 +5,7 @@
 //! `Sync` (rusqlite's own stance). A pool is single-writer by design; a CLI
 //! process opens its own connection and WAL lets it read while the writer works.
 //!
-//! Opening a *fresh* path creates the file and runs [`super::schema::MIGRATION_V3`].
+//! `MIGRATION_V3`.
 //! Opening a file that **already existed** and claims no schema is refused with
 //! [`CatalogError::SchemaTooOld`]: a zero-byte file, or some other sqlite
 //! database sitting at our path, is not a pool catalog. A whole-object catalog

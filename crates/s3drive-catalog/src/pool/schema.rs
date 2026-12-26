@@ -1,7 +1,7 @@
 //! The chunk pool catalog schema v3: the only catalog schema, every table,
 //! index, CHECK and foreign key in one place.
 //!
-//! A fresh catalog runs [`MIGRATION_V3`] once and stamps `PRAGMA user_version = 3`.
+//! A fresh catalog runs `MIGRATION_V3` once and stamps `PRAGMA user_version = 3`.
 //! There is no migration walk any more: a v1/v2 file is a whole-object catalog
 //! and the open refuses it with
 //! [`NeedsChunkMigration`](super::error::CatalogError::NeedsChunkMigration),

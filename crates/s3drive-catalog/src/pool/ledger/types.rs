@@ -195,7 +195,7 @@ pub struct MemberCapacityRow {
     /// The member these numbers belong to.
     pub member_id: String,
     /// Σ bytes of the `chunk_pieces` rows here — derived, maintained by the
-    /// piece statements through [`adjust_indexed`].
+    /// piece statements through [`super::adjust_indexed`].
     pub indexed_used: u64,
     /// Everything already promised on this member: Σ live `reservations.bytes`
     /// (v2 rows included).
@@ -275,7 +275,7 @@ impl MemberReconciliation {
     }
 }
 
-/// What [`reconcile`] found: one entry per member, clean or not.
+/// What [`super::reconcile`] found: one entry per member, clean or not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
     /// Every member with a capacity row or a live piece, in member-id order.

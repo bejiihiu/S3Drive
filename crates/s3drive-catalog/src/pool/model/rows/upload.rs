@@ -47,7 +47,7 @@ impl ChunkUploadRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable upload_id/file_ref, an
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable upload_id/file_ref, an
     /// unknown protection or state, a `new_generation` that is not `base + 1`,
     /// a zero chunk size, an unusable path/key, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -162,7 +162,7 @@ impl UploadPartRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable upload_id/checksum/
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable upload_id/checksum/
     /// etag, a part number outside `1..=10000`, a zero size, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let upload_id: String = row.get("upload_id")?;
@@ -227,7 +227,7 @@ impl UploadChunkRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/enum, a
     /// zero size, copies outside 1..=2, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let upload_id: String = row.get("upload_id")?;
