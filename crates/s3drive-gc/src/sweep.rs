@@ -16,7 +16,8 @@
 //! transaction; a missing etag is a defer, never an unconditional delete. After
 //! the member confirms (deleted or already absent) the intent is finished
 //! `committed` and [`piece_delete_confirmed`] drops the row — the ledger delta
-//! and the `pool_state.seq` bump happen in that same transaction. A crash
+//! happens in that same transaction. A piece commit never moves `pool_state.seq`
+//! (that watermark is the control-journal seq, one bump per file commit). A crash
 //! between the member delete and this confirmation leaves a pending intent that
 //! recovery settles by HEADing the object (design §5.4).
 //!
@@ -431,8 +432,8 @@ fn begin_or_reuse_delete_intent(
 }
 
 /// Finish a delete intent as committed, walking the legal edges of the journal
-/// FSM: `pending|failed -> applied -> committed`. `committed` bumps
-/// `pool_state.seq` in this transaction.
+/// FSM: `pending|failed -> applied -> committed`. Piece intents leave
+/// `pool_state.seq` alone (the watermark belongs to file commits).
 fn finish_intent_committed(
     tx: &rusqlite::Transaction<'_>,
     seq: u64,

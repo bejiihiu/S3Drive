@@ -29,22 +29,13 @@
 //! "give up", and `failed -> applied` is a later pass finding out that the write
 //! did land. Everything else is [`JournalError::InvalidTransition`].
 //!
-//! A `committed` intent bumps `pool_state.seq` in the same transaction: the
-//! watermark is what catalog restore compares a snapshot against, so a commit
-//! that never moves it would let a stale snapshot look consistent (security
-//! review W9 — "`pool_state.seq` really moves on the commit path"). The explicit
-//! [`bump_seq`] is exported too, for a caller appending a control-journal record
-//! without a piece intent.
-//!
-//! ## The watermark belongs to the file commits
-//!
-//! `pool_state.seq` is the control-journal sequence: one `FileCommit` or
-//! `FileDelete` record per file operation, written at the seq the file commit
-//! bumped. Piece intents settle without touching it — a piece commit bumping
-//! the same counter would open seq holes the chained journal refuses (design
-//! §4.3; T7's `commit_generation` and `tombstone_file` are the bumpers).
-//! [`bump_seq`] stays exported for a caller that appends a control-journal
-//! record by itself.
+//! A `committed` intent does not touch `pool_state.seq`: the watermark is the
+//! control-journal sequence (one `FileCommit` or `FileDelete` record per file
+//! operation, written at the seq the file commit bumped), so a piece commit
+//! bumping it would open seq holes the chained journal refuses (design §4.3;
+//! `commit_generation` and `tombstone_file` are the bumpers). The explicit
+//! [`bump_seq`] is exported for a caller appending a control-journal record on
+//! its own.
 //!
 //! ## What the scan is asked, and what it is not
 //!
