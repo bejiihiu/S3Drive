@@ -331,7 +331,16 @@ Two ways a key becomes an entry:
 What it does not cover: a file written through the mount itself is keyed by
 entry id and counted as the pool's own layout, so adopting foreign keys is
 not a rebuild of a wiped managed tree; those entries come from the managed
-tree records, not from this pass.
+tree records, not from this pass. And it is a verb of its own — a mount
+runs none of it on the way up, and `mount --rebuild-index` still refuses a
+pool — with each entry committed on its own, so an interrupt leaves what
+landed in place and the next run takes the rest.
+
+One more limit sits above the pass: a path is read back from a key by
+`IndexPaths::path_of`, which parses id-shaped keys only, so an adopted key
+answers "no path known" there — a directory rule never matches it and a
+path-scoped replication rule falls back to the pool's default. A write over
+an adopted object keeps that object's own copies and does not call placement.
 
 ## What this does not promise
 
