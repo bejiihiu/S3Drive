@@ -46,6 +46,7 @@ pub mod commit;
 pub mod intent;
 pub mod publish;
 pub mod recovery;
+pub mod restore;
 pub mod state;
 
 mod control;
@@ -78,6 +79,7 @@ pub use recovery::{
     DEFAULT_MAX_INTENTS, DEFAULT_MAX_TXNS, DEFAULT_STALE_MS, IntentRecovery, IntentRecoveryOutcome,
     RecoveryOptions, RecoveryReport, TxnRecovery, TxnRecoveryOutcome, recover,
 };
+pub use restore::{RestoreOptions, RestoreReport, catalog_snapshot_body, restore, restore_catalog};
 pub use snapshot_types::{
     CATALOG_SNAPSHOT_FORMAT_VERSION, CatalogSnapshot, RestoreReading, SNAPSHOT_FORMAT_VERSION,
     SnapshotRecord, SnapshotRef,

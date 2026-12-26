@@ -3200,6 +3200,7 @@ dependencies = [
  "s3drive-manifest",
  "s3drive-pool",
  "s3drive-storage",
+ "s3drive-testkit",
  "serde",
  "serde_json",
  "sha2",

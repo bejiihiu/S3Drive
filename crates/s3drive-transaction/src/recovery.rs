@@ -8,7 +8,7 @@
 //!
 //! ## Order
 //!
-//! 1. **Piece intents** ([`recovery::pieces`]): every `piece_journal` row that
+//! 1. **Piece intents** (`recovery::pieces`): every `piece_journal` row that
 //!    is non-terminal and outside the live window (older than
 //!    `stale_before_ms` or stamped in the future). `write_piece`/`repair_piece`
 //!    check the destination: absent rolls back, matching bytes adopt the piece,
@@ -16,13 +16,13 @@
 //!    object. `move_piece` finishes the swap or rolls back. `delete_piece`
 //!    confirms absence or retries the conditional delete; a different etag is
 //!    flagged, never deleted.
-//! 2. **Chunk transactions** ([`recovery::txns`]): every non-terminal
+//! 2. **Chunk transactions** (`recovery::txns`): every non-terminal
 //!    `chunk_transactions` row. `prepare`/`generate`/`upload`/`verify` roll
 //!    back (an open multipart upload is left for fs recovery). `commit` is
 //!    decided by the head: our generation + sha rolls forward through
 //!    `commit_generation`, a head still at base/absent rolls back, a foreign
 //!    head at the new generation is a lost conflict.
-//! 3. **Control reconcile** ([`recovery::control`]): control transaction
+//! 3. **Control reconcile** (`recovery::control`): control transaction
 //!    records that sit behind their local row are driven to `complete` or
 //!    `aborted`, and `file-commit`/`file-delete` journal records the local
 //!    commits still owe are appended at the next chain seq.

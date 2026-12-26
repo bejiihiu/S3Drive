@@ -35,3 +35,5 @@ uuid = { workspace = true }
 # the chain formula is pinned against a raw keyed hash in the parity test
 blake3 = { workspace = true }
 tokio = { workspace = true }
+# temp directories for the file-backed restore tests
+s3drive-testkit = { path = "../s3drive-testkit" }
