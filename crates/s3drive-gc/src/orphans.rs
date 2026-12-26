@@ -50,7 +50,8 @@ enum Evicted {
 /// Sweep orphan manifests and heads under the control plane prefix and answer
 /// `(manifests removed, heads removed)`.
 ///
-/// Both prefixes are listed through [`ChunkControlPlane::list_prefix`], so the
+/// Both prefixes are listed through
+/// [`s3drive_transaction::ChunkControlPlane::list_prefix`], so the
 /// walk is bounded by the control plane's page/key caps and stops on `cancel`.
 /// The grace is `now_ms - grace_ms`: an object whose member time is after that
 /// cutoff stays. On cancellation the pass stops and answers
