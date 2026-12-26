@@ -43,7 +43,7 @@ pub(super) async fn settle(
             settle_write(store, row, now_ms, cancel).await
         }
         JournalOp::Move => settle_move(store, row, now_ms, cancel).await,
-        JournalOp::Delete => settle_delete(store, row, now_ms).await,
+        JournalOp::Delete => settle_delete(store, row, now_ms, cancel).await,
         JournalOp::Detach => Ok((
             Decision::Failed,
             "a detach is settled by the drain lifecycle, not by this pass".to_owned(),
@@ -574,13 +574,96 @@ async fn settle_delete(
     store: &FederatedStore,
     row: &JournalRow,
     now_ms: u64,
+    cancel: &CancellationToken,
 ) -> Result<(Decision, String), Settle> {
+    if row.src_physical.is_some() {
+        // a delete intent that names a physical key is a single-copy delete (a
+        // rebalance drop), not an object delete: the object stays live
+        return settle_copy_delete(store, row, now_ms, cancel).await;
+    }
     let row = row.clone();
     store
         .catalog()
         .write(move |tx| delete_in(tx, &row, now_ms))
         .await
         .map_err(Settle::Failed)
+}
+
+/// A `delete` intent for one copy: settle it from what the member actually holds.
+///
+/// Recovery never deletes a byte from a member, so it can only act on what the
+/// member's own answer proves. A reachable member with no bytes at the physical key
+/// settles the drop: the copy is really gone, so its row and the bytes it accounted
+/// for leave the catalog in one transaction. A member that still holds the copy
+/// settles the other way — the drop never happened, so the intent is abandoned and
+/// the row keeps counting those bytes. A member that cannot be asked leaves the row
+/// open for a pass that can.
+async fn settle_copy_delete(
+    store: &FederatedStore,
+    row: &JournalRow,
+    now_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<(Decision, String), Settle> {
+    let (Some(member_id), Some(physical)) = (row.src_member.clone(), row.src_physical.clone())
+    else {
+        return Ok((
+            Decision::Failed,
+            "the drop intent names no member and physical key".to_owned(),
+        ));
+    };
+    let Some(member) = member_store(store, &member_id) else {
+        touch(store, row.seq, now_ms).await?;
+        return Ok((
+            Decision::LeftPending,
+            format!("the pool has no store for member {member_id}; the drop intent stays open"),
+        ));
+    };
+    if !member.serves_reads() {
+        touch(store, row.seq, now_ms).await?;
+        return Ok((
+            Decision::LeftPending,
+            format!("member {member_id} is not provably reachable; the drop intent stays open"),
+        ));
+    }
+    match head(member, &physical, cancel).await? {
+        Head::Found(_) => {
+            abandon(store, row, now_ms).await?;
+            Ok((
+                Decision::Abandoned,
+                format!(
+                    "member {member_id} still holds the copy at {physical}; the drop did not \
+                     happen and the location row stays"
+                ),
+            ))
+        }
+        Head::NotFound => {
+            let row = row.clone();
+            let in_tx = member_id.clone();
+            store
+                .catalog()
+                .write(move |tx| -> Result<(), StoreError> {
+                    objects::commit_deleted_copy(tx, &row.object_key, &in_tx)?;
+                    commit::settle_committed(tx, row.seq, row.state, now_ms)?;
+                    Ok(())
+                })
+                .await
+                .map_err(Settle::Failed)?;
+            Ok((
+                Decision::Committed,
+                format!(
+                    "member {member_id} is reachable and has no bytes at {physical}; the copy's \
+                     row and its ledger bytes are released"
+                ),
+            ))
+        }
+        Head::Unanswered(error) => {
+            touch(store, row.seq, now_ms).await?;
+            Ok((
+                Decision::Failed,
+                format!("member {member_id} answered {error}; the drop intent stays open"),
+            ))
+        }
+    }
 }
 
 fn delete_in(
