@@ -1,7 +1,7 @@
 //! The pool rebalancer: the plan, the throttle, the drain step, and one move.
 //!
 //! This crate decides *what* to move, *how fast*, and then does it without ever
-//! risking the bytes. It has four jobs:
+//! risking the bytes. It has five jobs:
 //!
 //! - [`plan_balance`] turns a capacity view and a scan of where copies live into a
 //!   deterministic list of moves (and cheap drops of redundant copies), even-ing out
@@ -16,7 +16,11 @@
 //! - [`execute_move`] carries one object from one member to another: read under the
 //!   source's etag, write created-new, verify, swap the catalog's reference in one
 //!   transaction, and only then delete the source — with every crash window settled
-//!   by looking at what a member actually holds.
+//!   by looking at what a member actually holds;
+//! - [`execute_drop`] deletes a redundant copy instead of moving it: journal the
+//!   intent, re-check that the copies left behind still keep the object's promise
+//!   (copy count and failure domains), delete the copy under its recorded etag, and
+//!   settle the row and the ledger in one transaction.
 //!
 //! ## What this crate does not do
 //!
@@ -38,8 +42,8 @@ mod view;
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
 pub use r#move::{
-    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
-    MoveOutcome, Verification, VerifyMode, execute_move,
+    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, DropError, DropOutcome, LandedCopy, MoveCtx, MoveError,
+    MoveKind, MoveOptions, MoveOutcome, Verification, VerifyMode, execute_drop, execute_move,
 };
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,

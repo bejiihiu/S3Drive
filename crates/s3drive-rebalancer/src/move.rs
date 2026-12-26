@@ -61,9 +61,11 @@
 
 mod bytes;
 mod catalog;
+mod drop;
 mod multipart;
 mod types;
 
+pub use drop::{DropError, DropOutcome, execute_drop};
 pub use types::{
     DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
     MoveOutcome, Verification, VerifyMode,

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use s3drive_catalog::federation::journal::JournalError;
 use s3drive_catalog::federation::{FederationError, PoolCatalog};
+use s3drive_pool::Pool;
 use s3drive_storage::ObjectStore;
 
 use super::super::throttle::ThrottleError;
@@ -401,6 +402,9 @@ pub struct MoveCtx {
     pub(super) catalog: Arc<Mutex<PoolCatalog>>,
     pub(super) members: BTreeMap<String, Arc<dyn ObjectStore>>,
     pub(super) options: MoveOptions,
+    /// The pool as the document describes it, when the caller has it. A drop
+    /// reads the replication promise from here; a move does not need it.
+    pub(super) pool: Option<Pool>,
 }
 
 impl std::fmt::Debug for MoveCtx {
@@ -419,6 +423,7 @@ impl MoveCtx {
             catalog,
             members: BTreeMap::new(),
             options,
+            pool: None,
         }
     }
 
@@ -427,6 +432,20 @@ impl MoveCtx {
     pub fn with_member(mut self, id: impl Into<String>, store: Arc<dyn ObjectStore>) -> Self {
         self.members.insert(id.into(), store);
         self
+    }
+
+    /// Attach the pool description, so a drop can check the replication promise
+    /// (the copy count and the failure domains the policy keeps) before it deletes.
+    #[must_use]
+    pub fn with_pool(mut self, pool: Pool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    /// The pool description, when the caller supplied one.
+    #[must_use]
+    pub fn pool(&self) -> Option<&Pool> {
+        self.pool.as_ref()
     }
 
     /// The knobs this context was built with.
