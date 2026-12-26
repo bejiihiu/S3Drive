@@ -14,6 +14,8 @@
 //! single-writer discipline. Both types are re-exported here so chunk code has
 //! one import path while the cutover moves the definition out of `federation`.
 
+pub mod journal;
+pub mod ledger;
 pub mod model;
 
 pub use crate::federation::db::{PoolCatalog, PoolMeta};
