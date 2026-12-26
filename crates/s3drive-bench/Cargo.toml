@@ -27,12 +27,8 @@ s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 s3drive-utils = { path = "../s3drive-utils" }
 
-# the federation targets: the pool's arithmetic, chooser, catalog and the store
-# itself, measured over the fake provider fleet the fault suite already built
+# the pool arithmetic and chooser: placement and capacity benches
 s3drive-capacity = { path = "../s3drive-capacity" }
-s3drive-catalog = { path = "../s3drive-catalog" }
-s3drive-fault-tests = { path = "../s3drive-fault-tests" }
-s3drive-federation = { path = "../s3drive-federation" }
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 
@@ -62,20 +58,4 @@ harness = false
 
 [[bench]]
 name = "capacity"
-harness = false
-
-[[bench]]
-name = "federated_read"
-harness = false
-
-[[bench]]
-name = "federated_write"
-harness = false
-
-[[bench]]
-name = "catalog"
-harness = false
-
-[[bench]]
-name = "multipart"
 harness = false

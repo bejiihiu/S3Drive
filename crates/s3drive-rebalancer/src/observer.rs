@@ -1,10 +1,10 @@
 //! Where a move reports what each member call did.
 //!
-//! The federated store owns the health mechanism — the error-rate tracker and the
-//! catalog's `members.health` row — and its own write and read paths feed it. A move
-//! talks to members through the same `ObjectStore` adapters but not through the store's
-//! path, so it reports every call here: the composition root wires the observer to
-//! `FederatedStore::note_call` / `note_failure`, and a move built without an observer
+//! The pool's health mechanism — the error-rate tracker and the catalog's
+//! `members.health` row — is fed by the store's own write and read paths. A move
+//! talks to members through the same `ObjectStore` adapters but not through the
+//! store's path, so it reports every call here: the composition root wires the
+//! observer to the store's health updates, and a move built without an observer
 //! reports nothing rather than inventing a second health rule.
 
 use std::time::Duration;

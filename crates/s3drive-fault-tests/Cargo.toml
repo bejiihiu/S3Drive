@@ -29,17 +29,6 @@ tokio-util = { workspace = true }
 # recovery over the mount path (recovery manager, staged policy) and sqlite
 # surgery on rows no public API can reach: both are test-only shapes.
 s3drive-consistency = { path = "../s3drive-consistency" }
-# the federated store assembled over several members of the fleet, and the
-# pieces it is built from: a real catalog file, the real chooser, the pool
-# document and its capacity arithmetic. the federation crate dev-depends on
-# this one's fleet, so the cycle goes through a dev edge on both sides only.
-s3drive-federation = { path = "../s3drive-federation" }
-s3drive-catalog = { path = "../s3drive-catalog" }
-s3drive-pool = { path = "../s3drive-pool" }
-s3drive-capacity = { path = "../s3drive-capacity" }
-s3drive-placement = { path = "../s3drive-placement" }
-# a move between two members has its own crash windows (the drain path)
-s3drive-rebalancer = { path = "../s3drive-rebalancer" }
 # corrupting a database row that no public API can reach is exactly the point
 # of the corruption tests; sqlite is already in the build through the
 # metadata crate, so this costs a link, not a compile.
