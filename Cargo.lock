@@ -3036,6 +3036,7 @@ dependencies = [
  "s3drive-federation",
  "s3drive-placement",
  "s3drive-pool",
+ "s3drive-replication",
  "s3drive-storage",
  "s3drive-testkit",
  "sha2",

@@ -36,6 +36,8 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }
 # the crash tests settle the journal with the real recovery pass, not a copy of it
 s3drive-federation = { path = "../s3drive-federation" }
+# copy accounting: the tests assert `copies_present` against the object's promise
+s3drive-replication = { path = "../s3drive-replication" }
 # the store opens through the same builder the product uses, which needs a chooser
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-testkit = { path = "../s3drive-testkit" }
