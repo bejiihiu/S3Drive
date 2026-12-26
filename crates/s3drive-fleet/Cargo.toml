@@ -1,0 +1,21 @@
+[package]
+name = "s3drive-fleet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The member transports of a pool: one ObjectStore per member, health, lifecycle, capabilities and reload"
+
+[lints]
+workspace = true
+
+[dependencies]
+s3drive-core = { path = "../s3drive-core" }
+s3drive-pool = { path = "../s3drive-pool" }
+s3drive-storage = { path = "../s3drive-storage" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# the ObjectStore trait carries a CancellationToken on every call, so the test
+# double has to name the type even though fleet never calls it
+tokio-util = { workspace = true }
