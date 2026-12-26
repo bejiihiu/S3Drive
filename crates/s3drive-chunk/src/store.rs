@@ -38,13 +38,13 @@
 //! `capabilities()` speaks for the chunk store itself, not for the members:
 //! every piece write is a `CreateNew` and every head a conditional PUT on the
 //! control member, so `conditional_writes` and `conditional_complete` are
-//! `Confirmed`, `multipart` is promised (the multipart module lands in T27;
-//! until then those six seam methods answer a typed `InvalidRequest`),
-//! checksums are SHA-256, range reads are supported, and copy/versioning/
-//! path-style are `false`.
+//! `Confirmed`, `multipart` is promised by the multipart module (spool, out-of-
+//! order parts, finalize, complete under the write condition, abort, listings
+//! and stale sweep), checksums are SHA-256, range reads are supported, and
+//! copy/versioning/path-style are `false`.
 
-mod conditions;
-mod convert;
+pub(crate) mod conditions;
+pub(crate) mod convert;
 mod copy;
 mod delete;
 mod listing;
@@ -53,7 +53,7 @@ mod piece_deleter;
 mod put;
 mod read;
 mod recover;
-mod txns;
+pub(crate) mod txns;
 
 pub use piece_deleter::{DeferReason, DeletePieceOutcome, PieceDeleter, StorePieceDeleter};
 
@@ -261,7 +261,9 @@ impl ChunkStoreBuilder {
             reader,
             policy: self.policy,
             dedup_key,
+            spool: crate::spool::Spool::new(self.spool_dir.clone()),
             spool_dir: self.spool_dir,
+            multipart_lock: tokio::sync::Mutex::new(()),
             paths: self.paths,
             capabilities,
             journal_behind: AtomicU32::new(0),
@@ -285,6 +287,11 @@ pub struct ChunkStore {
     /// Kept for the multipart module (T27); the store itself writes nothing
     /// local for a whole-object put.
     pub(super) spool_dir: PathBuf,
+    /// The multipart spool over `spool_dir` (paths derived from the upload id).
+    pub(super) spool: crate::spool::Spool,
+    /// Serializes the multipart finalize/complete/abort critical sections;
+    /// multipart uploads rarely overlap and one async mutex is enough.
+    pub(super) multipart_lock: tokio::sync::Mutex<()>,
     pub(super) paths: Option<Arc<dyn LogicalPathResolver>>,
     pub(super) capabilities: Capabilities,
     pub(super) journal_behind: AtomicU32,
@@ -469,75 +476,64 @@ impl ObjectStore for ChunkStore {
 
     fn create_multipart<'a>(
         &'a self,
-        _request: s3drive_storage::CreateMultipartRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::CreateMultipartRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<
         'a,
         Result<s3drive_storage::CreateMultipartOutcome, s3drive_storage::StorageError>,
     > {
-        multipart_todo()
+        Box::pin(crate::multipart::create_multipart(self, request, cancel))
     }
 
     fn upload_part<'a>(
         &'a self,
-        _request: s3drive_storage::UploadPartRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::UploadPartRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<
         'a,
         Result<s3drive_storage::UploadPartOutcome, s3drive_storage::StorageError>,
     > {
-        multipart_todo()
+        Box::pin(crate::multipart::upload_part(self, request, cancel))
     }
 
     fn complete_multipart<'a>(
         &'a self,
-        _request: s3drive_storage::CompleteMultipartRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::CompleteMultipartRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<
         'a,
         Result<s3drive_storage::CompleteMultipartOutcome, s3drive_storage::StorageError>,
     > {
-        multipart_todo()
+        Box::pin(crate::multipart::complete_multipart(self, request, cancel))
     }
 
     fn abort_multipart<'a>(
         &'a self,
-        _request: s3drive_storage::AbortMultipartRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::AbortMultipartRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<'a, Result<(), s3drive_storage::StorageError>> {
-        multipart_todo()
+        Box::pin(crate::multipart::abort_multipart(self, request, cancel))
     }
 
     fn list_parts<'a>(
         &'a self,
-        _request: s3drive_storage::ListPartsRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::ListPartsRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<
         'a,
         Result<s3drive_storage::ListPartsOutcome, s3drive_storage::StorageError>,
     > {
-        multipart_todo()
+        Box::pin(crate::multipart::list_parts(self, request, cancel))
     }
 
     fn list_uploads<'a>(
         &'a self,
-        _request: s3drive_storage::ListUploadsRequest,
-        _cancel: tokio_util::sync::CancellationToken,
+        request: s3drive_storage::ListUploadsRequest,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> s3drive_storage::BoxFuture<
         'a,
         Result<s3drive_storage::ListUploadsOutcome, s3drive_storage::StorageError>,
     > {
-        multipart_todo()
+        Box::pin(crate::multipart::list_uploads(self, request, cancel))
     }
-}
-
-/// The one temporary refusal in this crate: the multipart module lands in T27.
-/// A typed error is the honest answer until then (never a fake success).
-fn multipart_todo<'a, T: Send + 'a>()
--> s3drive_storage::BoxFuture<'a, Result<T, s3drive_storage::StorageError>> {
-    Box::pin(async {
-        Err(s3drive_storage::StorageError::InvalidRequest(
-            "chunk multipart lands with the store's multipart module".to_owned(),
-        ))
-    })
 }

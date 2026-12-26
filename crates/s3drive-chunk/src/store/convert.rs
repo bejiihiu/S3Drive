@@ -9,7 +9,7 @@ use s3drive_transaction::{ControlError, TxnError};
 use crate::errors::ChunkError;
 
 /// Map a chunk refusal onto the storage seam.
-pub(super) fn storage_error(error: ChunkError) -> StorageError {
+pub(crate) fn storage_error(error: ChunkError) -> StorageError {
     match error {
         ChunkError::Storage(error) => error,
         ChunkError::Cancelled => StorageError::Cancelled,
@@ -34,6 +34,7 @@ pub(super) fn storage_error(error: ChunkError) -> StorageError {
         ChunkError::InvalidPolicy(message)
         | ChunkError::Chunking(message)
         | ChunkError::Config(message)
+        | ChunkError::InvalidRequest(message)
         | ChunkError::Unsupported(message) => StorageError::InvalidRequest(message),
         ChunkError::InvalidRange { .. } => StorageError::InvalidRequest(error.to_string()),
         ChunkError::TooLarge { .. } | ChunkError::Limit { .. } => {
@@ -77,23 +78,23 @@ fn files_storage(error: FilesError) -> StorageError {
 }
 
 /// Map a control-plane error on its own.
-pub(super) fn control(error: ControlError) -> StorageError {
+pub(crate) fn control(error: ControlError) -> StorageError {
     control_storage(error)
 }
 
 /// Map a catalog error on its own.
-pub(super) fn catalog(error: s3drive_catalog::pool::FederationError) -> StorageError {
+pub(crate) fn catalog(error: s3drive_catalog::pool::FederationError) -> StorageError {
     storage_error(ChunkError::Catalog(error))
 }
 
 /// Map a manifest refusal on its own.
-pub(super) fn manifest(error: s3drive_manifest::ManifestError) -> StorageError {
+pub(crate) fn manifest(error: s3drive_manifest::ManifestError) -> StorageError {
     storage_error(ChunkError::Manifest(error))
 }
 
 /// The host clock, read once per operation (same convention as the federation
 /// write path: the seam carries no time, the store holds no clock).
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -103,12 +104,12 @@ pub(super) fn now_ms() -> u64 {
 
 /// A millisecond stamp as the control records' `i64`; a clock past `i64::MAX`
 /// saturates rather than failing a write over a timestamp.
-pub(super) fn now_i64(ms: u64) -> i64 {
+pub(crate) fn now_i64(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
 /// A catalog time as a host `SystemTime`, `None` when the clock cannot
 /// represent it.
-pub(super) fn system_time(ms: u64) -> Option<std::time::SystemTime> {
+pub(crate) fn system_time(ms: u64) -> Option<std::time::SystemTime> {
     std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
 }

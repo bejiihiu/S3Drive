@@ -31,31 +31,31 @@ use super::ChunkStore;
 use super::convert::now_i64;
 
 /// One planned chunk row the store writes into `chunk_txn_chunks`.
-pub(super) struct PlannedRow<'a> {
+pub(crate) struct PlannedRow<'a> {
     /// Position in the new generation.
-    pub(super) index: u64,
+    pub(crate) index: u64,
     /// Manifest chunk id.
-    pub(super) chunk_id: &'a ChunkId,
+    pub(crate) chunk_id: &'a ChunkId,
     /// Logical chunk size.
-    pub(super) size: u64,
+    pub(crate) size: u64,
     /// SHA-256 of the chunk content (manifest form).
-    pub(super) checksum: &'a Digest32,
+    pub(crate) checksum: &'a Digest32,
     /// Raw or EC 4+2.
-    pub(super) encoding: ChunkEncoding,
+    pub(crate) encoding: ChunkEncoding,
     /// Raw copies expected (1 or 2; EC always 1).
-    pub(super) copies: u8,
+    pub(crate) copies: u8,
     /// Reused from the base generation / a ready dedup chunk (no upload).
-    pub(super) reused: bool,
+    pub(crate) reused: bool,
 }
 
 /// The catalog spelling of a content digest (`sha256:<base64>`).
-pub(super) fn catalog_checksum(digest: &Digest32) -> Result<String, ChunkError> {
+pub(crate) fn catalog_checksum(digest: &Digest32) -> Result<String, ChunkError> {
     let wire = crate::digests::checksum_wire(digest)?;
     Ok(CatalogChecksum::from_core(&wire).to_string())
 }
 
 /// The catalog spelling of a chunk encoding (`raw` / `ec-4-2`).
-pub(super) fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
+pub(crate) fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
     match encoding {
         ChunkEncoding::Raw => CatalogEncoding::Raw,
         ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
@@ -63,12 +63,12 @@ pub(super) fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
 }
 
 /// The catalog's closed chunk id for a manifest chunk id.
-pub(super) fn catalog_chunk_id(id: &ChunkId) -> Result<CatalogChunkId, ChunkError> {
+pub(crate) fn catalog_chunk_id(id: &ChunkId) -> Result<CatalogChunkId, ChunkError> {
     Ok(CatalogChunkId::parse(&id.to_hex())?)
 }
 
 /// Insert every planned chunk row of a transaction in one catalog transaction.
-pub(super) fn insert_txn_chunks(
+pub(crate) fn insert_txn_chunks(
     store: &ChunkStore,
     txn_id: &str,
     rows: &[PlannedRow<'_>],
@@ -112,7 +112,7 @@ pub(super) fn insert_txn_chunks(
 }
 
 /// Move one planned chunk row along the transaction's chunk state machine.
-pub(super) fn set_txn_chunk_state(
+pub(crate) fn set_txn_chunk_state(
     store: &ChunkStore,
     txn_id: &str,
     chunk_index: u64,
@@ -135,7 +135,7 @@ pub(super) fn set_txn_chunk_state(
 /// Mark every uploaded chunk row of the transaction as verified (VERIFY step;
 /// the piece writer already head-checked and promoted every piece before its
 /// `write_chunk` returned).
-pub(super) fn verify_uploaded_txn_chunks(
+pub(crate) fn verify_uploaded_txn_chunks(
     store: &ChunkStore,
     txn_id: &str,
 ) -> Result<(), ChunkError> {
@@ -150,7 +150,7 @@ pub(super) fn verify_uploaded_txn_chunks(
 }
 
 /// Advance the local `chunk_transactions` row one legal step.
-pub(super) fn advance_local(
+pub(crate) fn advance_local(
     store: &ChunkStore,
     txn_id: &str,
     next: TxnState,
@@ -163,7 +163,7 @@ pub(super) fn advance_local(
 }
 
 /// Advance the control transaction record one legal step under `If-Match`.
-pub(super) async fn advance_control(
+pub(crate) async fn advance_control(
     plane: &ChunkControlPlane,
     record: &mut TxnRecord,
     etag: &mut Etag,
@@ -182,7 +182,7 @@ pub(super) async fn advance_control(
 
 /// Abort a failed attempt on the control plane (best effort, like the publish
 /// protocol's explicit-abort helper).
-pub(super) async fn abort_control(
+pub(crate) async fn abort_control(
     plane: &ChunkControlPlane,
     record: &mut TxnRecord,
     etag: Option<&Etag>,
@@ -206,7 +206,7 @@ pub(super) async fn abort_control(
 /// Abort a failed local transaction: `aborted`, reservations released, empty
 /// unready chunk rows removed (the T21 rollback rule, applied locally when the
 /// writer already knows nothing was published).
-pub(super) fn abort_local(store: &ChunkStore, txn_id: &str, now_ms: u64) -> Result<(), ChunkError> {
+pub(crate) fn abort_local(store: &ChunkStore, txn_id: &str, now_ms: u64) -> Result<(), ChunkError> {
     store.catalog_write(|tx| -> Result<(), ChunkError> {
         abort_txn_tx(tx, txn_id, now_ms)?;
         let chunks = txn_chunks(tx, txn_id)?;
@@ -225,7 +225,7 @@ pub(super) fn abort_local(store: &ChunkStore, txn_id: &str, now_ms: u64) -> Resu
 
 /// Abort an attempt on both planes. Errors are ignored: the caller is already
 /// returning the refusal that made it walk away.
-pub(super) async fn abort_transaction(
+pub(crate) async fn abort_transaction(
     store: &ChunkStore,
     txn_id: &str,
     record: &mut TxnRecord,
@@ -239,14 +239,14 @@ pub(super) async fn abort_transaction(
 
 /// Everything the publish protocol needs, owned so it can cross into the
 /// catalog worker thread.
-pub(super) struct OwnedPublish {
-    pub(super) txn_id: String,
-    pub(super) file_key: String,
-    pub(super) file_ref: FileRef,
-    pub(super) base_generation: u64,
-    pub(super) prev_head_etag: Option<Etag>,
-    pub(super) manifest_bytes: Vec<u8>,
-    pub(super) now_ms: u64,
+pub(crate) struct OwnedPublish {
+    pub(crate) txn_id: String,
+    pub(crate) file_key: String,
+    pub(crate) file_ref: FileRef,
+    pub(crate) base_generation: u64,
+    pub(crate) prev_head_etag: Option<Etag>,
+    pub(crate) manifest_bytes: Vec<u8>,
+    pub(crate) now_ms: u64,
 }
 
 /// Run the T20 publish protocol with the catalog held exclusively on the
@@ -255,7 +255,7 @@ pub(super) struct OwnedPublish {
 /// Publish decides its own abort semantics: an explicit refusal aborts the
 /// transaction on both planes; a storage failure after a control write leaves
 /// it for recovery. The caller must not abort blindly afterwards.
-pub(super) async fn publish_owned(
+pub(crate) async fn publish_owned(
     store: &ChunkStore,
     owned: OwnedPublish,
     cancel: CancellationToken,
@@ -280,7 +280,7 @@ pub(super) async fn publish_owned(
 }
 
 /// The pieces of one chunk index in the catalog, read for the piece deleter.
-pub(super) fn read_pieces_for_index(
+pub(crate) fn read_pieces_for_index(
     catalog: &Arc<Mutex<PoolCatalog>>,
     chunk_id: &ChunkId,
     piece_index: u8,
