@@ -1,0 +1,90 @@
+//! The chunk control plane on the pinned control member: what lives under
+//! `<reserved_prefix>/chunks/` and how it refuses to be lied to.
+//!
+//! One shared shape: every object here is immutable or conditionally written,
+//! and every read verifies what it got. The layout is
+//!
+//! | key | content | write |
+//! |---|---|---|
+//! | `<cp>/manifests/<file_ref>/<gen:020>.cbor` | canonical manifest CBOR | `CreateNew` |
+//! | `<cp>/heads/<file_ref>.json` | [`s3drive_manifest::HeadRecord`] JSON | `CreateNew` / `If-Match` |
+//! | `<cp>/transactions/<id>.json` | [`TxnRecord`] JSON | `CreateNew` / `If-Match` |
+//! | `<cp>/snapshots/<id>.json` | [`SnapshotRecord`] JSON | `CreateNew` |
+//! | `<cp>/catalog/snapshot.json` | signed [`CatalogSnapshot`] envelope | plain PUT |
+//! | `<cp>/journal/<seq:020>.json` | keyed [`JournalRecord`] | `CreateNew` |
+//!
+//! where `<cp>` is `<reserved_prefix trimmed of trailing '/'>/chunks`.
+//!
+//! ## the chain
+//!
+//! Journal records are chained with the same recipe the federation control
+//! area used ([`s3drive_catalog::federation::control::chain_mac`]): the MAC is
+//! `blake3::keyed_hash(key, prev_mac || seq_be || signed)` over a signed
+//! payload that carries the epoch, the kind and the raw payload bytes. A
+//! record that does not verify is [`ControlError::ChainBroken`] naming its
+//! seq — never quietly skipped, because a skipped record is a journal with a
+//! hole in it.
+//!
+//! The catalog snapshot is signed with the same key
+//! ([`s3drive_catalog::federation::control::MacKey`]) under its own
+//! domain string (`b"s3drive chunk catalog snapshot v1" || epoch || seq_be ||
+//! sha256_hex`); its body is embedded as raw bytes so the sha256 computed on
+//! read is over exactly the bytes that were written.
+//!
+//! ## lost answers are not conflicts
+//!
+//! A conditional PUT whose answer never came back looks exactly like a lost
+//! race: the next attempt gets `PreconditionFailed`/`ConditionalConflict`.
+//! Every writer here reads the object back and adopts it when it is the one
+//! we meant to write (same manifest sha for a head, the same record for a
+//! transaction, the same MAC for a journal record). Anything else is a real
+//! conflict and is said out loud.
+
+#![warn(missing_docs)]
+
+mod control;
+mod errors;
+mod head;
+mod journal;
+mod manifest;
+mod records;
+mod snapshot;
+mod snapshot_types;
+mod txn;
+mod validate;
+
+pub use control::{ChunkControlPlane, MAX_LIST_PAGES, MAX_LISTED_KEYS};
+pub use errors::{ControlError, Result};
+pub use records::{
+    JOURNAL_RECORD_FORMAT_VERSION, JournalKind, JournalRecord, TXN_FORMAT_VERSION, TxnKind,
+    TxnRecord, TxnState,
+};
+pub use snapshot_types::{
+    CATALOG_SNAPSHOT_FORMAT_VERSION, CatalogSnapshot, RestoreReading, SNAPSHOT_FORMAT_VERSION,
+    SnapshotRecord, SnapshotRef,
+};
+
+/// Largest manifest generation the control plane writes or reads (64 MiB;
+/// the worst case 1.22 TiB file at 4 MiB chunks is about 56 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 64 << 20;
+
+/// Head records are small (a pointer plus a few numbers) and a bigger object
+/// under the head key is not a head record worth parsing.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Transaction records are the same size class as heads.
+pub const MAX_TXN_BYTES: usize = 64 * 1024;
+
+/// Largest journal payload a caller may hand to
+/// [`ChunkControlPlane::append_journal`].
+pub const MAX_JOURNAL_PAYLOAD_BYTES: usize = 8 << 20;
+
+/// Largest journal record (wire JSON, base64 payload included) a read accepts.
+pub const MAX_JOURNAL_RECORD_BYTES: usize = 16 << 20;
+
+/// Largest file snapshot record (`snapshots/<id>.json`) this plane writes or
+/// reads.
+pub const MAX_SNAPSHOT_BYTES: usize = 16 << 20;
+
+/// Largest catalog snapshot envelope (`catalog/snapshot.json`) a read accepts.
+pub const MAX_CATALOG_SNAPSHOT_BYTES: usize = 256 << 20;

@@ -183,6 +183,22 @@ impl MacKey {
     pub fn derive(secret: &[u8]) -> Self {
         Self(blake3::derive_key("s3drive pool control chain v1", secret))
     }
+
+    /// Keyed MAC over `parts`, lowercase hex.
+    ///
+    /// Feeds the pieces to one keyed blake3 hasher in order, so the result is
+    /// `blake3::keyed_hash(key, concat(parts))`. This is the primitive every
+    /// control object signs with; [`chain_mac`] is the record-chain recipe on
+    /// top of it, and the chunk control plane adds its own domain-separated
+    /// recipes without a second copy of the hasher.
+    #[must_use]
+    pub fn mac(&self, parts: &[&[u8]]) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
 }
 
 impl fmt::Debug for MacKey {
@@ -694,7 +710,11 @@ async fn read_whole(
 
 /// The MAC of one record: `blake3::keyed_hash(key, prev_mac || seq_be || payload)`,
 /// fed to the hasher in those three pieces.
-fn chain_mac(key: &MacKey, prev_mac: &str, seq: u64, payload: &[u8]) -> String {
+///
+/// Public because the chunk control plane keeps the same recipe for its own
+/// journal chain rather than spelling a second one.
+#[must_use]
+pub fn chain_mac(key: &MacKey, prev_mac: &str, seq: u64, payload: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new_keyed(&key.0);
     hasher.update(prev_mac.as_bytes());
     hasher.update(&seq.to_be_bytes());

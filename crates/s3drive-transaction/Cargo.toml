@@ -1,0 +1,30 @@
+[package]
+name = "s3drive-transaction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chunk transaction engine and control plane: manifests, heads, transaction records, keyed journal chain and snapshots"
+
+[lints]
+workspace = true
+
+[dependencies]
+# the chain MAC primitive: s3drive-catalog owns MacKey/chain_mac, this crate calls it
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-manifest = { path = "../s3drive-manifest" }
+s3drive-storage = { path = "../s3drive-storage" }
+bytes = { workspace = true }
+serde = { workspace = true }
+# raw_value: the catalog snapshot envelope embeds the body as raw bytes so the
+# sha256 over them can be checked on read without re-serializing
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+# the chain formula is pinned against a raw keyed hash in the parity test
+blake3 = { workspace = true }
+tokio = { workspace = true }

@@ -3156,6 +3156,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-transaction"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "s3drive-catalog",
+ "s3drive-core",
+ "s3drive-manifest",
+ "s3drive-storage",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "s3drive-updater"
 version = "0.1.0"
 dependencies = [
