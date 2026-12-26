@@ -357,6 +357,38 @@ fn open_piece_intents_returns_stale_and_future_stamped_rows_only() {
 }
 
 #[test]
+fn a_failed_intent_stays_open_for_recovery() {
+    let mut f = Fixture::new("pool-journal-failed-open");
+    let seq = begin(&mut f.catalog, write_piece(CHUNK_A), NOW);
+    f.catalog
+        .write_immediate(|tx| finish_piece_intent(tx, seq, IntentOutcome::Failed, NOW + 1))
+        .unwrap();
+    // failed is not terminal: the recovery scan still sees it, and the bytes
+    // proving present can promote it to committed
+    let open = f
+        .catalog
+        .read(|conn| open_piece_intents(conn, NOW + 10, NOW))
+        .unwrap();
+    let seqs: Vec<u64> = open.iter().map(|row| row.seq).collect();
+    assert_eq!(seqs, vec![seq]);
+    assert_eq!(open[0].state, PieceIntentState::Failed);
+    assert!(!open[0].state.is_terminal());
+    f.catalog
+        .write_immediate(|tx| {
+            finish_piece_intent(tx, seq, IntentOutcome::Applied, NOW + 11)?;
+            finish_piece_intent(tx, seq, IntentOutcome::Committed, NOW + 12)
+        })
+        .unwrap();
+    assert!(
+        f.catalog
+            .read(|conn| open_piece_intents(conn, NOW + 100, NOW))
+            .unwrap()
+            .is_empty(),
+        "no open rows after commit"
+    );
+}
+
+#[test]
 fn an_intent_recovery_cannot_act_on_is_refused_before_the_insert() {
     let mut f = Fixture::new("pool-journal-validate");
 

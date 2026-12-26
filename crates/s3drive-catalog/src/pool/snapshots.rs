@@ -25,7 +25,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use super::model::{SnapshotRefRow, SnapshotRow, SnapshotState, validate_hex64, validate_key};
+use super::model::{
+    SnapshotRefRow, SnapshotRow, SnapshotState, validate_file_key, validate_hex64, validate_key,
+};
 use crate::federation::FederationError;
 use crate::federation::Result as CatalogResult;
 use crate::federation::model::shown;
@@ -227,7 +229,7 @@ pub fn snapshot_add_ref(
     reference: NewSnapshotRef,
 ) -> Result<SnapshotRefRow, SnapshotError> {
     validate_key("snapshot id", snapshot_id)?;
-    validate_key("file key", &reference.file_key)?;
+    validate_file_key(&reference.file_key)?;
     validate_hex64("manifest_sha256", &reference.manifest_sha256)?;
     if reference.generation == 0 {
         return Err(SnapshotError::InvalidGeneration { generation: 0 });

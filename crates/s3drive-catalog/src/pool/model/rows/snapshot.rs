@@ -3,7 +3,9 @@
 
 use rusqlite::Row;
 
-use super::super::vocabulary::{ChunkId, SnapshotState, validate_hex64, validate_key};
+use super::super::vocabulary::{
+    ChunkId, SnapshotState, validate_file_key, validate_hex64, validate_key,
+};
 use super::common::{corrupt, opt_u64_of, u32_of, u64_of};
 use crate::federation::Result;
 /// One row of `chunk_snapshots`: a named pin over committed generations.
@@ -89,7 +91,7 @@ impl SnapshotRefRow {
         let id_text = format!("{snapshot_id}/{file_key}@{generation}");
         let bad = |reason: String| corrupt("chunk_snapshot_refs", &id_text, reason);
         validate_key("snapshot id", &snapshot_id).map_err(|error| bad(error.to_string()))?;
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         if generation == 0 {
             return Err(bad("generation must be at least 1".to_owned()));
         }

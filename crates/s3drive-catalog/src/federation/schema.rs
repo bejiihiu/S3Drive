@@ -248,6 +248,12 @@ CREATE TABLE chunk_pieces (                       -- replaces the old locations 
 );
 CREATE INDEX chunk_pieces_member ON chunk_pieces(member_id, state);
 CREATE INDEX chunk_pieces_physical ON chunk_pieces(member_id, physical_key);
+-- invariant 1: one row per shard index, one primary per chunk; mirror-2's
+-- primary + replica (different roles) and EC's six shard indices stay legal
+CREATE UNIQUE INDEX chunk_pieces_primary_unique ON chunk_pieces(chunk_id)
+  WHERE role = 'primary';
+CREATE UNIQUE INDEX chunk_pieces_shard_unique ON chunk_pieces(chunk_id, piece_index)
+  WHERE role = 'shard';
 
 CREATE TABLE chunk_files (                        -- logical files that are chunked (all pool files)
   file_key        TEXT PRIMARY KEY,               -- ObjectStore key the fs layer uses (s3drive/data/<entry>) or foreign/<member>/<key>

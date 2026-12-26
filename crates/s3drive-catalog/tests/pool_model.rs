@@ -11,7 +11,7 @@ use s3drive_catalog::pool::model::{
     FileRef, FileRow, FileState, GcCandidateRow, GenerationRow, PieceIntentRow, PieceIntentState,
     PieceOp, PieceRole, PieceRow, PieceState, PlacementCounterRow, Protection, ReservationRow,
     SnapshotRefRow, SnapshotRow, SnapshotState, TxnChunkRow, TxnChunkState, TxnKind, TxnState,
-    UploadChunkRow, UploadPartRow, UploadState, validate_hex64, validate_key,
+    UploadChunkRow, UploadPartRow, UploadState, validate_file_key, validate_hex64, validate_key,
 };
 use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
 use s3drive_testkit::TestDir;
@@ -804,6 +804,93 @@ fn reused_state_rows_carry_the_chunk_columns() {
         DailyCounterRow::from_row,
     );
     assert!(error.to_string().contains("YYYY-MM-DD"), "{error}");
+}
+
+#[test]
+fn closed_ids_cannot_be_deserialised_past_parse() {
+    let id = ChunkId::parse(CHUNK_ID).unwrap();
+    let json = serde_json::to_string(&id).unwrap();
+    assert_eq!(json, format!("\"{CHUNK_ID}\""));
+    assert_eq!(serde_json::from_str::<ChunkId>(&json).unwrap(), id);
+
+    let reference = FileRef::parse(FILE_REF).unwrap();
+    let json = serde_json::to_string(&reference).unwrap();
+    assert_eq!(json, format!("\"{FILE_REF}\""));
+    assert_eq!(serde_json::from_str::<FileRef>(&json).unwrap(), reference);
+
+    let bads = [
+        "..".to_owned(),
+        ".s3drive/chunks".to_owned(),
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        ".".repeat(64),
+        String::new(),
+    ];
+    for bad in &bads {
+        let text = serde_json::to_string(bad).unwrap();
+        let error = serde_json::from_str::<ChunkId>(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("64 lowercase hex"),
+            "ChunkId accepted or misreported {bad:?}: {error}"
+        );
+        let error = serde_json::from_str::<FileRef>(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("64 lowercase hex"),
+            "FileRef accepted or misreported {bad:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn file_keys_refuse_the_reserved_and_chunk_prefixes() {
+    assert!(validate_file_key("s3drive/data/f1").is_ok());
+    assert!(validate_file_key("foreign/aws/some key.bin").is_ok());
+    for bad in [
+        ".s3drive",
+        ".s3drive/x",
+        ".s3drive/chunks/heads/r.json",
+        "s3drive/chunks/r/aa/x",
+        "s3drive/chunks/e/aa/x/0",
+    ] {
+        let error = validate_file_key(bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                FederationError::InvalidKey {
+                    field: "file key",
+                    ..
+                }
+            ),
+            "{bad:?} accepted: {error}"
+        );
+    }
+    assert!(validate_file_key("bad\nkey").is_err());
+    assert!(validate_file_key("").is_err());
+
+    // the row mapper applies the same rule: a hand-edited file row naming the
+    // control plane is refused with the escaped key, not half-read
+    let f = Fixture::new("pool-model-file-prefix");
+    f.exec(
+        "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
+             created_at_ms, modified_at_ms)
+         VALUES ('.s3drive/heads/r.json', ?1, 0, 0, 4, 'live', 10, 10)",
+        params![FILE_REF],
+    );
+    let error = query_err(
+        &f.db,
+        "SELECT * FROM chunk_files WHERE file_key = '.s3drive/heads/r.json'",
+        &[],
+        FileRow::from_row,
+    );
+    match error {
+        FederationError::CorruptRow { table, reason, .. } => {
+            assert_eq!(table, "chunk_files");
+            assert!(reason.contains("control prefix"), "{reason}");
+        }
+        other => panic!("expected CorruptRow, got {other}"),
+    }
 }
 
 #[test]

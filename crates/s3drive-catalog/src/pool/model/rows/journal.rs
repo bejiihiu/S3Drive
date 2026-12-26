@@ -5,7 +5,7 @@ use rusqlite::Row;
 
 use super::super::vocabulary::{
     Checksum, ChunkEncoding, ChunkId, FileRef, MAX_PIECE_INDEX, PieceIntentState, PieceOp,
-    TxnChunkState, TxnKind, TxnState, validate_hex64, validate_key,
+    TxnChunkState, TxnKind, TxnState, validate_file_key, validate_hex64, validate_key,
 };
 use super::common::{checksum_of, corrupt, opt_key, opt_member, u8_of, u32_of, u64_of};
 use crate::federation::Result;
@@ -178,7 +178,7 @@ impl ChunkTxnRow {
         let kind = TxnKind::from_db(&kind_text)
             .ok_or_else(|| bad(format!("unknown transaction kind {kind_text:?}")))?;
         let file_key: String = row.get("file_key")?;
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         let file_ref_text: String = row.get("file_ref")?;
         let file_ref = FileRef::parse(&file_ref_text).map_err(|error| bad(error.to_string()))?;
         let upload_id: Option<String> = row.get("upload_id")?;

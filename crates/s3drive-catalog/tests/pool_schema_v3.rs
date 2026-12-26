@@ -169,13 +169,15 @@ const CHUNK_TABLES: &[&str] = &[
     "piece_journal",
 ];
 
-/// The indexes MIGRATION_V3 adds, sorted (13 chunk indexes plus the chunk
-/// reservation lookup on the reused `reservations` table).
+/// The indexes MIGRATION_V3 adds, sorted (13 chunk indexes, two partial unique
+/// piece guards, plus the chunk reservation lookup on the reused table).
 const CHUNK_INDEXES: &[&str] = &[
     "chunk_files_state",
     "chunk_gc_due",
     "chunk_pieces_member",
     "chunk_pieces_physical",
+    "chunk_pieces_primary_unique",
+    "chunk_pieces_shard_unique",
     "chunk_refs_chunk",
     "chunk_txn_chunks_chunk",
     "chunk_txn_file",
@@ -600,6 +602,96 @@ fn refused(db: &Connection, sql: &str, what: &str) {
     assert!(
         text.contains("constraint failed"),
         "{what}: expected a constraint refusal, got {text}"
+    );
+}
+
+#[test]
+fn piece_uniqueness_guards_shard_indices_and_the_primary() {
+    let f = Checks::new("pool-v3-piece-unique");
+    f.db.execute(
+        "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
+             capacity_limit, failure_domain, health, lifecycle, health_at_ms, added_at_ms,
+             detached_at_ms)
+         VALUES ('r2', 's3', 'https://r2.example', 'eu-west-1', 'pool', 'data', 'managed',
+             1, NULL, 'provider:r2', 'healthy', 'attached', NULL, 10, NULL)",
+        [],
+    )
+    .unwrap();
+    f.chunk();
+    f.piece();
+
+    // a second primary of the same chunk — even on another member — is refused
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{}', 0, 'primary', 'r2', 'p', 'd', 'f', 'c', 'present', 1)",
+            CHUNK_ID
+        ),
+        "second primary for one chunk",
+    );
+    // mirror-2's replica lives beside the primary (different role) and is legal
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{}', 0, 'replica', 'r2', 'p', 'd', 'f', 'c', 'present', 1)",
+            CHUNK_ID
+        ),
+        [],
+    )
+    .unwrap();
+
+    // an ec-4-2 chunk: six distinct shard indices are fine, a repeated
+    // (chunk_id, piece_index) shard is refused even on another member
+    let ec_chunk = "1".repeat(64);
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunks(id, size, checksum, encoding, copies, block_size, block_digests,
+                 ready, created_at_ms)
+             VALUES ('{ec_chunk}', 4, 'sha256:AAAA', 'ec-4-2', 1, 1048576, zeroblob(32), 1, 10)"
+        ),
+        [],
+    )
+    .unwrap();
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 0, 'shard', 'aws', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        [],
+    )
+    .unwrap();
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 0, 'shard', 'r2', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        "second shard at the same piece_index",
+    );
+    for index in 1..=5 {
+        f.db.execute(
+            &format!(
+                "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                     key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+                 VALUES ('{ec_chunk}', {index}, 'shard', 'aws', 'p', 'd', 'f', 'c', 'present', 1)"
+            ),
+            [],
+        )
+        .unwrap();
+    }
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 1, 'shard', 'r2', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        "second shard at piece_index 1",
     );
 }
 
