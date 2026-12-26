@@ -50,6 +50,7 @@ mod arithmetic;
 mod error;
 mod info;
 mod limits;
+pub mod piece;
 mod reservation;
 mod totals;
 
@@ -61,6 +62,7 @@ pub use info::{
     capacity_info,
 };
 pub use limits::PoolLimits;
+pub use piece::{CapacityView, admit_piece};
 pub use reservation::{Reservation, ReservationBook, ReservationKind};
 pub use totals::{PoolMember, PoolTotals, pool_totals};
 

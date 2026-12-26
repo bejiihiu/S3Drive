@@ -115,4 +115,10 @@ pub enum CapacityError {
     /// quietly falling back to configured limits.
     #[error("provider capacity needs a total from every member, and these state none: {members}")]
     ModeNeedsProviderTotal { members: MemberList },
+
+    /// A piece must carry bytes. Chunks are never empty — the zero-byte file is
+    /// a manifest with no chunks at all — so a zero-byte piece is a caller bug,
+    /// not something to admit as a fake success.
+    #[error("a piece must carry at least one byte")]
+    EmptyPiece,
 }
