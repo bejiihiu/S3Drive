@@ -3110,6 +3110,7 @@ dependencies = [
 name = "s3drive-replication"
 version = "0.1.0"
 dependencies = [
+ "s3drive-capacity",
  "s3drive-catalog",
  "s3drive-pool",
  "thiserror",

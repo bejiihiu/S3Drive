@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Copy accounting for a pool: which copies satisfy a policy, what is degraded, what to repair, in which order to read"
+description = "Copy and piece accounting for a pool: which copies or shards satisfy a promise, what is degraded, what to repair, in which order to read"
 
 [lints]
 workspace = true
 
 [dependencies]
+s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-catalog = { path = "../s3drive-catalog" }
 s3drive-pool = { path = "../s3drive-pool" }
 thiserror = { workspace = true }
