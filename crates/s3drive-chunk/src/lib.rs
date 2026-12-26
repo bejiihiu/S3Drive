@@ -31,6 +31,7 @@
 pub mod chunking;
 pub mod digests;
 pub mod errors;
+pub mod piece_write;
 pub mod plan;
 pub mod policy;
 
@@ -44,6 +45,10 @@ pub use digests::{
     verify_piece_checksum,
 };
 pub use errors::ChunkError;
+pub use piece_write::{
+    CatalogDedupProbe, ChunkWrite, ChunkWriteState, PieceWriteError, PieceWriter, WrittenChunk,
+    WrittenPiece, member_endpoint_fingerprint, piece_key_digest,
+};
 pub use plan::{
     ChunkDisposition, DedupProbe, ExistingChunk, NewChunk, PlannedChunk, PlannedGeneration,
     plan_generation,
