@@ -28,10 +28,9 @@ pub struct BalancePolicy {
     /// balanced, so the plan does not chase a gap it cannot close cleanly. `0.0`
     /// balances to the byte; values outside `0.0..=1.0` are clamped.
     pub target_fill_ratio: f64,
-    /// The largest number of operations (moves + drops) one run may plan.
+    /// The largest number of operations (moves) one run may plan.
     pub max_moves: usize,
-    /// The largest number of bytes one run may move. Drops cost no bytes, so they
-    /// do not count against this.
+    /// The largest number of bytes one run may move.
     pub max_bytes: u64,
     /// How many moves the caller may run at once. The plan does not read it; it is
     /// carried here so the CLI builds the throttle from the same policy.

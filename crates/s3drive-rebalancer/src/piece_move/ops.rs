@@ -18,8 +18,9 @@ use super::ChunkSnapshot;
 use super::Ends;
 use super::io::{self, Costs, Landed, drop_source, now_ms, piece_digest, stored_checksum};
 use crate::piece::MoveRequest;
+use crate::piece::PieceMoveOutcome;
 use crate::throttle::{Throttle, ThrottleError};
-use crate::{LandedCopy, MoveCtx, MoveError, PieceMoveOutcome, Verification};
+use crate::{LandedCopy, MoveCtx, MoveError, Verification};
 
 pub(super) fn label_of(request: &MoveRequest) -> String {
     format!("{}/{}", request.chunk_id, request.piece_index)

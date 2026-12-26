@@ -19,7 +19,7 @@
 //!   clamped.
 //!
 //! ```
-//! use s3drive_capacity::{AdmissionRequest, MemberCapacity, PoolLimits, PoolMember, admit};
+//! use s3drive_capacity::{CapacityView, MemberCapacity, PoolLimits, PoolMember, admit_piece};
 //! use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
 //!
 //! let member = MemberCapacity {
@@ -27,25 +27,21 @@
 //!     indexed_used: 400,
 //!     ..MemberCapacity::new(MemberId::new("fast").expect("valid id"))
 //! };
-//! let limits = PoolLimits::default();
-//! let admitted = admit(&AdmissionRequest {
-//!     limits: &limits,
-//!     members: &[PoolMember::new(
+//! let view = CapacityView::new(
+//!     PoolLimits::default(),
+//!     vec![PoolMember::new(
 //!         member,
 //!         MemberHealth::Healthy,
 //!         MemberLifecycle::Attached,
 //!     )],
-//!     target: None,
-//!     bytes: 500,
-//! })
-//! .expect("500 bytes fit in 600 free");
+//! );
+//! let admitted = admit_piece(&view, None, 500).expect("500 bytes fit in 600 free");
 //! assert_eq!(admitted.bytes, 500);
 //! assert_eq!(admitted.member.as_str(), "fast");
 //! ```
 
 #![warn(missing_docs)]
 
-mod admission;
 mod arithmetic;
 pub mod chunk;
 mod error;
@@ -55,7 +51,6 @@ pub mod piece;
 mod reservation;
 mod totals;
 
-pub use admission::{Admission, AdmissionRequest, admit};
 pub use arithmetic::{claimed_bytes, free_of, member_total, reserve_floor};
 pub use chunk::{
     ChunkCapacity, ChunkEncoding, ChunkUsage, ChunkUsageRow, Footprint, MAX_CHUNK_BYTES,
@@ -68,7 +63,7 @@ pub use info::{
     capacity_info,
 };
 pub use limits::PoolLimits;
-pub use piece::{CapacityView, admit_piece};
+pub use piece::{Admission, CapacityView, admit_piece};
 pub use reservation::{Reservation, ReservationBook, ReservationKind};
 pub use totals::{PoolMember, PoolTotals, pool_totals};
 

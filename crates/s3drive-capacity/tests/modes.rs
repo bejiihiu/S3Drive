@@ -10,8 +10,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use s3drive_capacity::{
-    AdmissionRequest, CapacityError, CapacityMode, CapacityPolicy, MemberCapacity, PoolLimits,
-    PoolMember, PoolTotals, admit, pool_totals,
+    CapacityError, CapacityMode, CapacityPolicy, CapacityView, MemberCapacity, PoolLimits,
+    PoolMember, PoolTotals, admit_piece, pool_totals,
 };
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
 
@@ -116,13 +116,8 @@ fn quota_refuses_a_write_to_a_member_without_a_limit_and_says_which_one() {
         None,
         0,
     )];
-    let err = admit(&AdmissionRequest {
-        limits: &quota(),
-        members: &members,
-        target: Some(&id("undeclared")),
-        bytes: 1,
-    })
-    .unwrap_err();
+    let view = CapacityView::new(quota(), members.to_vec());
+    let err = admit_piece(&view, Some(&id("undeclared")), 1).unwrap_err();
     assert_eq!(
         err,
         CapacityError::NoLimitDeclared {

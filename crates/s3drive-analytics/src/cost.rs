@@ -37,9 +37,9 @@ const GIB: u128 = 1 << 30;
 /// What each member costs, as the operator stated it.
 ///
 /// Built from the configuration document (`[pool.members.cost]` per member) and
-/// handed to [`crate::rollup()`] and [`crate::view()`]. It holds only what the
-/// operator said: no price list ships with this crate, and a member missing from it
-/// is a member with an unknown price.
+/// handed to [`crate::chunk_rollup`] and [`crate::chunk_history`]. It holds only
+/// what the operator said: no price list ships with this crate, and a member
+/// missing from it is a member with an unknown price.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CostModel {
     prices: BTreeMap<MemberId, Cost>,
@@ -82,7 +82,7 @@ impl CostModel {
 
     /// One member's modelled cost for one day, `None` when it has no price.
     ///
-    /// `stored_bytes` is what the member holds (our `locations` count, replication
+    /// `stored_bytes` is what the member holds (our piece bytes, replication
     /// included): a bill counts stored bytes, not logical ones. `traffic` is that
     /// day's own counters.
     ///
@@ -134,8 +134,9 @@ fn micros(rate_per_unit: u64, units: u64, divisor: u128) -> i64 {
 /// Add up per-member costs, and refuse to call a partial sum a total.
 ///
 /// `None` when there are no members at all, and `None` as soon as one member has no
-/// price: the same rule `physical_reported` follows, for the same reason. `Err` when
-/// the priced members disagree on the currency.
+/// price: a partial cost is not a total, for the same reason a partial sum of
+/// reported usage is not one. `Err` when the priced members disagree on the
+/// currency.
 ///
 /// # Errors
 ///

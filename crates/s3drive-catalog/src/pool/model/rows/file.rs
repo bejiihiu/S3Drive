@@ -48,7 +48,7 @@ impl FileRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unusable key/file_ref/etag, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unusable key/file_ref/etag, a
     /// manifest digest that is not 64 lowercase hex, a zero `chunk_size`, a
     /// generation/manifest/state combination the schema check forbids, or a sign
     /// error.
@@ -166,7 +166,7 @@ impl GenerationRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unusable key/manifest digest, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unusable key/manifest digest, a
     /// generation below 1, a zero chunk size, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let file_key: String = row.get("file_key")?;
@@ -252,7 +252,7 @@ impl ChunkRefRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable id/checksum/encoding,
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable id/checksum/encoding,
     /// a zero size, a digest anchor that is not 64 lowercase hex, or a sign
     /// error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {

@@ -3,7 +3,7 @@
 //! A chunk is stored as pieces — one raw object, two mirror copies, or six EC
 //! shards — and each piece is admitted on its own member before any bytes go
 //! out. The arithmetic is not a second copy of the free-space formula: it is
-//! the same [`crate::free_of`] the object path and `pool status` use, with the
+//! the same [`crate::free_of`] the ledger and `pool status` use, with the
 //! member's reserves, reserve floor and reservations already in its numbers.
 //!
 //! Domain placement is not decided here. `mirror-2` and `ec-4-2` need distinct
@@ -11,10 +11,10 @@
 //! already used; admission only answers whether the chosen member still has the
 //! room for this piece.
 
-use s3drive_pool::MemberId;
+use s3drive_pool::{MemberHealth, MemberId};
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{Admission, AdmissionRequest, admit};
+use crate::arithmetic::{free_of, member_total};
 use crate::error::CapacityError;
 use crate::limits::PoolLimits;
 use crate::totals::{PoolMember, PoolTotals, pool_totals};
@@ -61,6 +61,15 @@ impl CapacityView {
     }
 }
 
+/// The piece the pool will actually accept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    /// where it may land.
+    pub member: MemberId,
+    /// how many bytes were admitted.
+    pub bytes: u64,
+}
+
 /// Decide whether one piece of `bytes` may be stored.
 ///
 /// With a member named, that member must be write-eligible, state a total in
@@ -71,8 +80,8 @@ impl CapacityView {
 ///
 /// A zero-byte piece is refused: a chunk is never empty (the zero-byte file is a
 /// manifest with no chunks at all), so admitting nothing would be a fake
-/// success. Everything else is the object admission's refusal set, carrying the
-/// numbers that decided it.
+/// success. Every other refusal carries the numbers that decided it, never a
+/// clamped write.
 pub fn admit_piece(
     view: &CapacityView,
     member: Option<&MemberId>,
@@ -81,11 +90,82 @@ pub fn admit_piece(
     if bytes == 0 {
         return Err(CapacityError::EmptyPiece);
     }
-    admit(&AdmissionRequest {
-        limits: &view.limits,
-        members: &view.members,
-        target: member,
+    if let Some(max) = view.limits.max_object_bytes
+        && bytes > max
+    {
+        return Err(CapacityError::ObjectTooLarge {
+            bytes,
+            max_object_bytes: max,
+        });
+    }
+
+    match member {
+        Some(id) => admit_to(view, id, bytes),
+        None => admit_anywhere(view, bytes),
+    }
+}
+
+fn admit_to(view: &CapacityView, id: &MemberId, bytes: u64) -> Result<Admission, CapacityError> {
+    let member = view
+        .members
+        .iter()
+        .find(|member| &member.capacity.id == id)
+        .ok_or_else(|| CapacityError::UnknownMember(id.clone()))?;
+
+    if member.health == MemberHealth::Offline {
+        return Err(CapacityError::MemberOffline(id.clone()));
+    }
+    if !member.write_eligible() {
+        return Err(CapacityError::MemberNotEligible {
+            member: id.clone(),
+            health: member.health,
+            lifecycle: member.lifecycle,
+        });
+    }
+    if member_total(&member.capacity, &view.limits).is_none() {
+        return Err(CapacityError::NoLimitDeclared { member: id.clone() });
+    }
+
+    let free = free_of(&member.capacity, &view.limits);
+    if bytes > free {
+        return Err(CapacityError::NoRoom {
+            member: id.clone(),
+            need: bytes,
+            free,
+        });
+    }
+    Ok(Admission {
+        member: id.clone(),
         bytes,
+    })
+}
+
+fn admit_anywhere(view: &CapacityView, bytes: u64) -> Result<Admission, CapacityError> {
+    let mut any_eligible = false;
+    let mut first_offline: Option<&MemberId> = None;
+    for member in &view.members {
+        if member.health == MemberHealth::Offline {
+            first_offline.get_or_insert(&member.capacity.id);
+            continue;
+        }
+        if !member.write_eligible() {
+            continue;
+        }
+        any_eligible = true;
+        let free = free_of(&member.capacity, &view.limits);
+        if bytes <= free {
+            return Ok(Admission {
+                member: member.capacity.id.clone(),
+                bytes,
+            });
+        }
+    }
+
+    Err(match (any_eligible, first_offline) {
+        // Nothing to write to and nothing reachable: the honest answer is the
+        // first member we could not reach, not "full".
+        (false, Some(id)) => CapacityError::MemberOffline(id.clone()),
+        _ => CapacityError::AllMembersFull,
     })
 }
 

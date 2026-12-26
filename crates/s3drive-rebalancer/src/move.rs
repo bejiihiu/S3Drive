@@ -4,6 +4,5 @@
 mod types;
 
 pub use types::{
-    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
-    MoveOutcome, Verification, VerifyMode,
+    DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveOptions, Verification, VerifyMode,
 };

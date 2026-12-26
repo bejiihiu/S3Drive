@@ -28,7 +28,7 @@ impl SnapshotRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unusable id/name/record key, an
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unusable id/name/record key, an
     /// unknown state, or a sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let id: String = row.get("id")?;
@@ -76,7 +76,7 @@ impl SnapshotRefRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unusable snapshot id/file key, a
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unusable snapshot id/file key, a
     /// generation below 1, a manifest digest that is not 64 lowercase hex, or a
     /// sign error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
@@ -128,7 +128,7 @@ impl GcCandidateRow {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::CorruptRow`] for an unparseable chunk id or a sign
+    /// [`crate::pool::CatalogError::CorruptRow`] for an unparseable chunk id or a sign
     /// error.
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let raw_chunk: String = row.get("chunk_id")?;

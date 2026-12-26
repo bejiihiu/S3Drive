@@ -98,9 +98,8 @@ pub(crate) fn pick_target(
 
 /// How many further domains the candidates that may take new pieces could
 /// offer: health, lifecycle and conditional writes pass and the domain is not
-/// held by a surviving piece. Room is not counted here — a free domain whose
-/// members are full is still a free domain in this number, like the object
-/// crate's `PolicyUnsatisfiable` did.
+/// held by a surviving piece. Room is not counted here - a free domain whose
+/// members are full is still a free domain in this number.
 pub(crate) fn free_domains(candidates: &[PieceCandidate], used: &BTreeSet<FailureDomain>) -> u32 {
     let mut domains: BTreeSet<&FailureDomain> = BTreeSet::new();
     for candidate in candidates {

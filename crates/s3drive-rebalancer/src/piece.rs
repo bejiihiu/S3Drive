@@ -1,11 +1,9 @@
 //! The piece mover: rebalance, move and drain chunk pieces.
 //!
-//! The whole-object mover in this crate (`plan_balance`, `execute_move`,
-//! `drain_step`) stays alive until the object path is deleted; this module is the
-//! piece-native API the chunk store and the CLI use instead. It keeps the same
-//! promises — a plan that never makes the pool less even, a source deleted only
-//! after the destination is verified, a throttle with no background timer — and
-//! adds the two rules a chunk has and an object did not:
+//! This module is the piece-native API the chunk store and the CLI use. It keeps
+//! the mover promises — a plan that never makes the pool less even, a source
+//! deleted only after the destination is verified, a throttle with no background
+//! timer — and adds the two rules a chunk has:
 //!
 //! - **domain guard**: a mirror replica or EC shard never lands in a failure
 //!   domain another live piece of the same chunk occupies;
@@ -16,7 +14,7 @@
 //! This module ships [`PieceMemberFacts`], the extra per-member facts the mover
 //! reads besides the `ObjectStore` map [`crate::MoveCtx`] already holds: the
 //! failure domain, health and endpoint fingerprint. Everything else is the same
-//! context and the same [`crate::Throttle`] the object mover uses.
+//! context and the same [`crate::Throttle`] every move runs under.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -202,8 +200,8 @@ pub enum SkipReason {
         /// the largest-gap member that was refused.
         member: MemberId,
     },
-    /// The piece is larger than the destination's free space or its per-object
-    /// ceiling.
+    /// The piece is larger than the destination's free space or its per-member
+    /// object ceiling.
     TooBigForDestination {
         /// the chunk.
         chunk: String,

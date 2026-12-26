@@ -32,6 +32,10 @@ s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-placement = { path = "../s3drive-placement" }
 s3drive-pool = { path = "../s3drive-pool" }
 
+# the chunk catalog: the catalog bench writes and reads the v3 statements
+rusqlite = { workspace = true }
+s3drive-catalog = { path = "../s3drive-catalog" }
+
 [[bench]]
 name = "pure"
 harness = false
@@ -58,4 +62,8 @@ harness = false
 
 [[bench]]
 name = "capacity"
+harness = false
+
+[[bench]]
+name = "catalog"
 harness = false

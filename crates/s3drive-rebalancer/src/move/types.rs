@@ -13,23 +13,14 @@ use super::super::throttle::ThrottleError;
 use super::super::{CallObserver, CallOutcome};
 use crate::piece::PieceMemberFacts;
 
-/// The default read window, which is also the largest object this build moves
-/// through one put.
+/// The default read window: the largest piece bytes this build holds in one
+/// buffer while it hashes and copies.
 pub const DEFAULT_READ_BUFFER: u64 = 8 * 1024 * 1024;
-
-/// Bytes per part of a streamed move, and the window the source is read in when
-/// the object is too big for one put.
-///
-/// 8 MiB is the smallest part size S3 accepts for every part but the last, so a cut
-/// with this default is accepted everywhere the pool can write. A smaller cut is
-/// allowed here and refused by a real member, which is honest; the tests cut at
-/// 4 MiB so a 20 MiB object forces five parts.
-pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
 
 /// How a move proves the destination holds the right bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
-    /// Trust the member's own checksum for the stored object, and refuse to start
+    /// Trust the member's own checksum for the stored piece, and refuse to start
     /// when either end has not confirmed the algorithm. This is the default.
     #[default]
     ProviderChecksum,
@@ -53,14 +44,8 @@ pub struct MoveOptions {
     /// How the destination is proven to hold the bytes.
     pub verify: VerifyMode,
     /// Bytes per ranged read inside a move, and per read-back window when
-    /// verifying by re-read.
+    /// verifying by re-read. Never larger than the throttle's burst.
     pub read_buffer: u64,
-    /// The largest object this build moves through a single put. Above it the
-    /// object goes through the destination's multipart lifecycle, cut into parts
-    /// of [`Self::part_size`].
-    pub single_put_max: u64,
-    /// Bytes per part of a streamed move, and the window its source is read in.
-    pub part_size: u64,
 }
 
 impl Default for MoveOptions {
@@ -68,38 +53,14 @@ impl Default for MoveOptions {
         Self {
             verify: VerifyMode::default(),
             read_buffer: DEFAULT_READ_BUFFER,
-            single_put_max: DEFAULT_READ_BUFFER,
-            part_size: DEFAULT_PART_SIZE,
         }
-    }
-}
-
-/// Whether the executed request was a move or a replica write.
-///
-/// The two share this whole code path on purpose: a repair that adds a copy has the
-/// same crash windows as a rebalance that moves one, so they must not be two
-/// implementations that can drift.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoveKind {
-    /// Copy to the destination and delete the source: the catalog keeps one copy.
-    Move,
-    /// Copy to the destination and keep the source: the catalog keeps both.
-    Replicate,
-}
-
-impl std::fmt::Display for MoveKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Move => "move",
-            Self::Replicate => "replicate",
-        })
     }
 }
 
 /// How a landed copy was confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
-    /// The destination member reported our checksum for the object it stored.
+    /// The destination member reported our checksum for the piece it stored.
     ProviderChecksum,
     /// The destination was read back in windows and hashed here.
     Reread {
@@ -124,41 +85,6 @@ pub struct LandedCopy {
     pub size: u64,
 }
 
-/// What one executed request cost and left behind.
-///
-/// The three counters are what a CLI needs to report egress honestly: the pool pays
-/// for every byte it pulls off a member, and the source delete is a request even
-/// though it moves none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MoveOutcome {
-    /// the object.
-    pub key: String,
-    /// move or replica write.
-    pub kind: MoveKind,
-    /// the journal row this run used; `0` when it inherited none (nothing to do).
-    pub seq: u64,
-    /// the object's size, which is what the copy is checked against.
-    pub bytes: u64,
-    /// bytes this run pulled off a member: the source reads plus any read-back.
-    pub bytes_read: u64,
-    /// bytes this run handed to the destination member (`0` when it adopted a copy
-    /// an earlier attempt had already written).
-    pub bytes_written: u64,
-    /// member calls this run made, the source delete included.
-    pub requests: u64,
-    /// how the destination was confirmed.
-    pub verified: Verification,
-    /// the new copy.
-    pub destination: LandedCopy,
-    /// is the source copy gone? Always `true` for a replica write, which never
-    /// deletes one.
-    pub source_removed: bool,
-    /// why the source copy is still there, when it is.
-    pub leftover: Option<String>,
-    /// did this run finish a move an earlier run (or a crash) had started?
-    pub resumed: bool,
-}
-
 /// Everything a move can refuse, and why.
 #[derive(Debug, thiserror::Error)]
 pub enum MoveError {
@@ -177,50 +103,12 @@ pub enum MoveError {
     /// The destination would take a write it cannot guard, which the pool never
     /// does.
     #[error(
-        "{member} has not confirmed conditional writes, so a copy onto it cannot be \
+        "{member} has not confirmed conditional writes, so a piece onto it cannot be \
          created-new and a move there would not be safe"
     )]
     DestinationNotGuarded {
         /// the destination member.
         member: String,
-    },
-    /// The destination takes the parts but would not guard the complete, so a
-    /// multipart copy cannot be created-new there either.
-    #[error(
-        "{member} accepts the parts of a multipart upload but does not honour a \
-         condition on complete, so the copy could not be created-new"
-    )]
-    CompleteNotGuarded {
-        /// the destination member.
-        member: String,
-    },
-    /// The object needs a multipart upload and the destination has none.
-    #[error(
-        "{member} cannot take a {bytes}-byte object: it has not confirmed multipart \
-         uploads, and one put carries at most {ceiling} bytes"
-    )]
-    DestinationLacksMultipart {
-        /// the destination member.
-        member: String,
-        /// the object's size.
-        bytes: u64,
-        /// the single-put ceiling the destination is stuck with.
-        ceiling: u64,
-    },
-    /// A cut of the object would need more parts than a provider accepts.
-    #[error(
-        "the object is {bytes} bytes, which at {part_size} bytes per part needs {needed} \
-         parts; a provider accepts at most {max}"
-    )]
-    TooManyParts {
-        /// the object's size.
-        bytes: u64,
-        /// the part size it would be cut at.
-        part_size: u64,
-        /// the last part number a provider takes.
-        max: u32,
-        /// the smallest part size that would fit.
-        needed: u64,
     },
     /// Verification is not possible the way this run was configured, so the move
     /// does not start.
@@ -231,13 +119,13 @@ pub enum MoveError {
         /// what is missing, in one sentence a caller can print.
         reason: String,
     },
-    /// The object does not fit the buffer this build holds it in.
+    /// The piece does not fit the buffer this build holds it in.
     #[error(
-        "the object is {bytes} bytes, more than this build can address in one buffer \
+        "the piece is {bytes} bytes, more than this build can address in one buffer \
          on this target ({ceiling})"
     )]
     TooLarge {
-        /// the object's size.
+        /// the piece's size.
         bytes: u64,
         /// the largest size one buffer can carry here.
         ceiling: u64,
@@ -255,45 +143,45 @@ pub enum MoveError {
         /// the throttle's burst.
         burst: u64,
     },
-    /// The object the plan named is not in the catalog any more.
-    #[error("the object {key:?} is not live in the pool: {reason}")]
+    /// The piece this move needs is not in the catalog any more.
+    #[error("the source {key:?} is not in the catalog: {reason}")]
     SourceMissing {
-        /// the object.
+        /// the piece label (chunk and index, or the chunk id).
         key: String,
         /// why the catalog answered "no", in one sentence.
         reason: String,
     },
     /// The copy the plan saw on the source member is no longer recorded.
-    #[error("the source member {member} no longer holds a copy the catalog names")]
+    #[error("the source member {member} no longer holds a piece the catalog names")]
     SourceCopyMissing {
-        /// the member the plan read the copy from.
+        /// the member the plan read the piece from.
         member: String,
     },
     /// The bytes are not what the catalog, or the source member, said they were.
     #[error("the source of {key:?} changed under the move: {reason}")]
     SourceChanged {
-        /// the object.
+        /// the piece label.
         key: String,
         /// what changed.
         reason: String,
     },
-    /// The catalog's digest for this object is spelled in a shape this build does not
+    /// The catalog's digest for this piece is spelled in a shape this build does not
     /// read as its algorithm's wire form, so it cannot be compared with the bytes.
     ///
     /// Refused rather than re-encoded: a move that quietly reconciled two spellings of
     /// one digest could pass the check on a foreign value and then delete the source of
-    /// an object nobody verified.
+    /// a piece nobody verified.
     #[error("{key:?}: the catalog's digest cannot be compared with the bytes: {reason}")]
     ChecksumNotWire {
-        /// the object.
+        /// the piece label.
         key: String,
         /// what is stored and what a value has to look like, in one sentence.
         reason: String,
     },
-    /// The destination already holds an object this move did not put there.
-    #[error("{member} already holds an object at {key:?}; the move is refused, not rebased")]
+    /// The destination already holds a piece this move did not put there.
+    #[error("{member} already holds a piece at {key:?}; the move is refused, not rebased")]
     DestinationExists {
-        /// the object.
+        /// the piece label.
         key: String,
         /// the destination member.
         member: String,
@@ -301,21 +189,11 @@ pub enum MoveError {
     /// The destination holds something other than the bytes the move wrote.
     #[error("the destination of {key:?} holds {found} bytes where the move wrote {expected}")]
     DestinationDiffers {
-        /// the object.
+        /// the piece label.
         key: String,
         /// what the move wrote.
         expected: u64,
         /// what the destination answered.
-        found: u64,
-    },
-    /// The object's revision moved between planning and committing.
-    #[error("the pool moved {key:?} to revision {found} since the plan saw {expected}")]
-    VersionMoved {
-        /// the object.
-        key: String,
-        /// the revision the plan expected.
-        expected: u64,
-        /// the revision the catalog holds.
         found: u64,
     },
     /// The journal and the catalog disagree about how far this move got.
@@ -432,9 +310,9 @@ pub enum MoveError {
 impl MoveError {
     /// Did the caller ask to stop, rather than the world saying no?
     ///
-    /// A cancelled run is the one outcome that leaves work worth resuming: a streamed
-    /// move keeps its upload and the parts the member holds for the next run, where a
-    /// refusal throws them away.
+    /// A cancelled run is the one outcome that leaves work worth resuming: an open
+    /// piece intent and whatever the destination already holds are picked up by the
+    /// next run, where a refusal leaves nothing to continue.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         match self {
@@ -450,17 +328,17 @@ impl MoveError {
 /// What `execute_move` works against: the pool's catalog, the members' stores, and
 /// the knobs one run reads.
 ///
-/// The catalog is shared with whoever else has the pool open (a mount, the CLI),
-/// exactly like `CatalogHandle` does in the old pool catalog — one connection, one
-/// transaction at a time, no second view of the pool that can disagree with this
-/// one.
+/// The catalog is shared with whoever else has the pool open (a mount, the CLI):
+/// one connection, one transaction at a time, no second view of the pool that can
+/// disagree with this one.
 #[derive(Clone)]
 pub struct MoveCtx {
     pub(crate) catalog: Arc<Mutex<PoolCatalog>>,
     pub(crate) members: BTreeMap<String, Arc<dyn ObjectStore>>,
     pub(crate) options: MoveOptions,
-    /// The pool as the document describes it, when the caller has it. A drop
-    /// reads the replication promise from here; a move does not need it.
+    /// The pool as the document describes it, when the caller has it. The piece
+    /// mover reads its facts from `member_facts`; this stays for callers that
+    /// hand the description in.
     pub(crate) pool: Option<Pool>,
     /// Where each member call is reported; `None` when nobody asked for health feedback.
     pub(crate) observer: Option<Arc<dyn CallObserver>>,
@@ -506,7 +384,7 @@ impl MoveCtx {
 
     /// Tell the move where to report every member call it makes.
     ///
-    /// The composition root hands the federated store's own health mechanism in
+    /// The composition root hands the store's own health mechanism in
     /// (`note_call` / `note_failure`), so a member that fails a move step moves the same
     /// tracker and catalog row a failed put or read would.
     #[must_use]
@@ -522,8 +400,7 @@ impl MoveCtx {
         self
     }
 
-    /// Attach the pool description, so a drop can check the replication promise
-    /// (the copy count and the failure domains the policy keeps) before it deletes.
+    /// Attach the pool description the caller built the context from.
     #[must_use]
     pub fn with_pool(mut self, pool: Pool) -> Self {
         self.pool = Some(pool);

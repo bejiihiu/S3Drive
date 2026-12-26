@@ -315,7 +315,7 @@ pub fn reconcile(conn: &Connection) -> CatalogResult<ReconcileReport> {
 /// chunk, an EC shard is one quarter rounded up to even.
 ///
 /// The same formula as `s3drive_erasure::shard_size_for` / the SQL in
-/// [`derived_indexed`], kept here as one checked helper for callers that have a
+/// `derived_indexed`, kept here as one checked helper for callers that have a
 /// row in hand.
 ///
 /// # Errors

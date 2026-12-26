@@ -1,7 +1,7 @@
 //! The GC mark set: the design §5.8 reachability sources plus the chunks an
 //! open piece intent still needs.
 //!
-//! [`reachable_chunks`](super::files::reachable_chunks) answers the four
+//! [`reachable_chunks`] answers the four
 //! sources of the mark phase: current generations of live files, active
 //! snapshot refs, non-terminal chunk transactions and open uploads. GC adds one
 //! more thing on top, because a sweep runs under the pool lock and recovery is

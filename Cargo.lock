@@ -2715,8 +2715,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
+ "rusqlite",
  "s3drive-cache",
  "s3drive-capacity",
+ "s3drive-catalog",
  "s3drive-core",
  "s3drive-fs",
  "s3drive-metadata",

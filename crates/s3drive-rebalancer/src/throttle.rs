@@ -10,7 +10,7 @@
 //! task, no ticker, and nothing runs while no operation waits.
 //!
 //! Call [`Throttle::acquire`] once per unit of I/O (a read window), not once per
-//! object: a request bigger than the burst can never be admitted and is refused as
+//! piece: a request bigger than the burst can never be admitted and is refused as
 //! unfillable.
 
 use std::num::NonZeroU32;

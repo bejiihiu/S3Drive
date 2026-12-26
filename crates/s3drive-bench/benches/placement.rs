@@ -25,8 +25,8 @@
 //! "fast" number there would mean the engine started inventing a primary.
 //!
 //! What a regression costs a user: this is the decision in front of every new
-//! object's commit. At 1000 members a per-member regression here is a slower
-//! save on every file, before a single byte is sent.
+//! piece's commit. At 1000 members a per-member regression here is a slower save
+//! on every file, before a single byte is sent.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

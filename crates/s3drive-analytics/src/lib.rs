@@ -3,9 +3,8 @@
 //! One responsibility: **read-only accounting over what the pool catalog already
 //! recorded**. This crate opens no bucket, starts no timer, calls no provider and
 //! writes only the per-member daily samples its own rollups take
-//! (`physical_sampled`, `logical_bytes`, plus `objects` for the old object model
-//! and `files` for the chunk model). Everything else it answers from the catalog
-//! tables, and every number it prints says where it came from.
+//! (`physical_sampled`, `logical_bytes`, `files`). Everything else it answers
+//! from the catalog tables, and every number it prints says where it came from.
 //!
 //! ## The honesty table is a type
 //!
@@ -16,10 +15,10 @@
 //!
 //! | figure | source | may be added to |
 //! |---|---|---|
-//! | logical usage (Σ `objects.size`, live) | [`FigureSource::Catalog`] | itself |
-//! | physical usage (Σ `locations.member_size`) | [`FigureSource::Indexed`] | itself, [`FigureSource::Reserved`] |
+//! | logical usage (Σ `chunk_files.size`, live) | [`FigureSource::Catalog`] | itself |
+//! | physical usage (piece bytes of the reachable chunks) | [`FigureSource::Indexed`] | itself, [`FigureSource::Reserved`] |
 //! | a provider's own figure for the bucket | [`FigureSource::Reported`] | itself, and only across members |
-//! | reserved bytes (reservations + unfinished parts) | [`FigureSource::Reserved`] | [`FigureSource::Indexed`] |
+//! | reserved bytes (reservations + unfinished uploads) | [`FigureSource::Reserved`] | [`FigureSource::Indexed`] |
 //! | a configured capacity limit | [`FigureSource::Configured`] | itself |
 //! | the local cache's accounting | [`FigureSource::Local`] | itself |
 //!
@@ -60,26 +59,28 @@
 //! ## What this crate does not know
 //!
 //! - **The capacity mode.** It lives in the configuration document, not in the
-//!   catalog, so [`PoolAnalytics::available`] is the quota-mode arithmetic over the
-//!   configured per-member limits. A `provider` or `virtual` pool has to be asked
-//!   through `pool capacity`, which knows the mode.
+//!   catalog, so the usable-bytes allocation is the caller's (`pool capacity`
+//!   knows the mode and the declared domains).
 //! - **The cache.** Cached bytes are a per-mount number the cache crate owns; the
 //!   caller passes it in as [`FigureSource::Local`], and it is never added to
 //!   anything.
 //!
 //! ## Nothing here runs by itself
 //!
-//! [`rollup()`], [`view()`] and [`prune()`] are calls. There is no daemon, no interval and
-//! no background thread: a `pool analytics` invocation or an explicit maintenance
-//! pass decides when a day is sampled and when old rows go.
+//! [`chunk_rollup`], [`chunk_view`], [`chunk_history`] and [`prune`] are calls.
+//! There is no daemon, no interval and no background thread: a `pool analytics`
+//! invocation or an explicit maintenance pass decides when a day is sampled and
+//! when old rows go.
 //!
 //! ## The chunk model is the only report
 //!
 //! The chunk tables are answered by [`chunk_view`], [`chunk_rollup`] and
-//! [`chunk_history`]: logical from live `chunk_files`, unique/physical from
-//! distinct reachable chunks (live generations and active snapshots) through
-//! `s3drive_capacity`'s one formula, pieces from the reachable `chunk_pieces`
-//! rows, and day traffic from `counters_daily.files` and the traffic columns.
+//! [`chunk_history`], with the pending-work helpers [`chunk_gc_candidates`],
+//! [`chunk_generations`] and [`chunk_open_transactions`] for `pool status`:
+//! logical from live `chunk_files`, unique/physical from distinct reachable
+//! chunks (live generations and active snapshots) through `s3drive_capacity`'s
+//! one formula, pieces from the reachable `chunk_pieces` rows, and day traffic
+//! from `counters_daily.files` and the traffic columns.
 
 #![warn(missing_docs)]
 
