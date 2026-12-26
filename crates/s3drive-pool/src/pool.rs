@@ -24,7 +24,6 @@ use crate::metadata::MetadataPolicy;
 use crate::path::{CHUNK_KEY_PREFIX, DEFAULT_RESERVED_PREFIX, is_normalized, path_is_under};
 use crate::placement::{PlacementPolicy, RuleRef, Strategy};
 use crate::protection::{Protection, ProtectionPolicy};
-use crate::replication::{ReplicationPolicy, ResolvedReplication};
 use crate::runtime::MemberRuntime;
 
 /// The prefix the pool owns when nobody says otherwise.
@@ -48,13 +47,11 @@ pub struct Pool {
     pub capacity: CapacityPolicy,
     /// where new objects go.
     pub placement: PlacementPolicy,
-    /// how many copies a path keeps.
-    pub replication: ReplicationPolicy,
     /// chunk protection: piece count and domain separation, per directory.
     ///
-    /// Additive during the build waves: the old whole-object replication policy
-    /// stays until the cutover, and a pool document without this section gets
-    /// the `single` default.
+    /// This is the one durability policy of a pool: `single`, `mirror-2` or
+    /// `ec-4-2`, with longest-prefix rules from `[[pool.chunks.rules]]`. A pool
+    /// document without the section gets the `single` default.
     #[serde(default)]
     pub protection: ProtectionPolicy,
     /// which member holds the control objects.
@@ -81,7 +78,6 @@ impl Pool {
             members,
             capacity: CapacityPolicy::default(),
             placement: PlacementPolicy::new(Strategy::default()),
-            replication: ReplicationPolicy::default(),
             protection: ProtectionPolicy::default(),
             metadata,
             epoch: 0,
@@ -95,7 +91,6 @@ impl Pool {
             members: repr.members,
             capacity: repr.capacity,
             placement: repr.placement,
-            replication: repr.replication,
             protection: repr.protection,
             metadata: repr.metadata,
             epoch: repr.epoch,
@@ -120,15 +115,6 @@ impl Pool {
         self.placement.validate()?;
         self.placement.validate_members(&self.members)?;
         self.placement.validate_reserved(&self.reserved_prefix)?;
-        for rule in &self.replication.rules {
-            if path_is_under(&rule.path, &self.reserved_prefix) {
-                return Err(PoolError::ReplicationRuleReserved {
-                    path: rule.path.clone(),
-                    prefix: self.reserved_prefix.clone(),
-                });
-            }
-        }
-        self.replication.validate(&self.members)?;
         self.metadata.validate(&self.members)?;
         self.protection
             .validate(&self.reserved_prefix, &self.members)?;
@@ -161,11 +147,6 @@ impl Pool {
             return RuleRef::Reserved;
         }
         self.placement.resolve(pool_relative_path)
-    }
-
-    /// How many copies a path keeps, and what keeps them apart.
-    pub fn resolve_replication(&self, path: Option<&str>) -> ResolvedReplication {
-        self.replication.resolve(path)
     }
 
     /// Which chunk protection a logical path gets. Longest matching
@@ -286,8 +267,6 @@ struct PoolRepr {
     #[serde(default = "default_placement")]
     placement: PlacementPolicy,
     #[serde(default)]
-    replication: ReplicationPolicy,
-    #[serde(default)]
     protection: ProtectionPolicy,
     metadata: MetadataPolicy,
     #[serde(default)]
@@ -316,7 +295,7 @@ mod tests {
     use crate::endpoint::{Endpoint, HostPolicy};
     use crate::health::MemberHealth;
     use crate::lifecycle::MemberLifecycle;
-    use crate::member::{ConditionalWriteSupport, MemberMode};
+    use crate::member::ConditionalWriteSupport;
     use crate::placement::{PathRule, SpreadAxis};
     use crate::provider::ProviderKind;
 
@@ -382,7 +361,8 @@ mod tests {
         assert_eq!(pool.epoch, 0);
         assert_eq!(pool.capacity.mode, CapacityMode::Quota);
         assert_eq!(pool.placement.default_strategy, Strategy::Balanced);
-        assert_eq!(pool.replication.default_copies, 1);
+        assert_eq!(pool.protection.protection, Protection::Single);
+        assert!(pool.protection.rules.is_empty());
         assert!(pool.validate().is_ok());
         assert_eq!(pool.members.len(), 2);
         assert_eq!(
@@ -443,20 +423,6 @@ mod tests {
             Err(PoolError::Placement(
                 crate::placement::PlacementError::ReservedPath(".s3drive/".into())
             ))
-        );
-
-        pool.placement.rules = vec![PathRule::strategy("archive/", Strategy::LeastUsed)];
-        pool.replication.rules = vec![crate::replication::ReplicationRule {
-            path: ".s3drive/".into(),
-            copies: 1,
-            failure_domain: None,
-        }];
-        assert_eq!(
-            pool.validate(),
-            Err(PoolError::ReplicationRuleReserved {
-                path: ".s3drive/".into(),
-                prefix: ".s3drive/".into()
-            })
         );
     }
 
@@ -682,18 +648,37 @@ mod tests {
     }
 
     #[test]
-    fn replication_resolution_is_reachable_from_the_pool() {
+    fn protection_resolution_is_reachable_from_the_pool() {
         let mut pool = pool();
-        pool.replication.rules = vec![crate::replication::ReplicationRule {
-            path: "important/".into(),
-            copies: 2,
-            failure_domain: Some(crate::failure_domain::DomainScope::Provider),
-        }];
+        assert_eq!(
+            pool.resolve_protection(Some("important/a.bin")),
+            Protection::Single
+        );
+
+        pool.protection.rules = vec![crate::protection::ProtectionRule::new(
+            "important/",
+            Protection::Mirror2,
+        )];
         assert!(pool.validate().is_ok());
-        let resolved = pool.resolve_replication(Some("important/a.bin"));
-        assert_eq!(resolved.copies, 2);
-        assert_eq!(pool.resolve_replication(Some("other/a.bin")).copies, 1);
-        assert_eq!(pool.resolve_replication(None).rule, RuleRef::Default);
+        assert_eq!(
+            pool.resolve_protection(Some("important/a.bin")),
+            Protection::Mirror2
+        );
+        assert_eq!(
+            pool.resolve_protection(Some("other/a.bin")),
+            Protection::Single
+        );
+        assert_eq!(pool.resolve_protection(None), Protection::Single);
+
+        // protection is part of the pool description, so a reload that edits
+        // [pool.chunks] sees the difference rather than a silent no-op
+        let before = pool.clone();
+        pool.protection.protection = Protection::Single;
+        pool.protection.rules = vec![crate::protection::ProtectionRule::new(
+            "important/",
+            Protection::Single,
+        )];
+        assert_ne!(pool, before);
     }
 
     #[test]

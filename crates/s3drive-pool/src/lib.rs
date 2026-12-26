@@ -36,7 +36,6 @@ pub mod pool;
 pub mod protection;
 pub mod provenance;
 pub mod provider;
-pub mod replication;
 pub mod runtime;
 
 pub use capacity::{
@@ -75,7 +74,4 @@ pub use provenance::{
     PIECE_ENDPOINT_DOMAIN, PIECE_KEY_DIGEST_DOMAIN, member_endpoint_fingerprint, piece_key_digest,
 };
 pub use provider::ProviderKind;
-pub use replication::{
-    OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,
-};
 pub use runtime::MemberRuntime;

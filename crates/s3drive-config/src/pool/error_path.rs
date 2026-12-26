@@ -31,12 +31,9 @@ pub(super) fn document_path(config: &PoolConfig, error: &PoolError) -> String {
             | MetadataError::SnapshotsDisabled
             | MetadataError::SnapshotsWithoutInterval => "pool.metadata".to_owned(),
         },
-        // not reachable from the document (there is no replication section and
-        // the reserved prefix is the pool crate's, not a key), kept so the
-        // match stays exhaustive until the pool crate drops the old variants
-        PoolError::ReservedPrefix { .. }
-        | PoolError::ReplicationRuleReserved { .. }
-        | PoolError::Replication(_) => "pool".to_owned(),
+        // not reachable from the document (the reserved prefix is the pool
+        // crate's, not a key), kept so the match stays exhaustive
+        PoolError::ReservedPrefix { .. } => "pool".to_owned(),
         // a chunk key is derived from an id, never a document key; protection
         // refusals point at the chunk section key that caused them
         PoolError::ChunkKey(_) => "pool.chunks".to_owned(),

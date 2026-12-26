@@ -12,7 +12,6 @@ use crate::capacity::CapacityError;
 use crate::member_set::MemberSetError;
 use crate::metadata::MetadataError;
 use crate::placement::PlacementError;
-use crate::replication::ReplicationError;
 
 /// Why a pool description was refused.
 /// `#[error]` carries the message; the enum is exempt from per-variant docs.
@@ -28,9 +27,6 @@ pub enum PoolError {
     /// a placement rule is ambiguous, malformed or names a stranger.
     #[error(transparent)]
     Placement(#[from] PlacementError),
-    /// a replication rule promises more copies than the pool can keep apart.
-    #[error(transparent)]
-    Replication(#[from] ReplicationError),
     /// the control member is missing or cannot coordinate.
     #[error(transparent)]
     Metadata(#[from] MetadataError),
@@ -40,12 +36,6 @@ pub enum PoolError {
          as \".s3drive/\"; anything else can collide with a user directory"
     )]
     ReservedPrefix { prefix: String },
-    /// a replication rule claims keys the pool owns.
-    #[error(
-        "the replication rule for {path:?} is inside the reserved control prefix {prefix:?}; \
-         control keys never follow policy"
-    )]
-    ReplicationRuleReserved { path: String, prefix: String },
     /// a chunk object key could not be derived from its id and shard.
     #[error(transparent)]
     ChunkKey(#[from] crate::path::ChunkKeyError),
