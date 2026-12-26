@@ -2,7 +2,7 @@
 //! destination created-new, prove it arrived, swap the catalog row in one
 //! transaction, then — and only then — delete the source under its recorded etag.
 //!
-//! The object mover's promises hold here unchanged (intent before bytes, source
+//! The mover's promises hold here unchanged (intent before bytes, source
 //! deleted only after the destination is verified, a crash settled by asking the
 //! member what it holds). Two chunk rules are added before a byte moves:
 //!
@@ -105,7 +105,7 @@ pub struct PieceMoveOutcome {
 /// # Errors
 ///
 /// [`MoveError`]: a source that changed, a destination that already holds a
-/// foreign object, a catalog that moved (the piece slot taken, the row gone),
+/// foreign piece, a catalog that moved (the piece slot taken, the row gone),
 /// verification that cannot be honest, a failure-domain conflict or an EC shard
 /// that cannot leave without breaking the read quorum, a cancelled token, or a
 /// member/catalog refusal.

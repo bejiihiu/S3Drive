@@ -165,7 +165,7 @@ pub(super) async fn land(
         }
         Err(StorageError::PreconditionFailed | StorageError::ConditionalConflict) => {
             // the key is taken: adopt our own crashed write if it holds our bytes,
-            // refuse a foreign object
+            // refuse a foreign piece
             let head = ends
                 .destination
                 .head(HeadRequest::new(ends.key.clone()), cancel.clone())

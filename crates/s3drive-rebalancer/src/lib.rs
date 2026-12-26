@@ -13,7 +13,8 @@
 //!   waits — no background task and no ticker;
 //! - [`drain_step`] reads what the catalog knows about a member being removed and
 //!   returns the one legal next lifecycle state, refusing to detach a member that
-//!   still holds bytes;
+//!   still holds piece rows; [`piece::drain_step`] is the same lifecycle rule
+//!   wired to the piece planner and mover;
 //! - [`piece::execute_move`] carries one piece from one member to another: read
 //!   the source piece, verify it against its checksum, write created-new, verify,
 //!   swap the catalog row in one transaction, and only then delete the source —
@@ -45,17 +46,10 @@ pub mod piece;
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
 pub use r#move::{
-    DEFAULT_PART_SIZE, DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveKind, MoveOptions,
-    MoveOutcome, Verification, VerifyMode,
+    DEFAULT_READ_BUFFER, LandedCopy, MoveCtx, MoveError, MoveOptions, Verification, VerifyMode,
 };
 pub use observer::{CallObserver, CallOutcome};
-pub use piece::{
-    BalancePlan as PieceBalancePlan, DrainPlan as PieceDrainPlan, MoveRequest as PieceMoveRequest,
-    PieceDrainFailure, PieceDrainOptions, PieceDrainProgress, PieceMemberFacts, PieceMoveOutcome,
-    PieceScan, SkipReason as PieceSkipReason, drain_step as piece_drain_step,
-    execute_move as piece_execute_move, plan_balance as piece_plan_balance,
-    plan_drain as piece_plan_drain,
-};
+pub use piece::PieceMemberFacts;
 pub use plan::{BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, MemberFill, RunLimit};
 pub use throttle::{
     DEFAULT_BYTES_PER_SECOND, DEFAULT_MAX_CONCURRENT, Permit, Throttle, ThrottleConfig,

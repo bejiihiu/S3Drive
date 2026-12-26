@@ -2,19 +2,20 @@
 //! moves that even out each member's *piece* bytes — with a named reason for every
 //! candidate left alone.
 //!
-//! The arithmetic is the object planner's, applied to pieces: every member has a
-//! target share of the pool's used bytes (`weight / Σ weight`), a deviation
-//! `used - target`, and the spread is `Σ|deviation|` in bytes. A move only goes
-//! from an over-target member to an under-target one and never by more than
-//! either gap, so it removes `2 × bytes` of spread.
+//! The shared planning arithmetic drives the piece planner and the piece drain
+//! planner alike: every member has a target share of the pool's used bytes
+//! (`weight / Σ weight`), a deviation `used - target`, and the spread is
+//! `Σ|deviation|` in bytes. A move only goes from an over-target member to an
+//! under-target one and never by more than either gap, so it removes `2 × bytes`
+//! of spread.
 //!
-//! What the object plan does not have is the **chunk domain guard**: a mirror
-//! replica or an EC shard may not land in a failure domain that already holds
-//! another live piece of the same chunk (design §5.12). The plan tracks the
-//! projected member of every piece a prior move relocated, so two planned moves
-//! of one chunk cannot collide either. An EC shard additionally only moves when at
-//! least four other shards stay readable, so the chunk is never left below its
-//! read quorum in flight.
+//! What the plan adds is the **chunk domain guard**: a mirror replica or an EC
+//! shard may not land in a failure domain that already holds another live piece
+//! of the same chunk (design §5.12). The plan tracks the projected member of
+//! every piece a prior move relocated, so two planned moves of one chunk cannot
+//! collide either. An EC shard additionally only moves when at least four other
+//! shards stay readable, so the chunk is never left below its read quorum in
+//! flight.
 //!
 //! Drops are deliberately absent: a valid catalog cannot hold a raw piece beyond
 //! its `copies` (the chunk statements refuse a third row or a replica on a single
@@ -43,8 +44,8 @@ use crate::view::{CapacityView, MemberView};
 /// replica or EC shard must land in a free failure domain and an EC shard only
 /// moves while four other shards stay readable; a destination must be
 /// write-eligible, have room (free is tracked across the planned moves) and
-/// respect its per-object ceiling; and the run stops at `max_moves` / `max_bytes`
-/// / the per-member egress cap.
+/// respect its per-member object ceiling; and the run stops at `max_moves` /
+/// `max_bytes` / the per-member egress cap.
 ///
 /// # Errors
 ///

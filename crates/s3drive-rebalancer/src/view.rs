@@ -1,10 +1,10 @@
 //! The two inputs a plan is built from: what each member can hold, and where
-//! every object's copies live right now.
+//! every piece lives right now.
 //!
 //! Both are plain data with no I/O: the store fills them from the capacity ledger
-//! and a catalog pass, and [`crate::plan_balance`] is then a pure function of the
-//! two. Nothing here reads a clock, a database or a bucket, which is what makes a
-//! plan reproducible byte for byte from the same snapshot.
+//! and a catalog pass, and [`crate::piece::plan_balance`] is then a pure function
+//! of the two. Nothing here reads a clock, a database or a bucket, which is what
+//! makes a plan reproducible byte for byte from the same snapshot.
 
 use s3drive_capacity::{MemberCapacity, PoolLimits, free_of};
 use s3drive_pool::{FailureDomain, MemberHealth, MemberId, MemberLifecycle};
@@ -13,8 +13,8 @@ use s3drive_pool::{FailureDomain, MemberHealth, MemberId, MemberLifecycle};
 /// what it may do, and the numbers that bound what it can take.
 ///
 /// `used` and `free` are the capacity ledger's figures ([`free_of`] is the only
-/// place the free formula lives); `max_object_bytes` is the per-object ceiling a
-/// single write to this member may carry, which a move onto it must also respect.
+/// place the free formula lives); `max_object_bytes` is the per-member object
+/// ceiling a single piece written to this member may carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberView {
     /// which member.
@@ -99,7 +99,7 @@ impl MemberView {
         self
     }
 
-    /// May a new object land here? Both axes have to agree: a healthy member that
+    /// May a new piece land here? Both axes have to agree: a healthy member that
     /// is draining is on its way out.
     pub fn write_eligible(&self) -> bool {
         self.health.accepts_placement() && self.lifecycle.accepts_placements()

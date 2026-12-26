@@ -1,14 +1,14 @@
 //! The drain step: for a member on its way out, what the catalog says to do next.
 //!
 //! This is the *lifecycle* half of removing a member safely. It reads what the
-//! catalog knows — how many objects still live on the member, whether any journal
-//! intent still names it, and whether verification came back clean — and returns
-//! the one legal next state. It never performs the transition: the pool's
+//! catalog knows — how many piece rows still live on the member, whether any
+//! journal intent still names it, and whether verification came back clean — and
+//! returns the one legal next state. It never performs the transition: the pool's
 //! [`MemberLifecycle::advance`] owns that, and it is a catalog write the caller
-//! makes. It never copies bytes either; moving them is the executor's job.
+//! makes. It never copies bytes either; moving them is the piece mover's job.
 //!
-//! The rule that matters most: a member with live objects (or an intent still in
-//! flight) can **not** reach [`MemberLifecycle::Detached`], whatever the
+//! The rule that matters most: a member with live piece rows (or an intent still
+//! in flight) can **not** reach [`MemberLifecycle::Detached`], whatever the
 //! verification report says. Detaching it would strand bytes nobody reads, which
 //! is exactly the failure a drain exists to prevent.
 
@@ -21,9 +21,9 @@ pub struct DrainState {
     pub member: MemberId,
     /// where it sits in the remove-it-safely story now.
     pub lifecycle: MemberLifecycle,
-    /// how many live objects still have a copy on this member.
+    /// how many piece rows still live on this member.
     pub live_objects: u64,
-    /// the logical bytes those objects account for.
+    /// the logical bytes those pieces account for.
     pub bytes_remaining: u64,
     /// how many unfinished journal intents name this member (as source or
     /// destination).
@@ -33,7 +33,7 @@ pub struct DrainState {
 }
 
 impl DrainState {
-    /// A member in `lifecycle` with nothing counted yet: no objects, no intents,
+    /// A member in `lifecycle` with nothing counted yet: no piece rows, no intents,
     /// verification not run.
     pub fn new(member: MemberId, lifecycle: MemberLifecycle) -> Self {
         Self {
@@ -77,13 +77,13 @@ impl DrainState {
 /// The one legal next move for a draining member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainNext {
-    /// `draining -> migrating`: begin moving the objects off the member.
+    /// `draining -> migrating`: begin moving the pieces off the member.
     StartMigration,
-    /// Stay in `migrating`: objects or intents are still being worked through.
+    /// Stay in `migrating`: pieces or intents are still being worked through.
     KeepMoving {
-        /// objects still to move.
+        /// pieces still to move.
         objects: u64,
-        /// bytes those objects account for.
+        /// bytes those pieces account for.
         bytes: u64,
     },
     /// `migrating -> verifying`: nothing lives here any more, so it can be checked.
@@ -124,9 +124,9 @@ pub struct DrainProgress {
     pub member: MemberId,
     /// its lifecycle now.
     pub lifecycle: MemberLifecycle,
-    /// live objects still on it.
+    /// live piece rows still on it.
     pub live_objects: u64,
-    /// bytes those objects account for.
+    /// bytes those pieces account for.
     pub bytes_remaining: u64,
     /// open intents still naming it.
     pub open_intents: u64,
@@ -159,7 +159,7 @@ impl DrainProgress {
 ///
 /// The transitions it can return are exactly the ones
 /// [`MemberLifecycle::advance`] allows from the member's current state; it never
-/// performs one. A member with live objects or an open intent is never told to
+/// performs one. A member with live piece rows or an open intent is never told to
 /// detach.
 pub fn drain_step(state: &DrainState) -> DrainProgress {
     let next = match state.lifecycle {

@@ -1,8 +1,9 @@
 //! What the rebalancer refuses to plan.
 //!
 //! A plan is a proposal, so most things that cannot be moved are *skipped* with a
-//! [`crate::SkipReason`] rather than failing the whole run. These errors are the
-//! few cases where the inputs themselves disagree and a plan would be a lie.
+//! [`crate::piece::SkipReason`] rather than failing the whole run. These errors
+//! are the few cases where the inputs themselves disagree and a plan would be a
+//! lie.
 
 use s3drive_pool::MemberId;
 use thiserror::Error;
@@ -17,12 +18,12 @@ pub enum RebalanceError {
         /// the member that was repeated.
         id: MemberId,
     },
-    /// A location points at a member the capacity view does not know. The scan
-    /// and the view have to describe the same pool; guessing here would move
-    /// bytes onto a member nobody sized.
-    #[error("object {key:?} lives on member {member}, which the capacity view does not list")]
+    /// A piece row names a member the capacity view does not know. The scan and
+    /// the view have to describe the same pool; guessing here would move bytes
+    /// onto a member nobody sized.
+    #[error("chunk {key:?} has a piece on member {member}, which the capacity view does not list")]
     UnknownMember {
-        /// the object whose copy named the stranger.
+        /// the chunk whose piece named the stranger.
         key: String,
         /// the member not present in the view.
         member: MemberId,
