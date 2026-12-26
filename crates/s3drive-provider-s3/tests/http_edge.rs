@@ -401,8 +401,8 @@ async fn a_guarded_delete_on_an_unconfirmed_endpoint_is_refused_before_the_netwo
 
 #[tokio::test]
 async fn a_confirmed_guarded_delete_sends_if_match_to_the_endpoint() {
-    let seen: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
+    type SeenCalls = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+    let seen: SeenCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_server = Arc::clone(&seen);
     let (endpoint, hits) = spawn_server(move |mut socket, _| {
         let seen = Arc::clone(&seen_server);
