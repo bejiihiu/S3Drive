@@ -167,17 +167,7 @@ pub async fn execute_move(
         (Some(source_row), None) => {
             validate_source_row(&source_row, request, &ends, &label)?;
             check_guards(ctx, &snapshot, request)?;
-            ops::copy_and_commit(
-                ctx,
-                request,
-                &ends,
-                &source_row,
-                open,
-                expected_digest,
-                throttle,
-                cancel,
-            )
-            .await
+            ops::copy_and_commit(ctx, request, &ends, open, expected_digest, throttle, cancel).await
         }
     }
 }

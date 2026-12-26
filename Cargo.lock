@@ -3024,6 +3024,7 @@ dependencies = [
  "s3drive-capacity",
  "s3drive-catalog",
  "s3drive-core",
+ "s3drive-pool",
  "s3drive-storage",
  "s3drive-testkit",
  "s3drive-transaction",

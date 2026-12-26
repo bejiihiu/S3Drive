@@ -128,14 +128,24 @@ impl Fixture {
             PieceRole::Shard => u64::from(s3drive_capacity::shard_size_for(chunk_size)),
             PieceRole::Primary | PieceRole::Replica => chunk_size,
         };
+        let shard = match role {
+            PieceRole::Shard => Some(index),
+            PieceRole::Primary | PieceRole::Replica => None,
+        };
+        let prefix = format!("data/{member}/");
         let piece = NewPiece {
             chunk_id: id.clone(),
             piece_index: index,
             role,
             member_id: member.to_owned(),
-            physical_key: format!("s3drive/chunks/p/{id}/{index}/{member}"),
-            key_digest: "digest".to_owned(),
-            endpoint_fingerprint: "fingerprint".to_owned(),
+            physical_key: s3drive_catalog::pool::model::canonical_piece_key(id, shard).unwrap(),
+            key_digest: s3drive_pool::piece_key_digest(&prefix, "test-pool", id.as_str(), shard),
+            endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                member,
+                &format!("https://{member}.example"),
+                "pool",
+                &prefix,
+            ),
             checksum: checksum(),
             member_etag: Some("\"etag\"".to_owned()),
             member_size: Some(bytes),
@@ -177,7 +187,7 @@ impl Fixture {
             .collect();
         let commit = GenerationCommit {
             file_key: key.to_owned(),
-            file_ref: FileRef::parse(&hex64(0xbb, file_ref_n)).unwrap(),
+            file_ref: FileRef::of_key(key),
             base_generation: base,
             manifest_key: format!("s3drive/chunks/manifests/{file_ref_n:020}/{generation}.cbor"),
             manifest_sha256: hex64(0xc0, manifest_n),
@@ -230,10 +240,10 @@ impl Fixture {
             .unwrap();
     }
 
-    fn open_upload(&mut self, key: &str, file_n: u64) -> String {
+    fn open_upload(&mut self, key: &str, _file_n: u64) -> String {
         let new = NewUpload {
             file_key: key.to_owned(),
-            file_ref: FileRef::parse(&hex64(0xbb, file_n)).unwrap(),
+            file_ref: FileRef::of_key(key),
             base_generation: 0,
             base_etag: None,
             chunk_size: 4 * MIB,

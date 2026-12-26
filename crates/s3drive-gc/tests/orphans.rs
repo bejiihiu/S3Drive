@@ -6,7 +6,10 @@
 
 mod common;
 
-use common::{Fixture, NOW, cancelled, file_ref, head_key, hex64, manifest_key, raw_physical};
+use common::{
+    Fixture, NOW, cancelled, file_ref, head_key, head_key_of, hex64, manifest_key, manifest_key_of,
+    raw_physical,
+};
 use s3drive_catalog::pool::model::ChunkEncoding;
 use s3drive_gc::{GcError, sweep_orphan_metadata};
 use tokio_util::sync::CancellationToken;
@@ -32,8 +35,8 @@ async fn orphan_sweep_removes_only_old_unowned_manifests_and_heads() {
         vec![f.ref_of(0, 1, 100, ChunkEncoding::Raw)],
         NOW,
     );
-    let live_manifest = manifest_key(1, 1);
-    let live_head = head_key(1);
+    let live_manifest = manifest_key_of("s3drive/data/a", 1);
+    let live_head = head_key_of("s3drive/data/a");
     f.bucket
         .put_external_at(&live_manifest, b"live-manifest", NOW - OLD);
     f.bucket
@@ -42,14 +45,17 @@ async fn orphan_sweep_removes_only_old_unowned_manifests_and_heads() {
     // owned by a tombstone (`chunk_files` row still exists, state deleted)
     f.commit("s3drive/data/dead", 2, 2, 0, Vec::new(), NOW);
     f.tombstone("s3drive/data/dead", 1, NOW);
-    f.bucket
-        .put_external_at(&head_key(2), b"tombstone-head", NOW - OLD);
+    f.bucket.put_external_at(
+        &head_key_of("s3drive/data/dead"),
+        b"tombstone-head",
+        NOW - OLD,
+    );
 
     // an older generation pinned by a snapshot: its manifest is owned
     f.commit("s3drive/data/snap", 6, 6, 0, Vec::new(), NOW);
     f.commit("s3drive/data/snap", 6, 7, 1, Vec::new(), NOW);
     f.snapshot("snap-old", "s3drive/data/snap", 1, 6);
-    let pinned_manifest = manifest_key(6, 1);
+    let pinned_manifest = manifest_key_of("s3drive/data/snap", 1);
     f.bucket
         .put_external_at(&pinned_manifest, b"pinned-manifest", NOW - OLD);
 
@@ -101,7 +107,7 @@ async fn orphan_sweep_removes_only_old_unowned_manifests_and_heads() {
     for kept in [
         &live_manifest,
         &live_head,
-        &head_key(2),
+        &head_key_of("s3drive/data/dead"),
         &pinned_manifest,
         &txn_manifest,
         &txn_head,
@@ -239,8 +245,8 @@ async fn sweep_runs_the_orphan_pass_and_reports_its_counts() {
     f.bucket.put_external_at(&orphan_head, b"h", NOW - OLD);
     // a file that owns its manifest/head
     f.commit("s3drive/data/a", 1, 1, 0, Vec::new(), NOW);
-    let live_manifest = manifest_key(1, 1);
-    let live_head = head_key(1);
+    let live_manifest = manifest_key_of("s3drive/data/a", 1);
+    let live_head = head_key_of("s3drive/data/a");
     f.bucket.put_external_at(&live_manifest, b"m", NOW - OLD);
     f.bucket.put_external_at(&live_head, b"h", NOW - OLD);
     f.mark(NOW).await;
@@ -253,7 +259,10 @@ async fn sweep_runs_the_orphan_pass_and_reports_its_counts() {
     assert!(f.bucket.object(&orphan_head).is_none());
     assert!(f.bucket.object(&live_manifest).is_some());
     assert!(f.bucket.object(&live_head).is_some());
-    // the file's generation still names ref 1; file_ref helper is alive
-    assert_eq!(file_ref(1).as_str(), hex64(0xbb, 1));
+    // the file's generation still names a derived ref; file_ref helper is alive
+    assert_eq!(
+        file_ref("s3drive/data/a"),
+        s3drive_catalog::pool::FileRef::of_key("s3drive/data/a")
+    );
     assert!(raw_physical(1).starts_with("s3drive/chunks/"));
 }

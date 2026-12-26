@@ -124,7 +124,6 @@ pub(super) async fn copy_and_commit(
     ctx: &MoveCtx,
     request: &MoveRequest,
     ends: &Ends,
-    source_row: &PieceRow,
     open: Option<PieceIntentRow>,
     expected_digest: Checksum,
     throttle: &Throttle,
@@ -201,7 +200,7 @@ pub(super) async fn copy_and_commit(
         }
     };
 
-    commit(ctx, request, ends, &landed, seq, &source_row.key_digest).await?;
+    commit(ctx, request, ends, &landed, seq).await?;
 
     let mut outcome = PieceMoveOutcome {
         chunk_id: request.chunk_id.clone(),
@@ -321,7 +320,6 @@ async fn commit(
     ends: &Ends,
     landed: &Landed,
     seq: u64,
-    key_digest: &str,
 ) -> Result<(), MoveError> {
     let now = now_ms();
     let chunk_id: ChunkId = request.chunk_id.clone();
@@ -329,8 +327,7 @@ async fn commit(
     let from = request.from_member.as_str().to_owned();
     let to = request.to_member.as_str().to_owned();
     let physical = request.physical_key.clone();
-    let key_digest = key_digest.to_owned();
-    let fingerprint = ends.destination_fingerprint.clone();
+    let expected_fingerprint = ends.destination_fingerprint.clone();
     let checksum: StoredChecksum = stored_checksum(&landed.digest);
     let etag = landed.info.etag.clone();
     let size = request.bytes;
@@ -338,6 +335,56 @@ async fn commit(
     let answer: Result<(), MoveError> = ctx
         .catalog_call(move |catalog| {
             catalog.write_immediate(|tx| -> Result<(), MoveError> {
+                // the destination row's provenance derives from the catalog's
+                // own member and pool rows, never from the source row
+                use rusqlite::OptionalExtension as _;
+                let pool_name: Option<String> = tx
+                    .query_row("SELECT name FROM pool_state WHERE id = 1", [], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                let Some(pool_name) = pool_name else {
+                    return Err(MoveError::Catalog(
+                        s3drive_catalog::pool::FederationError::CorruptRow {
+                            table: "pool_state",
+                            id: "1".to_owned(),
+                            reason: "the row is missing".to_owned(),
+                        },
+                    ));
+                };
+                let member: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT prefix, endpoint, bucket FROM members WHERE id = ?1",
+                        rusqlite::params![to],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((prefix, endpoint, bucket)) = member else {
+                    return Err(MoveError::Chunks(ChunksError::UnknownMember(to.clone())));
+                };
+                let Some(chunk) = chunk_get(tx, &chunk_id)? else {
+                    return Err(MoveError::Chunks(ChunksError::ChunkNotFound(
+                        chunk_id.clone(),
+                    )));
+                };
+                let shard = match chunk.encoding {
+                    s3drive_catalog::pool::ChunkEncoding::Raw => None,
+                    s3drive_catalog::pool::ChunkEncoding::Ec42 => Some(piece_index),
+                };
+                let key_digest =
+                    s3drive_pool::piece_key_digest(&prefix, &pool_name, chunk_id.as_str(), shard);
+                let fingerprint =
+                    s3drive_pool::member_endpoint_fingerprint(&to, &endpoint, &bucket, &prefix);
+                if fingerprint != expected_fingerprint {
+                    return Err(MoveError::Chunks(ChunksError::InvalidProvenance {
+                        chunk_id: chunk_id.clone(),
+                        field: "endpoint fingerprint",
+                        reason: format!(
+                            "the move context fingerprint for member {to} does not match the \
+                             catalog member row"
+                        ),
+                    }));
+                }
                 piece_swap_member(
                     tx,
                     PieceSwap {
@@ -366,7 +413,9 @@ async fn commit(
             let discards = matches!(
                 &error,
                 MoveError::Chunks(
-                    ChunksError::PieceExists { .. } | ChunksError::PieceNotFound { .. }
+                    ChunksError::PieceExists { .. }
+                        | ChunksError::PieceNotFound { .. }
+                        | ChunksError::InvalidProvenance { .. }
                 )
             );
             if discards {

@@ -24,6 +24,28 @@ use s3drive_testkit::TestDir;
 
 pub const OPENED: u64 = 1_000;
 pub const BLOCK: u64 = 1_048_576;
+pub const POOL_NAME: &str = "test-pool";
+
+pub fn member_prefix(member: &str) -> String {
+    format!("data/{member}/")
+}
+
+pub fn member_endpoint(member: &str) -> String {
+    format!("https://{member}.example")
+}
+
+pub fn member_fingerprint(member: &str) -> String {
+    s3drive_pool::member_endpoint_fingerprint(
+        member,
+        &member_endpoint(member),
+        "pool",
+        &member_prefix(member),
+    )
+}
+
+pub fn piece_digest(chunk: &ChunkRow, shard: Option<u8>, member: &str) -> String {
+    s3drive_pool::piece_key_digest(&member_prefix(member), POOL_NAME, chunk.id.as_str(), shard)
+}
 
 pub fn id(raw: &str) -> MemberId {
     MemberId::new(raw).unwrap()
@@ -102,8 +124,8 @@ pub fn piece_row(
         role,
         member_id: member.to_owned(),
         physical_key: piece_key(&chunk.id, shard),
-        key_digest: "blake3:key".to_owned(),
-        endpoint_fingerprint: format!("fp-{member}"),
+        key_digest: piece_digest(chunk, shard, member),
+        endpoint_fingerprint: member_fingerprint(member),
         checksum: chunk.checksum.clone(),
         member_etag: etag.map(str::to_owned),
         member_size: Some(chunk.size),
@@ -198,8 +220,8 @@ impl Fixture {
             .unwrap()
             .write_immediate(|tx| {
                 for (index, (member, dom)) in members.iter().enumerate() {
-                    let endpoint = format!("https://{member}.example");
-                    let prefix = format!("data/{member}/");
+                    let endpoint = member_endpoint(member);
+                    let prefix = member_prefix(member);
                     let domain_text = format!("named:{dom}");
                     tx.execute(
                         "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode,
@@ -240,7 +262,7 @@ impl Fixture {
             let facts = PieceMemberFacts::new()
                 .with_domain(self.domains[member].clone())
                 .with_health(MemberHealth::Healthy)
-                .with_fingerprint(format!("fp-{member}"));
+                .with_fingerprint(member_fingerprint(member));
             ctx = ctx
                 .with_member(member.clone(), store)
                 .with_member_facts(member.clone(), facts);
@@ -258,7 +280,7 @@ impl Fixture {
             let facts = PieceMemberFacts::new()
                 .with_domain(self.domains[member].clone())
                 .with_health(MemberHealth::Healthy)
-                .with_fingerprint(format!("fp-{member}"));
+                .with_fingerprint(member_fingerprint(member));
             ctx = ctx
                 .with_member(member.clone(), store)
                 .with_member_facts(member.clone(), facts);
@@ -380,8 +402,8 @@ impl Fixture {
             role,
             member_id: member.to_owned(),
             physical_key: piece_key(&chunk.id, shard),
-            key_digest: "blake3:key".to_owned(),
-            endpoint_fingerprint: format!("fp-{member}"),
+            key_digest: piece_digest(chunk, shard, member),
+            endpoint_fingerprint: member_fingerprint(member),
             checksum: stored_checksum(bytes),
             member_etag: etag.map(str::to_owned),
             member_size: Some(bytes.len() as u64),

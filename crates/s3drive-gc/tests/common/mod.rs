@@ -51,8 +51,22 @@ pub fn chunk_hex(n: u64) -> String {
     hex64(0xaa, n)
 }
 
-pub fn file_ref(n: u64) -> FileRef {
-    FileRef::parse(&hex64(0xbb, n)).unwrap()
+/// The derived file ref of one logical key (`blake3(file_key)`).
+pub fn file_ref(key: &str) -> FileRef {
+    FileRef::of_key(key)
+}
+
+/// One control-plane manifest key in this build's layout for `key`.
+pub fn manifest_key_of(key: &str, generation: u64) -> String {
+    format!(
+        ".s3drive/chunks/manifests/{}/{generation:020}.cbor",
+        file_ref(key).as_str()
+    )
+}
+
+/// One control-plane head key in this build's layout for `key`.
+pub fn head_key_of(key: &str) -> String {
+    format!(".s3drive/chunks/heads/{}.json", file_ref(key).as_str())
 }
 
 pub fn sha(n: u64) -> String {
@@ -80,7 +94,7 @@ pub fn checksum() -> Checksum {
     Checksum::parse(CHECKSUM).unwrap()
 }
 
-/// One control-plane manifest key in this build's layout.
+/// One control-plane manifest key in this build's layout (arbitrary ref id).
 pub fn manifest_key(ref_n: u64, generation: u64) -> String {
     format!(
         ".s3drive/chunks/manifests/{}/{generation:020}.cbor",
@@ -88,7 +102,7 @@ pub fn manifest_key(ref_n: u64, generation: u64) -> String {
     )
 }
 
-/// One control-plane head key in this build's layout.
+/// One control-plane head key in this build's layout (arbitrary ref id).
 pub fn head_key(ref_n: u64) -> String {
     format!(".s3drive/chunks/heads/{}.json", hex64(0xbb, ref_n))
 }
@@ -724,11 +738,24 @@ impl Fixture {
         etag: Option<&str>,
     ) {
         let chunk_id = chunk(chunk_n);
-        let size = self.chunk_row(chunk_n).unwrap().size;
+        let row = self.chunk_row(chunk_n).unwrap();
+        let size = row.size;
         let piece_bytes = match role {
             PieceRole::Shard => u64::from(s3drive_capacity::shard_size_for(size)),
             _ => size,
         };
+        let shard = match row.encoding {
+            ChunkEncoding::Ec42 => Some(piece_index),
+            ChunkEncoding::Raw => None,
+        };
+        let prefix = format!("p/{member}/");
+        let key_digest = s3drive_pool::piece_key_digest(&prefix, "pool", chunk_id.as_str(), shard);
+        let fingerprint = s3drive_pool::member_endpoint_fingerprint(
+            member,
+            &format!("https://{member}.example"),
+            "pool",
+            &prefix,
+        );
         self.write(|tx| {
             piece_upsert(
                 tx,
@@ -738,8 +765,8 @@ impl Fixture {
                     role,
                     member_id: member.to_owned(),
                     physical_key: physical.to_owned(),
-                    key_digest: format!("kd-{member}-{piece_index}"),
-                    endpoint_fingerprint: format!("fp-{member}"),
+                    key_digest: key_digest.clone(),
+                    endpoint_fingerprint: fingerprint.clone(),
                     checksum: checksum(),
                     member_etag: etag.map(str::to_owned),
                     member_size: Some(piece_bytes),
@@ -803,7 +830,7 @@ impl Fixture {
     pub fn commit(
         &self,
         key: &str,
-        ref_n: u64,
+        _ref_n: u64,
         manifest_n: u64,
         base: u64,
         refs: Vec<NewChunkRef>,
@@ -813,9 +840,9 @@ impl Fixture {
         let generation = base + 1;
         let commit = GenerationCommit {
             file_key: key.to_owned(),
-            file_ref: file_ref(ref_n),
+            file_ref: file_ref(key),
             base_generation: base,
-            manifest_key: manifest_key(ref_n, generation),
+            manifest_key: manifest_key_of(key, generation),
             manifest_sha256: sha(manifest_n),
             size,
             chunk_size: 4 * BLOCK,

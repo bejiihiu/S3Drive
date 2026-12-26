@@ -25,5 +25,6 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+s3drive-pool = { path = "../s3drive-pool" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true }
