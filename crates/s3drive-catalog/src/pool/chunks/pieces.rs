@@ -10,8 +10,9 @@ use super::{
 };
 use crate::federation::Result as CatalogResult;
 use crate::pool::model::{
-    ChunkId, ChunkRow, MAX_PIECE_INDEX, PieceRole, PieceRow, PieceState, validate_key,
-    validate_member_id,
+    ChunkEncoding, ChunkId, ChunkRow, ENDPOINT_FINGERPRINT_PREFIX, KEY_DIGEST_PREFIX,
+    MAX_PIECE_INDEX, PieceRole, PieceRow, PieceState, validate_canonical_piece_key,
+    validate_digest_spelling, validate_key, validate_member_id,
 };
 
 /// Every piece row of one chunk, in a deterministic order: by piece index, then
@@ -56,10 +57,15 @@ pub fn piece_upsert(
     };
     validate_piece_shape(&chunk, &piece)?;
     validate_member_id(&piece.member_id)?;
-    require_member(tx, &piece.member_id)?;
-    validate_key("physical key", &piece.physical_key)?;
-    validate_key("key digest", &piece.key_digest)?;
-    validate_key("endpoint fingerprint", &piece.endpoint_fingerprint)?;
+    validate_provenance(
+        tx,
+        &chunk,
+        piece.piece_index,
+        &piece.member_id,
+        &piece.physical_key,
+        &piece.key_digest,
+        &piece.endpoint_fingerprint,
+    )?;
     if let Some(etag) = &piece.member_etag {
         validate_key("member etag", etag)?;
     }
@@ -192,6 +198,8 @@ pub fn piece_mark_state(
     if read_chunk(tx, &mark.chunk_id)?.is_none() {
         return Err(ChunksError::ChunkNotFound(mark.chunk_id));
     }
+    // the stored row's provenance is re-derived before a check result is stamped
+    let _ = read_pieces(tx, &mark.chunk_id)?;
     let changed = tx.execute(
         "UPDATE chunk_pieces
             SET state = ?4,
@@ -288,9 +296,6 @@ pub fn piece_swap_member(
             reason: "the source and destination members are the same".to_owned(),
         });
     }
-    validate_key("physical key", &swap.physical_key)?;
-    validate_key("key digest", &swap.key_digest)?;
-    validate_key("endpoint fingerprint", &swap.endpoint_fingerprint)?;
     if let Some(etag) = &swap.member_etag {
         validate_key("member etag", etag)?;
     }
@@ -314,6 +319,16 @@ pub fn piece_swap_member(
             member_id: swap.from_member,
         });
     };
+    validate_role_shape(&chunk, swap.piece_index, source.role)?;
+    validate_provenance(
+        tx,
+        &chunk,
+        swap.piece_index,
+        &swap.to_member,
+        &swap.physical_key,
+        &swap.key_digest,
+        &swap.endpoint_fingerprint,
+    )?;
     if rows
         .iter()
         .any(|row| row.piece_index == swap.piece_index && row.member_id == swap.to_member)
@@ -374,40 +389,195 @@ fn validate_piece_index(
     Ok(())
 }
 
+/// Re-derive every stored piece row of a chunk; a row whose provenance does not
+/// match the chunk, member and pool is a corrupt row (read/GC/swap all fail
+/// closed instead of using its key).
+pub(super) fn validate_rows(
+    conn: &rusqlite::Connection,
+    chunk: &ChunkRow,
+    rows: &[PieceRow],
+) -> CatalogResult<()> {
+    for row in rows {
+        validate_provenance(
+            conn,
+            chunk,
+            row.piece_index,
+            &row.member_id,
+            &row.physical_key,
+            &row.key_digest,
+            &row.endpoint_fingerprint,
+        )
+        .map_err(|error| crate::federation::FederationError::CorruptRow {
+            table: "chunk_pieces",
+            id: format!("{}/{}", row.chunk_id, row.piece_index),
+            reason: error.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// The member columns a piece's provenance derives from.
+struct MemberProvenance {
+    prefix: String,
+    endpoint: String,
+    bucket: String,
+}
+
+/// Read the member's provenance columns; an unregistered member is
+/// [`ChunksError::UnknownMember`].
+fn member_provenance(
+    conn: &rusqlite::Connection,
+    member_id: &str,
+) -> std::result::Result<MemberProvenance, ChunksError> {
+    use rusqlite::OptionalExtension as _;
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT prefix, endpoint, bucket FROM members WHERE id = ?1",
+            params![member_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((prefix, endpoint, bucket)) => Ok(MemberProvenance {
+            prefix,
+            endpoint,
+            bucket,
+        }),
+        None => Err(ChunksError::UnknownMember(member_id.to_owned())),
+    }
+}
+
+/// The pool name a key digest derives from (`Pool.id` / `pool_state.name`).
+fn pool_name(conn: &rusqlite::Connection) -> std::result::Result<String, ChunksError> {
+    use rusqlite::OptionalExtension as _;
+    let name: Option<String> = conn
+        .query_row("SELECT name FROM pool_state WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    name.ok_or_else(|| {
+        ChunksError::Catalog(crate::federation::FederationError::CorruptRow {
+            table: "pool_state",
+            id: "1".to_owned(),
+            reason: "the row is missing".to_owned(),
+        })
+    })
+}
+
+/// Re-derive a piece's physical key, key digest and endpoint fingerprint from
+/// the chunk row, the member row and the pool name; anything else is refused
+/// before a single byte is written (design §4.1, security M3/C3/C12).
+fn validate_provenance(
+    conn: &rusqlite::Connection,
+    chunk: &ChunkRow,
+    piece_index: u8,
+    member_id: &str,
+    physical_key: &str,
+    key_digest: &str,
+    endpoint_fingerprint: &str,
+) -> std::result::Result<(), ChunksError> {
+    let invalid = |field: &'static str, reason: String| ChunksError::InvalidProvenance {
+        chunk_id: chunk.id.clone(),
+        field,
+        reason,
+    };
+    let shard = match chunk.encoding {
+        ChunkEncoding::Raw => None,
+        ChunkEncoding::Ec42 => Some(piece_index),
+    };
+    validate_canonical_piece_key(&chunk.id, shard, physical_key).map_err(|error| {
+        invalid(
+            "physical key",
+            format!(
+                "it is not the canonical key for chunk {} shard {shard:?}: {error}",
+                chunk.id
+            ),
+        )
+    })?;
+    validate_digest_spelling("key digest", key_digest, KEY_DIGEST_PREFIX)
+        .map_err(|error| invalid("key digest", error.to_string()))?;
+    validate_digest_spelling(
+        "endpoint fingerprint",
+        endpoint_fingerprint,
+        ENDPOINT_FINGERPRINT_PREFIX,
+    )
+    .map_err(|error| invalid("endpoint fingerprint", error.to_string()))?;
+    let member = member_provenance(conn, member_id)?;
+    let pool = pool_name(conn)?;
+    let expected_digest =
+        s3drive_pool::piece_key_digest(&member.prefix, &pool, chunk.id.as_str(), shard);
+    if key_digest != expected_digest {
+        return Err(invalid(
+            "key digest",
+            format!(
+                "it is not the derivation for this member prefix, pool, chunk and shard; expected {expected_digest}"
+            ),
+        ));
+    }
+    let expected_fingerprint = s3drive_pool::member_endpoint_fingerprint(
+        member_id,
+        &member.endpoint,
+        &member.bucket,
+        &member.prefix,
+    );
+    if endpoint_fingerprint != expected_fingerprint {
+        return Err(invalid(
+            "endpoint fingerprint",
+            format!(
+                "it is not the derivation for this member's id, endpoint, bucket and prefix; expected {expected_fingerprint}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The role/index/encoding shape a piece has to fit, without the copies count.
+fn validate_role_shape(
+    chunk: &ChunkRow,
+    piece_index: u8,
+    role: PieceRole,
+) -> std::result::Result<(), ChunksError> {
+    let bad = |reason: String| ChunksError::InvalidPiece {
+        chunk_id: chunk.id.clone(),
+        reason,
+    };
+    validate_piece_index(&chunk.id, piece_index)?;
+    match chunk.encoding {
+        ChunkEncoding::Raw => {
+            if role == PieceRole::Shard {
+                return Err(bad("a raw chunk stores no shards".to_owned()));
+            }
+            if piece_index != 0 {
+                return Err(bad(format!(
+                    "a raw piece lives at piece_index 0, not {piece_index}"
+                )));
+            }
+        }
+        ChunkEncoding::Ec42 => {
+            if role != PieceRole::Shard {
+                return Err(bad(format!(
+                    "an ec-4-2 chunk stores shards only, not a {} piece",
+                    role.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The role/index/encoding shape a new piece has to fit: raw chunks at index 0
 /// with primary (and a replica only when copies = 2), EC chunks shards only.
 fn validate_piece_shape(
     chunk: &ChunkRow,
     piece: &NewPiece,
 ) -> std::result::Result<(), ChunksError> {
-    let bad = |reason: String| ChunksError::InvalidPiece {
-        chunk_id: chunk.id.clone(),
-        reason,
-    };
-    validate_piece_index(&chunk.id, piece.piece_index)?;
-    match chunk.encoding {
-        crate::pool::model::ChunkEncoding::Raw => {
-            if piece.role == PieceRole::Shard {
-                return Err(bad("a raw chunk stores no shards".to_owned()));
-            }
-            if piece.piece_index != 0 {
-                return Err(bad(format!(
-                    "a raw piece lives at piece_index 0, not {}",
-                    piece.piece_index
-                )));
-            }
-            if piece.role == PieceRole::Replica && chunk.copies < 2 {
-                return Err(bad("a single-copy chunk has no replica".to_owned()));
-            }
-        }
-        crate::pool::model::ChunkEncoding::Ec42 => {
-            if piece.role != PieceRole::Shard {
-                return Err(bad(format!(
-                    "an ec-4-2 chunk stores shards only, not a {} piece",
-                    piece.role.as_str()
-                )));
-            }
-        }
+    validate_role_shape(chunk, piece.piece_index, piece.role)?;
+    if chunk.encoding == ChunkEncoding::Raw && piece.role == PieceRole::Replica && chunk.copies < 2
+    {
+        return Err(ChunksError::InvalidPiece {
+            chunk_id: chunk.id.clone(),
+            reason: "a single-copy chunk has no replica".to_owned(),
+        });
     }
     Ok(())
 }

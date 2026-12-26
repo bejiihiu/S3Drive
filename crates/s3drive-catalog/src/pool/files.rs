@@ -93,6 +93,17 @@ pub enum FilesError {
         /// Reference the commit carried.
         given: String,
     },
+    /// The `file_ref` a commit carried is not `blake3(file_key)`: the
+    /// control-plane name a file is stored under is derived, never chosen.
+    #[error("file {file_key} file_ref {given} is not blake3 of the key (expected {expected})")]
+    FileRefNotDerived {
+        /// The logical key, escaped for a log line.
+        file_key: String,
+        /// Reference the commit carried.
+        given: String,
+        /// The one reference `blake3(file_key)` derives.
+        expected: String,
+    },
     /// A ref names a chunk that has no `chunks` row: the manifest cannot become
     /// the head of a generation whose bytes nobody can locate.
     #[error("chunk {0} referenced by the manifest is not in the catalog")]

@@ -89,6 +89,19 @@ pub enum ChunksError {
         /// What was wrong, in one clause.
         reason: String,
     },
+    /// A piece row whose provenance does not derive from the chunk row, the
+    /// member row and the pool name: a physical key of another chunk/shard or
+    /// outside the chunk prefix, a digest of the wrong spelling, or a
+    /// `key_digest`/`endpoint_fingerprint` that is not the canonical derivation.
+    #[error("piece of chunk {chunk_id} has invalid provenance ({field}): {reason}")]
+    InvalidProvenance {
+        /// The chunk the piece belongs to.
+        chunk_id: ChunkId,
+        /// Which column was refused.
+        field: &'static str,
+        /// What was wrong, in one clause.
+        reason: String,
+    },
     /// The slot the piece wants is already held by another member: for an EC
     /// shard the `piece_index` slot, for a raw chunk the `primary`/`replica`
     /// role.
@@ -315,6 +328,11 @@ pub(super) fn read_chunk(conn: &Connection, id: &ChunkId) -> CatalogResult<Optio
 
 /// Every piece row of one chunk in a deterministic order: by piece index, then
 /// role (`primary`, `replica`, `shard`), then member id.
+///
+/// Every stored row is re-derived against the chunk, its member row and the
+/// pool name before it is handed out: a tampered key or digest is a
+/// [`crate::federation::FederationError::CorruptRow`], never a key to fetch or
+/// delete from.
 pub(super) fn read_pieces(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<PieceRow>> {
     let mut statement = conn.prepare(
         "SELECT chunk_id, piece_index, role, member_id, physical_key, key_digest,
@@ -328,6 +346,11 @@ pub(super) fn read_pieces(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<
     let mut pieces = Vec::new();
     while let Some(row) = rows.next()? {
         pieces.push(PieceRow::from_row(row)?);
+    }
+    drop(rows);
+    drop(statement);
+    if let Some(chunk) = read_chunk(conn, id)? {
+        pieces::validate_rows(conn, &chunk, &pieces)?;
     }
     Ok(pieces)
 }

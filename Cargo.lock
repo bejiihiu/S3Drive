@@ -2780,6 +2780,7 @@ dependencies = [
  "s3drive-utils",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -3094,11 +3095,13 @@ dependencies = [
 name = "s3drive-pool"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "proptest",
  "s3drive-core",
  "s3drive-utils",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

@@ -144,15 +144,53 @@ fn new_chunk(n: u64, size: u64, encoding: ChunkEncoding, copies: u8) -> NewChunk
     )
 }
 
-fn piece(n: u64, index: u8, role: PieceRole, member: &str, key: &str) -> NewPiece {
+fn member_prefix(member: &str) -> String {
+    format!("data/{member}/")
+}
+
+fn member_endpoint(member: &str) -> String {
+    format!("https://{member}.example")
+}
+
+fn member_fingerprint(member: &str) -> String {
+    s3drive_pool::member_endpoint_fingerprint(
+        member,
+        &member_endpoint(member),
+        "pool",
+        &member_prefix(member),
+    )
+}
+
+/// The canonical physical key for a chunk id and shard (raw = `None`).
+fn canonical_key(n: u64, shard: Option<u8>) -> String {
+    let hex = chunk_id(n);
+    let id = s3drive_pool::ChunkId::parse(hex.as_str()).unwrap();
+    s3drive_pool::chunk_object_key(&id, shard)
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
+fn piece_digest(n: u64, shard: Option<u8>, member: &str) -> String {
+    s3drive_pool::piece_key_digest(
+        &member_prefix(member),
+        "test-pool",
+        chunk_id(n).as_str(),
+        shard,
+    )
+}
+
+fn piece(n: u64, index: u8, role: PieceRole, member: &str, _hint: &str) -> NewPiece {
+    let shard = (role == PieceRole::Shard).then_some(index);
+    let valid_shard = shard.filter(|shard| *shard <= 5);
     NewPiece {
         chunk_id: chunk_id(n),
         piece_index: index,
         role,
         member_id: member.to_owned(),
-        physical_key: key.to_owned(),
-        key_digest: "blake3:key".to_owned(),
-        endpoint_fingerprint: "sha256:fp".to_owned(),
+        physical_key: canonical_key(n, valid_shard),
+        key_digest: piece_digest(n, valid_shard, member),
+        endpoint_fingerprint: member_fingerprint(member),
         checksum: checksum(),
         member_etag: Some("\"e1\"".to_owned()),
         member_size: None,
@@ -467,10 +505,14 @@ fn raw_piece_upsert_moves_ledger_by_the_chunk_size() {
             .unwrap_err(),
         ChunksError::UnknownMember(member) if member == "nope"
     ));
+    let mut bad_key = piece(1, 0, PieceRole::Primary, "aws", "");
+    bad_key.physical_key = "bad\nkey".to_owned();
     assert!(matches!(
-        f.upsert(piece(1, 0, PieceRole::Primary, "aws", "bad\nkey"))
-            .unwrap_err(),
-        ChunksError::Catalog(FederationError::InvalidKey { .. })
+        f.upsert(bad_key).unwrap_err(),
+        ChunksError::InvalidProvenance {
+            field: "physical key",
+            ..
+        }
     ));
     let unstamped = NewPiece {
         state: PieceState::Present,
@@ -772,9 +814,9 @@ fn swap_moves_piece_and_ledger_between_members() {
         piece_index: 0,
         from_member: "aws".to_owned(),
         to_member: "b2".to_owned(),
-        physical_key: "s3drive/chunks/r/aa/x".to_owned(),
-        key_digest: "blake3:key2".to_owned(),
-        endpoint_fingerprint: "sha256:fp2".to_owned(),
+        physical_key: canonical_key(1, None),
+        key_digest: piece_digest(1, None, "b2"),
+        endpoint_fingerprint: member_fingerprint("b2"),
         checksum: checksum(),
         member_etag: Some("\"b2e\"".to_owned()),
         member_size: Some(2048),
@@ -797,7 +839,7 @@ fn swap_moves_piece_and_ledger_between_members() {
     assert_eq!(moved.verified_at_ms, Some(9_000));
     assert_eq!(moved.written_at_ms, 9_000);
     assert_eq!(moved.member_etag.as_deref(), Some("\"b2e\""));
-    assert_eq!(moved.endpoint_fingerprint, "sha256:fp2");
+    assert_eq!(moved.endpoint_fingerprint, member_fingerprint("b2"));
 
     // the source is gone now
     assert!(matches!(
@@ -874,9 +916,9 @@ fn swap_moves_piece_and_ledger_between_members() {
         piece_index: 0,
         from_member: "aws".to_owned(),
         to_member: "gcs".to_owned(),
-        physical_key: "s3drive/chunks/e/aa/x/0".to_owned(),
-        key_digest: "blake3:key3".to_owned(),
-        endpoint_fingerprint: "sha256:fp3".to_owned(),
+        physical_key: canonical_key(2, Some(0)),
+        key_digest: piece_digest(2, Some(0), "gcs"),
+        endpoint_fingerprint: member_fingerprint("gcs"),
         checksum: checksum(),
         member_etag: Some("\"e3\"".to_owned()),
         member_size: Some(252),
@@ -948,9 +990,9 @@ fn rollback_leaves_no_rows_and_no_ledger_delta() {
                 piece_index: 0,
                 from_member: "gcs".to_owned(),
                 to_member: "b2".to_owned(),
-                physical_key: "s3drive/chunks/r/aa/m".to_owned(),
-                key_digest: "blake3:key".to_owned(),
-                endpoint_fingerprint: "sha256:fp".to_owned(),
+                physical_key: canonical_key(2, None),
+                key_digest: piece_digest(2, None, "b2"),
+                endpoint_fingerprint: member_fingerprint("b2"),
                 checksum: checksum(),
                 member_etag: None,
                 member_size: None,
@@ -1022,9 +1064,9 @@ fn ledger_equals_the_piece_rows_through_a_mixed_scenario() {
                     piece_index: 1,
                     from_member: "gcs".to_owned(),
                     to_member: "b2".to_owned(),
-                    physical_key: "s3drive/chunks/e/aa/3/1".to_owned(),
-                    key_digest: "blake3:key".to_owned(),
-                    endpoint_fingerprint: "sha256:fp".to_owned(),
+                    physical_key: canonical_key(3, Some(1)),
+                    key_digest: piece_digest(3, Some(1), "b2"),
+                    endpoint_fingerprint: member_fingerprint("b2"),
                     checksum: checksum(),
                     member_etag: None,
                     member_size: Some(252),

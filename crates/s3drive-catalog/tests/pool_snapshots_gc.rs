@@ -9,7 +9,7 @@ use s3drive_catalog::pool::gc::{
     GcError, MAX_GC_BATCH, candidate_get, due_candidates, gc_candidates, gc_summary,
     mark_candidate, mark_candidate_tx, refresh_candidate, unmark_candidate,
 };
-use s3drive_catalog::pool::model::{ChunkId, SnapshotState};
+use s3drive_catalog::pool::model::{ChunkId, FileRef, SnapshotState};
 use s3drive_catalog::pool::snapshots::{
     NewSnapshot, NewSnapshotRef, SnapshotError, active_snapshot_refs, create_snapshot,
     new_snapshot_id, snapshot_add_ref, snapshot_delete, snapshot_drop_refs, snapshot_find_by_name,
@@ -54,7 +54,7 @@ impl Fixture {
             "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
                  created_at_ms, modified_at_ms)
              VALUES (?1, ?2, 0, 0, 4, 'live', 10, 10)",
-            params![key, format!("{:0>64}", key.len())],
+            params![key, FileRef::of_key(key).as_str()],
         );
         for (generation, sha) in [(1_u64, SHA_1), (2, SHA_2)] {
             self.exec(

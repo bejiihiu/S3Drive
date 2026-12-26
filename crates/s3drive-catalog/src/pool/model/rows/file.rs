@@ -58,6 +58,12 @@ impl FileRow {
         validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         let file_ref_text: String = row.get("file_ref")?;
         let file_ref = FileRef::parse(&file_ref_text).map_err(|error| bad(error.to_string()))?;
+        let derived = FileRef::of_key(&file_key);
+        if file_ref != derived {
+            return Err(bad(format!(
+                "file_ref {file_ref} is not blake3 of the file key ({derived})"
+            )));
+        }
         let generation = u64_of(
             row.get("generation")?,
             "chunk_files",

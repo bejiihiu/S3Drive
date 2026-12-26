@@ -34,6 +34,7 @@ pub mod path;
 pub mod placement;
 pub mod pool;
 pub mod protection;
+pub mod provenance;
 pub mod provider;
 pub mod replication;
 pub mod runtime;
@@ -70,6 +71,9 @@ pub use placement::{
 };
 pub use pool::{Pool, default_reserved_prefix};
 pub use protection::{Protection, ProtectionError, ProtectionPolicy, ProtectionRule};
+pub use provenance::{
+    PIECE_ENDPOINT_DOMAIN, PIECE_KEY_DIGEST_DOMAIN, member_endpoint_fingerprint, piece_key_digest,
+};
 pub use provider::ProviderKind;
 pub use replication::{
     OnReplicaFailure, ReplicationError, ReplicationPolicy, ReplicationRule, ResolvedReplication,

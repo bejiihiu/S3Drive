@@ -42,6 +42,18 @@ pub enum UploadError {
         /// What the caller asked for.
         to: UploadState,
     },
+    /// The upload's `file_ref` is not `blake3(file_key)`.
+    #[error(
+        "upload for {file_key} names file_ref {given}, which is not blake3 of the key (expected {expected})"
+    )]
+    FileRefNotDerived {
+        /// The logical key, escaped for a log line.
+        file_key: String,
+        /// Reference the caller handed in.
+        given: String,
+        /// The one reference `blake3(file_key)` derives.
+        expected: String,
+    },
     /// A part number outside `1..=10000`.
     #[error("part number {part_number} is outside 1..=10000")]
     InvalidPartNumber {

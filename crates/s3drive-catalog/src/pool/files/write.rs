@@ -10,7 +10,9 @@ use super::{
 };
 use crate::federation::model::shown;
 use crate::federation::{FederationError, Result as CatalogResult};
-use crate::pool::model::{ChunkRefRow, FileState, validate_file_key, validate_hex64, validate_key};
+use crate::pool::model::{
+    ChunkRefRow, FileRef, FileState, validate_file_key, validate_hex64, validate_key,
+};
 use std::collections::HashSet;
 
 /// Record one committed generation in one transaction: the file head, the
@@ -39,6 +41,14 @@ pub fn commit_generation(
     commit: GenerationCommit,
 ) -> std::result::Result<CommitOutcome, FilesError> {
     validate_file_key(&commit.file_key)?;
+    let expected_ref = FileRef::of_key(&commit.file_key);
+    if commit.file_ref != expected_ref {
+        return Err(FilesError::FileRefNotDerived {
+            file_key: shown(&commit.file_key),
+            given: commit.file_ref.to_string(),
+            expected: expected_ref.to_string(),
+        });
+    }
     validate_key("manifest key", &commit.manifest_key)?;
     validate_hex64("manifest_sha256", &commit.manifest_sha256)?;
     if let Some(etag) = &commit.head_etag {

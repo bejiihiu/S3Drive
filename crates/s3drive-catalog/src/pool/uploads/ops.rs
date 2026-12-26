@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, Transaction, params};
 
-use super::super::model::{ChunkUploadRow, UploadState, validate_file_key, validate_key};
+use super::super::model::{ChunkUploadRow, FileRef, UploadState, validate_file_key, validate_key};
 use super::plumbing::{
     check_page_size, ms_to_i64, read_uploads, require_open, stored_u64, validate_prefix,
 };
@@ -10,6 +10,7 @@ use super::types::{NewUpload, UploadError, UploadListPage, UploadListRequest, Up
 use super::{initiated_rfc3339, new_upload_id};
 use crate::federation::FederationError;
 use crate::federation::Result as CatalogResult;
+use crate::federation::model::shown;
 
 // ---------------------------------------------------------------------------
 // opening and reading an upload
@@ -30,6 +31,14 @@ pub fn create_upload(
     now_ms: u64,
 ) -> Result<ChunkUploadRow, UploadError> {
     validate_file_key(&new.file_key)?;
+    let expected_ref = FileRef::of_key(&new.file_key);
+    if new.file_ref != expected_ref {
+        return Err(UploadError::FileRefNotDerived {
+            file_key: shown(&new.file_key),
+            given: new.file_ref.to_string(),
+            expected: expected_ref.to_string(),
+        });
+    }
     if let Some(etag) = &new.base_etag {
         validate_key("base etag", etag)?;
     }

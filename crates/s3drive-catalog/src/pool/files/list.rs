@@ -85,7 +85,10 @@ pub fn list_live_files(
         }
     };
     if let Some(after) = query.after_key {
-        validate_key("list cursor", after)?;
+        // a page cursor may be a common prefix, which ends with the delimiter
+        // ("/"), so accept one trailing slash beyond the key shape
+        let cursor = after.strip_suffix('/').unwrap_or(after);
+        validate_key("list cursor", cursor)?;
     }
     let prefix_len =
         i64::try_from(query.prefix.chars().count()).map_err(|_| FederationError::InvalidKey {

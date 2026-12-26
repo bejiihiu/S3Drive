@@ -26,7 +26,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::model::{
-    SnapshotRefRow, SnapshotRow, SnapshotState, validate_file_key, validate_hex64, validate_key,
+    FileRef, SnapshotRefRow, SnapshotRow, SnapshotState, validate_file_key, validate_hex64,
+    validate_key,
 };
 use crate::federation::FederationError;
 use crate::federation::Result as CatalogResult;
@@ -76,6 +77,18 @@ pub enum SnapshotError {
         file_key: String,
         /// The generation number.
         generation: u64,
+    },
+    /// The file row's `file_ref` is not `blake3(file_key)` (a tampered row).
+    #[error(
+        "file {file_key} is stored under file_ref {found}, which is not blake3 of the key (expected {expected})"
+    )]
+    FileRefNotDerived {
+        /// The file in conflict, escaped for a log line.
+        file_key: String,
+        /// Reference stored on the file row.
+        found: String,
+        /// The one reference `blake3(file_key)` derives.
+        expected: String,
     },
     /// The ref's manifest digest disagrees with the generation row.
     #[error(
@@ -244,20 +257,30 @@ pub fn snapshot_add_ref(
         });
     }
     let generation = stored("generation", reference.generation)?;
-    let committed: Option<String> = tx
+    let committed: Option<(String, String)> = tx
         .query_row(
-            "SELECT manifest_sha256 FROM chunk_generations
-             WHERE file_key = ?1 AND generation = ?2",
+            "SELECT g.manifest_sha256, f.file_ref
+               FROM chunk_generations g
+               JOIN chunk_files f ON f.file_key = g.file_key
+              WHERE g.file_key = ?1 AND g.generation = ?2",
             params![reference.file_key, generation],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(committed) = committed else {
+    let Some((committed, stored_ref)) = committed else {
         return Err(SnapshotError::GenerationNotFound {
             file_key: reference.file_key,
             generation: reference.generation,
         });
     };
+    let expected_ref = FileRef::of_key(&reference.file_key);
+    if stored_ref != expected_ref.as_str() {
+        return Err(SnapshotError::FileRefNotDerived {
+            file_key: shown(&reference.file_key),
+            found: stored_ref,
+            expected: expected_ref.to_string(),
+        });
+    }
     if committed != reference.manifest_sha256 {
         return Err(SnapshotError::ManifestMismatch {
             file_key: reference.file_key,
