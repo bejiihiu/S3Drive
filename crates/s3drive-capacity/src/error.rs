@@ -77,8 +77,8 @@ pub enum CapacityError {
         free: u64,
     },
 
-    /// No member that may receive a write has room for it.
-    #[error("no member that takes new objects has room for the write")]
+    /// No member that may receive a piece has room for it.
+    #[error("no member that takes new pieces has room for the piece")]
     AllMembersFull,
 
     /// The named member is offline: it is not a question of room, we cannot
@@ -86,9 +86,9 @@ pub enum CapacityError {
     #[error("member {0} is offline and takes no writes")]
     MemberOffline(MemberId),
 
-    /// The member is reachable but will not take a new object: read-only, full,
+    /// The member is reachable but will not take a new piece: read-only, full,
     /// or on its way out of the pool.
-    #[error("member {member} is {health} and {lifecycle}, so it takes no new objects")]
+    #[error("member {member} is {health} and {lifecycle}, so it takes no new pieces")]
     MemberNotEligible {
         member: MemberId,
         health: MemberHealth,
@@ -101,8 +101,8 @@ pub enum CapacityError {
     #[error("member {member} states no total in this mode, so it admits nothing until one is set")]
     NoLimitDeclared { member: MemberId },
 
-    /// The write is larger than any single object this pool admits.
-    #[error("a {bytes}-byte object is over the {max_object_bytes}-byte ceiling for one object")]
+    /// The piece is larger than any single member object this pool admits.
+    #[error("a {bytes}-byte piece is over the {max_object_bytes}-byte ceiling for one object")]
     ObjectTooLarge { bytes: u64, max_object_bytes: u64 },
 
     /// The named member is not part of the pool being asked about.

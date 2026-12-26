@@ -20,8 +20,8 @@
 
 use proptest::prelude::*;
 use s3drive_capacity::{
-    AdmissionRequest, CapacityMode, CapacityPolicy, MemberCapacity, PoolLimits, PoolMember,
-    ReportedUsage, Reservation, ReservationBook, ReservationKind, UsageSource, admit,
+    CapacityMode, CapacityPolicy, CapacityView, MemberCapacity, PoolLimits, PoolMember,
+    ReportedUsage, Reservation, ReservationBook, ReservationKind, UsageSource, admit_piece,
     claimed_bytes, free_of, member_total, pool_totals,
 };
 use s3drive_pool::{MemberHealth, MemberId, MemberLifecycle};
@@ -176,15 +176,9 @@ proptest! {
         bytes in any::<u64>(),
     ) {
         let id = member.id.clone();
-        let pool_member = PoolMember::new(member, health, lifecycle);
-        let request = AdmissionRequest {
-            limits: &limits,
-            members: std::slice::from_ref(&pool_member),
-            target: Some(&id),
-            bytes,
-        };
-        if let Ok(admission) = admit(&request) {
-            let free = free_of(&pool_member.capacity, &limits);
+        let view = CapacityView::new(limits.clone(), vec![PoolMember::new(member, health, lifecycle)]);
+        if let Ok(admission) = admit_piece(&view, Some(&id), bytes) {
+            let free = free_of(&view.members()[0].capacity, &limits);
             prop_assert_eq!(&admission.member, &id);
             prop_assert_eq!(admission.bytes, bytes);
             prop_assert!(
@@ -202,16 +196,10 @@ proptest! {
         limits in arb_limits(),
         bytes in any::<u64>(),
     ) {
-        let request = AdmissionRequest {
-            limits: &limits,
-            members: &members,
-            target: None,
-            bytes,
-        };
-        if let Ok(admission) = admit(&request) {
-            let chosen = members
-                .iter()
-                .find(|member| member.capacity.id == admission.member)
+        let view = CapacityView::new(limits.clone(), members);
+        if let Ok(admission) = admit_piece(&view, None, bytes) {
+            let chosen = view
+                .member(&admission.member)
                 .expect("an admitted member is one of the candidates");
             let free = free_of(&chosen.capacity, &limits);
             prop_assert!(

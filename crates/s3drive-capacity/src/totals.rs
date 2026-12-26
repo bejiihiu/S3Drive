@@ -46,7 +46,7 @@ impl PoolMember {
         }
     }
 
-    /// May a new object land here? Both axes have to agree: a healthy member
+    /// May a new piece land here? Both axes have to agree: a healthy member
     /// that is draining is on its way out.
     pub fn write_eligible(&self) -> bool {
         self.health.accepts_placement() && self.lifecycle.accepts_placements()
