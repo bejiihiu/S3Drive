@@ -2999,6 +2999,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-gc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rusqlite",
+ "s3drive-capacity",
+ "s3drive-catalog",
+ "s3drive-core",
+ "s3drive-storage",
+ "s3drive-testkit",
+ "s3drive-transaction",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "s3drive-installer"
 version = "0.1.0"
 dependencies = [

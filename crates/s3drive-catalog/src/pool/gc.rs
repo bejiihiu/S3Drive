@@ -296,3 +296,143 @@ pub fn mark_candidate_tx(
 ) -> Result<GcCandidateRow, GcError> {
     mark_candidate(tx, chunk_id, bytes_estimate, now_ms)
 }
+
+// ---------------------------------------------------------------------------
+// what the sweep and the orphan pass ask the chunk tables
+// ---------------------------------------------------------------------------
+
+/// Every chunk row's `(id, size)`, ordered by id: what the mark pass walks to
+/// find chunks that are neither reachable nor candidates yet.
+///
+/// # Errors
+///
+/// sqlite failures, or [`FederationError::CorruptRow`] for a chunk id that is
+/// not 64 lowercase hex or a size that is negative or does not fit `u64`.
+pub fn chunk_sizes(conn: &Connection) -> CatalogResult<Vec<(ChunkId, u64)>> {
+    let mut statement = conn.prepare("SELECT id, size FROM chunks ORDER BY id ASC")?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let id = ChunkId::parse(&raw).map_err(|error| FederationError::CorruptRow {
+            table: "chunks",
+            id: raw.clone(),
+            reason: error.to_string(),
+        })?;
+        let raw_size: i64 = row.get(1)?;
+        let size = u64::try_from(raw_size).map_err(|_| FederationError::CorruptRow {
+            table: "chunks",
+            id: raw.clone(),
+            reason: format!("negative size {raw_size}"),
+        })?;
+        out.push((id, size));
+    }
+    Ok(out)
+}
+
+/// What removing one swept chunk row did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweptChunk {
+    /// The `chunks` row is gone; its candidate row cascaded with it.
+    Deleted,
+    /// There was no such chunk row (already swept, or never there).
+    Missing,
+    /// The chunk is reachable again: the row (and its candidate) is left alone.
+    Referenced,
+    /// Piece rows are still in the catalog. Deleting the chunk now would cascade
+    /// them without the ledger delta, so the sweep has to defer instead.
+    PiecesRemain {
+        /// How many `chunk_pieces` rows still point at the chunk.
+        remaining: u64,
+    },
+}
+
+/// Remove one swept `chunks` row, in the caller's `IMMEDIATE` transaction.
+///
+/// The sweep calls this only after every piece row is confirmed deleted. Even
+/// then it refuses to pull the row out from under a piece that is still there
+/// ([`SweptChunk::PiecesRemain`], because `chunk_pieces` cascades and a cascade
+/// would skip the ledger delta) or under a chunk that became reachable again
+/// ([`SweptChunk::Referenced`], defence in depth: the sweep runs under the pool
+/// lock, but a stale reader must never make us drop a live chunk's row).
+///
+/// # Errors
+///
+/// sqlite failures, or [`FederationError::CorruptRow`] from the reachability
+/// scan.
+pub fn delete_swept_chunk(tx: &Transaction<'_>, chunk_id: &ChunkId) -> Result<SweptChunk, GcError> {
+    let known: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM chunks WHERE id = ?1",
+            params![chunk_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if known.is_none() {
+        return Ok(SweptChunk::Missing);
+    }
+    let remaining: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM chunk_pieces WHERE chunk_id = ?1",
+        params![chunk_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if remaining > 0 {
+        return Ok(SweptChunk::PiecesRemain {
+            remaining: u64::try_from(remaining).unwrap_or(u64::MAX),
+        });
+    }
+    if super::reach::gc_reachable(tx)?.contains(chunk_id) {
+        return Ok(SweptChunk::Referenced);
+    }
+    tx.execute(
+        "DELETE FROM chunks WHERE id = ?1",
+        params![chunk_id.as_str()],
+    )?;
+    Ok(SweptChunk::Deleted)
+}
+
+/// Is this manifest key still referenced by a committed generation or by an
+/// open (non-terminal) chunk transaction?
+///
+/// The orphan-metadata pass deletes a manifest only when this answers `false`.
+/// A snapshot pin cannot keep a manifest alive on its own: snapshot refs point
+/// at committed generations, and the generation row is what names the manifest
+/// key.
+///
+/// # Errors
+///
+/// sqlite failures.
+pub fn manifest_is_referenced(conn: &Connection, manifest_key: &str) -> CatalogResult<bool> {
+    let referenced: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chunk_generations WHERE manifest_key = ?1)
+             OR EXISTS(SELECT 1 FROM chunk_transactions
+                        WHERE state NOT IN ('complete', 'aborted')
+                          AND manifest_key = ?1)",
+        params![manifest_key],
+        |row| row.get(0),
+    )?;
+    Ok(referenced != 0)
+}
+
+/// Does this file ref still have a `chunk_files` row (live or tombstone) or an
+/// open transaction?
+///
+/// The orphan-metadata pass deletes a head only when this answers `false`; an
+/// open transaction may still roll its head forward on recovery, and a snapshot
+/// ref always drags a `chunk_files` row along through its generation's foreign
+/// key.
+///
+/// # Errors
+///
+/// sqlite failures.
+pub fn head_is_referenced(conn: &Connection, file_ref: &str) -> CatalogResult<bool> {
+    let referenced: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chunk_files WHERE file_ref = ?1)
+             OR EXISTS(SELECT 1 FROM chunk_transactions
+                        WHERE state NOT IN ('complete', 'aborted')
+                          AND file_ref = ?1)",
+        params![file_ref],
+        |row| row.get(0),
+    )?;
+    Ok(referenced != 0)
+}

@@ -20,6 +20,7 @@ pub mod gc;
 pub mod journal;
 pub mod ledger;
 pub mod model;
+pub mod reach;
 pub mod snapshots;
 pub mod uploads;
 

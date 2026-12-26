@@ -1,0 +1,29 @@
+[package]
+name = "s3drive-gc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chunk garbage collector: mark-and-sweep over the pool catalog with grace, re-check, conditional piece deletes and orphan control metadata"
+
+[lints]
+workspace = true
+
+[dependencies]
+# the shard byte formula a delete intent records comes from the capacity crate
+# (the same owner the catalog ledger uses), not a second copy
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-catalog = { path = "../s3drive-catalog" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-storage = { path = "../s3drive-storage" }
+# the catalog doors hand out rusqlite transactions; the sweep's intent helpers take one
+rusqlite = { workspace = true }
+# the control plane owns the manifest/head key layout and the bounded listing
+s3drive-transaction = { path = "../s3drive-transaction" }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+s3drive-testkit = { path = "../s3drive-testkit" }
+tokio = { workspace = true }
