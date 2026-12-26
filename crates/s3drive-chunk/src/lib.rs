@@ -32,6 +32,7 @@ pub mod cache;
 pub mod chunking;
 pub mod digests;
 pub mod errors;
+pub mod piece_read;
 pub mod plan;
 pub mod policy;
 
@@ -46,6 +47,9 @@ pub use digests::{
     verify_piece_checksum,
 };
 pub use errors::ChunkError;
+pub use piece_read::{
+    ChunkReader, LatencyFn, PieceReader, ReadMembers, chunk_range, fleet_health_map,
+};
 pub use plan::{
     ChunkDisposition, DedupProbe, ExistingChunk, NewChunk, PlannedChunk, PlannedGeneration,
     plan_generation,
