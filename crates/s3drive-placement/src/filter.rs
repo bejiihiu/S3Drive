@@ -2,16 +2,21 @@
 //! choice.
 //!
 //! A member is dropped for one of the reasons the pool's filter names describe,
-//! and seven of those eight names fire here. They run before any score is
-//! computed, and every one
-//! that fires is reported — including the count of members it removed — because
+//! and eight of those nine names fire here (the ninth, `mode`, is the pool
+//! type's business). They run before any score is computed, and every one that
+//! fires is reported — including the count of members it removed — because
 //! "no member can take this object" is only actionable when it says "three were
 //! full and two would have ignored the condition".
 //!
-//! `mode` is the eighth and it cannot fire here, which is a property of the pool
-//! type rather than a gap: `PlacementCandidate` carries no member mode, so an
-//! `attach` member that must not grow is left out by the caller when it builds the
-//! candidate list (`attach_read_only` is enforced there).
+//! Object requests and piece requests share the common pass (health, lifecycle,
+//! capacity, ceiling, condition, affinity). The two differ in the last filter:
+//! an object request excludes member ids that already hold a copy
+//! ([`Filter::Domain`]), a piece request excludes failure domains held by
+//! sibling pieces ([`Filter::DomainExcluded`]).
+//!
+//! `mode` cannot fire here, which is a property of the pool type rather than a
+//! gap: the candidate carries no member mode, so an `attach` member that must
+//! not grow is left out by the caller when it builds the candidate list.
 //!
 //! The multipart and part-ceiling refusals are not separate names either, because
 //! `max_object_bytes` already folds them (`multipart ? part_size * max_parts
@@ -21,7 +26,12 @@
 
 use std::fmt;
 
-use s3drive_pool::{Filter, FilterMask, MemberId, PlacementCandidate, PlacementRequest};
+use s3drive_pool::{
+    Filter, FilterMask, MemberId, PieceCandidate, PiecePlacementRequest, PlacementCandidate,
+    PlacementRequest,
+};
+
+use crate::score::CandidateFacts;
 
 /// What the filters removed, and what they left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,60 +95,56 @@ fn position(filter: Filter) -> Option<usize> {
     Filter::ALL.iter().position(|known| *known == filter)
 }
 
-/// The filters one candidate fails, as a set.
+/// The filters every request shares, whichever candidate shape it carries.
 ///
 /// `affinity` is the member the resolved rule names, when it names one: every
 /// other member fails on `affinity`, which is how "this directory lives on that
 /// member" stays total instead of silently falling through to another member.
-fn refusal(
-    request: &PlacementRequest<'_>,
+fn common_refusal<C: CandidateFacts>(
+    size: u64,
+    require_condition: bool,
     affinity: Option<&MemberId>,
-    candidate: &PlacementCandidate,
+    candidate: &C,
 ) -> FilterMask {
     let mut mask = FilterMask::EMPTY;
-    if !candidate.health.accepts_placement() {
+    if !candidate.health().accepts_placement() {
         mask = mask.with(Filter::Health);
     }
-    if !candidate.lifecycle.accepts_placements() {
+    if !candidate.lifecycle().accepts_placements() {
         mask = mask.with(Filter::Lifecycle);
     }
-    if candidate.free < request.size {
+    if candidate.free() < size {
         mask = mask.with(Filter::Capacity);
     }
-    if request.size > candidate.max_object_bytes {
+    if size > candidate.max_object_bytes() {
         mask = mask.with(Filter::ObjectSize);
     }
-    if request.require_condition && !candidate.conditional_writes.is_confirmed() {
+    if require_condition && !candidate.conditional_writes().is_confirmed() {
         mask = mask.with(Filter::Condition);
     }
-    if request.exclude.contains(&candidate.id) {
-        mask = mask.with(Filter::Domain);
-    }
-    if affinity.is_some_and(|target| target != &candidate.id) {
+    if affinity.is_some_and(|target| target != candidate.member_id()) {
         mask = mask.with(Filter::Affinity);
     }
     mask
 }
 
-/// Split a candidate list into the members that survive the hard filters and the
-/// tally of who was refused and why.
-///
-/// This is the same pass [`PlacementEngine`](crate::PlacementEngine) runs, so a
-/// caller that needs the per-filter counts (a `pool status --verbose`, an error
-/// with more than a bitset in it) gets the real numbers instead of a second
-/// implementation of the filters.
-pub fn apply_filters<'a>(
-    request: &PlacementRequest<'_>,
+/// The shared filter pass: common refusals plus whatever the caller's request
+/// kind adds (`Domain` for objects, `DomainExcluded` for pieces).
+fn run_filters<'a, C: CandidateFacts>(
+    size: u64,
+    require_condition: bool,
     affinity: Option<&MemberId>,
-    candidates: &'a [PlacementCandidate],
-) -> (FilterReport, Vec<&'a PlacementCandidate>) {
+    candidates: &'a [C],
+    extra: impl Fn(&C) -> FilterMask,
+) -> (FilterReport, Vec<&'a C>) {
     let mut counts = [0u16; Filter::ALL.len()];
     let mut mask = FilterMask::EMPTY;
     let mut survivors = Vec::with_capacity(candidates.len());
     let considered = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
 
     for candidate in candidates {
-        let refused = refusal(request, affinity, candidate);
+        let refused =
+            common_refusal(size, require_condition, affinity, candidate).union(extra(candidate));
         if refused.is_empty() {
             survivors.push(candidate);
             continue;
@@ -158,6 +164,60 @@ pub fn apply_filters<'a>(
             considered,
         },
         survivors,
+    )
+}
+
+/// Split an object candidate list into the members that survive the hard
+/// filters and the tally of who was refused and why.
+///
+/// This is the same pass [`PlacementEngine`](crate::PlacementEngine) runs, so a
+/// caller that needs the per-filter counts (a `pool status --verbose`, an error
+/// with more than a bitset in it) gets the real numbers instead of a second
+/// implementation of the filters.
+pub fn apply_filters<'a>(
+    request: &PlacementRequest<'_>,
+    affinity: Option<&MemberId>,
+    candidates: &'a [PlacementCandidate],
+) -> (FilterReport, Vec<&'a PlacementCandidate>) {
+    run_filters(
+        request.size,
+        request.require_condition,
+        affinity,
+        candidates,
+        |candidate| {
+            if request.exclude.contains(&candidate.id) {
+                FilterMask::of(Filter::Domain)
+            } else {
+                FilterMask::EMPTY
+            }
+        },
+    )
+}
+
+/// The piece version of [`apply_filters`]: same common pass, with
+/// [`Filter::DomainExcluded`] firing when the candidate's failure domain is in
+/// `request.exclude_domains`.
+pub fn apply_piece_filters<'a>(
+    request: &PiecePlacementRequest<'_>,
+    affinity: Option<&MemberId>,
+    candidates: &'a [PieceCandidate],
+) -> (FilterReport, Vec<&'a PieceCandidate>) {
+    run_filters(
+        request.size,
+        request.require_condition,
+        affinity,
+        candidates,
+        |candidate| {
+            if request
+                .exclude_domains
+                .iter()
+                .any(|excluded| excluded.same_domain(&candidate.failure_domain))
+            {
+                FilterMask::of(Filter::DomainExcluded)
+            } else {
+                FilterMask::EMPTY
+            }
+        },
     )
 }
 
