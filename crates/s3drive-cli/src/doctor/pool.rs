@@ -116,6 +116,7 @@ pub(crate) fn checks(
         registry_check(pool, &facts),
         control_key_check(pool, data_dir),
         control_writes_check(pool),
+        conditional_delete_check(pool),
         domains_check(pool),
         journal_check(pool, &facts),
         gc_check(pool, &facts),
@@ -292,6 +293,55 @@ fn control_writes_check(pool: &PoolConfig) -> Check {
              write probe) or set `capabilities.conditional_writes = \"confirmed\"` once it is \
              proven",
             pool.name
+        ),
+    )
+}
+
+/// Garbage collection, piece moves and `import --remove-source` delete member
+/// objects under `If-Match`; a member whose document does not confirm a
+/// conditional delete defers those operations. A warning, not a failure: the
+/// pool still reads and writes, it just cannot clean up on that member until
+/// the axis is answered.
+fn conditional_delete_check(pool: &PoolConfig) -> Check {
+    let label = format!("pool conditional delete ({})", pool.name);
+    let unconfirmed: Vec<String> = pool
+        .members
+        .iter()
+        .filter(|member| {
+            member.capabilities.conditional_delete != s3drive_config::CapabilityState::Confirmed
+        })
+        .map(|member| {
+            format!(
+                "{} ({})",
+                member.id,
+                member.capabilities.conditional_delete.as_str()
+            )
+        })
+        .collect();
+    let Some(first) = pool.members.iter().find(|member| {
+        member.capabilities.conditional_delete != s3drive_config::CapabilityState::Confirmed
+    }) else {
+        return Check::pass(
+            label,
+            format!(
+                "all {} member(s) state conditional_delete = confirmed",
+                pool.members.len()
+            ),
+        );
+    };
+    Check::warn(
+        label,
+        format!(
+            "conditional_delete is not confirmed for {}; garbage collection, piece moves and \
+             `s3drive pool import --remove-source` defer deletes on those members until it is. \
+             Run `s3drive pool member probe {} {} --write` to measure the delete condition, or \
+             set it once proven with `s3drive pool member update {} {} --conditional-delete \
+             confirmed`",
+            unconfirmed.join(", "),
+            pool.name,
+            first.id,
+            pool.name,
+            first.id
         ),
     )
 }
