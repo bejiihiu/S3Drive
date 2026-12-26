@@ -5,7 +5,7 @@ use rusqlite::Row;
 
 use super::super::vocabulary::{
     Checksum, ChunkEncoding, ChunkId, FileRef, MAX_UPLOAD_PARTS, Protection, UploadState,
-    validate_key,
+    validate_file_key, validate_key,
 };
 use super::common::{checksum_of, corrupt, opt_key, u8_of, u32_of, u64_of};
 use crate::federation::Result;
@@ -55,7 +55,7 @@ impl ChunkUploadRow {
         let bad = |reason: String| corrupt("chunk_uploads", &upload_id, reason);
         validate_key("upload id", &upload_id).map_err(|error| bad(error.to_string()))?;
         let file_key: String = row.get("file_key")?;
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         let file_ref_text: String = row.get("file_ref")?;
         let file_ref = FileRef::parse(&file_ref_text).map_err(|error| bad(error.to_string()))?;
         let base_generation = u64_of(

@@ -7,11 +7,11 @@
 
 use rusqlite::{Connection, params};
 use s3drive_catalog::pool::model::{
-    ChunkEncoding, ChunkId, ChunkRefRow, ChunkRow, ChunkTxnRow, ChunkUploadRow, FileRef, FileRow,
-    FileState, GcCandidateRow, GenerationRow, PieceIntentRow, PieceIntentState, PieceOp, PieceRole,
-    PieceRow, PieceState, Protection, SnapshotRefRow, SnapshotRow, SnapshotState, TxnChunkRow,
-    TxnChunkState, TxnKind, TxnState, UploadChunkRow, UploadPartRow, UploadState, validate_hex64,
-    validate_key,
+    ChunkEncoding, ChunkId, ChunkRefRow, ChunkRow, ChunkTxnRow, ChunkUploadRow, DailyCounterRow,
+    FileRef, FileRow, FileState, GcCandidateRow, GenerationRow, PieceIntentRow, PieceIntentState,
+    PieceOp, PieceRole, PieceRow, PieceState, PlacementCounterRow, Protection, ReservationRow,
+    SnapshotRefRow, SnapshotRow, SnapshotState, TxnChunkRow, TxnChunkState, TxnKind, TxnState,
+    UploadChunkRow, UploadPartRow, UploadState, validate_file_key, validate_hex64, validate_key,
 };
 use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
 use s3drive_testkit::TestDir;
@@ -675,6 +675,222 @@ fn snapshot_refs_and_gc_candidates_round_trip() {
     assert_eq!(fresh.last_check_ms, None);
     assert_eq!(fresh.attempts, 0);
     assert_eq!(fresh.bytes_estimate, 0);
+}
+
+#[test]
+fn reused_state_rows_carry_the_chunk_columns() {
+    let f = Fixture::new("pool-model-state");
+    f.chunk(CHUNK_ID);
+    let reservation_id = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    f.exec(
+        "INSERT INTO reservations(id, member_id, object_key, chunk_id, piece_index, seq,
+             bytes, created_at_ms, touched_at_ms)
+         VALUES (?1, 'aws', '', ?2, 2, 7, 512, 10, 20)",
+        params![reservation_id, CHUNK_ID],
+    );
+    let reservation = f.read(
+        "SELECT * FROM reservations WHERE id = ?1",
+        &[&reservation_id],
+        ReservationRow::from_row,
+    );
+    assert_eq!(reservation.id, reservation_id);
+    assert_eq!(reservation.member_id, "aws");
+    assert_eq!(reservation.object_key, "");
+    assert_eq!(reservation.chunk_id.as_str(), CHUNK_ID);
+    assert_eq!(reservation.piece_index, 2);
+    assert_eq!(reservation.seq, Some(7));
+    assert_eq!(reservation.bytes, 512);
+    assert_eq!(reservation.created_at_ms, 10);
+    assert_eq!(reservation.touched_at_ms, 20);
+
+    // an old whole-object row carries an empty chunk id and is not a chunk
+    // reservation: the mapper refuses it instead of inventing a chunk
+    f.exec(
+        "INSERT INTO reservations(id, member_id, object_key, seq, bytes, created_at_ms,
+             touched_at_ms)
+         VALUES ('res-old', 'aws', 'ns/old.txt', NULL, 7, 10, 11)",
+        [],
+    );
+    let error = query_err(
+        &f.db,
+        "SELECT * FROM reservations WHERE id = 'res-old'",
+        &[],
+        ReservationRow::from_row,
+    );
+    match error {
+        FederationError::CorruptRow { table, .. } => assert_eq!(table, "reservations"),
+        other => panic!("expected CorruptRow, got {other}"),
+    }
+
+    // a piece index past 5 is refused even if a hand-edited row got in
+    f.db.pragma_update(None, "ignore_check_constraints", "ON")
+        .unwrap();
+    f.exec(
+        "UPDATE reservations SET piece_index = 6 WHERE id = ?1",
+        params![reservation_id],
+    );
+    let error = query_err(
+        &f.db,
+        "SELECT * FROM reservations WHERE id = ?1",
+        &[&reservation_id],
+        ReservationRow::from_row,
+    );
+    assert!(error.to_string().contains("piece_index 6"), "{error}");
+
+    // placement_counters: both the v2 object count and the chunk piece count
+    f.exec(
+        "INSERT INTO placement_counters(member_id, objects, pieces, last_placed_ms)
+         VALUES ('aws', 3, 9, 100)",
+        [],
+    );
+    let counter = f.read(
+        "SELECT * FROM placement_counters WHERE member_id = 'aws'",
+        &[],
+        PlacementCounterRow::from_row,
+    );
+    assert_eq!(counter.member_id, "aws");
+    assert_eq!(counter.objects, 3);
+    assert_eq!(counter.pieces, 9);
+    assert_eq!(counter.last_placed_ms, Some(100));
+    f.exec("DELETE FROM placement_counters WHERE member_id = 'aws'", []);
+
+    // counters_daily: the rollup's files count next to the v2 object count
+    f.exec(
+        "INSERT INTO counters_daily(day, member_id, puts, gets, deletes, bytes_written,
+             bytes_read, logical_bytes, objects, files, physical_sampled)
+         VALUES ('2026-12-24', 'aws', 3, 5, 1, 300, 500, 2048, 1, 4, 4096)",
+        [],
+    );
+    let daily = f.read(
+        "SELECT * FROM counters_daily WHERE day = '2026-12-24'",
+        &[],
+        DailyCounterRow::from_row,
+    );
+    assert_eq!(daily.day, "2026-12-24");
+    assert_eq!(daily.member_id, "aws");
+    assert_eq!(daily.puts, 3);
+    assert_eq!(daily.gets, 5);
+    assert_eq!(daily.deletes, 1);
+    assert_eq!(daily.bytes_written, 300);
+    assert_eq!(daily.bytes_read, 500);
+    assert_eq!(daily.logical_bytes, 2048);
+    assert_eq!(daily.objects, 1);
+    assert_eq!(daily.files, 4);
+    assert_eq!(daily.physical_sampled, 4096);
+
+    // an old-style insert reads the chunk columns as their defaults
+    f.exec(
+        "INSERT INTO counters_daily(day, member_id, puts) VALUES ('2026-12-25', 'aws', 2)",
+        [],
+    );
+    let old = f.read(
+        "SELECT * FROM counters_daily WHERE day = '2026-12-25'",
+        &[],
+        DailyCounterRow::from_row,
+    );
+    assert_eq!(old.puts, 2);
+    assert_eq!(old.files, 0);
+    assert_eq!(old.objects, 0);
+
+    // a day that is not YYYY-MM-DD is a corrupt row, not a silent pass
+    f.exec(
+        "INSERT INTO counters_daily(day, member_id) VALUES ('2026/12/24', 'aws')",
+        [],
+    );
+    let error = query_err(
+        &f.db,
+        "SELECT * FROM counters_daily WHERE day = '2026/12/24'",
+        &[],
+        DailyCounterRow::from_row,
+    );
+    assert!(error.to_string().contains("YYYY-MM-DD"), "{error}");
+}
+
+#[test]
+fn closed_ids_cannot_be_deserialised_past_parse() {
+    let id = ChunkId::parse(CHUNK_ID).unwrap();
+    let json = serde_json::to_string(&id).unwrap();
+    assert_eq!(json, format!("\"{CHUNK_ID}\""));
+    assert_eq!(serde_json::from_str::<ChunkId>(&json).unwrap(), id);
+
+    let reference = FileRef::parse(FILE_REF).unwrap();
+    let json = serde_json::to_string(&reference).unwrap();
+    assert_eq!(json, format!("\"{FILE_REF}\""));
+    assert_eq!(serde_json::from_str::<FileRef>(&json).unwrap(), reference);
+
+    let bads = [
+        "..".to_owned(),
+        ".s3drive/chunks".to_owned(),
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        ".".repeat(64),
+        String::new(),
+    ];
+    for bad in &bads {
+        let text = serde_json::to_string(bad).unwrap();
+        let error = serde_json::from_str::<ChunkId>(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("64 lowercase hex"),
+            "ChunkId accepted or misreported {bad:?}: {error}"
+        );
+        let error = serde_json::from_str::<FileRef>(&text).unwrap_err();
+        assert!(
+            error.to_string().contains("64 lowercase hex"),
+            "FileRef accepted or misreported {bad:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn file_keys_refuse_the_reserved_and_chunk_prefixes() {
+    assert!(validate_file_key("s3drive/data/f1").is_ok());
+    assert!(validate_file_key("foreign/aws/some key.bin").is_ok());
+    for bad in [
+        ".s3drive",
+        ".s3drive/x",
+        ".s3drive/chunks/heads/r.json",
+        "s3drive/chunks/r/aa/x",
+        "s3drive/chunks/e/aa/x/0",
+    ] {
+        let error = validate_file_key(bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                FederationError::InvalidKey {
+                    field: "file key",
+                    ..
+                }
+            ),
+            "{bad:?} accepted: {error}"
+        );
+    }
+    assert!(validate_file_key("bad\nkey").is_err());
+    assert!(validate_file_key("").is_err());
+
+    // the row mapper applies the same rule: a hand-edited file row naming the
+    // control plane is refused with the escaped key, not half-read
+    let f = Fixture::new("pool-model-file-prefix");
+    f.exec(
+        "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
+             created_at_ms, modified_at_ms)
+         VALUES ('.s3drive/heads/r.json', ?1, 0, 0, 4, 'live', 10, 10)",
+        params![FILE_REF],
+    );
+    let error = query_err(
+        &f.db,
+        "SELECT * FROM chunk_files WHERE file_key = '.s3drive/heads/r.json'",
+        &[],
+        FileRow::from_row,
+    );
+    match error {
+        FederationError::CorruptRow { table, reason, .. } => {
+            assert_eq!(table, "chunk_files");
+            assert!(reason.contains("control prefix"), "{reason}");
+        }
+        other => panic!("expected CorruptRow, got {other}"),
+    }
 }
 
 #[test]

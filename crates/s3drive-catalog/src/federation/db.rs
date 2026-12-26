@@ -579,6 +579,8 @@ mod tests {
                 "chunk_gc_due",
                 "chunk_pieces_member",
                 "chunk_pieces_physical",
+                "chunk_pieces_primary_unique",
+                "chunk_pieces_shard_unique",
                 "chunk_refs_chunk",
                 "chunk_txn_chunks_chunk",
                 "chunk_txn_file",
@@ -593,6 +595,7 @@ mod tests {
                 "objects_recent_del",
                 "piece_journal_chunk",
                 "piece_journal_open",
+                "reservations_chunk",
                 "reservations_key",
                 "reservations_member",
             ]

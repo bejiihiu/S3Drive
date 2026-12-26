@@ -4,7 +4,8 @@
 use rusqlite::Row;
 
 use super::super::vocabulary::{
-    Checksum, ChunkEncoding, ChunkId, FileRef, FileState, validate_hex64, validate_key,
+    Checksum, ChunkEncoding, ChunkId, FileRef, FileState, validate_file_key, validate_hex64,
+    validate_key,
 };
 use super::common::{checksum_of, corrupt, opt_u64_of, u64_of};
 use crate::federation::Result;
@@ -54,7 +55,7 @@ impl FileRow {
     pub fn from_row(row: &Row<'_>) -> Result<Self> {
         let file_key: String = row.get("file_key")?;
         let bad = |reason: String| corrupt("chunk_files", &file_key, reason);
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         let file_ref_text: String = row.get("file_ref")?;
         let file_ref = FileRef::parse(&file_ref_text).map_err(|error| bad(error.to_string()))?;
         let generation = u64_of(
@@ -171,7 +172,7 @@ impl GenerationRow {
         )?;
         let id_text = format!("{file_key}@{generation}");
         let bad = |reason: String| corrupt("chunk_generations", &id_text, reason);
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         if generation == 0 {
             return Err(bad("generation must be at least 1".to_owned()));
         }
@@ -264,7 +265,7 @@ impl ChunkRefRow {
         )?;
         let id_text = format!("{file_key}@{generation}#{chunk_index}");
         let bad = |reason: String| corrupt("chunk_refs", &id_text, reason);
-        validate_key("file key", &file_key).map_err(|error| bad(error.to_string()))?;
+        validate_file_key(&file_key).map_err(|error| bad(error.to_string()))?;
         let raw_chunk: String = row.get("chunk_id")?;
         let chunk_id = ChunkId::parse(&raw_chunk).map_err(|error| bad(error.to_string()))?;
         let size = u64_of(row.get("size")?, "chunk_refs", &id_text, "size")?;

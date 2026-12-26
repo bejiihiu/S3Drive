@@ -207,13 +207,12 @@ ALTER TABLE counters_daily ADD COLUMN objects INTEGER NOT NULL DEFAULT 0;
 
 // v3: the chunk model, additive next to the whole-object tables for the build
 // waves. T38 replaces v1+v2+v3 with the chunk-only set, so the old tables stay
-// exactly as they were here; every name below is new and collision-free.
-//
-// Tables reused from v1 (pool_state, members, capacity, reservations,
-// placement_counters, counters_daily) are NOT touched in this step: the old
-// federation code and its tests still write their v2 columns (reservations
-// .object_key, placement_counters.objects, counters_daily.objects) until the
-// cutover.
+// in their v2 shapes here; the three that the chunk state reads next to the old
+// code (`reservations`, `placement_counters`, `counters_daily`) only get the
+// columns the chunk half needs, appended with defaults. Old rows keep reading
+// and writing their v2 columns: chunk reservations leave `object_key` empty and
+// put the chunk id in `chunk_id`, placement counts pieces in `pieces`, and a
+// daily rollup counts files in `files`. T38 drops the v2 columns.
 pub(crate) const MIGRATION_V3: &str = "
 CREATE TABLE chunks (                             -- unique chunk content, immutable once ready
   id            TEXT PRIMARY KEY,                 -- ChunkId hex (64 lowercase hex)
@@ -249,6 +248,12 @@ CREATE TABLE chunk_pieces (                       -- replaces the old locations 
 );
 CREATE INDEX chunk_pieces_member ON chunk_pieces(member_id, state);
 CREATE INDEX chunk_pieces_physical ON chunk_pieces(member_id, physical_key);
+-- invariant 1: one row per shard index, one primary per chunk; mirror-2's
+-- primary + replica (different roles) and EC's six shard indices stay legal
+CREATE UNIQUE INDEX chunk_pieces_primary_unique ON chunk_pieces(chunk_id)
+  WHERE role = 'primary';
+CREATE UNIQUE INDEX chunk_pieces_shard_unique ON chunk_pieces(chunk_id, piece_index)
+  WHERE role = 'shard';
 
 CREATE TABLE chunk_files (                        -- logical files that are chunked (all pool files)
   file_key        TEXT PRIMARY KEY,               -- ObjectStore key the fs layer uses (s3drive/data/<entry>) or foreign/<member>/<key>
@@ -414,6 +419,15 @@ CREATE TABLE chunk_gc_candidates (
   bytes_estimate INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX chunk_gc_due ON chunk_gc_candidates(marked_at_ms);
+
+-- The reused v2 tables gain the chunk columns additively; the old object-side
+-- columns (`reservations.object_key`, `placement_counters.objects`,
+-- `counters_daily.objects`) stay until the cutover drops them.
+ALTER TABLE reservations ADD COLUMN chunk_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE reservations ADD COLUMN piece_index INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX reservations_chunk ON reservations(chunk_id);
+ALTER TABLE placement_counters ADD COLUMN pieces INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE counters_daily ADD COLUMN files INTEGER NOT NULL DEFAULT 0;
 ";
 
 // The runner walks `MIGRATIONS` by version, so the table must hold exactly one

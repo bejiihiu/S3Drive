@@ -169,12 +169,15 @@ const CHUNK_TABLES: &[&str] = &[
     "piece_journal",
 ];
 
-/// The 13 indexes MIGRATION_V3 adds, sorted.
+/// The indexes MIGRATION_V3 adds, sorted (13 chunk indexes, two partial unique
+/// piece guards, plus the chunk reservation lookup on the reused table).
 const CHUNK_INDEXES: &[&str] = &[
     "chunk_files_state",
     "chunk_gc_due",
     "chunk_pieces_member",
     "chunk_pieces_physical",
+    "chunk_pieces_primary_unique",
+    "chunk_pieces_shard_unique",
     "chunk_refs_chunk",
     "chunk_txn_chunks_chunk",
     "chunk_txn_file",
@@ -184,6 +187,7 @@ const CHUNK_INDEXES: &[&str] = &[
     "chunk_uploads_open",
     "piece_journal_chunk",
     "piece_journal_open",
+    "reservations_chunk",
 ];
 
 /// Write a v2 file with one row in each old table, so the migration has
@@ -350,6 +354,42 @@ fn a_v2_file_migrates_to_v3_and_keeps_every_old_row() {
     for table in CHUNK_TABLES {
         assert_eq!(count(&conn, table), 0, "{table} must start empty");
     }
+
+    // the reused state tables gained their chunk columns with the defaults an
+    // old row migrates to: empty chunk id, piece index 0, zero pieces / files
+    let reserved: (String, i64) = conn
+        .query_row(
+            "SELECT chunk_id, piece_index FROM reservations WHERE id = 'res-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(reserved, (String::new(), 0));
+    let has_column = |table: &str, column: &str| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    };
+    assert!(has_column("reservations", "chunk_id"));
+    assert!(has_column("reservations", "piece_index"));
+    assert!(
+        has_column("reservations", "object_key"),
+        "the v2 column stays"
+    );
+    assert!(has_column("placement_counters", "pieces"));
+    assert!(
+        has_column("placement_counters", "objects"),
+        "the v2 column stays"
+    );
+    assert!(has_column("counters_daily", "files"));
+    assert!(
+        has_column("counters_daily", "objects"),
+        "the v2 column stays"
+    );
 }
 
 #[test]
@@ -562,6 +602,96 @@ fn refused(db: &Connection, sql: &str, what: &str) {
     assert!(
         text.contains("constraint failed"),
         "{what}: expected a constraint refusal, got {text}"
+    );
+}
+
+#[test]
+fn piece_uniqueness_guards_shard_indices_and_the_primary() {
+    let f = Checks::new("pool-v3-piece-unique");
+    f.db.execute(
+        "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
+             capacity_limit, failure_domain, health, lifecycle, health_at_ms, added_at_ms,
+             detached_at_ms)
+         VALUES ('r2', 's3', 'https://r2.example', 'eu-west-1', 'pool', 'data', 'managed',
+             1, NULL, 'provider:r2', 'healthy', 'attached', NULL, 10, NULL)",
+        [],
+    )
+    .unwrap();
+    f.chunk();
+    f.piece();
+
+    // a second primary of the same chunk — even on another member — is refused
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{}', 0, 'primary', 'r2', 'p', 'd', 'f', 'c', 'present', 1)",
+            CHUNK_ID
+        ),
+        "second primary for one chunk",
+    );
+    // mirror-2's replica lives beside the primary (different role) and is legal
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{}', 0, 'replica', 'r2', 'p', 'd', 'f', 'c', 'present', 1)",
+            CHUNK_ID
+        ),
+        [],
+    )
+    .unwrap();
+
+    // an ec-4-2 chunk: six distinct shard indices are fine, a repeated
+    // (chunk_id, piece_index) shard is refused even on another member
+    let ec_chunk = "1".repeat(64);
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunks(id, size, checksum, encoding, copies, block_size, block_digests,
+                 ready, created_at_ms)
+             VALUES ('{ec_chunk}', 4, 'sha256:AAAA', 'ec-4-2', 1, 1048576, zeroblob(32), 1, 10)"
+        ),
+        [],
+    )
+    .unwrap();
+    f.db.execute(
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 0, 'shard', 'aws', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        [],
+    )
+    .unwrap();
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 0, 'shard', 'r2', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        "second shard at the same piece_index",
+    );
+    for index in 1..=5 {
+        f.db.execute(
+            &format!(
+                "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                     key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+                 VALUES ('{ec_chunk}', {index}, 'shard', 'aws', 'p', 'd', 'f', 'c', 'present', 1)"
+            ),
+            [],
+        )
+        .unwrap();
+    }
+    refused(
+        &f.db,
+        &format!(
+            "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
+                 key_digest, endpoint_fingerprint, checksum, state, written_at_ms)
+             VALUES ('{ec_chunk}', 1, 'shard', 'r2', 'p', 'd', 'f', 'c', 'present', 1)"
+        ),
+        "second shard at piece_index 1",
     );
 }
 

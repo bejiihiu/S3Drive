@@ -11,13 +11,7 @@
 //! object key, and the refusal escapes the offending value instead of echoing a
 //! control character into a log line.
 
-use std::fmt;
-use std::str::FromStr;
-
 use serde::{Deserialize, Serialize};
-
-use crate::federation::model::shown;
-use crate::federation::{FederationError, Result};
 
 pub use crate::federation::model::{
     Checksum, MAX_KEY_BYTES, MAX_POOL_NAME_CHARS, validate_key, validate_member_id,
@@ -35,107 +29,9 @@ pub const MAX_PIECE_INDEX: u8 = 5;
 /// Highest part number a multipart upload may use.
 pub const MAX_UPLOAD_PARTS: u32 = 10_000;
 
-/// Refuse a value that is not 64 lowercase hex characters.
-///
-/// This is the shape of every `ChunkId` (32 raw bytes), of `FileRef` (blake3 of
-/// the file key) and of the manifest/digest anchors. Upper case is refused on
-/// purpose: one digest has one spelling.
-///
-/// # Errors
-///
-/// [`FederationError::InvalidKey`] naming the field and the escaped value.
-pub fn validate_hex64(field: &'static str, value: &str) -> Result<()> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(FederationError::InvalidKey {
-            field,
-            value: shown(value),
-            reason: "it must be 64 lowercase hex characters",
-        });
-    }
-    Ok(())
-}
+mod ids;
 
-/// A chunk identity: 64 lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ChunkId(String);
-
-impl ChunkId {
-    /// Parse a chunk id, refusing anything that is not 64 lowercase hex.
-    ///
-    /// # Errors
-    ///
-    /// [`FederationError::InvalidKey`] naming `chunk id`.
-    pub fn parse(value: &str) -> Result<Self> {
-        validate_hex64("chunk id", value)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// The id as stored.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ChunkId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl FromStr for ChunkId {
-    type Err = FederationError;
-
-    fn from_str(value: &str) -> Result<Self> {
-        Self::parse(value)
-    }
-}
-
-/// A file reference: `blake3(file_key)` as 64 lowercase hex characters.
-///
-/// It is the path-safe name the control plane uses for a file's manifests and
-/// head (`<chunks>/manifests/<file_ref>/<gen>.cbor`), derived from the logical
-/// key rather than taken from user input.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct FileRef(String);
-
-impl FileRef {
-    /// Parse a file reference, refusing anything that is not 64 lowercase hex.
-    ///
-    /// # Errors
-    ///
-    /// [`FederationError::InvalidKey`] naming `file ref`.
-    pub fn parse(value: &str) -> Result<Self> {
-        validate_hex64("file ref", value)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// The reference as stored.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for FileRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl FromStr for FileRef {
-    type Err = FederationError;
-
-    fn from_str(value: &str) -> Result<Self> {
-        Self::parse(value)
-    }
-}
+pub use ids::*;
 
 /// How a chunk's bytes are stored: one raw object per piece, or the six shards
 /// of a systematic Reed-Solomon 4+2 encode.
@@ -313,8 +209,15 @@ impl PieceOp {
     }
 }
 
-/// Where a piece-intent row is in its life. `committed` and `abandoned` are
-/// terminal; recovery reads everything else.
+/// Where a piece-intent row is in its life.
+///
+/// `committed` and `abandoned` are terminal; recovery reads everything else.
+/// `failed` is **deliberately not terminal**: an error from the member is not a
+/// verdict about the bytes (the write may have landed and lost its answer), so
+/// recovery may promote `failed -> applied -> committed` when the bytes prove to
+/// be ours, or `failed -> abandoned` to give up and release the reservation.
+/// `open_piece_intents` scans the same non-terminal set, so a failed row is
+/// picked up like any other open intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PieceIntentState {
