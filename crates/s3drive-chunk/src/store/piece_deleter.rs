@@ -21,7 +21,7 @@ use s3drive_gc::{
 };
 use s3drive_manifest::ChunkId;
 use s3drive_pool::{MemberId, MemberLifecycle};
-use s3drive_storage::{BoxFuture, DeleteRequest, StorageError};
+use s3drive_storage::{BoxFuture, ConditionalWriteSupport, DeleteRequest, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::ChunkError;
@@ -126,6 +126,18 @@ impl PieceDeleter for StorePieceDeleter {
 }
 
 impl GcPieceDeleter for StorePieceDeleter {
+    /// The member store's own answer on the conditional-delete axis; an unknown
+    /// member stays `Unknown` so the sweep defers instead of deleting blindly.
+    fn conditional_delete_support(&self, member_id: &str) -> ConditionalWriteSupport {
+        let Ok(id) = MemberId::new(member_id.to_owned()) else {
+            return ConditionalWriteSupport::Unknown;
+        };
+        match self.fleet.member(&id) {
+            Some(member) => member.store().conditional_delete(),
+            None => ConditionalWriteSupport::Unknown,
+        }
+    }
+
     fn delete_piece<'a>(
         &'a self,
         request: &'a PieceDeleteRequest,
