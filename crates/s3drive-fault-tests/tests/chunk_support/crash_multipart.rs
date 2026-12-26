@@ -270,6 +270,87 @@ async fn multipart_repeated_complete_returns_the_same_revision_even_in_the_lost_
 }
 
 #[tokio::test]
+async fn multipart_ignores_a_stray_part_file_left_in_the_spool_by_a_crash() {
+    let mut world = world("mp-stray-part");
+    let upload = create(&world, KEY).await;
+    let part1 = content(90, 700);
+    let out1 = world
+        .upload_part(KEY, &upload, 1, part1.clone())
+        .await
+        .unwrap();
+    // A crash between writing a part file and recording its row leaves a file
+    // nobody owns: complete must ignore it and the finished upload removes it.
+    let stray = world.spool_upload_dir(upload.as_str()).join("00002.part");
+    std::fs::write(&stray, b"junk left by a dead writer").unwrap();
+    world.crash();
+    world.mount();
+    let now = now_real_ms();
+    let report = world.recover_stale(now, now.saturating_sub(60_000)).await;
+    assert_eq!(report.left_for_fs, 1, "{report:?}");
+
+    let part2 = content(91, 400);
+    let out2 = world
+        .upload_part(KEY, &upload, 2, part2.clone())
+        .await
+        .unwrap();
+    let done = world
+        .complete_upload(
+            KEY,
+            &upload,
+            &[
+                (1, out1.etag.as_str().to_owned()),
+                (2, out2.etag.as_str().to_owned()),
+            ],
+            WriteCondition::CreateNew,
+        )
+        .await
+        .unwrap();
+    let mut expected = part1;
+    expected.extend_from_slice(&part2);
+    assert_eq!(done.size, Some(expected.len() as u64));
+    assert_eq!(world.get_full(KEY).await.unwrap(), expected);
+    assert!(!world.spool_upload_dir(upload.as_str()).exists());
+    world.check_recovery_clean();
+    world.check_invariants().await;
+}
+
+#[tokio::test]
+async fn multipart_abort_cleans_up_even_when_the_control_member_is_down() {
+    let mut world = world("mp-abort-control-down");
+    let upload = create(&world, KEY).await;
+    world
+        .upload_part(KEY, &upload, 1, content(89, 1024))
+        .await
+        .unwrap();
+    // The control member refuses every write: the local teardown must still
+    // happen, and recovery later aborts the control record.
+    world.probe("a").arm(
+        Some(WireMethod::Put),
+        Some("/transactions/"),
+        0,
+        Effect::Before(Wire::Unavailable),
+    );
+    world.abort_upload(KEY, &upload).await.unwrap();
+    assert_eq!(world.count_open_uploads(), 0);
+    assert!(!world.spool_upload_dir(upload.as_str()).exists());
+    assert_eq!(open_txn_states(&world), Vec::<String>::new());
+    assert_eq!(txn_state_of_latest(&world), "aborted");
+
+    world.crash();
+    world.mount();
+    let report = world.recover_twice().await;
+    assert!(
+        report.changes > 0,
+        "the control record still needed settling: {report:?}"
+    );
+    let id = txn_id_of(&world);
+    let record = world.plane().read_txn(&id, token()).await.unwrap().unwrap();
+    assert_eq!(record.0.state, s3drive_transaction::TxnState::Aborted);
+    world.check_recovery_clean();
+    world.check_invariants().await;
+}
+
+#[tokio::test]
 async fn multipart_abort_after_a_crash_cleans_up_and_is_idempotent() {
     let mut world = world("mp-abort-crash");
     let upload = create(&world, KEY).await;

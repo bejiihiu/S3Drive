@@ -521,6 +521,36 @@ async fn delete_piece_intent_never_deletes_an_object_whose_etag_moved() {
 }
 
 #[tokio::test]
+async fn delete_piece_intent_flags_a_refused_conditional_delete_and_keeps_the_object() {
+    let mut world = world("intent-delete-refused");
+    let dead = dead_raw_chunk(&world, content(57, 640), content(58, 740)).await;
+    let seq = add_intent(&world, delete_intent(&dead, &dead.etag), false);
+    world.crash();
+    world.mount();
+    // The object still answers HEAD with the recorded etag but the conditional
+    // DELETE answers 412 (it moved between the two calls).
+    world
+        .probe(&dead.member)
+        .arm_delete_before(&dead.physical, Wire::PreconditionFailed);
+    let report = world.recover_twice().await;
+    assert_eq!(
+        report.intents[0].outcome,
+        s3drive_transaction::IntentRecoveryOutcome::Flagged
+    );
+    assert_eq!(intent_row(&world, seq).state, PieceIntentState::Failed);
+    assert!(
+        world
+            .fake_member(&dead.member)
+            .object(&dead.physical)
+            .is_some(),
+        "a refused conditional delete must keep the object"
+    );
+    assert_eq!(world.pieces_of(&dead.chunk_hex).len(), 1);
+    assert_eq!(indexed_total(&world), 640 + 740);
+    world.check_local_invariants();
+}
+
+#[tokio::test]
 async fn delete_piece_intent_for_an_offline_member_stays_pending() {
     let mut world = world("intent-delete-offline");
     let dead = dead_raw_chunk(&world, content(54, 630), content(55, 730)).await;

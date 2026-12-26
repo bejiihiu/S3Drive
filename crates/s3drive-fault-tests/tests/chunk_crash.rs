@@ -76,6 +76,8 @@ fn current_etag(world: &ChunkWorld, key: &str) -> Etag {
     Etag::new(format!("\"c{}-{}\"", row.generation, &sha[..16])).unwrap()
 }
 
+#[path = "chunk_support/crash_edges.rs"]
+mod crash_edges;
 #[path = "chunk_support/crash_gc.rs"]
 mod crash_gc;
 #[path = "chunk_support/crash_intents.rs"]

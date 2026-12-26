@@ -278,6 +278,56 @@ async fn gc_keeps_a_chunk_pinned_by_a_snapshot_and_collects_it_after_snapshot_de
 }
 
 #[tokio::test]
+async fn gc_sweep_rechecks_a_snapshot_created_between_mark_and_sweep() {
+    let world = world("gc-snapshot-race");
+    let a = content(72, 650);
+    let b = content(73, 690);
+    world.put_new(KEY, a.clone()).await;
+    let sha1 = world.file_row(KEY).unwrap().manifest_sha256.unwrap();
+    let rev = current_etag(&world, KEY);
+    world
+        .put_cond(KEY, b.clone(), WriteCondition::MatchEtag(rev))
+        .await
+        .unwrap();
+    let dead_hex = world.refs(KEY, 1)[0].chunk_id.as_str().to_owned();
+    let now = now_real_ms();
+    assert_eq!(world.gc_mark(now).await.candidates, 1);
+
+    // A snapshot pins generation 1 after mark, before sweep: the re-check must
+    // unmark the candidate and keep every shard.
+    world.write(|tx| -> Result<(), TestErr> {
+        let new = s3drive_catalog::pool::snapshots::NewSnapshot {
+            id: "snap-race".to_owned(),
+            name: None,
+            record_key: ".s3drive/chunks/snapshots/snap-race.json".to_owned(),
+        };
+        s3drive_catalog::pool::snapshots::create_snapshot(tx, new, now)
+            .map_err(|e| TestErr(e.to_string()))?;
+        let reference = s3drive_catalog::pool::snapshots::NewSnapshotRef {
+            file_key: KEY.to_owned(),
+            generation: 1,
+            manifest_sha256: sha1,
+        };
+        s3drive_catalog::pool::snapshots::snapshot_add_ref(tx, "snap-race", reference)
+            .map_err(|e| TestErr(e.to_string()))?;
+        Ok(())
+    });
+    let report = world.gc_sweep(now, 0).await;
+    assert_eq!(report.protected_again, 1, "{report:?}");
+    assert_eq!(report.swept_chunks, 0, "{report:?}");
+    assert_eq!(report.swept_pieces, 0, "{report:?}");
+    assert!(world.chunk(&dead_hex).is_some());
+    assert_eq!(world.pieces_of(&dead_hex).len(), 1);
+    assert_eq!(
+        world.read(s3drive_catalog::pool::gc::gc_candidates).len(),
+        0,
+        "the candidate was unmarked by the re-check"
+    );
+    assert_eq!(world.get_full(KEY).await.unwrap(), b);
+    world.check_invariants().await;
+}
+
+#[tokio::test]
 async fn gc_grace_holds_a_fresh_candidate_until_it_is_due() {
     let world = world("gc-grace");
     let dead = dead_raw_chunk(&world, content(68, 620), content(69, 690)).await;
