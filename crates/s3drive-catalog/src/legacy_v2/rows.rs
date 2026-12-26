@@ -6,7 +6,7 @@
 
 use rusqlite::Row;
 
-use crate::pool::model::{MAX_POOL_NAME_CHARS, validate_key, validate_member_id};
+use crate::federation::model::{MAX_POOL_NAME_CHARS, validate_key, validate_member_id};
 
 use super::{LEGACY_FORMAT_VERSION, LegacyError, cell, corrupt, opt_u64_of, u8_of, u32_of, u64_of};
 

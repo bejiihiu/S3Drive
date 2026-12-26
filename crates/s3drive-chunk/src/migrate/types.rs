@@ -209,13 +209,13 @@ pub enum MigrateError {
     Files(#[from] FilesError),
     /// A transaction/publish/recovery refusal.
     #[error(transparent)]
-    Txn(#[from] TxnError),
+    Txn(#[from] Box<TxnError>),
     /// A control-plane refusal.
     #[error(transparent)]
     Control(#[from] ControlError),
     /// The chunk core refused (policy, chunking, digests).
     #[error(transparent)]
-    Chunk(#[from] ChunkError),
+    Chunk(#[from] Box<ChunkError>),
     /// The piece writer refused at the file boundary.
     #[error(transparent)]
     Piece(#[from] PieceWriteError),
@@ -228,4 +228,16 @@ pub enum MigrateError {
     /// A member adapter refused a lock call.
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+impl From<TxnError> for MigrateError {
+    fn from(error: TxnError) -> Self {
+        Self::Txn(Box::new(error))
+    }
+}
+
+impl From<ChunkError> for MigrateError {
+    fn from(error: ChunkError) -> Self {
+        Self::Chunk(Box::new(error))
+    }
 }
