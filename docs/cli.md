@@ -14,7 +14,7 @@ same file serves the interactive commands.
 | Interactive installer wizard | `s3drive setup` runs the wizard from the `s3drive-installer` crate (install, reconfigure, repair, uninstall, unattended install). It is hidden from `s3drive --help` because setup is the thing a new user runs, and a copy of the exe named `installer.exe` reaches the same code |
 | Updating | `s3drive update check` / `s3drive update apply` from the `s3drive-updater` crate: exit 10 when a newer release exists |
 | Metrics | `s3drive metrics` prints this process's Prometheus scrape text; `--serve ADDR` exposes it as `/metrics`; `s3drive mount --metrics-listen ADDR` serves a live volume's counters from inside the mounting process. All need a build with the `metrics` feature - see [Reading metrics](#reading-metrics) |
-| Pool commands | `s3drive pool …` implemented and tested: the pool document, the pool catalog, and the verbs that move bytes between members - see [`s3drive pool`](#s3drive-pool) |
+| Pool commands | `s3drive pool …` implemented and tested on the chunk storage model: the pool document, the chunk catalog, and the verbs that move pieces between members - see [`s3drive pool`](#s3drive-pool) |
 
 Exit codes are part of the contract, because scripts and scheduled tasks
 branch on them:
@@ -31,8 +31,10 @@ branch on them:
 | `20` | a `pool` verb refused the pool document itself: it would not load, or a key in it is wrong — the message names the key |
 | `21` | a `pool` verb needed a member and the member did not answer |
 | `22` | a `pool` verb was refused for capacity: the pool would over-account, or cannot state a total at all |
-| `23` | `pool member remove` / `drain` / `detach` refused: the member still holds copies, so dropping it would drop the only record of where those bytes are |
-| `24` | `pool catalog restore` refused: the snapshot document and the journal it is checked against disagree — the local file's journal for `--from PATH`, or the control records in the bucket for a restore from the control area |
+| `23` | `pool member remove` / `drain` / `detach` refused: the member still holds pieces, so dropping it would drop the only record of where those bytes are |
+| `24` | `pool catalog restore` refused: the snapshot document and the journal it is checked against disagree — the control records in the bucket failed a MAC, an epoch or a digest check |
+| `25` | integrity: a manifest does not match the digest the catalog recorded, or a piece/EC check failed — what `pool verify`, `pool repair` and `pool migrate` report as unreadable rather than paper over |
+| `26` | a chunk-model refusal: a protection the declared failure domains cannot support, a control member without usable sealed credentials, a v2 catalog that needs `pool migrate` first, `pool gc` while the pool is mounted, or another precondition of the chunk verbs |
 
 `2` and `4` are deliberately different: a wrapper can tell "you typed it wrong"
 from "it ran and something failed". `setup` uses `0` for "everything done" and
@@ -44,12 +46,13 @@ for the same reason `3` is: "the probe ran and this endpoint cannot guard a
 write" is neither a successful run nor a broken one, and a script that sets up
 a read-only archive bucket branches on exactly that number.
 
-The pool block (`20`-`24`) extends the same idea one level down. A script
-driving a pool has to tell "the document is wrong" from "an endpoint is down"
-from "the pool is out of room" without parsing prose, and `1` cannot say all
-three. The numbers start at `20` so they cannot be confused with the
+The pool block (`20`-`26`) extends the same idea one level down. A script
+driving a pool has to tell "the document is wrong" from "an endpoint is
+down" from "the pool is out of room" from "the bytes disagree with their
+digests" without parsing prose, and `1` cannot say all four. The numbers
+start at `20` so they cannot be confused with the
 single-digit codes above, nothing else in the CLI reuses them, and a pool
-refusal that is not one of the five is still a plain `1`.
+refusal that is not one of the seven is still a plain `1`.
 
 ## Commands
 
@@ -72,7 +75,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive cache prefetch <path> [--mount NAME]` | Fetch a path's blocks into the cache before something reads them | needs the bucket and an unmounted volume; Ctrl+C stops it and keeps what was fetched |
 | `s3drive conflicts list [NAME] [--json]` | The writes that found somebody else's version: id, file, both copies, size, age | read-only, opens no engine; only parked records are open — see [Resolving conflicts](#resolving-conflicts) |
 | `s3drive conflicts resolve <NAME> <ID> --keep local\|remote` | Keep one side of a conflict and settle the file | needs the bucket and an unmounted volume; `local` re-uploads the copy under the revision the bucket reports, `remote` adopts it; the copies stay in the area |
-| `s3drive status [NAME] [--json]` | Config, service, cache and the state each mount left on disk: journal, staging, conflicts, cache shard, recovery | read-only, opens no engine; `--json` is a stable schema (`schema: 1`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
+| `s3drive status [NAME] [--json]` | Config, service, cache and the state each volume left on disk: journal, staging, conflicts, cache shard, recovery - and the pool's chunk numbers when the document has one | read-only, opens no engine; `--json` is a stable schema (`schema: 2`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
 | `s3drive doctor [--bundle DIR]` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line; `--bundle` also writes a support folder — see [Sending a report](faq.md#how-do-i-send-a-report) |
 | `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
@@ -81,12 +84,12 @@ overrides apply on top of the document, never instead of it).
 | `s3drive service start` / `s3drive service stop` | Start or stop the service through the SCM | |
 | `s3drive service status` | Query the service state | |
 | `s3drive service autostart enable\|disable\|status` | Control the per-user logon task | the logon task is the only mode that can mount a drive letter; session 0 has none |
-| `s3drive mount [NAME] [--all] [--sweep] [--no-recover] [--rebuild-index] [--metrics-listen ADDR [--allow-remote]]` | Bring a configured mount online | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `mount --all` is a launcher that runs one such process per enabled mount and supervises them (see [Several volumes at once](#several-volumes-at-once)); `--rebuild-index` imports what the index does not know yet before recovery (see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files)); `--metrics-listen` serves the live volume's `/metrics` from this process (see [Reading metrics](#reading-metrics)); needs the `winfsp-host` feature |
+| `s3drive mount [NAME] [--all] [--readonly] [--sweep] [--no-recover] [--rebuild-index] [--metrics-listen ADDR [--allow-remote]]` | Bring a configured volume online: a mount table, or the pool | `mount NAME` is a foreground process that owns the volume until it stops, and settles what an earlier crash left behind before the volume appears (see [Mounting a drive](#mounting-a-drive)); `--readonly` is a pool flag (see [Mounting the pool](#mounting-the-pool)); `mount --all` is a launcher that runs one such process per enabled volume and supervises them (see [Several volumes at once](#several-volumes-at-once)); `--rebuild-index` imports what the index does not know yet before recovery (see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files)); `--metrics-listen` serves the live volume's `/metrics` from this process (see [Reading metrics](#reading-metrics)); needs the `winfsp-host` feature |
 | `s3drive unmount [NAME] [--all]` | Take a mounted drive down | signals the mounting process and waits for the letter to disappear; `--all` does that for every configured mount, one line each; same feature requirement as `mount` |
 | `s3drive namespace rebuild [NAME] [--json]` | Walk the bucket and import what the index does not know yet | works without a mounted volume (it opens the index file directly); progress every 25 pages, Ctrl+C stops the walk and keeps what was imported (exit `4`); `--json` prints one document for a script — see [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
 | `s3drive namespace restore [NAME]` | Rebuild a managed tree from the catalog in the bucket | the recovery path when the local index is gone; writes into an empty index only and refuses a snapshot that disagrees with the per-entry records — see [Recovery after a reinstall](architecture/consistency-and-recovery.md#recovery-after-a-reinstall) |
 | `s3drive mounts` | What is mounted in this session: name, letter, `up` / `not mounted` / `broken`, and one line per configured mount | read-only, asks the per-mount stop event and the drive letter; no thread, no timer |
-| `s3drive pool <verb>` | The pool document and the pool catalog: one federated volume over several buckets | document edits, read-only reports and byte-moving verbs — see [`s3drive pool`](#s3drive-pool) |
+| `s3drive pool <verb>` | The pool document and the chunk catalog: one volume over one or more buckets, stored as immutable chunks | document edits, read-only reports, and the verbs that move and repair pieces - see [`s3drive pool`](#s3drive-pool) |
 | `s3drive service run` | The SCM entry point | not a user command; the SCM invokes it |
 
 ## Status and the engine state
@@ -151,7 +154,7 @@ s3drive status production --json
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "config": {
     "path": "C:\\ProgramData\\S3Drive\\config.toml",
     "state": "ok",
@@ -229,9 +232,26 @@ s3drive status production --json
         "newest_retry_age_seconds": null
       }
     }
-  ]
+  ],
+  "pool": null
 }
 ```
+
+`pool` is `null` when the document has no `[pool]` table, or the same
+report `s3drive pool status --json` prints (schema 3 inside it) when it
+does and the name asked for is the pool's. That report carries, beside
+the four capacity numbers: the chunk usage — logical, unique, stored data
+and parity, physical — the file/chunk/piece/generation counts, open
+transactions and piece intents (with the stale counts and the oldest
+age), GC candidates with an estimate and the age of the oldest, the
+allocation numbers under the default protection, the declared failure
+domains, the `[pool.chunks.rules]` table, and one line per member with
+its health, lifecycle and numbers. It also carries the pool's overall
+`state` (`healthy`, `degraded`, `not measured`) and the `reasons`: a
+member whose health is not `healthy`, or open work left untouched for
+longer than the recovery window. A catalog that cannot be read (schema
+v2, corrupt) is reported as a `problem` on the block and the command
+still exits 0 — `status` reports, `doctor` is the check that fails.
 
 Conventions that hold across the document:
 
@@ -264,6 +284,25 @@ with something worth knowing — and `1` when at least one check failed, with th
 same findings already printed. The summary line counts both:
 `9 checks, 1 failed, 0 warnings`.
 
+When the document has a `[pool]` table, ten pool checks run after the
+mount checks. They read what is on this machine — the document, the pool
+catalog and the control member's sealed key file; the one check that has
+to reach a bucket (the legacy journal probe) lists one page with a
+three-second budget and reports "not checked" when it cannot ask:
+
+| Check | PASS | WARN | FAIL |
+| --- | --- | --- | --- |
+| `pool catalog (<name>)` | the catalog is schema v3, with its file/chunk/piece counts | — | the catalog is v1 or v2 (the line names `s3drive pool migrate <name>`), newer than this build, unreadable, or missing where one was expected |
+| `pool registry (<name>)` | every member of the document has a catalog row | a member the catalog does not know yet (the next mount syncs it), or a catalog row the document dropped (it keeps counting in Used until it is drained and detached) | — |
+| `pool control key (<name>)` | the control member's sealed credentials decrypt, so the chain key can be derived | — | no usable sealed credentials, or the control member signs with the SDK chain (`use_installer_credentials = false`) — the line says how to seal them |
+| `pool control writes (<name>)` | the control member states `conditional_writes = "confirmed"` | — | anything else: the control plane writes heads and journal records with `If-Match`, and the pool refuses to mount without it |
+| `pool domains (<name>)` | the declared failure domains cover the default protection and every rule | a shortfall (the load-time refusal names the same thing) | — |
+| `pool journal (<name>)` | no open chunk transactions or piece intents | open work, with the stale count and the oldest age | — |
+| `pool gc (<name>)` | no GC candidates | candidates, with the estimate and whether the oldest is inside or past the grace | — |
+| `pool ledger (<name>)` | every member's `indexed_used` is the sum of its piece bytes | — | a member whose ledger disagrees with its piece rows: a write path that forgot its hook, not a rounding difference |
+| `pool refs (<name>)` | every live generation agrees with its refs, every ref with its chunk row | — | a local disagreement (the line points at `pool verify`) |
+| `pool legacy journal (<name>)` | no old `.s3drive/journal/` records in the control member's bucket | some are still there (harmless — the chunk control plane ignores them) | — |
+
 ### The support bundle
 
 `doctor --bundle DIR` writes everything above into a folder, for the case where
@@ -284,7 +323,8 @@ s3drive doctor --bundle C:\Users\me\Desktop\s3drive-report
 | `logs.txt` | this build logs to the Windows event log, never to a file, so the file says that instead of pretending to be empty |
 | `metrics.txt` | the metric surface of this process, or the sentence saying the build has no `metrics` feature |
 | `install-manifest.toml` / `install-manifest.txt` | what setup put on the machine, or that setup never ran here |
-| `bundle.json` | the list of the files above (`schema`, tool, version, names and sizes). It does not list itself |
+| `pool.json` | the pool's diagnosis on an allowlist of fields, when the document has a `[pool]` table: the pool summary and its state, the catalog's identity (path, schema, epoch, seq), the chunk usage and allocation numbers, the capacity block, one line per member with its health and numbers, the declared domains, the rules and the `[pool.chunks]` knobs. No endpoint, bucket, prefix, object key or sealed value has a field to land in; a document without a pool gets a file that says so |
+| `bundle.json` | the list of the files above (`schema: 2`, tool, version, names and sizes). It does not list itself |
 
 The folder is a directory, not an archive: Windows has no `tar`, and zipping is
 the recipient's one click. What it never contains: S3 keys, the DPAPI file or
@@ -441,15 +481,21 @@ name on them. A volume that came up on top of that would show sizes older
 than the bytes on disk, so `s3drive mount` clears the wreckage before the
 drive letter exists, in this order:
 
-1. the consistency pass settles the journal by policy — staged bytes are
+1. for a pool, its own journal first: the chunk recovery pass settles the
+   piece intents and chunk transactions an earlier process left behind,
+   and `--sweep` also clears stale chunk spool directories and uploads
+   nothing can resume. This pass never deletes a member's bytes; the
+   full matrix is on
+   [the chunk storage page](architecture/chunks.md#recovery-what-a-crash-settles);
+2. the consistency pass settles the fs journal by policy — staged bytes are
    resumed (and pinned) or discarded, a `committed` operation releases its
    local copy, a multipart upload past its grace is aborted;
-2. the orphan sweep counts what nothing claims — staging files no
+3. the orphan sweep counts what nothing claims — staging files no
    operation references, and uploads no operation owns;
-3. the engine's own scan finishes the puts the first pass handed back, so
+4. the engine's own scan finishes the puts the first pass handed back, so
    the size Windows shows is the size that was written.
 
-The mount prints one line per pass (see the sample above: the three lines
+The mount prints one line per pass (see the sample above: the lines
 after `settling` are exactly those steps — or a warning when recovery is
 off).
 
@@ -458,7 +504,7 @@ off).
 | (none) | settle the journal, count the leftovers, finish the interrupted writes |
 | `--sweep` | the same, and remove what the orphan sweep finds: staging files nothing references and multipart uploads nobody owns that are past their grace. Nothing that is still owed (dirty) or in use (pinned) is touched — the sweep re-reads the registry immediately before every delete |
 | `--no-recover` | mount on top of whatever is there, for diagnostics. Sizes can be older than the bytes on disk and staging keeps growing; the mount prints a warning saying so. Combines with nothing: `--no-recover --sweep` is a usage error |
-| `--rebuild-index` | walk the bucket and import what the index does not know yet, before the recovery passes and before the drive letter exists. Explicit by design: a large bucket makes a mount slow, and a pass that fails is a mount error (mount without the flag to start from the index as it is). Refused with `--all` — one pass belongs to one volume. See [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
+| `--rebuild-index` | walk the bucket and import what the index does not know yet, before the recovery passes and before the drive letter exists. Explicit by design: a large bucket makes a mount slow, and a pass that fails is a mount error (mount without the flag to start from the index as it is). Refused with `--all` — one pass belongs to one volume. On a pool the walk imports nothing (a pool's keys are the catalog's, not path-shaped): the pool's own pass is `s3drive pool rebuild-index`. See [Indexing a bucket that already has files](#indexing-a-bucket-that-already-has-files) |
 | `--metrics-listen ADDR` | serve this volume's live `/metrics` from the mounting process (needs a `metrics` build; loopback unless `--allow-remote`). Refused together with `--all`, whatever the mount count: a supervised run spawns children and none of them owns the endpoint; see [Reading metrics](#reading-metrics) |
 
 The bucket is optional throughout: everything except aborting remote
@@ -649,16 +695,16 @@ takes.
 
 ## s3drive pool
 
-One document holds at most one **pool**: a drive letter over several
-S3-compatible buckets, with a shared catalog that says which member holds
-the copy of each object's bytes. How that works inside is
-[the storage pool page](architecture/federation.md); this section is the
-command surface. Nothing here needs a mounted volume — the catalog is
-opened the way a mount opens it, and the member set comes from the
-document.
+One document holds at most one **pool**: a drive letter over one or more
+S3-compatible buckets, storing every file as immutable chunks placed
+across the members. How that works inside is the
+[chunk storage page](architecture/chunks.md); this section is the command
+surface. Nothing here needs a mounted volume — the catalog is opened the
+way a mount opens it, and the member set comes from the document.
 
 ```
 s3drive pool create <name> <id> --provider <kind> --endpoint <url> --bucket <b> [flags]
+s3drive pool migrate <name> [--dry-run] [--max-bytes B] [--resume]
 s3drive pool status [NAME] [--json] [--verbose]
 s3drive pool members [NAME] [--json]
 s3drive pool capacity [NAME] [--refresh] [--json]
@@ -667,38 +713,59 @@ s3drive pool member add <pool> <id> --provider ... --endpoint ... --bucket ... [
 s3drive pool member update <pool> <id> [flags]
 s3drive pool member remove <pool> <id>
 s3drive pool member probe <pool> [ID]
-s3drive pool member drain <pool> <id> [--max-bytes B] [--max-moves N] [--dry-run]
+s3drive pool member drain <pool> <id> [--max-bytes B] [--max-moves N] [--max-bandwidth R] [--max-concurrency N] [--dry-run]
 s3drive pool member detach <pool> <id>
+s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N] [--max-bandwidth R] [--max-concurrency N]
+s3drive pool repair <name> [--dry-run] [--chunk ID] [--max-bytes B] [--max-moves N] [--max-bandwidth R] [--max-concurrency N] [--json]
+s3drive pool verify <name> [--deep] [--sample N] [--chunk ID] [--member ID] [--json]
+s3drive pool gc <name> [--dry-run] [--grace HOURS] [--max-bytes B] [--json]
+s3drive pool snapshot create <pool> [--name NAME] [--file KEY ...]
+s3drive pool snapshot list <pool> [--json]
+s3drive pool snapshot show <pool> <id|name> [--json]
+s3drive pool snapshot delete <pool> <id|name>
+s3drive pool head <name?> <KEY> [--json]
+s3drive pool manifest <name?> <KEY> [--generation N] [--json]
 s3drive pool catalog snapshot <name> [--out PATH]
-s3drive pool catalog restore <name> [--from PATH | --from-bucket] [--into PATH] [--dry-run] [--force]
-s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N]
-s3drive pool repair <name> [--dry-run] [--object KEY] [--max-bytes B] [--max-moves N]
-s3drive pool verify <name> [--member ID] [--sample N | --full] [--deep] [--json]
-s3drive pool import <pool> <member> [--adopt] [--copy] [--policy P] [--dry-run] [--write-config]
+s3drive pool catalog restore <name> [--from-bucket] [--into PATH] [--dry-run] [--force]
+s3drive pool import <pool> <member> [--prefix P] [--remove-source] [--dry-run] [--json]
 s3drive pool rebuild-index <name>
 ```
 
-The verbs fall into three kinds, and the difference is the one that
+There is no `pool chunks` subtree: the storage is the pool, so its verbs
+live directly here.
+
+The verbs fall into four kinds, and the difference is the one that
 matters for a script or a careful operator:
 
 - **editing the document** — `create`, `member add|update|remove` and
   `member probe`. These change the `[pool]` table of the configuration
   file and nothing else. A running mount re-reads the file on its reload
   window (2 seconds) and applies the edit without a remount: a new member
-  starts taking writes, changed limits and rules apply to the next decision,
-  and a removed member the catalog still holds copies for is refused by the
-  running store (drain it first). If no mount is running, the edit simply
-  waits for the next `mount`.
-- **reading** — `status`, `members`, `capacity`, `analytics`,
-  `catalog snapshot`. These open the catalog read-side and print what it
-  holds. They touch no bucket, and one of them still writes to the
-  catalog: before `analytics` reads, it takes the pool's daily sample and
-  prunes the history window (its row below says exactly what).
-- **moving bytes** — `rebalance`, `repair`, `member drain`, `import
-  --copy`, and `catalog restore` when it reads the bucket (the default
-  when no `--from PATH` is given, see below). These are the verbs that
-  spend network and time; `catalog restore --from PATH` reads a local
-  file and asks no member.
+  starts taking pieces, changed limits and rules apply to the next
+  decision, and a removed member the catalog still holds pieces for is
+  refused by the running store (drain it first). If no mount is running,
+  the edit simply waits for the next `mount`.
+- **reading** — `status`, `members`, `capacity`, `analytics`, `head`,
+  `manifest`, `snapshot list/show`, `catalog snapshot`. These open the
+  catalog read-side and print what it holds. They touch no bucket, and
+  one of them still writes to the catalog: before `analytics` reads, it
+  takes the pool's daily sample and prunes the history window (its row
+  below says exactly what).
+- **moving and fixing bytes** — `rebalance`, `repair`, `member drain`,
+  `import`, and `catalog restore` (which reads the control plane from
+  the bucket). These are the verbs that spend network and time; every
+  one of them takes a byte budget (`--max-bytes`, human sizes: `50GiB`)
+  and most take an operation budget (`--max-moves`); a run stops when a
+  budget is spent and the next run continues.
+- **converting** — `migrate` turns a pre-chunk (v2) pool into the chunk
+  catalog; it is its own subsection below.
+
+Exit codes `20`-`26` are the pool's own (see the table at the top of this
+page); a refusal that is none of them is a plain `1`.
+
+`--max-bandwidth RATE` accepts `50MB/s`, `50MiB/s`, `50MB` (per second)
+or bytes per second (decimal MB is 10^6, MiB is 2^20); a value it cannot
+read is a usage error (exit 2), the same as any other malformed argument.
 
 ### Editing the document
 
@@ -708,32 +775,82 @@ names the key), the file is copied to `<config>.bak`, and the new text
 lands by rename — so a crash cannot leave half a document. The edit is
 confined to the `[pool]` region; comments and ordering around it survive.
 
-`pool create <name> <id>` writes the whole table with its first member;
-the remaining members arrive with `pool member add`, which is a dry run
-until `--write-config` is given: it validates, prints what it would write,
-and touches nothing. Keys are never command-line arguments — set
+`pool create <name> <id>` writes the whole table with its first member
+and creates the fresh v3 chunk catalog on the next mount. The chunk
+policy travels with it: `--chunk-size` (one of `4MiB`, `8MiB`, `16MiB`,
+`32MiB`, `64MiB` — 16 MiB by default), `--protection`
+(`single`/`mirror-2`/`ec-4-2`) and `--dedup` (`off`/`pool`). A protection
+the declared failure domains cannot support is refused at `20`, with the
+count it needs named. `--control-member` pins which member holds the
+control area; by default it is the first member.
+
+The remaining members arrive with `pool member add`, which is a dry run
+until `--write-config` is given: it validates, prints what it would
+write, and touches nothing. Keys are never command-line arguments — set
 `S3DRIVE_MEMBER_ACCESS_KEY` and `S3DRIVE_MEMBER_SECRET_KEY` and `member
 add` seals them into the member's own DPAPI file at `--write-config` time.
 
 | Verb | What it writes |
 | --- | --- |
-| `pool create` | the `[pool]` table with its first member |
+| `pool create` | the `[pool]` table (with `[pool.chunks]` when non-default) and its first member |
 | `pool member add --write-config` | one `[[pool.members]]` table, plus the member's sealed key file when keys were given |
-| `pool member update` | only the member fields whose flags were given |
-| `pool member remove <pool> <id>` | the member's table — refused with exit `23` while the catalog says the member still holds copies, because the document row is the only record of where those bytes are |
-| `pool member probe [ID]` | measures the member's endpoint (or every member's) and records `[pool.members.capabilities]`; a member that does not answer exits `21` and keeps the capabilities it had |
+| `pool member update` | only the member fields whose flags were given — including the member's failure domain and its `--conditional-delete` answer |
+| `pool member remove <pool> <id>` | the member's table — refused with exit `23` while the catalog says the member still holds pieces, because the document row is the only record of where those bytes are; drain and detach it first |
+| `pool member probe <pool> [ID]` | measures the member's endpoint (or every member's) the way `s3drive probe --write` measures a mount, records `[pool.members.capabilities]`, and writes the observed health into the catalog; a member that does not answer exits `21` and keeps the capabilities it had |
+
+Two capability axes are operator statements, not probe results, and they
+are stated on the member:
+
+- `--conditional-writes` — what the endpoint does with `If-Match` /
+  `If-None-Match` on a put. Pieces and the control plane are conditional
+  writes, so a member that has not confirmed them holds copies but takes
+  no new ones, and a control member without the confirmation refuses to
+  mount at all. `pool member probe` measures it.
+- `--conditional-delete` — what the endpoint does with `If-Match` on a
+  delete. The probe does not measure deletes (a separate axis), so this
+  one is the operator's statement: `confirmed` opt-in, `unavailable`,
+  or `unknown` (the default). GC and the mover delete pieces under the
+  etag the catalog recorded; a member whose answer is not `confirmed`
+  simply has its pieces deferred rather than deleted unconditionally.
+
+### Migrating a pre-chunk pool
+
+A pool created before chunks stored whole objects and kept a v2 catalog.
+This build refuses to open it and says so; the conversion is explicit:
+
+```console
+s3drive pool migrate <name> [--dry-run] [--max-bytes B] [--resume]
+```
+
+Preconditions, each refused with the remedy named (exit `26`): no live
+mount holding the pool lock, a document the new configuration accepts
+(`[pool.replication]` and `mode = "attach"` are removed keys — edit them
+first, exit `20`), the control member's sealed credentials present, and a
+catalog at v2 (a v1 file needs a v2 backup made with the 0.1.0 build
+first). The run reads every live object once, re-cuts it into chunks
+under the pool's protection, verifies, deletes the old copies, and
+renames the catalog — the whole story, the crash windows and the
+rollback, is on [the chunk storage page](architecture/chunks.md#migrating-a-v2-pool).
+Exit codes: `0` when the conversion completed or stopped on its
+`--max-bytes` budget, `25` when any file failed, `20`/`26` for the
+refusals above. `--dry-run` prints the objects, the bytes to read and
+write and the estimated pieces, and touches nothing.
 
 ### Reading the pool
 
-`s3drive pool status` is the pool's screen: member health and lifecycle,
-used and reserved per member (`--verbose`), the pool's four capacity
-numbers with the formula that produced them, journal rows still open, and
-how many objects hold fewer copies than their write promised. `s3drive
-status` prints the same pool block next to the mounts. Three rules hold on
-both screens, and they are the reason the output looks the way it does:
+`s3drive pool status` is the pool's screen: the chunk usage (logical,
+unique, stored data and parity, physical), the file/chunk/piece/generation
+counts, open transactions and piece intents with their stale counts, GC
+candidates, the allocation numbers under the default protection, the
+declared failure domains, the `[pool.chunks.rules]` table, and member
+health and numbers (`--verbose` adds a line per member). `s3drive status`
+prints the same pool block next to the mounts, with the pool's overall
+state (`healthy`, `degraded`, `not measured`) and the reasons. Three
+rules hold on both screens, and they are the reason the output looks the
+way it does:
 
 - a number that does not exist prints as words, never as a zero — "not
-  stated", "not measured", "no provider figure" are answers, and `0 B` is
+  stated", "not measured", "no catalog yet" are answers, and `0 B` is
   a measurement nobody took;
 - the used side is the larger of the pool's ledger and the provider's
   figure, and the line says which of the two it was;
@@ -741,103 +858,99 @@ both screens, and they are the reason the output looks the way it does:
   refuses is printed with the refusal on the capacity line and the command
   exits `0`. `pool capacity` is the command that exits `22`.
 
+`--json` prints the report on one versioned schema (`schema: 3`; the
+mount-side `status --json` is `schema: 2` and carries this report as its
+`pool` block).
+
 | Verb | Reads | Writes |
 | --- | --- | --- |
 | `pool status` | the document and the catalog | nothing |
 | `pool members` | the member set as the document and the catalog each have it | nothing |
-| `pool capacity` | the four numbers per member and for the pool; `--refresh` re-reads the *stored* provider figures — this build has no provider usage API wired in, so nothing is fetched, and the age of each figure says how old it is | nothing |
-| `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | today's sample — per member, the three figures a day is kept for (objects, logical bytes, physical bytes) — and nothing else; rows older than the 90-day retention window are pruned on the way in. Nothing runs on a timer: a mount samples nothing and prunes nothing, so history only exists where this command is run |
-| `pool catalog snapshot` | the whole catalog | one local snapshot document (default `snapshot-<seq>.json` next to the catalog) |
+| `pool capacity` | the four numbers per member and for the pool, plus the allocation numbers; `--refresh` re-reads the *stored* provider figures — this build has no provider usage API wired in, so nothing is fetched, and the age of each figure says how old it is | nothing |
+| `pool analytics` | usage history (`--days`, 30 by default) and the modelled cost of the prices stated in `[pool.members.cost]`; a member with no stated price contributes no number, never a zero | today's sample — per member, the figures a day is kept for (piece puts/gets/deletes, bytes, logical sample, files) — and nothing else; rows older than the 90-day retention window are pruned on the way in. Nothing runs on a timer: a mount samples nothing and prunes nothing, so history only exists where this command is run |
+| `pool head <name?> <KEY>` | the head record of one logical file: file reference, generation, manifest key and digest, head etag, state | nothing; `--json` for a script |
+| `pool manifest <name?> <KEY> [--generation N]` | the decoded manifest of the current (or the named) generation: the chunk table with sizes, digests and encodings; a manifest whose bytes do not match the catalog's recorded digest is an integrity refusal (`25`) | nothing |
+| `pool catalog snapshot <name>` | the whole catalog | one local snapshot envelope (default `snapshot-<seq>.json` next to the catalog) |
 
-`s3drive pool catalog restore <name>` rebuilds a catalog file from a
-snapshot document. With `--from PATH` it reads that local file; with
-`--from-bucket` — or with no source flag, the default — it reads the
-control area the pool's control member holds: the newest snapshot at
-`<reserved prefix>/snapshot.json`, then the signed control records above
-its watermark, verified under the chain key derived from the control
-member's sealed secret. The snapshot's format, epoch and watermark are
-checked against those records before anything is written, so a record
-that contradicts the snapshot refuses with exit `24`. The snapshot is
-restored into a fresh file, then each replayed record is settled row by
-row with the recovery pass's own decision table: bytes whose digest
-matches are adopted or committed, a record whose digest disagrees or
-whose copy is missing is refused (reported as `abandoned`, exit `1`), and
-a chain that does not verify — a wrong key, a rotated sealed secret, an
-edited or removed record — fails as a broken chain naming the record's
-seq before any file exists. A control member signed by the SDK chain has
-no sealed secret and writes no control records; the verb says that
-instead of deriving a key. The output names the replayed rows and their
-decisions; `--dry-run` runs every check and prints what would be restored
-and replayed without writing a file, a row or a member object.
+`s3drive pool head` and `pool manifest` take `<name> <KEY>` or just
+`<KEY>` when the document holds one pool.
 
-It writes a fresh file only — an existing catalog is refused without
-`--force`. With `--force` the new file is built beside the old one and
-swapped in only after the replay finishes; the old file is kept as
-`catalog.db.bak`.
+### Snapshots
 
-### Moving bytes
+`s3drive pool snapshot create <pool>` pins the current generation of
+every live file (or of the files named with `--file KEY`, repeatable)
+into a snapshot, optionally named with `--name`. A pin protects its
+chunks from garbage collection exactly like a live generation does.
+`snapshot list`, `snapshot show <id|name>` and `snapshot delete <id|name>`
+manage them; deleting a snapshot does not free anything by itself — the
+chunks become GC candidates and are swept after the grace period by the
+next `pool gc`.
 
-Three verbs move bytes over the network — `rebalance`, `repair` and
-`member drain` — and each takes a byte budget (`--max-bytes`, human
-sizes: `50GiB`) and an operation budget (`--max-moves`); a run stops when
-either is spent, and the next run continues. `pool import` touches the
-network too (its scan always, its bytes with `--copy`), but it takes no
-budget: it walks one member once.
+### Moving and fixing pieces
 
 | Verb | What it does | Writes |
 | --- | --- | --- |
-| `pool rebalance` | plans moves that even the pool out, prints the plan with a reason for every object it leaves alone, and runs the drops and the moves under a throttle; a drop deletes a redundant copy under its recorded etag after re-checking that the copies left behind still keep the copy count and failure domains the object promised, and spends `--max-moves` (a request), not `--max-bytes` | catalog rows and member objects; `--resume` continues the moves an earlier run left open in the journal instead of planning anew |
-| `pool repair` | finds the objects holding fewer copies than promised and replicates a missing copy from a verified one in a different failure domain, through the same mover a rebalance uses | the missing copy, and its catalog row; `--object KEY` narrows the run to one object |
-| `pool member drain` | moves every object off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the full content verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
-| `pool member detach` | lets an emptied, verified member go — refused with exit `23` while any location remains | the member's lifecycle state in the catalog |
-| `pool import` | takes an existing bucket into the pool's layout: scans the member, creates the catalog rows, binds each adopted key into the volume's index (`mounts/<pool>/index.db`) so it appears in `S:\` at its key's path, and reports every path two members both hold. Without `--copy` the bytes stay where they lie and are adopted in place; with `--copy` they move once | catalog rows, the volume's index, and the member's mode in the document — but only with `--write-config` |
+| `pool rebalance <name>` | plans moves that even the members' piece bytes out, prints the plan with a reason for every piece it leaves alone, and runs it under the throttle. Every move reads the source piece, verifies its checksum, writes it `CreateNew` at a destination the placement chooses with the chunk's other failure domains excluded, verifies, swaps the piece row, and only then deletes the source. Manifests, heads and revisions do not move, so a mounted volume notices nothing | catalog piece rows and member objects; `--resume` finishes the moves an earlier run left open in the journal instead of planning anew |
+| `pool repair <name>` | puts missing pieces back: a mirror copy from a verified sibling on a different domain, an EC shard reconstructed from any four verified shards and placed on a domain no surviving shard holds. Fewer than four readable shards is reported as an integrity failure (exit `25`). `--chunk ID` narrows the run to one chunk | the missing piece, and its catalog row |
+| `pool member drain <pool> <id>` | moves every piece off a member so it can be detached; the member's lifecycle moves to `draining` and stops at `verifying` — the plan, the moves and the verification happen here, the good-bye does not | catalog rows, member objects, and the member's lifecycle state |
+| `pool member detach <pool> <id>` | lets an emptied, verified member go — refused with exit `23` while any piece row remains | the member's lifecycle state in the catalog |
+| `pool gc <name>` | marks unreachable chunks (always) and sweeps them after the grace (unless `--dry-run`). The sweep takes the pool's exclusive lock, so a mounted pool refuses with exit `26`; a run under `--grace HOURS` overrides the configured grace for that run, `--max-bytes` bounds it. The same run sweeps orphaned manifests and heads on the control member | GC candidates, member objects, and the orphaned control records it confirms gone |
 
 `--dry-run` means the same thing on every verb that has it: the plan is
 computed and printed, and nothing is written — no catalog row, no member
-object, no journal row, no document edit. `pool import --dry-run` also
-names the conflicting paths (count and the first ten) before anything
-would be written, and asks no member for anything beyond a listing.
+object, no journal row, no document edit.
 
-`pool verify <name>` sits between the readers and the movers: it asks the
-members what they really hold and compares the answers with the catalog,
-reporting copies that are gone, copies that changed, calls that got no
-answer and keys the member holds that the catalog does not know. It writes
-nothing. Two knobs decide how much a pass may claim:
+`s3drive pool verify <name>` asks the members what they really hold and
+compares the answers with the catalog: manifests against their recorded
+digests, refs against chunk rows, pieces against their checksums, the
+ledger against the piece bytes. It writes nothing. Two knobs decide how
+much a pass may claim:
 
-- **scope** — a sampled pass (`--sample N`) is a spot check; the default
-  (`--full`) walks the member's whole bucket, including the keys the
-  catalog does not know;
-- **depth** — the default compares size and etag only, which says where a
-  copy is, not what it holds; `--deep` reads every copy whole and compares
-  it with the digest the catalog recorded. Copies the catalog holds no
-  digest for (a multipart object, an import) are reported as such rather
-  than counted as verified.
+- **scope** — `--sample N` is a spot check over a fixed-drawn sample; the
+  default walks everything the catalog knows. `--chunk ID` and
+  `--member ID` narrow the run further;
+- **depth** — the default compares what the members report; `--deep`
+  reads every chunk and shard whole, verifies its digest and, for EC,
+  exercises the reconstruction. That is the only depth that speaks about
+  content, and it is what an operator should run before trusting a
+  repair report.
 
-A member is **detach-ready** only when one pass was full *and* deep: a
-clean sample does not make a member empty, and size and etag are not the
-bytes. The member's report says whether a detach may rest on it — and
-`member drain` runs that same full, content pass itself at the end, when
-the member is empty, because its `detach` step rests on that verdict.
+Findings are integrity failures (exit `25`) when the catalog's recorded
+digest and the bytes disagree — the one answer that cannot be papered
+over — and plain report lines when a member simply did not answer.
 
-### The volume's index
+### Importing and rebuilding the index
 
-A pool mount lists its own index, `mounts/<pool>/index.db`, and a managed
-entry names its object by entry id; the catalog knows objects by key
-(`photos/a.jpg`). Two things bridge the gap without moving a byte:
+| Verb | What it does |
+| --- | --- |
+| `pool import <pool> <member>` | ingests the member's foreign whole objects into chunked pool files: list (skipping the pool's own prefixes), read, verify, cut into chunks, commit as `foreign/<member>/<original key>`. The source is kept unless `--remove-source` deletes it under its etag after the commit. Two members holding the same path both ingest under their own prefix; the later adoption into the mount index is first-wins and never overwrites. Idempotent: a key that already has a chunk file is skipped |
+| `pool rebuild-index <name>` | adopts the catalog's live files into the mount's index and refreshes their sizes and revisions. Local (no member is asked), idempotent, and it never replaces a path the index already binds to a different key — those are reported as conflicts. It writes only the volume's index |
 
-- `pool import` binds every key it adopts into that index as the pass commits
-  it. The report says how many of the keys the volume now lists, and why any
-  did not appear — a path already bound to another file, a name Windows
-  cannot represent, or a key under the managed service prefix. A dry run
-  writes neither the catalog nor the index, and says so.
-- `pool rebuild-index <name>` walks the catalog's live rows in bounded pages
-  and adopts what the index does not know yet: imported, attached, restored
-  or written from another host. It is local (no member is asked), idempotent
-  (a second run adopts nothing) and never replaces a path the index already
-  holds for a different key — those are reported as conflicts. Files written
-  through the mount are already indexed and are skipped as the pool's own
-  keys. It writes only the volume's index; the catalog and the members are
-  read, never changed.
+After a migration or a restore, `pool rebuild-index` is the step that
+makes the converted files visible at their paths.
+
+### Restoring the catalog from the control plane
+
+`s3drive pool catalog restore <name>` rebuilds a catalog file from what
+the control member holds: the newest signed snapshot envelope, then the
+MAC-chained journal records above its watermark, verified under the
+chain key derived from the control member's sealed secret. The
+snapshot's format, epoch and seq are checked against those records
+before anything is written, so a record that contradicts the snapshot
+refuses with exit `24`; a chain that fails stops at its seq. The restore
+cross-checks manifests, refs and pieces against the members before it
+writes, and a fresh file is built — an existing catalog needs `--force`,
+which keeps the old one as `catalog.db.bak`. `--dry-run` runs every
+check and writes nothing.
+
+The restore source is the bucket, always: `--from-bucket` says it out
+loud for a script, and `--from PATH` is refused (exit `26`) — a local
+snapshot envelope is a backup document, not a restore source, because
+the chunk restore replays the signed records the envelope cannot carry.
+
+After a restore on a new machine, the order is `pool catalog restore`,
+then `s3drive namespace restore <mount>` for the mount's tree, then
+`s3drive pool rebuild-index`.
 
 ### Mounting the pool
 
@@ -852,23 +965,24 @@ What is different from a mount table:
 
 - the volume is always managed (catalog-addressed) and its consistency is
   `exclusive` by default; `--readonly` asks for a read-only pool volume
-  and is refused when the document says `exclusive` — set `consistency =
-  "readonly"` under `[pool]` instead of overruling it on the command line;
-  `--sweep` is refused together with `--readonly` (removing leftovers is a
-  write), and so is `--rebuild-index` (a pool's object plane is its
-  catalog, not a key walk over one bucket);
-- a read-only pool mount is refused while the catalog holds unfinished
-  journal operations, because settling them is a write and a read-only
-  volume would show sizes no bytes back up;
+  for this process and is refused on a mount table (a mount states its own
+  `consistency`). A read-only pool takes no lock, settles nothing and is
+  refused while the catalog holds unfinished work — settling it is a write,
+  and a read-only volume would show sizes no bytes back up;
+- `--sweep` is refused together with `--readonly` (removing leftovers is a
+  write); on a writable pool it extends the startup passes to the chunk
+  spool and the stale chunk uploads;
 - the numbers Windows sees come from the pool's capacity view — the total
   is the claim the document's capacity mode states, free is the pool's
-  admission budget — not from a `volume_size` key, which a pool does not
-  have;
-- anything the pool refuses on the way up — an unreadable catalog, a
-  member whose sealed keys will not decrypt, a capacity mode that cannot
-  state a total — ends the mount with exit `4`, the same "ran and did not
-  reach its target" code the rest of the CLI uses.
-
+  admission budget under the default protection — not from a
+  `volume_size` key, which a pool does not have;
+- anything the pool refuses on the way up — a v2 catalog that needs
+  `pool migrate`, a control member without sealed credentials or without
+  confirmed conditional writes, a protection the declared domains cannot
+  support, an unreadable catalog — ends the mount with exit `4`, the same
+  "ran and did not reach its target" code the rest of the CLI uses;
+- the recovery order is the pool's journal first, then the filesystem's
+  (see [What a mount settles first](#what-a-mount-settles-first)).
 ## Reading metrics
 
 `metrics` prints this process's Prometheus scrape text and exits; nothing
