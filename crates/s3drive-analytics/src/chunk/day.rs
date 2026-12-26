@@ -7,10 +7,10 @@
 //!   bytes on it — and multiplies them by the operator's prices together with the
 //!   day's own traffic. It writes only its own three sample columns
 //!   (`physical_sampled`, `logical_bytes`, `files`) into `counters_daily`; the
-//!   store's traffic columns and the v2 `objects` column are never touched.
+//!   store's traffic columns are never touched.
 //! - **`chunk_history`** reads the stored sample and traffic back for the window
-//!   and prices it row by row, exactly like the old history. It sums
-//!   `counters_daily.files` (the chunk-side rollup counter), not the v2 `objects`.
+//!   and prices it row by row. It sums `counters_daily.files` (the chunk-side
+//!   rollup counter).
 //!
 //! A member with no stated price has no cost ([`CostModel::day`] answers `None`),
 //! never zero; the pool total is `None` as soon as any member has no price, and
@@ -180,9 +180,8 @@ pub fn chunk_rollup(
 
 /// The chunk model's history window, oldest day first.
 ///
-/// Reads `counters_daily` rows in `from..=to` the way the old [`crate::view`]
-/// does, except that the per-day count is `counters_daily.files` (the chunk
-/// rollup counter) rather than the v2 `objects` column. Days with no recorded
+/// Reads `counters_daily` rows in `from..=to`: the per-day count is
+/// `counters_daily.files` (the chunk rollup counter). Days with no recorded
 /// traffic are absent rather than zero: a gap is a day nobody wrote, and a row of
 /// zeroes would claim it was sampled.
 ///
@@ -361,7 +360,7 @@ fn traffic_of(row: &DailyCounterRow) -> Traffic {
     }
 }
 
-/// Record this rollup's sample for one member, leaving traffic and `objects` alone.
+/// Record this rollup's sample for one member, leaving traffic alone.
 fn store_sample(
     conn: &Connection,
     day: Day,

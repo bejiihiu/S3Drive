@@ -58,7 +58,7 @@ const REACHABLE_CTE: &str = "WITH reachable(id) AS (
 
 /// What the chunk catalog holds right now.
 ///
-/// These are the fields design §3.2 lists for the reworked `PoolAnalytics`, in
+/// These are the fields design §3.2 lists for the chunk analytics report, in
 /// that order. Every byte sum saturates at [`u64::MAX`] rather than wrapping;
 /// nothing is padded with an invented zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -242,9 +242,9 @@ pub fn chunk_open_transactions(conn: &Connection) -> Result<u64> {
 
 /// Map a catalog encoding spelling to the capacity crate's enum.
 ///
-/// The capacity crate and the catalog each own a `ChunkEncoding` until the
-/// manifest cutover; the wire names are the same, and a row that spells neither
-/// is a corrupt row, not a guess.
+/// The capacity crate re-exports the manifest's `ChunkEncoding`; the catalog's v3
+/// model owns its own enum with the same wire names. A row that spells neither is
+/// a corrupt row, not a guess.
 pub(super) fn parse_capacity_encoding(raw: &str, chunk_id: &str) -> Result<CapacityEncoding> {
     match raw {
         "raw" => Ok(CapacityEncoding::Raw),

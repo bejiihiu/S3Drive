@@ -32,9 +32,10 @@ pub enum FigureSource {
     /// A claim about what the pool may use, not a measurement, so it is a source
     /// of its own and adds only to itself.
     Configured,
-    /// Our catalog's logical record: Σ `objects.size` over live objects.
+    /// Our catalog's logical record: Σ `chunk_files.size` over live files.
     Catalog,
-    /// Our own accounting of the copies we wrote: Σ `locations.member_size`.
+    /// Our own accounting of the copies we wrote: piece bytes of the reachable
+    /// chunks (raw copies × size, EC six shards at the even-rounded shard size).
     Indexed,
     /// A provider's own figure for a bucket, measured by the provider.
     Reported,
@@ -106,7 +107,7 @@ impl Figure {
         Self::new(value, FigureSource::Configured, at_ms)
     }
 
-    /// Bytes we wrote, counted from `locations`.
+    /// Bytes the pool stores for its chunks, counted from piece rows.
     #[must_use]
     pub const fn indexed(value: u64, at_ms: u64) -> Self {
         Self::new(value, FigureSource::Indexed, at_ms)

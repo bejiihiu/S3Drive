@@ -10,7 +10,7 @@ use s3drive_pool::Currency;
 
 use crate::figure::FigureSource;
 
-/// Everything a rollup, a view or a prune may refuse.
+/// Everything a chunk rollup, a chunk view or a prune may refuse.
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyticsError {
     /// The database would not answer. The catalog's own connection problems land
