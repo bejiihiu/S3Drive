@@ -133,6 +133,37 @@ fn a_stated_profile_reaches_the_client_and_silences_the_note() {
 }
 
 #[test]
+fn a_stated_conditional_delete_reaches_the_client() {
+    use s3drive_storage::ConditionalWriteSupport;
+    let root = s3drive_testkit::TestDir::new("cli-cdel");
+    let mut config = document(&root);
+    let mount = config.mounts.get_mut("work").unwrap();
+    // a custom endpoint assumes nothing until the document states an answer
+    mount.endpoint = "https://minio.example.com".to_owned();
+    mount.capabilities.conditional_writes = CapabilityState::Confirmed;
+    let silent = mount.clone();
+
+    let store = open_store("work", &silent, &config).unwrap();
+    assert_eq!(store.conditional_delete(), ConditionalWriteSupport::Unknown);
+
+    let mut confirmed = silent.clone();
+    confirmed.capabilities.conditional_delete = CapabilityState::Confirmed;
+    let store = open_store("work", &confirmed, &config).unwrap();
+    assert_eq!(
+        store.conditional_delete(),
+        ConditionalWriteSupport::Confirmed
+    );
+
+    let mut unavailable = silent;
+    unavailable.capabilities.conditional_delete = CapabilityState::Unavailable;
+    let store = open_store("work", &unavailable, &config).unwrap();
+    assert_eq!(
+        store.conditional_delete(),
+        ConditionalWriteSupport::Unavailable
+    );
+}
+
+#[test]
 fn an_unconfirmed_profile_refuses_the_first_commit() {
     // the store is a real adapter over a bogus endpoint: the refusal has to
     // happen before any request, so nothing here is slow or flaky

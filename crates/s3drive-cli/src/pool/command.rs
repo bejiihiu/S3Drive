@@ -598,6 +598,12 @@ pub struct ProbeArgs {
     pub pool: String,
     /// Member to measure; every member of the document is measured otherwise.
     pub id: Option<String>,
+    /// Also run the write-side checks (a checksum round-trip, a two-part
+    /// multipart upload and a conditional delete): uploads and deletes about
+    /// 10 MiB under the member's prefix. Without it `conditional_delete` stays
+    /// unknown and the document keeps whatever answer it already carries.
+    #[arg(long)]
+    pub write: bool,
 }
 
 #[cfg(test)]
@@ -699,6 +705,25 @@ mod tests {
         match writing {
             PoolCommand::Member(MemberCommand::Add(args)) => assert!(args.write_config),
             other => panic!("expected member add, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn member_probe_asks_for_writes_opt_in() {
+        match pool(&["member", "probe", "prod"]) {
+            PoolCommand::Member(MemberCommand::Probe(args)) => {
+                assert_eq!(args.pool, "prod");
+                assert!(args.id.is_none());
+                assert!(!args.write, "write-side checks are opt-in");
+            }
+            other => panic!("expected probe, got {other:?}"),
+        }
+        match pool(&["member", "probe", "prod", "aws", "--write"]) {
+            PoolCommand::Member(MemberCommand::Probe(args)) => {
+                assert_eq!(args.id.as_deref(), Some("aws"));
+                assert!(args.write);
+            }
+            other => panic!("expected probe, got {other:?}"),
         }
     }
 

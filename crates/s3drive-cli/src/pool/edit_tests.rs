@@ -351,6 +351,7 @@ fn measured(request: &ProbeRequest) -> Result<ProbeReport, String> {
         prefix: request.prefix.clone(),
         conditional_writes: ProbeState::Confirmed,
         conditional_complete: ProbeState::Confirmed,
+        conditional_delete: ProbeState::Unknown,
         multipart: ProbeState::Confirmed,
         checksums: Vec::new(),
         path_style: true,
@@ -372,6 +373,7 @@ fn probe_records_what_a_member_answered() {
         &ProbeArgs {
             pool: "prod".to_owned(),
             id: Some("aws".to_owned()),
+            write: false,
         },
         &measured,
     )
@@ -387,6 +389,62 @@ fn probe_records_what_a_member_answered() {
         member.capabilities.conditional_writes,
         s3drive_config::CapabilityState::Confirmed
     );
+    // a read-only probe did not ask the delete question: nothing is claimed
+    assert_eq!(
+        member.capabilities.conditional_delete,
+        s3drive_config::CapabilityState::Unknown
+    );
+}
+
+/// A write probe records the measured conditional-delete answer; a read-only
+/// probe leaves whatever answer the document already carries alone.
+#[test]
+fn a_probe_records_conditional_delete_only_when_it_was_measured() {
+    let fixture = Fixture::new("probe-cdel");
+    let context = fixture.document(&pool_document());
+    let confirming_delete = |request: &ProbeRequest| {
+        let mut report = measured(request)?;
+        report.conditional_delete = ProbeState::Confirmed;
+        Ok(report)
+    };
+    let write_args = ProbeArgs {
+        pool: "prod".to_owned(),
+        id: Some("aws".to_owned()),
+        write: true,
+    };
+    let report = super::member::probe(&context, &write_args, &confirming_delete).unwrap();
+    assert!(
+        report.text.contains("conditional delete confirmed"),
+        "{}",
+        report.text
+    );
+    let document = s3drive_config::Config::from_toml_str(&fixture.text()).unwrap();
+    assert_eq!(
+        document.pool.unwrap().members[0]
+            .capabilities
+            .conditional_delete,
+        s3drive_config::CapabilityState::Confirmed
+    );
+
+    // the read-only probe (answer unknown) keeps the recorded confirmed state
+    let read_args = ProbeArgs {
+        pool: "prod".to_owned(),
+        id: Some("aws".to_owned()),
+        write: false,
+    };
+    let again = super::member::probe(&context, &read_args, &measured).unwrap();
+    assert!(
+        !again.text.contains("conditional delete"),
+        "an unasked question must not be printed as a result:\n{}",
+        again.text
+    );
+    let document = s3drive_config::Config::from_toml_str(&fixture.text()).unwrap();
+    assert_eq!(
+        document.pool.unwrap().members[0]
+            .capabilities
+            .conditional_delete,
+        s3drive_config::CapabilityState::Confirmed
+    );
 }
 
 /// A member that does not answer leaves the document alone and exits 21.
@@ -400,6 +458,7 @@ fn a_member_that_does_not_answer_is_exit_21() {
         &ProbeArgs {
             pool: "prod".to_owned(),
             id: None,
+            write: false,
         },
         &down,
     )
@@ -444,6 +503,7 @@ fn probe_restores_and_drops_a_members_health_in_the_catalog() {
     let args = ProbeArgs {
         pool: "prod".to_owned(),
         id: Some("aws".to_owned()),
+        write: false,
     };
 
     // a probe that answers brings it back

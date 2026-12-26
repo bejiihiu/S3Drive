@@ -39,9 +39,7 @@ pub fn profile(report: &ProbeReport) -> CapabilitiesConfig {
     CapabilitiesConfig {
         conditional_writes: state(report.conditional_writes),
         conditional_complete: state(report.conditional_complete),
-        // the probe does not measure conditional deletes (a separate axis from
-        // the put conditions); leave it to the document's own opt-in
-        conditional_delete: CapabilityState::Unknown,
+        conditional_delete: state(report.conditional_delete),
         multipart: state(report.multipart),
         checksums: report.checksums.clone(),
         addressing: if report.path_style {
@@ -239,7 +237,16 @@ fn line(check: &ProbeCheck) -> String {
 /// The sentence that decides whether the operator has a working volume.
 fn verdict(report: &ProbeReport) -> String {
     if report.confirms_writes() {
-        return "conditional writes are confirmed: the volume can save files.\n".to_owned();
+        let mut text = "conditional writes are confirmed: the volume can save files.\n".to_owned();
+        if report.conditional_delete != ProbeState::Confirmed {
+            text.push_str(&format!(
+                "conditional delete is {}: guarded deletes (garbage collection, piece moves, \
+                 releasing an exclusive lock) are refused until it is confirmed; re-run with \
+                 --write to measure it, or set `conditional_delete = \"confirmed\"` once proven.\n",
+                report.conditional_delete
+            ));
+        }
+        return text;
     }
     let (what, why) = match report.conditional_writes {
         ProbeState::Unavailable => (
@@ -358,6 +365,7 @@ mod tests {
             prefix: "workspace".to_owned(),
             conditional_writes: state,
             conditional_complete: state,
+            conditional_delete: state,
             multipart: ProbeState::Unknown,
             checksums: vec![ChecksumAlgorithm::Sha256],
             path_style: true,
@@ -379,10 +387,67 @@ mod tests {
         let profile = profile(&report(ProbeState::Confirmed));
         assert_eq!(profile.conditional_writes, CapabilityState::Confirmed);
         assert_eq!(profile.conditional_complete, CapabilityState::Confirmed);
+        assert_eq!(profile.conditional_delete, CapabilityState::Confirmed);
         assert_eq!(profile.multipart, CapabilityState::Unknown);
         assert_eq!(profile.checksums, vec![ChecksumAlgorithm::Sha256]);
         assert_eq!(profile.addressing, Addressing::Path);
         assert!(!profile.is_unproven());
+    }
+
+    #[test]
+    fn an_unanswered_conditional_delete_stays_unknown_in_the_document() {
+        // the read-only probe never asks the delete question: nothing claimed
+        let unasked = ProbeReport {
+            conditional_delete: ProbeState::Unknown,
+            ..report(ProbeState::Confirmed)
+        };
+        let unanswered = profile(&unasked);
+        assert_eq!(unanswered.conditional_delete, CapabilityState::Unknown);
+        // and `unknown` is left out of the rendered table by the config layer
+        let table = s3drive_config::render_capabilities_table("work", &unanswered).unwrap();
+        assert!(!table.contains("conditional_delete"), "{table}");
+
+        // an answer (either way) is written and reads back
+        let answered = ProbeReport {
+            conditional_delete: ProbeState::Unavailable,
+            ..report(ProbeState::Confirmed)
+        };
+        let answered_profile = profile(&answered);
+        assert_eq!(
+            answered_profile.conditional_delete,
+            CapabilityState::Unavailable
+        );
+        let table = s3drive_config::render_capabilities_table("work", &answered_profile).unwrap();
+        assert!(
+            table.contains("conditional_delete = \"unavailable\""),
+            "{table}"
+        );
+        let parsed: s3drive_config::MountConfig = toml::from_str(&format!(
+            "endpoint = \"https://s3.example.com\"\nbucket = \"b\"\n{}",
+            table.replacen("[mounts.work.capabilities]", "[capabilities]", 1)
+        ))
+        .unwrap();
+        assert_eq!(parsed.capabilities, answered_profile);
+    }
+
+    #[test]
+    fn writing_a_measured_conditional_delete_lands_in_the_config() {
+        let dir = scratch("delete");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[mounts.work]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\nnamespace = \"native\"\n",
+        )
+        .unwrap();
+        let profile = profile(&report(ProbeState::Confirmed));
+        apply(&path, "work", &profile).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("conditional_delete = \"confirmed\""),
+            "{written}"
+        );
+        let parsed = s3drive_config::Config::from_toml_str(&written).unwrap();
+        assert_eq!(parsed.mounts["work"].capabilities, profile);
     }
 
     #[test]
@@ -409,6 +474,31 @@ mod tests {
         let text = render("work", &ignored, &profile(&ignored));
         assert!(text.contains("refuse to save"), "{text}");
         assert!(text.contains("unconditional_commits"), "{text}");
+    }
+
+    #[test]
+    fn the_screen_says_when_conditional_delete_is_not_confirmed() {
+        let unasked = ProbeReport {
+            conditional_delete: ProbeState::Unknown,
+            ..report(ProbeState::Confirmed)
+        };
+        let text = render("work", &unasked, &profile(&unasked));
+        assert!(text.contains("can save files"), "{text}");
+        assert!(text.contains("conditional delete is unknown"), "{text}");
+        assert!(text.contains("--write"), "{text}");
+        assert!(
+            !text.contains("\nconditional_delete = "),
+            "the table must not claim what the probe did not measure:\n{text}"
+        );
+
+        // once measured, the note goes away and the table carries the answer
+        let measured = report(ProbeState::Confirmed);
+        let text = render("work", &measured, &profile(&measured));
+        assert!(
+            text.contains("conditional_delete = \"confirmed\""),
+            "{text}"
+        );
+        assert!(!text.contains("conditional delete is"), "{text}");
     }
 
     #[test]
