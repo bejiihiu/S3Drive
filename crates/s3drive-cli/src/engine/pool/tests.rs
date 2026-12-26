@@ -391,14 +391,57 @@ fn the_capacity_view_reports_allocation_numbers_not_raw_free() {
     assert_eq!(mirrored.assembly.capacity().total(), 1_000);
     assert_eq!(mirrored.assembly.capacity().free(), 600);
 
-    // ec-4-2 with only two declared domains promises nothing: allocation is 0,
-    // not a durability the pool cannot place
-    let short = Fixture::with_document(
-        document_with_chunks(Some(1_000), "protection = \"ec-4-2\"\n"),
-        MemberProfile::new("aws").domain("aws"),
-        MemberProfile::new("cold").domain("cold"),
+    // ec-4-2 with only two declared domains is refused before the store exists:
+    // the document asks for durability the pool cannot place
+    let short_document = document_with_chunks(Some(1_000), "protection = \"ec-4-2\"\n");
+    let dir = TestDir::new("cli-pool-chunk-short");
+    let layout = Layout::under(dir.path());
+    let mut short_adapters = FakeAdapters::new();
+    short_adapters.add(
+        "aws",
+        Arc::new(FakeMember::new(MemberProfile::new("aws").domain("aws"))) as Arc<dyn ObjectStore>,
     );
-    let view = short.assembly.capacity().view(NOW).unwrap();
+    short_adapters.add(
+        "cold",
+        Arc::new(FakeMember::new(MemberProfile::new("cold").domain("cold")))
+            as Arc<dyn ObjectStore>,
+    );
+    let refused = match super::open(
+        "bulk",
+        &short_document,
+        &Config::default(),
+        &layout,
+        NOW,
+        &short_adapters,
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("ec-4-2 over two declared domains must not assemble"),
+    };
+    assert!(
+        refused.contains("domain") && refused.contains("pool.chunks.protection"),
+        "the refusal names the key and the domains: {refused}"
+    );
+
+    // and the allocation arithmetic itself promises nothing for a protection
+    // the declared domains fall short of
+    let pool = document(Some(1_000)).to_pool().unwrap();
+    let catalog = Arc::new(std::sync::Mutex::new(
+        PoolCatalog::open_in_memory(
+            PoolMeta {
+                name: "bulk".to_owned(),
+                format_version: 3,
+            },
+            NOW,
+        )
+        .unwrap(),
+    ));
+    let capacity = Capacity::new(
+        catalog,
+        &pool,
+        super::limits_of(&short_document),
+        Protection::Ec42,
+    );
+    let view = capacity.view(NOW).unwrap();
     assert_eq!(view.protection, Protection::Ec42);
     assert_eq!(view.declared_domains, 2);
     assert_eq!(view.total_alloc, 0);

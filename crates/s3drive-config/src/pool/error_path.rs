@@ -9,7 +9,7 @@
 
 use s3drive_pool::{
     CapacityError, MemberSetError, MetadataError, PathError, PlacementError, PoolError,
-    ProtectionError, ReplicationError, RuleListError, Strategy,
+    ProtectionError, RuleListError, Strategy,
 };
 
 use super::PoolConfig;
@@ -21,7 +21,6 @@ pub(super) fn document_path(config: &PoolConfig, error: &PoolError) -> String {
         PoolError::Members(members) => members_path(members),
         PoolError::Capacity(capacity) => capacity_path(capacity),
         PoolError::Placement(placement) => placement_path(config, placement),
-        PoolError::Replication(replication) => replication_path(config, replication),
         PoolError::Metadata(metadata) => match metadata {
             MetadataError::ControlMemberMissing { .. }
             | MetadataError::ControlMemberCannotCoordinate { .. } => {
@@ -32,11 +31,12 @@ pub(super) fn document_path(config: &PoolConfig, error: &PoolError) -> String {
             | MetadataError::SnapshotsDisabled
             | MetadataError::SnapshotsWithoutInterval => "pool.metadata".to_owned(),
         },
-        // not reachable from the document (the reserved prefix is the pool
-        // crate's, not a key), kept so the match stays exhaustive
-        PoolError::ReservedPrefix { .. } | PoolError::ReplicationRuleReserved { .. } => {
-            "pool".to_owned()
-        }
+        // not reachable from the document (there is no replication section and
+        // the reserved prefix is the pool crate's, not a key), kept so the
+        // match stays exhaustive until the pool crate drops the old variants
+        PoolError::ReservedPrefix { .. }
+        | PoolError::ReplicationRuleReserved { .. }
+        | PoolError::Replication(_) => "pool".to_owned(),
         // a chunk key is derived from an id, never a document key; protection
         // refusals point at the chunk section key that caused them
         PoolError::ChunkKey(_) => "pool.chunks".to_owned(),
@@ -169,29 +169,4 @@ fn strategy_path(config: &PoolConfig, strategy: Strategy) -> String {
             || "pool.rules".to_owned(),
             |index| format!("pool.rules.{index}.strategy"),
         )
-}
-
-fn replication_path(config: &PoolConfig, error: &ReplicationError) -> String {
-    let rule = |path: &str| {
-        config
-            .replication
-            .rules
-            .iter()
-            .position(|rule| rule.path == path)
-            .map_or_else(
-                || "pool.replication.rules".to_owned(),
-                |index| format!("pool.replication.rules.{index}"),
-            )
-    };
-    match error {
-        ReplicationError::ZeroDefaultCopies
-        | ReplicationError::FailWithoutCopies
-        | ReplicationError::DefaultCopiesExceedDomains { .. } => "pool.replication".to_owned(),
-        ReplicationError::ZeroRuleCopies { path }
-        | ReplicationError::FailureDomainMissing { path }
-        | ReplicationError::RuleCopiesExceedDomains { path, .. } => rule(path),
-        ReplicationError::AmbiguousRule(_) | ReplicationError::InvalidPathPrefix { .. } => {
-            "pool.replication.rules".to_owned()
-        }
-    }
 }

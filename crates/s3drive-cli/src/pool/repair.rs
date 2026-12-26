@@ -28,7 +28,7 @@ use s3drive_catalog::pool::{
     piece_upsert,
 };
 use s3drive_core::{ByteRange, ObjectKey, ReadCondition, WriteCondition};
-use s3drive_pool::{MemberId, MemberMode};
+use s3drive_pool::MemberId;
 use s3drive_replication::ReplicationError;
 use s3drive_replication::pieces::{RepairTask, repair_tasks};
 use s3drive_storage::{DeleteRequest, GetRangeRequest, HeadRequest, PutRequest, StorageError};
@@ -267,12 +267,6 @@ async fn execute_task(
                 task.target
             ))
         })?;
-    if target_spec.mode == MemberMode::Attach {
-        return Err(fail(format!(
-            "member {} is in attach mode; repair only places pieces on managed or import members",
-            task.target
-        )));
-    }
     let shard = match chunk.encoding {
         ChunkEncoding::Raw => None,
         ChunkEncoding::Ec42 => Some(task.piece_index),

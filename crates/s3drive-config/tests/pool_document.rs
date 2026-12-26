@@ -14,10 +14,7 @@ use s3drive_config::{
     Addressing, CapabilityState, Config, ConsistencyMode, Micros, OnConflict, PoolConfig,
     UsageSource,
 };
-use s3drive_pool::{
-    CapacityMode as PoolCapacityMode, DomainScope, MemberId, MemberMode, OnReplicaFailure,
-    SpreadAxis, Strategy,
-};
+use s3drive_pool::{CapacityMode as PoolCapacityMode, MemberId, MemberMode, SpreadAxis, Strategy};
 
 /// A valid one-member pool. Every refusal test carries exactly one mistake on top
 /// of this, so the error it gets is that mistake.
@@ -101,15 +98,12 @@ allow_overcommit = false
 default = "balanced"
 spread = "capacity"
 
-[pool.replication]
-default_copies = 2
-failure_domain = "provider"
-on_replica_failure = "degrade"
+[pool.chunks]
+protection = "mirror-2"
 
-[[pool.replication.rules]]
-path = "important/"
-copies = 2
-failure_domain = "provider"
+[[pool.chunks.rules]]
+path = "media/"
+protection = "single"
 
 [pool.metadata]
 member = "aws-primary"
@@ -182,7 +176,7 @@ endpoint = "https://192.168.1.20:9000"
 region = "auto"
 bucket = "cold-store"
 prefix = "pool"
-mode = "attach"
+mode = "managed"
 weight = 1
 capacity_limit = "80GB"
 failure_domain = "named:cold"
@@ -212,7 +206,7 @@ fn the_whole_document_parses_and_becomes_a_pool() {
     assert_eq!(pool_config.consistency, ConsistencyMode::Exclusive);
     assert_eq!(pool_config.members.len(), 3);
     let minio = pool_config.member("lan-minio").unwrap();
-    assert_eq!(minio.mode, MemberMode::Attach);
+    assert_eq!(minio.mode, MemberMode::Managed);
     assert_eq!(minio.addressing, Addressing::Path);
     assert!(minio.allow_private_addresses);
     assert_eq!(minio.usage.source, UsageSource::MinioAdmin);
@@ -239,11 +233,23 @@ fn the_whole_document_parses_and_becomes_a_pool() {
     assert_eq!(pool.placement.default_strategy, Strategy::Balanced);
     assert_eq!(pool.placement.spread, SpreadAxis::Capacity);
     assert_eq!(pool.placement.rules.len(), 2);
-    assert_eq!(pool.replication.default_copies, 2);
-    assert_eq!(pool.replication.failure_domain, DomainScope::Provider);
     assert_eq!(
-        pool.replication.on_replica_failure,
-        OnReplicaFailure::Degrade
+        pool.protection.protection,
+        s3drive_pool::Protection::Mirror2
+    );
+    assert_eq!(pool.protection.rules.len(), 1);
+    assert_eq!(pool.protection.rules[0].path, "media/");
+    assert_eq!(
+        pool.protection.rules[0].protection,
+        s3drive_pool::Protection::Single
+    );
+    assert_eq!(
+        pool.resolve_protection(Some("media/clip.mp4")),
+        s3drive_pool::Protection::Single
+    );
+    assert_eq!(
+        pool.resolve_protection(Some("other/clip.mp4")),
+        s3drive_pool::Protection::Mirror2
     );
     assert_eq!(
         pool.metadata.control_member.as_str(),
@@ -263,7 +269,7 @@ fn the_whole_document_parses_and_becomes_a_pool() {
         "a member with no price states none"
     );
     assert_eq!(r2.capacity_limit, Some(2 * 1000u64.pow(4)));
-    // an attach member that cannot honour a condition holds data but takes none
+    // a member that cannot honour a condition holds data but takes no pieces
     let minio = pool
         .members
         .by_id(&MemberId::new("lan-minio").unwrap())
@@ -436,20 +442,34 @@ fn refused_duplicate_location() {
     assert_names(&message, "pool.members");
 }
 
-/// `default_copies` above the number of distinct failure domains.
+/// `[pool.replication]` and `[[pool.replication.rules]]` were removed with the
+/// whole-object model: the refusal has to name the key and the replacement.
 #[test]
-fn refused_default_copies_beyond_the_domains() {
+fn refused_removed_replication_section_names_the_replacement() {
     let message = refusal(&with_section("[pool.replication]\ndefault_copies = 2"));
     assert_names(&message, "pool.replication");
-}
+    assert_names(&message, "removed");
+    assert_names(&message, "[pool.chunks].protection");
+    assert_names(&message, "[[pool.chunks.rules]]");
+    assert_names(&message, "default_copies");
+    assert_names(&message, "mirror-2");
 
-/// `on_replica_failure = "fail"` with one copy: a knob that can never fire.
-#[test]
-fn refused_fail_without_copies() {
     let message = refusal(&with_section(
-        "[pool.replication]\ndefault_copies = 1\non_replica_failure = \"fail\"",
+        "[[pool.replication.rules]]\npath = \"important/\"\ncopies = 2",
     ));
     assert_names(&message, "pool.replication");
+    assert_names(&message, "pool.chunks");
+    assert_names(&message, "removed");
+}
+
+/// `mode = "attach"` is removed too, and the refusal says what to use instead.
+#[test]
+fn refused_attach_mode_names_the_replacement() {
+    let message = refusal(&with_member_key("mode = \"attach\""));
+    assert_names(&message, "attach");
+    assert_names(&message, "removed");
+    assert_names(&message, "mode = \"import\"");
+    assert_names(&message, "s3drive pool import");
 }
 
 /// Affinity without a target is a typo, and the message names the rule.
@@ -510,16 +530,6 @@ fn refused_rule_path_shapes() {
     }
 }
 
-/// Two copies with an unspecified domain is a coin flip.
-#[test]
-fn refused_rule_copies_without_a_domain() {
-    let message = refusal(&with_member(
-        "[[pool.replication.rules]]\npath = \"important/\"\ncopies = 2\n",
-    ));
-    assert_names(&message, "pool.replication.rules.0");
-    assert_names(&message, "failure");
-}
-
 /// `usage.source` that cannot report for its provider.
 #[test]
 fn refused_usage_source_for_the_wrong_provider() {
@@ -537,7 +547,7 @@ fn refused_usage_source_for_the_wrong_provider() {
 fn refused_import_mode_without_a_prefix() {
     let message = refusal(&MINIMAL.replace("capacity_limit = \"100GB\"", "mode = \"import\""));
     assert_names(&message, "pool.members.aws.mode");
-    assert_names(&message, "attach");
+    assert_names(&message, "prefix");
 
     // the same mode with a prefix is a real instruction
     let with_prefix = MINIMAL.replace(

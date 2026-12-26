@@ -271,8 +271,8 @@ namespace = \"native\"
             volume_size: None,
             capacity: Default::default(),
             placement: Default::default(),
-            replication: Default::default(),
             chunks: Default::default(),
+            removed_replication: (),
             metadata: MetadataSection {
                 member: control,
                 journal: true,

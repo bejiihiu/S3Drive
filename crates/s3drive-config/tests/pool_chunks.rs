@@ -346,18 +346,24 @@ protection = "single""#,
 }
 
 #[test]
-fn old_documents_with_replication_and_attach_still_load() {
-    let text = with_section(
-        r#"[pool.replication]
-default_copies = 1"#,
-    )
-    .replace("mode = \"managed\"", "")
-    .replace(
+fn removed_replication_and_attach_are_refused_with_hints() {
+    let replication = refusal(&with_section("[pool.replication]\ndefault_copies = 1"));
+    assert_names(&replication, "pool.replication");
+    assert_names(&replication, "removed");
+    assert_names(&replication, "[pool.chunks].protection");
+
+    let rules = refusal(&with_section(
+        "[[pool.replication.rules]]\npath = \"important/\"\ncopies = 2",
+    ));
+    assert_names(&rules, "pool.replication");
+    assert_names(&rules, "removed");
+
+    let attach = refusal(&BASE.replace(
         "capacity_limit = \"100GB\"",
         "capacity_limit = \"100GB\"\nmode = \"attach\"\nprefix = \"legacy\"",
-    );
-    let config = Config::from_toml_str(&text).unwrap();
-    let pool = config.pool.as_ref().unwrap();
-    assert_eq!(pool.replication.default_copies, 1);
-    assert_eq!(pool.chunks, ChunksSection::default());
+    ));
+    assert_names(&attach, "attach");
+    assert_names(&attach, "removed");
+    assert_names(&attach, "mode = \"import\"");
+    assert_names(&attach, "s3drive pool import");
 }

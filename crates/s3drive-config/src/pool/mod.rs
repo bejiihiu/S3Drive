@@ -38,14 +38,10 @@ mod member;
 mod sections;
 
 pub use member::{CostSection, MAX_PRICE_MICROS, Micros, PoolMember, UsageSection, UsageSource};
-pub use sections::{
-    CapacitySection, MetadataSection, PlacementRuleSection, PlacementSection,
-    ReplicationRuleSection, ReplicationSection,
-};
+pub use sections::{CapacitySection, MetadataSection, PlacementRuleSection, PlacementSection};
 
 use s3drive_pool::{
-    CapacityMode, CapacityPolicy, MemberSet, PlacementPolicy, Pool, PoolId, ReplicationPolicy,
-    ReplicationRule, validate_rule_paths,
+    CapacityMode, CapacityPolicy, MemberSet, PlacementPolicy, Pool, PoolId, validate_rule_paths,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,8 +100,6 @@ pub struct PoolConfig {
     pub capacity: CapacitySection,
     #[serde(default)]
     pub placement: PlacementSection,
-    #[serde(default)]
-    pub replication: ReplicationSection,
     /// the chunk storage policy; permanent, defaults apply when absent.
     #[serde(default)]
     pub chunks: ChunksSection,
@@ -116,6 +110,28 @@ pub struct PoolConfig {
     pub rules: Vec<PlacementRuleSection>,
     #[serde(default)]
     pub members: Vec<PoolMember>,
+    /// The removed `[pool.replication]` table exists only so its refusal names
+    /// the replacement: the parser always fails on it and a loaded document
+    /// never carries it.
+    #[serde(
+        rename = "replication",
+        default,
+        skip_serializing,
+        deserialize_with = "refuse_removed_replication"
+    )]
+    pub removed_replication: (),
+}
+
+fn refuse_removed_replication<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _: serde::de::IgnoredAny = Deserialize::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "`[pool.replication]` / `[[pool.replication.rules]]` is removed: protection is \
+         `[pool.chunks].protection` / `[[pool.chunks.rules]]`; `default_copies` maps to \
+         `protection` (for example `default_copies = 2` becomes `protection = \"mirror-2\"`)",
+    ))
 }
 
 impl PoolConfig {
@@ -176,8 +192,8 @@ impl PoolConfig {
             return Err(ConfigError::invalid(
                 "pool.namespace",
                 "a pool is catalog-addressed, so `namespace` is not a setting: `native` would \
-                 promise that the path is the key, and placement, moves and replication all break \
-                 that promise. Remove the key",
+                 promise that the path is the key, and placement, moves and chunk protection all \
+                 break that promise. Remove the key",
             ));
         }
         if self.volume_size.is_some() {
@@ -242,9 +258,6 @@ impl PoolConfig {
         for (index, rule) in self.rules.iter().enumerate() {
             check_rule_path(&rule.path, format!("pool.rules.{index}.path"))?;
         }
-        for (index, rule) in self.replication.rules.iter().enumerate() {
-            check_rule_path(&rule.path, format!("pool.replication.rules.{index}.path"))?;
-        }
         let pool = self.to_pool()?;
         self.chunks.validate(&pool.members)?;
         Ok(())
@@ -279,27 +292,11 @@ impl PoolConfig {
             limit: self.capacity.limit.map(ByteSize::as_bytes),
             allow_overcommit: self.capacity.allow_overcommit,
         };
-        let replication = ReplicationPolicy {
-            default_copies: self.replication.default_copies,
-            failure_domain: self.replication.failure_domain,
-            on_replica_failure: self.replication.on_replica_failure,
-            rules: self
-                .replication
-                .rules
-                .iter()
-                .map(|rule| ReplicationRule {
-                    path: rule.path.clone(),
-                    copies: rule.copies,
-                    failure_domain: rule.failure_domain,
-                })
-                .collect(),
-        };
         let protection = self.chunks.protection_policy();
         let mut pool =
             Pool::new(id, members, metadata).map_err(|error| document_error(self, &error))?;
         pool.capacity = capacity;
         pool.placement = placement;
-        pool.replication = replication;
         pool.protection = protection;
         pool.validate()
             .map_err(|error| document_error(self, &error))?;

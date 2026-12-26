@@ -154,9 +154,9 @@ impl CacheConfig {
 
 /// The whole configuration document.
 ///
-/// `[pool]` is one federated volume: the members, the placement and replication
-/// policy and the control member, described once. It is optional, so every
-/// document written before the pool existed still loads unchanged, and it is a
+/// `[pool]` is one pooled volume: the members, the placement and chunk
+/// protection policy and the control member, described once. It is optional, so
+/// every document written before the pool existed still loads unchanged, and it is a
 /// single table rather than a map because one machine mounts one pool today --
 /// see [`crate::pool`] for what several would change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

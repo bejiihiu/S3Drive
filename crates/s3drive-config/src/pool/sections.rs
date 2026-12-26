@@ -1,4 +1,4 @@
-//! The `[pool.<section>]` tables: capacity, placement, replication, metadata.
+//! The `[pool.<section>]` tables: capacity, placement, metadata.
 //!
 //! Each one mirrors a type in `s3drive-pool` closely enough that the conversion
 //! is a field-by-field move, plus the document-only parts: byte sizes as written
@@ -6,8 +6,7 @@
 //! silently dropped.
 
 use s3drive_pool::{
-    DEFAULT_SNAPSHOT_EVERY_OPS, DomainScope, MemberId, MetadataPolicy, OnReplicaFailure, PathRule,
-    SpreadAxis, Strategy,
+    DEFAULT_SNAPSHOT_EVERY_OPS, MemberId, MetadataPolicy, PathRule, SpreadAxis, Strategy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +15,6 @@ use crate::error::ConfigError;
 
 fn default_true() -> bool {
     true
-}
-
-fn default_copies() -> u8 {
-    1
 }
 
 fn default_snapshot_every() -> u32 {
@@ -105,46 +100,6 @@ impl PlacementRuleSection {
             member,
         })
     }
-}
-
-/// `[pool.replication]`: how many copies a path keeps and what a failed replica
-/// does to the write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReplicationSection {
-    #[serde(default = "default_copies")]
-    pub default_copies: u8,
-    #[serde(default)]
-    pub failure_domain: DomainScope,
-    #[serde(default)]
-    pub on_replica_failure: OnReplicaFailure,
-    #[serde(default)]
-    pub rules: Vec<ReplicationRuleSection>,
-}
-
-impl Default for ReplicationSection {
-    fn default() -> Self {
-        let policy = s3drive_pool::ReplicationPolicy::default();
-        Self {
-            default_copies: policy.default_copies,
-            failure_domain: policy.failure_domain,
-            on_replica_failure: policy.on_replica_failure,
-            rules: Vec::new(),
-        }
-    }
-}
-
-/// `[[pool.replication.rules]]`: one directory's copy policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReplicationRuleSection {
-    /// normalized pool-relative prefix, e.g. `important/`.
-    pub path: String,
-    pub copies: u8,
-    /// required once `copies > 1`: two copies with an unspecified domain is a
-    /// coin flip.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_domain: Option<DomainScope>,
 }
 
 /// `[pool.metadata]`: which member holds the control area, and what is written
