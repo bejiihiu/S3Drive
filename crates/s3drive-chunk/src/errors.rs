@@ -117,6 +117,40 @@ pub enum ChunkError {
     /// Member adapter refusal.
     #[error(transparent)]
     Storage(#[from] StorageError),
+
+    /// No copy answered with usable bytes: every candidate was unreachable,
+    /// refused the request, or came back short/long/broken at the transport
+    /// level, and no integrity mismatch was seen (otherwise `Integrity`).
+    #[error("no usable copy of {what}: {reason}")]
+    Unavailable {
+        /// What was being read (chunk, block or range).
+        what: String,
+        /// Short summary of why the attempts failed.
+        reason: String,
+    },
+
+    /// Fewer pieces still hold bytes than the read quorum needs: one for a raw
+    /// chunk, four shards for ec-4-2. No member coming back can rebuild it.
+    #[error("chunk {chunk} is unrecoverable: {available} pieces available, {needed} needed")]
+    Unrecoverable {
+        /// Chunk id, 64 lowercase hex characters.
+        chunk: String,
+        /// Pieces that still hold bytes (present, unverified or stale).
+        available: u8,
+        /// Pieces the read quorum needs.
+        needed: u8,
+    },
+
+    /// The requested range lies outside the chunk (offset past its size).
+    #[error("range offset {offset} length {len} is outside a {size}-byte chunk")]
+    InvalidRange {
+        /// Requested start offset.
+        offset: u64,
+        /// Requested length.
+        len: u64,
+        /// Chunk size in bytes.
+        size: u64,
+    },
 }
 
 impl ChunkError {

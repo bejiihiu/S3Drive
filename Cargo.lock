@@ -2805,6 +2805,7 @@ dependencies = [
  "s3drive-manifest",
  "s3drive-placement",
  "s3drive-pool",
+ "s3drive-replication",
  "s3drive-storage",
  "s3drive-testkit",
  "s3drive-transaction",

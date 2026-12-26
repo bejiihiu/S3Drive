@@ -22,6 +22,7 @@ s3drive-erasure = { path = "../s3drive-erasure" }
 s3drive-fleet = { path = "../s3drive-fleet" }
 s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-pool = { path = "../s3drive-pool" }
+s3drive-replication = { path = "../s3drive-replication" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-transaction = { path = "../s3drive-transaction" }
 sha2 = { workspace = true }
