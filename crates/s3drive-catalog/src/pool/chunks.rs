@@ -50,7 +50,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::model::{
     Checksum, ChunkEncoding, ChunkId, ChunkRow, MAX_CHUNK_BYTES, PieceRole, PieceRow, PieceState,
 };
-use crate::pool::ledger::LedgerError;
 use crate::pool::{CatalogError, Result as CatalogResult};
 
 /// Everything a chunk or piece statement can refuse on top of the catalog's own
@@ -60,10 +59,6 @@ pub enum ChunksError {
     /// The catalog itself refused: sqlite trouble, a bad key, a broken row.
     #[error(transparent)]
     Catalog(#[from] CatalogError),
-    /// The ledger refused to move `capacity.indexed_used`: a delta that would
-    /// take it below zero or a member the catalog does not hold.
-    #[error(transparent)]
-    Ledger(#[from] LedgerError),
     /// The chunk the statement is about has no `chunks` row.
     #[error("chunk {0} is not in the catalog")]
     ChunkNotFound(ChunkId),
@@ -160,7 +155,6 @@ impl ChunksError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Catalog(error) => error.is_transient(),
-            Self::Ledger(error) => error.is_transient(),
             _ => false,
         }
     }

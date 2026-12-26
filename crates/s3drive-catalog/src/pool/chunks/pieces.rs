@@ -45,9 +45,8 @@ pub fn pieces_of_chunk(conn: &Connection, id: &ChunkId) -> CatalogResult<Vec<Pie
 ///
 /// # Errors
 ///
-/// as above, plus [`ChunksError::Ledger`] when the ledger refuses the delta and
-/// [`ChunksError::Catalog`] for sqlite failures or a key the catalog cannot
-/// hold.
+/// as above, plus [`ChunksError::Catalog`] when the ledger refuses the delta, a
+/// sqlite failure or a key the catalog cannot hold.
 pub fn piece_upsert(
     tx: &mut Transaction<'_>,
     piece: NewPiece,
@@ -237,7 +236,7 @@ pub fn piece_mark_state(
 /// # Errors
 ///
 /// [`ChunksError::InvalidPiece`] for an index above 5 or a bad member id,
-/// [`ChunksError::Ledger`] when the ledger refuses the delta, and
+/// [`ChunksError::Catalog`] when the ledger refuses the delta, and
 /// [`ChunksError::Catalog`] for sqlite failures.
 pub fn piece_delete_confirmed(
     tx: &mut Transaction<'_>,

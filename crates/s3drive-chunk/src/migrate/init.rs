@@ -5,14 +5,15 @@
 //! Nothing here writes to `catalog.db`; it is only ever opened read-only by
 //! the legacy reader, and the first and only thing that happens to it is the
 //! rename that retires it. `catalog.v3.db` is a fresh schema v3 database:
-//! - `format_version` moves from the fresh default to 3 in the same
-//!   transaction that copies the members — that stamp is also the "seeded"
-//!   marker, so a crash before the commit leaves a v3 file that reseeds
-//!   cleanly;
+//! - `format_version` is already 3 from `PoolCatalog::open`; the same
+//!   transaction that copies the members also stamps `membership_epoch` and
+//!   `updated_at_ms`, and the member rows themselves are the "seeded" marker, so
+//!   a crash before the commit leaves an empty v3 file that reseeds cleanly;
 //! - members are copied verbatim (mode managed/import only);
 //! - `capacity` keeps the provider's `reported_*` numbers and `reserve_floor`,
 //!   while `indexed_used` starts at 0 (v3 counts piece rows);
-//! - `counters_daily` keeps its traffic and rollup samples with `files = 0`;
+//! - `counters_daily` keeps its traffic and rollup samples with `files = 0`
+//!   (the v2 `objects` column has no v3 home);
 //! - `placement_counters` starts at zero rows per member (`pieces = 0`);
 //! - the new epoch uuid and empty chunk tables come from `PoolCatalog::open`.
 
@@ -33,7 +34,8 @@ use super::MigrateError;
 pub(super) const MIGRATE_FORMAT_VERSION: u32 = 3;
 
 /// Open the v3 catalog, creating it when it is not there. Answers whether the
-/// seeded rows still have to be written (`format_version` not yet 3).
+/// seeded rows still have to be written (an existing catalog with no member
+/// rows was opened but never populated).
 pub(super) fn open_or_create(
     v3_path: &Path,
     pool_name: &str,
