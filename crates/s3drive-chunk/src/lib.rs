@@ -1,0 +1,54 @@
+//! Chunk engine primitives: policy, chunking, digests and copy-on-write
+//! generation planning.
+//!
+//! This crate is the pure core of `s3drive-chunk` (the pool's only
+//! `ObjectStore`, design §3.1/§5). It owns:
+//!
+//! - the policy: chunk size profile, protection by logical path (longest
+//!   prefix), dedup switch and resource limits ([`ChunkPolicy`]);
+//! - chunk geometry: how a file splits into fixed-size chunks, including the
+//!   zero-byte shape and the streaming splitter ([`plan_chunks`],
+//!   [`ChunkSplitter`]);
+//! - digests: per-chunk SHA-256 (wire form [`s3drive_core::Checksum`]), per
+//!   1 MiB block digests, the `blocks_digest` anchor and the shard digests of
+//!   an EC 4+2 chunk;
+//! - copy-on-write planning: which chunks of a new generation reuse the base
+//!   generation's ids, which are new, and how dedup ids are derived
+//!   ([`plan_generation`]).
+//!
+//! Everything here is synchronous, pure and allocation-bounded: no bucket, no
+//! catalog, no clock. The manifest vocabulary ([`ChunkId`], [`FileRef`],
+//! [`Protection`], [`ChunkEncoding`], [`Digest32`], [`Manifest`],
+//! [`ManifestChunk`], ...) is re-exported from `s3drive-manifest` and is the
+//! only dictionary this crate speaks.
+//!
+//! The capacity and config crates still carry local copies of `Protection` /
+//! `ChunkEncoding` until the cutover; the adapters in [`policy`] translate
+//! between them instead of editing those crates.
+
+#![warn(missing_docs)]
+
+pub mod chunking;
+pub mod errors;
+pub mod policy;
+
+pub use chunking::{
+    ChunkPlan, ChunkSpan, ChunkSpans, ChunkSplitter, plan_chunks, split_bytes, split_slice,
+};
+pub use errors::ChunkError;
+pub use policy::{
+    ChunkPolicy, ChunkRule, DEFAULT_BLOCK_CACHE_BYTES, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_READ_CONCURRENCY, DEFAULT_WRITE_CONCURRENCY,
+    MAX_BLOCK_CACHE_BYTES, MAX_MANIFEST_BYTES, MAX_READ_CONCURRENCY, MAX_RULE_PATH_LEN,
+    MAX_WRITE_CONCURRENCY, MIN_MANIFEST_BYTES, encoding_from_capacity, encoding_to_capacity,
+    normalize_rule_path, protection_from_capacity, protection_from_config, protection_to_capacity,
+    validate_rule_path,
+};
+
+// The manifest contract is the one vocabulary: ids, digests, protections and
+// the bounds every chunk has to respect are defined there and only there.
+pub use s3drive_manifest::{
+    ALLOWED_CHUNK_SIZES, BLOCK_SIZE, ChunkEncoding, ChunkId, DIGEST_ALG_SHA256, Digest32, FileRef,
+    MAX_CHUNK_SIZE, MAX_CHUNKS_PER_FILE, Manifest, ManifestChunk, ManifestError, Protection,
+    blocks_digest_anchor,
+};

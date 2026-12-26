@@ -1,0 +1,24 @@
+[package]
+name = "s3drive-chunk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chunk engine primitives: policy, chunking, digests and copy-on-write generation planning"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+s3drive-capacity = { path = "../s3drive-capacity" }
+s3drive-config = { path = "../s3drive-config" }
+s3drive-core = { path = "../s3drive-core" }
+s3drive-erasure = { path = "../s3drive-erasure" }
+s3drive-manifest = { path = "../s3drive-manifest" }
+s3drive-storage = { path = "../s3drive-storage" }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
