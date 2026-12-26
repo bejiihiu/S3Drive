@@ -12,6 +12,7 @@ use s3drive_storage::{ObjectStore, StorageError};
 
 use super::super::throttle::ThrottleError;
 use super::super::{CallObserver, CallOutcome};
+use crate::piece::PieceMemberFacts;
 
 /// The default read window, which is also the largest object this build moves
 /// through one put.
@@ -372,6 +373,79 @@ pub enum MoveError {
     /// The catalog's blocking task did not finish.
     #[error("the catalog task did not finish: {0}")]
     Task(String),
+    /// The chunk catalog's piece journal refused a row write.
+    #[error(transparent)]
+    PieceJournal(#[from] s3drive_catalog::pool::journal::JournalError),
+    /// The chunk catalog refused a piece statement.
+    #[error(transparent)]
+    Chunks(#[from] s3drive_catalog::pool::ChunksError),
+    /// The source piece row records no etag, so the source delete could not be
+    /// guarded with `If-Match`; an unconditional delete is never done.
+    #[error(
+        "the source piece of chunk {chunk} (index {piece_index}) on member {member} has no \
+         recorded etag, so its delete cannot be guarded"
+    )]
+    SourceEtagMissing {
+        /// the chunk.
+        chunk: String,
+        /// the piece index.
+        piece_index: u8,
+        /// the member holding the piece.
+        member: String,
+    },
+    /// The destination member is in a failure domain another live piece of the
+    /// same chunk already occupies (mirror-2 / ec-4-2 guard).
+    #[error(
+        "chunk {chunk} cannot put a piece on member {member}: its failure domain {domain} \
+         already holds another live piece of the chunk"
+    )]
+    ChunkDomainConflict {
+        /// the chunk.
+        chunk: String,
+        /// the destination member.
+        member: String,
+        /// the domain that collided.
+        domain: String,
+    },
+    /// The domain guard could not be proven because a member's failure domain is
+    /// unknown to the context.
+    #[error(
+        "chunk {chunk} needs a failure-domain check, but the domain of member {member} is \
+         not known to the move context"
+    )]
+    DomainUnverified {
+        /// the chunk.
+        chunk: String,
+        /// the member whose domain is missing.
+        member: String,
+    },
+    /// Moving this EC shard would leave fewer than four other readable shards.
+    #[error(
+        "chunk {chunk} shard {piece_index} cannot move: only {available} other shards stay \
+         readable, and the EC read quorum needs {needed}"
+    )]
+    ChunkUnavailableInFlight {
+        /// the chunk.
+        chunk: String,
+        /// the shard index being moved.
+        piece_index: u8,
+        /// other readable shards.
+        available: u8,
+        /// shards needed for the read quorum.
+        needed: u8,
+    },
+    /// A piece move needs a fact about the destination member (its endpoint
+    /// fingerprint) that the context was not given.
+    #[error("the move context has no {fact} for member {member}")]
+    MemberFactsMissing {
+        /// the member the fact is about.
+        member: String,
+        /// which fact is absent, in prose.
+        fact: &'static str,
+    },
+    /// The piece planner refused its inputs.
+    #[error(transparent)]
+    Plan(#[from] crate::RebalanceError),
 }
 
 impl MoveError {
@@ -401,14 +475,16 @@ impl MoveError {
 /// one.
 #[derive(Clone)]
 pub struct MoveCtx {
-    pub(super) catalog: Arc<Mutex<PoolCatalog>>,
-    pub(super) members: BTreeMap<String, Arc<dyn ObjectStore>>,
-    pub(super) options: MoveOptions,
+    pub(crate) catalog: Arc<Mutex<PoolCatalog>>,
+    pub(crate) members: BTreeMap<String, Arc<dyn ObjectStore>>,
+    pub(crate) options: MoveOptions,
     /// The pool as the document describes it, when the caller has it. A drop
     /// reads the replication promise from here; a move does not need it.
-    pub(super) pool: Option<Pool>,
+    pub(crate) pool: Option<Pool>,
     /// Where each member call is reported; `None` when nobody asked for health feedback.
-    pub(super) observer: Option<Arc<dyn CallObserver>>,
+    pub(crate) observer: Option<Arc<dyn CallObserver>>,
+    /// Piece-mover facts per member: failure domain, health, fingerprint.
+    pub(crate) member_facts: BTreeMap<String, PieceMemberFacts>,
 }
 
 impl std::fmt::Debug for MoveCtx {
@@ -429,7 +505,22 @@ impl MoveCtx {
             options,
             pool: None,
             observer: None,
+            member_facts: BTreeMap::new(),
         }
+    }
+
+    /// Record what the piece mover needs to know about one member besides its
+    /// store: failure domain, health and endpoint fingerprint.
+    #[must_use]
+    pub fn with_member_facts(mut self, id: impl Into<String>, facts: PieceMemberFacts) -> Self {
+        self.member_facts.insert(id.into(), facts);
+        self
+    }
+
+    /// The facts recorded for one member, if any.
+    #[must_use]
+    pub(crate) fn member_facts(&self, id: &str) -> Option<&PieceMemberFacts> {
+        self.member_facts.get(id)
     }
 
     /// Tell the move where to report every member call it makes.
@@ -476,7 +567,7 @@ impl MoveCtx {
         self.members.get(id)
     }
 
-    pub(super) fn member_or_err(&self, id: &str) -> Result<Arc<dyn ObjectStore>, MoveError> {
+    pub(crate) fn member_or_err(&self, id: &str) -> Result<Arc<dyn ObjectStore>, MoveError> {
         self.members
             .get(id)
             .cloned()
@@ -491,7 +582,7 @@ impl MoveCtx {
     /// reactor. The closure opens the transaction itself — [`PoolCatalog::write`]
     /// for a bookkeeping row, [`PoolCatalog::write_immediate`] for the one commit
     /// that validates a revision — and a refusal rolls it back.
-    pub(super) async fn catalog_call<T, E, F>(&self, f: F) -> Result<T, MoveError>
+    pub(crate) async fn catalog_call<T, E, F>(&self, f: F) -> Result<T, MoveError>
     where
         T: Send + 'static,
         E: Into<MoveError> + From<rusqlite::Error> + Send + 'static,
@@ -505,7 +596,7 @@ impl MoveCtx {
     }
 
     /// The size of one read window: never more than what is left.
-    pub(super) fn window(&self, remaining: u64) -> u64 {
+    pub(crate) fn window(&self, remaining: u64) -> u64 {
         remaining.min(self.options.read_buffer)
     }
 
@@ -513,7 +604,7 @@ impl MoveCtx {
     ///
     /// A success is an answer; a failure is passed on whole and classified there, so
     /// this crate does not keep a second table of which errors are a member's fault.
-    pub(super) async fn observe<T>(
+    pub(crate) async fn observe<T>(
         &self,
         member: &MemberId,
         started: Instant,

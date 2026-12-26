@@ -36,9 +36,12 @@ mod drain;
 mod error;
 mod r#move;
 mod observer;
+mod piece_plan;
 mod plan;
 mod throttle;
 mod view;
+
+pub mod piece;
 
 pub use drain::{DrainNext, DrainProgress, DrainState, drain_step};
 pub use error::RebalanceError;
@@ -47,6 +50,10 @@ pub use r#move::{
     MoveKind, MoveOptions, MoveOutcome, Verification, VerifyMode, execute_drop, execute_move,
 };
 pub use observer::{CallObserver, CallOutcome};
+pub use piece::{
+    BalancePlan as PieceBalancePlan, MoveRequest as PieceMoveRequest, PieceMemberFacts, PieceScan,
+    SkipReason as PieceSkipReason, plan_balance as piece_plan_balance,
+};
 pub use plan::{
     BalancePlan, BalancePolicy, DEFAULT_MAX_BYTES, DEFAULT_MAX_MOVES, DropRequest, MemberFill,
     MoveRequest, RunLimit, SkipReason, plan_balance,
