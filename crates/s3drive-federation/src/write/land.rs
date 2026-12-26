@@ -3,6 +3,7 @@
 //! Steps 4 to 8 of the write order the parent module documents, plus the two entry points
 //! the seam calls. The [`Plan`] this executes was decided by [`super::plan`].
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use s3drive_capacity::{AdmissionRequest, CapacityError, PoolLimits, admit};
@@ -30,8 +31,8 @@ use crate::{
 use super::control_put;
 use super::plan::{CopyTarget, Plan, create_plan, member_limit, overwrite_plan};
 use super::{
-    admission_refused, catalog_failed, commit_failed, finish_best_effort, member_or_unavailable,
-    now_ms, physical_key, route_or_storage,
+    admission_refused, catalog_failed, commit_failed, finish_best_effort, now_ms, physical_key,
+    route_or_storage,
 };
 
 /// What one put did, beyond the outcome the seam hands back.
@@ -91,7 +92,8 @@ pub async fn put_report(
     match route_or_storage(store, &key).await? {
         Route::Control(control) => control_put(store, &control, request, cancel).await,
         Route::Object(object) => {
-            let plan = overwrite_plan(store, &object)?;
+            let state = store.snapshot();
+            let plan = overwrite_plan(&state, &object)?;
             let limits = store.capacity().limits();
             let view = store
                 .capacity()
@@ -100,13 +102,32 @@ pub async fn put_report(
             land(store, plan, key, request, size, now, &view, &limits, cancel).await
         }
         Route::Unknown => {
-            let limits = store.capacity().limits();
-            let view = store
-                .capacity()
-                .view(now)
-                .map_err(|error| capacity_refused(&key, &error))?;
-            let plan = create_plan(store, &key, size, &view, &limits)?;
-            land(store, plan, key, request, size, now, &view, &limits, cancel).await
+            // A placement decision is taken under a membership epoch. If a reload
+            // bumps the epoch between this plan and the moment bytes start moving,
+            // the decision is stale and is made again against the new member set.
+            let mut attempts = 0_u8;
+            loop {
+                let state = store.snapshot();
+                let limits = store.capacity().limits();
+                let view = store
+                    .capacity()
+                    .view(now)
+                    .map_err(|error| capacity_refused(&key, &error))?;
+                let plan = create_plan(store, &state, &key, size, &view, &limits)?;
+                if state.pool.epoch == store.snapshot().pool.epoch {
+                    return land(store, plan, key, request, size, now, &view, &limits, cancel)
+                        .await;
+                }
+                attempts += 1;
+                if attempts >= 3 {
+                    return Err(StorageError::Unavailable {
+                        member: "(the pool)".to_owned(),
+                        reason: "the pool membership changed while this write was being planned; \
+                                 nothing was written, try again"
+                            .to_owned(),
+                    });
+                }
+            }
         }
     }
 }
@@ -135,13 +156,13 @@ async fn land(
     let digest = sha256_digest(&request.data)?;
     let entry = StoredChecksum::from_core(&digest);
     let primary_member = plan.targets.first().map(|target| target.member.clone());
-    let policy_fails = store.pool().replication.on_replica_failure == OnReplicaFailure::Fail;
+    let policy_fails = plan.pool.replication.on_replica_failure == OnReplicaFailure::Fail;
 
     let mut landed: Vec<Landed> = Vec::new();
     let mut failed: Vec<MemberId> = Vec::new();
 
     for (index, target) in plan.targets.iter().enumerate() {
-        let condition = member_condition(store, target, &request.condition, plan.version)?;
+        let condition = member_condition(target, &request.condition, plan.version)?;
         let source = if target.role == LocationRole::Primary {
             None
         } else {
@@ -301,7 +322,7 @@ async fn write_copy(
     limits: &PoolLimits,
     cancel: &CancellationToken,
 ) -> Result<Landed, StorageError> {
-    let member = member_or_unavailable(store, &target.member)?;
+    let member = &target.member_store;
 
     // the request this member will actually receive: the pool key translated to the key
     // the member stores, and the digest of the bytes. Built before anything is written
@@ -355,6 +376,7 @@ async fn write_copy(
             Ok(Landed {
                 target: CopyTarget {
                     member: target.member.clone(),
+                    member_store: Arc::clone(&target.member_store),
                     physical_key: target.physical_key.clone(),
                     role: target.role,
                     recorded_etag: target.recorded_etag.clone(),
@@ -404,7 +426,7 @@ async fn write_copy(
             // refusal (`412`, a full member, a bad digest) has already decided the bytes,
             // and asking again would cost a round trip to learn what the member just said.
             let decided = if outcome_is_unknown(&error) {
-                after_a_lost_answer(member, target, &entry, size, cancel).await
+                after_a_lost_answer(member.as_ref(), target, &entry, size, cancel).await
             } else {
                 None
             };
@@ -424,6 +446,7 @@ async fn write_copy(
                     Ok(Landed {
                         target: CopyTarget {
                             member: target.member.clone(),
+                            member_store: Arc::clone(&target.member_store),
                             physical_key: target.physical_key.clone(),
                             role: target.role,
                             recorded_etag: target.recorded_etag.clone(),
@@ -528,7 +551,6 @@ async fn after_a_lost_answer(
 
 /// The condition this member receives, or the refusal that it cannot be guarded.
 fn member_condition(
-    store: &FederatedStore,
     target: &CopyTarget,
     caller: &WriteCondition,
     version: u64,
@@ -543,8 +565,11 @@ fn member_condition(
                 .to_owned(),
         });
     }
-    let member = member_or_unavailable(store, &target.member)?;
-    if !member.capabilities().supports_condition(&translated) {
+    if !target
+        .member_store
+        .capabilities()
+        .supports_condition(&translated)
+    {
         return Err(StorageError::Unavailable {
             member: target.member.as_str().to_owned(),
             reason: format!(
@@ -696,11 +721,10 @@ async fn unwind(
     cancel: &CancellationToken,
 ) {
     for copy in copies {
-        if delete_bytes
-            && let Some(member) = store.member(&copy.target.member)
-            && let Ok(key) = physical_key(&copy.target.physical_key)
-        {
-            let answer = member
+        if delete_bytes && let Ok(key) = physical_key(&copy.target.physical_key) {
+            let answer = copy
+                .target
+                .member_store
                 .object_store()
                 .delete(DeleteRequest::new(key), cancel.clone())
                 .await;

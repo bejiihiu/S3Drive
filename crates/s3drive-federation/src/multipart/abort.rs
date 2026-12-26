@@ -42,7 +42,7 @@ pub async fn abort_multipart(
                 key: physical_key(&row.physical_key)?,
                 upload_id: upload_id(raw)?,
             };
-            abort_quietly(member, abort, cancel).await;
+            abort_quietly(&member, abort, cancel).await;
         }
         None => tracing::warn!(
             member = member_id.as_str(),
@@ -85,7 +85,7 @@ pub(super) async fn abort_row_at_member(
         return;
     };
     abort_quietly(
-        member,
+        &member,
         AbortMultipartRequest {
             key: physical,
             upload_id,

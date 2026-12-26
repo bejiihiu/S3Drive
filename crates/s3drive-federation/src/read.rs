@@ -527,10 +527,10 @@ fn order_copies(
 }
 
 /// The member a control key lives on, or the honest refusal.
-fn member_or_unavailable<'a>(
-    store: &'a FederatedStore,
+fn member_or_unavailable(
+    store: &FederatedStore,
     member: &MemberId,
-) -> Result<&'a std::sync::Arc<crate::MemberStore>, StorageError> {
+) -> Result<std::sync::Arc<crate::MemberStore>, StorageError> {
     store
         .member(member)
         .ok_or_else(|| StorageError::Unavailable {

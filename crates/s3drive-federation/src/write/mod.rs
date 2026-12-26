@@ -167,10 +167,10 @@ async fn control_delete(
 // ---------------------------------------------------------------------------
 
 /// A member's store, or the honest refusal.
-fn member_or_unavailable<'a>(
-    store: &'a FederatedStore,
+fn member_or_unavailable(
+    store: &FederatedStore,
     id: &MemberId,
-) -> Result<&'a Arc<MemberStore>, StorageError> {
+) -> Result<Arc<MemberStore>, StorageError> {
     store.member(id).ok_or_else(|| StorageError::Unavailable {
         member: id.as_str().to_owned(),
         reason: "the pool has no store for this member".to_owned(),

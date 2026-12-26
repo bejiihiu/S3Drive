@@ -559,6 +559,11 @@ fn write(
         text.push_str(&format!("pool:     {} -- {headline}", pool.name));
     }
     text.push_str(&document::commit(context, &original, &edited)?);
+    text.push_str(&format!(
+        "note:     a running mount of pool {:?} applies this within a few seconds (the store \
+         re-reads the document on its reload window); no remount is needed\n",
+        pool.name
+    ));
     Ok(Report::done(text))
 }
 

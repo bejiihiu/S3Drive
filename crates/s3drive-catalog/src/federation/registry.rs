@@ -58,6 +58,67 @@ impl SyncReport {
     }
 }
 
+/// What one [`PoolCatalog::sync_members_bumping`] left behind: what the member
+/// table moved and the epoch the pool counts from afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadSync {
+    /// What the member sync changed.
+    pub report: SyncReport,
+    /// The catalog's `membership_epoch` after the call (bumped in the same
+    /// transaction when the caller asked for one).
+    pub epoch: u64,
+}
+
+/// Everything in the catalog that still depends on a member.
+///
+/// A member with copies cannot leave the pool, and neither can one with work in
+/// flight: an open journal row or reservation names bytes a member may already
+/// hold, and an unfinished upload is a claim on its bucket. A reload asks this
+/// before it moves a member's place, and the strict detach asks inside its own
+/// transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemberWork {
+    /// `locations` rows that point at the member (live copies of objects).
+    pub locations: u64,
+    /// Journal rows not yet committed or abandoned that name it on either side.
+    pub open_journal: u64,
+    /// Ledger reservations it holds for writes in flight.
+    pub reservations: u64,
+    /// Multipart uploads the pool mapped onto it and never finished.
+    pub multipart: u64,
+}
+
+impl MemberWork {
+    /// Is anything at all still tied to the member?
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.locations + self.open_journal + self.reservations + self.multipart > 0
+    }
+
+    /// A short clause naming what is left, for an error message.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.locations > 0 {
+            parts.push(format!("{} location(s)", self.locations));
+        }
+        if self.open_journal > 0 {
+            parts.push(format!("{} open journal row(s)", self.open_journal));
+        }
+        if self.reservations > 0 {
+            parts.push(format!("{} reservation(s)", self.reservations));
+        }
+        if self.multipart > 0 {
+            parts.push(format!("{} unfinished upload(s)", self.multipart));
+        }
+        if parts.is_empty() {
+            "nothing".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
 /// What one [`PoolCatalog::set_health`] did: the row moved, or it already said so.
 ///
 /// The previous value comes back so a caller can log the transition ("aws: healthy ->
@@ -111,6 +172,33 @@ impl PoolCatalog {
     /// [`FederationError::TimestampOutOfRange`] for a `now_ms` sqlite cannot store,
     /// sqlite failures otherwise.
     pub fn sync_members(&mut self, members: &MemberSet, now_ms: u64) -> Result<SyncReport> {
+        let outcome = self.sync_members_bumping(members, now_ms, false)?;
+        Ok(outcome.report)
+    }
+
+    /// Make the table agree with the pool and, when `bump` is true, move the
+    /// membership epoch in the same transaction.
+    ///
+    /// This is the reload door. Two things differ from [`Self::sync_members`]:
+    ///
+    /// - a dropped member is refused while anything still depends on it — not
+    ///   only a `locations` row but also an open journal row, a reservation or an
+    ///   unfinished multipart upload ([`FederationError::MemberStillBusy`]).
+    ///   The epoch and the member rows are one transaction, so a refusal writes
+    ///   nothing at all;
+    /// - the epoch moves exactly once per call, here, so a reload that changes
+    ///   membership or a policy counts as one effective change.
+    ///
+    /// # Errors
+    ///
+    /// as [`Self::sync_members`], plus [`FederationError::MemberStillBusy`] and
+    /// [`FederationError::CounterOutOfRange`] for an epoch that cannot be stored.
+    pub fn sync_members_bumping(
+        &mut self,
+        members: &MemberSet,
+        now_ms: u64,
+        bump: bool,
+    ) -> Result<ReloadSync> {
         let now_ms = ms_to_i64(now_ms)?;
         self.write(|tx| {
             let mut report = SyncReport::default();
@@ -118,9 +206,25 @@ impl PoolCatalog {
                 upsert_member(tx, spec, now_ms, &mut report)?;
             }
             let declared: BTreeSet<&str> = members.ids().map(|id| id.as_str()).collect();
-            detach_undeclared(tx, &declared, now_ms, &mut report)?;
-            Ok(report)
+            detach_undeclared(tx, &declared, now_ms, bump, &mut report)?;
+            let epoch = if bump {
+                bump_epoch_in(tx, now_ms)?
+            } else {
+                read_membership_epoch(tx)?
+            };
+            Ok(ReloadSync { report, epoch })
         })
+    }
+
+    /// What still depends on one member right now.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::InvalidMemberId`] for an id the pool cannot spell, and
+    /// sqlite failures.
+    pub fn member_work(&self, member: &str) -> Result<MemberWork> {
+        validate_member_id(member)?;
+        work_of(self.conn(), member)
     }
 
     /// Every member the catalog holds, in id order — detached ones included, because
@@ -294,10 +398,14 @@ fn upsert_member(
 }
 
 /// Rows the pool no longer declares: detached when empty, refused when not.
+///
+/// `strict` is the reload rule: a member that still has work in flight is refused
+/// as well as one that still holds copies.
 fn detach_undeclared(
     tx: &Transaction<'_>,
     declared: &BTreeSet<&str>,
     now_ms: i64,
+    strict: bool,
     report: &mut SyncReport,
 ) -> Result<()> {
     let stale = {
@@ -328,6 +436,15 @@ fn detach_undeclared(
                 locations: u64::try_from(locations).unwrap_or(u64::MAX),
             });
         }
+        if strict {
+            let work = work_in(tx, &member)?;
+            if work.any() {
+                return Err(FederationError::MemberStillBusy {
+                    member,
+                    what: work.describe(),
+                });
+            }
+        }
         tx.execute(
             DETACH_MEMBER,
             params![member, MemberLifecycle::Detached.as_str(), now_ms],
@@ -335,6 +452,57 @@ fn detach_undeclared(
         report.detached += 1;
     }
     Ok(())
+}
+
+/// Everything that still points at one member, read on a connection or a
+/// transaction (both are one `&Connection` underneath).
+fn work_of(conn: &Connection, member: &str) -> Result<MemberWork> {
+    let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64> {
+        let value: i64 = conn.query_row(sql, args, |row| row.get(0))?;
+        Ok(u64::try_from(value).unwrap_or(0))
+    };
+    let one: [&dyn rusqlite::ToSql; 1] = [&member];
+    let two: [&dyn rusqlite::ToSql; 2] = [&member, &member];
+    Ok(MemberWork {
+        locations: count("SELECT COUNT(*) FROM locations WHERE member_id = ?1", &one)?,
+        open_journal: count(
+            "SELECT COUNT(*) FROM journal WHERE state NOT IN ('committed', 'abandoned') \
+             AND (src_member = ?1 OR dst_member = ?2)",
+            &two,
+        )?,
+        reservations: count(
+            "SELECT COUNT(*) FROM reservations WHERE member_id = ?1",
+            &one,
+        )?,
+        multipart: count("SELECT COUNT(*) FROM multipart WHERE member_id = ?1", &one)?,
+    })
+}
+
+fn work_in(tx: &Transaction<'_>, member: &str) -> Result<MemberWork> {
+    work_of(tx, member)
+}
+
+/// Move the membership epoch inside an open transaction and answer the new value.
+fn bump_epoch_in(tx: &Transaction<'_>, now_ms: i64) -> Result<u64> {
+    tx.execute(
+        "UPDATE pool_state SET membership_epoch = membership_epoch + 1, updated_at_ms = ?1
+         WHERE id = 1",
+        params![now_ms],
+    )?;
+    read_membership_epoch(tx)
+}
+
+fn read_membership_epoch(conn: &Connection) -> Result<u64> {
+    let stored: i64 = conn.query_row(
+        "SELECT membership_epoch FROM pool_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    u64::try_from(stored).map_err(|_| FederationError::CorruptRow {
+        table: "pool_state",
+        id: "1".to_owned(),
+        reason: format!("membership_epoch does not fit u64: {stored}"),
+    })
 }
 
 /// Refuse a place another member already holds in the catalog.

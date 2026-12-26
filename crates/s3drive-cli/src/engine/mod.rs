@@ -250,9 +250,18 @@ pub async fn open_pool(
     layout: &Layout,
     recovery: Recovery,
     readonly: bool,
+    config_path: &Path,
 ) -> Result<Opened, CliError> {
     let now_ms = crate::pool::now_ms();
-    let prepared = Prepared::new(name, document, config, layout, readonly, now_ms)?;
+    let prepared = Prepared::new(
+        name,
+        document,
+        config,
+        layout,
+        readonly,
+        now_ms,
+        config_path,
+    )?;
     let volume = prepared.volume;
     let stores = prepared.stores;
     // a read-only mount writes nothing, and settling the journal is a write
@@ -324,6 +333,7 @@ struct PoolVolume {
 }
 
 impl Prepared {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
         document: &PoolConfig,
@@ -331,6 +341,7 @@ impl Prepared {
         layout: &Layout,
         readonly: bool,
         now_ms: u64,
+        config_path: &Path,
     ) -> Result<Self, CliError> {
         if readonly {
             // a read-only mount cannot settle anything, so an open journal row
@@ -363,6 +374,15 @@ impl Prepared {
         // end up with two ideas of what the pool is
         let assembly = pool::open(name, document, config, layout, now_ms, &pool::Providers)
             .map_err(|error| CliError::PoolMount(error.to_string()))?;
+        // a running mount re-reads the document on the store's own window: a
+        // `pool member add`/`update`/`remove` reaches the volume without a remount
+        let reloader = Arc::new(pool::DocumentReloader::new(
+            config_path.to_path_buf(),
+            name,
+            layout.clone(),
+            Arc::new(pool::Providers),
+        ));
+        assembly.store().set_reloader(reloader);
 
         let mut shape = document.shape();
         shape.read_only |= readonly;

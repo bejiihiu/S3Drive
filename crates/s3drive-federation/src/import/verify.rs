@@ -284,14 +284,11 @@ pub async fn verify_member(
             member: member.as_str().to_owned(),
         });
     }
-    let peer = match store.member(member) {
-        Some(peer) => std::sync::Arc::clone(peer),
-        None => {
-            return Err(ImportError::UnknownMember {
-                member: member.as_str().to_owned(),
-            });
-        }
-    };
+    let peer = store
+        .member(member)
+        .ok_or_else(|| ImportError::UnknownMember {
+            member: member.as_str().to_owned(),
+        })?;
 
     let mut report = VerifyReport::new(member.clone(), scope, depth.reads_bytes());
     let mut copies = read_copies(store, member).await?;

@@ -13,24 +13,21 @@
 //! the honest answer to a strategy whose input does not exist.
 
 use s3drive_capacity::{PoolLimits, free_of, member_total};
-use s3drive_pool::{PlacementCandidate, WriteShape, member_max_object_bytes};
+use s3drive_pool::{PlacementCandidate, Pool, WriteShape, member_max_object_bytes};
 
-use crate::{CapacityView, FederatedStore};
+use crate::CapacityView;
 
 /// Every member the pool holds, as the chooser wants them.
 ///
 /// The numbers come from the capacity view — the ledger's free figure, the same one
 /// `pool status` prints — so placement and the per-part room check cannot disagree about
-/// how full a member is.
-pub(crate) fn of(
-    store: &FederatedStore,
-    view: &CapacityView,
-    limits: &PoolLimits,
-) -> Vec<PlacementCandidate> {
+/// how full a member is. The pool description is the snapshot the decision is taken
+/// under: after a reload it is the new one, with the new weights and ceilings.
+pub(crate) fn of(pool: &Pool, view: &CapacityView, limits: &PoolLimits) -> Vec<PlacementCandidate> {
     view.members
         .iter()
         .filter_map(|member| {
-            let spec = store.pool().member(&member.capacity.id)?;
+            let spec = pool.member(&member.capacity.id)?;
             Some(PlacementCandidate {
                 id: member.capacity.id.clone(),
                 health: member.health,

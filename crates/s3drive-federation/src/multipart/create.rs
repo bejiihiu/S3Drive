@@ -11,9 +11,7 @@ use crate::FederatedStore;
 
 use super::abort::{abort_quietly, abort_row_at_member};
 use super::place::place;
-use super::{
-    bookkeeping, encode, now_ms, physical_key, storage_from_store, unavailable, upload_id,
-};
+use super::{bookkeeping, encode, now_ms, physical_key, storage_from_store, upload_id};
 
 /// The claim a fresh upload takes before any part exists.
 ///
@@ -49,10 +47,26 @@ pub async fn create_multipart(
         )));
     }
 
-    let target = place(store, &key, now).await?;
-    let member = store
-        .member(&target.member)
-        .ok_or_else(|| unavailable(&target.member, "the pool has no store for it"))?;
+    // a placement decision is taken under an epoch: if a reload moves it before this
+    // upload starts, the decision is stale and is made again against the new member set
+    let mut attempts = 0_u8;
+    let target = loop {
+        let state = store.snapshot();
+        let target = place(store, &state, &key, now).await?;
+        if state.pool.epoch == store.snapshot().pool.epoch {
+            break target;
+        }
+        attempts += 1;
+        if attempts >= 3 {
+            return Err(StorageError::Unavailable {
+                member: "(the pool)".to_owned(),
+                reason: "the pool membership changed while this upload was being placed; \
+                         nothing was created, try again"
+                    .to_owned(),
+            });
+        }
+    };
+    let member = &target.member_store;
     if !member.spec().supports_multipart || member.spec().max_parts == 0 {
         return Err(StorageError::InvalidRequest(format!(
             "member {} declares no multipart uploads, so part 1 would be refused there",

@@ -107,7 +107,7 @@ pub async fn complete_multipart(
     // none), so ask the member that just assembled the object
     let size = match landed.size {
         Some(size) => size,
-        None => head_size(member, physical, cancel).await?,
+        None => head_size(&member, physical, cancel).await?,
     };
     let copies = store
         .pool()

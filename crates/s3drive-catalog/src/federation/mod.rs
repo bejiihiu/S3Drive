@@ -82,4 +82,4 @@ pub mod snapshot;
 pub use db::{PoolCatalog, PoolMeta};
 pub use error::{FederationError, Result};
 pub use model::*;
-pub use registry::{HealthChange, SyncReport};
+pub use registry::{HealthChange, MemberWork, ReloadSync, SyncReport};

@@ -386,6 +386,9 @@ pub struct IntentDetail {
     pub upload_id: Option<String>,
     /// What went wrong, on a `failed` intent.
     pub error: Option<String>,
+    /// The membership epoch the placement decision was taken under: a decision
+    /// whose epoch is not the pool's current one is stale and is not used.
+    pub epoch: Option<u64>,
 }
 
 impl IntentDetail {

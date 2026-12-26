@@ -87,7 +87,7 @@ async fn settle_write(
         ));
     }
 
-    let head = match head(store, member, &physical, cancel, now_ms).await? {
+    let head = match head(store, member.as_ref(), &physical, cancel, now_ms).await? {
         Head::Found(head) => head,
         Head::NotFound => {
             abandon(store, row, now_ms).await?;
@@ -395,14 +395,14 @@ async fn settle_move(
         ));
     }
 
-    let head = match head(store, member, &physical, cancel, now_ms).await? {
+    let head = match head(store, member.as_ref(), &physical, cancel, now_ms).await? {
         Head::Found(head) => head,
         Head::NotFound => {
             // the mid-write row of the crash matrix: the parts a crashed streamed move left are ours
             // and nothing will complete them, so they are ended before the intent
             // gives up on the move. Best effort — a member that cannot be asked
             // leaves them for the upload sweep, and losing the id would be worse
-            end_journaled_upload(store, member, row, now_ms, cancel).await;
+            end_journaled_upload(store, member.as_ref(), row, now_ms, cancel).await;
             abandon(store, row, now_ms).await?;
             return Ok((
                 Decision::Abandoned,
@@ -636,7 +636,7 @@ async fn settle_copy_delete(
             format!("member {member_id} is not provably reachable; the drop intent stays open"),
         ));
     }
-    match head(store, member, &physical, cancel, now_ms).await? {
+    match head(store, member.as_ref(), &physical, cancel, now_ms).await? {
         Head::Found(_) => {
             abandon(store, row, now_ms).await?;
             Ok((

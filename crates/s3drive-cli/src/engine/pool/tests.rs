@@ -8,6 +8,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -15,6 +16,7 @@ use s3drive_capacity::CapacityMode;
 use s3drive_catalog::federation::journal::{self, NewIntent};
 use s3drive_catalog::federation::objects::{CommittedLocation, CommittedPut, commit_put};
 use s3drive_catalog::federation::{JournalOp, LocationRole, ObjectOrigin, PoolCatalog, PoolMeta};
+use s3drive_config::pool::PoolMember as MemberEntry;
 use s3drive_config::{ByteSize, Config, PoolConfig};
 use s3drive_core::{ByteRange, ObjectKey, WriteCondition};
 use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
@@ -26,8 +28,9 @@ use s3drive_testkit::TestDir;
 use s3drive_winfsp::volume::VolumeCapacity as _;
 use tokio_util::sync::CancellationToken;
 
-use super::{Capacity, IndexPaths, Member, open_catalog, open_intents};
+use super::{Adapters, Capacity, DocumentReloader, IndexPaths, Member, open_catalog, open_intents};
 use crate::engine::Layout;
+use crate::error::CliError;
 use crate::recovery::Recovery;
 
 /// The instant every test stamps its catalog with.
@@ -399,9 +402,17 @@ fn a_read_only_mount_refuses_a_catalog_with_unsettled_work() {
     let layout = Layout::under(fixture.dir.path());
     // the catalog the mount would open is the fixture's, so point the layout at
     // the same file
-    let error = crate::engine::Prepared::new("bulk", &document, &config(), &layout, true, NOW)
-        .err()
-        .expect("a read-only mount over an open journal is refused");
+    let error = crate::engine::Prepared::new(
+        "bulk",
+        &document,
+        &config(),
+        &layout,
+        true,
+        NOW,
+        std::path::Path::new("unused.toml"),
+    )
+    .err()
+    .expect("a read-only mount over an open journal is refused");
     let text = error.to_string();
     assert!(text.contains("1 unfinished operation"), "{text}");
     assert!(text.contains("--readonly"), "{text}");
@@ -641,5 +652,205 @@ fn reads_take_a_failing_member_offline_and_free_drops() {
             2,
             "degraded and offline are the only two transitions over 310 reads"
         );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// reloading the document under a running store
+// ---------------------------------------------------------------------------
+
+/// A pool document in the shape the reload test edits: `use_installer_credentials`
+/// is stated per member so a fake adapter never needs a sealed key file.
+fn reloadable_document(members: &[(&str, u64, bool)]) -> String {
+    let mut text = String::from(
+        "[pool]\nname = \"bulk\"\ndrive_letter = \"U:\"\nconsistency = \"exclusive\"\n\n\
+         [pool.capacity]\nmode = \"quota\"\n\n[pool.metadata]\nmember = \"aws\"\n",
+    );
+    for (member, limit, installer) in members {
+        text.push_str(&format!(
+            "\n[[pool.members]]\nid = \"{member}\"\nprovider = \"s3\"\n\
+             endpoint = \"https://{member}.example.com\"\nbucket = \"pool-{member}\"\n\
+             capacity_limit = {limit}\nuse_installer_credentials = {installer}\n\
+             [pool.members.capabilities]\nconditional_writes = \"confirmed\"\n"
+        ));
+    }
+    text
+}
+
+/// Member adapters looked up by id: the reload asks for one per `[[pool.members]]`
+/// table and a missing id is the "member without keys" the reload must name.
+struct FakeAdapters {
+    by_id: Mutex<BTreeMap<String, Arc<dyn ObjectStore>>>,
+}
+
+impl FakeAdapters {
+    fn new() -> Self {
+        Self {
+            by_id: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn add(&self, member: &str, store: Arc<dyn ObjectStore>) {
+        self.by_id.lock().unwrap().insert(member.to_owned(), store);
+    }
+}
+
+impl Adapters for FakeAdapters {
+    fn store(
+        &self,
+        entry: &MemberEntry,
+        _config: &Config,
+        _data_dir: &std::path::Path,
+    ) -> Result<Arc<dyn ObjectStore>, CliError> {
+        self.by_id
+            .lock()
+            .unwrap()
+            .get(&entry.id)
+            .cloned()
+            .ok_or_else(|| {
+                CliError::PoolMount(format!(
+                    "member {:?} has no sealed keys in this test",
+                    entry.id
+                ))
+            })
+    }
+}
+
+/// `pool member add` (and every document edit) reaches a running store through
+/// the document reader on the reload window: the added member takes the next
+/// write, the changed limits are enforced at once, the old member still answers,
+/// and an edit naming a member with no keys is refused without disturbing the set.
+#[test]
+fn a_running_pool_reloads_the_document_and_places_new_writes_on_the_added_member() {
+    let dir = TestDir::new("cli-pool-reload");
+    let config_path = dir.join("config.toml");
+    let initial = reloadable_document(&[("aws", 1_000, false), ("cold", 1_000, false)]);
+    std::fs::write(&config_path, &initial).unwrap();
+    let config = Config::from_toml_str(&initial).unwrap();
+    let pool_document = config.pool.clone().unwrap();
+    let layout = Layout::under(dir.path());
+
+    let aws = Arc::new(FakeMember::new(MemberProfile::new("aws").domain("aws")));
+    let cold = Arc::new(FakeMember::new(MemberProfile::new("cold").domain("cold")));
+    let third = Arc::new(FakeMember::new(MemberProfile::new("third").domain("third")));
+    let adapters = Arc::new(FakeAdapters::new());
+    adapters.add("aws", Arc::clone(&aws) as Arc<dyn ObjectStore>);
+    adapters.add("cold", Arc::clone(&cold) as Arc<dyn ObjectStore>);
+
+    let assembly = super::open(
+        "bulk",
+        &pool_document,
+        &config,
+        &layout,
+        NOW,
+        adapters.as_ref(),
+    )
+    .unwrap();
+    let store = Arc::clone(assembly.store());
+    let reloader = Arc::new(DocumentReloader::new(
+        config_path.clone(),
+        "bulk",
+        layout.clone(),
+        adapters.clone(),
+    ));
+    store.set_reloader(reloader);
+    store.set_reload_every_ms(0);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        store
+            .put(put_request("old/a", b"hello"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(store.pool().epoch, 1);
+        assert_eq!(store.catalog().membership_epoch().unwrap(), 1);
+
+        // the operator edits the document: the two old members are capped to 1
+        // byte (less than they already hold) and a third member joins with room
+        adapters.add("third", Arc::clone(&third) as Arc<dyn ObjectStore>);
+        std::fs::write(
+            &config_path,
+            reloadable_document(&[
+                ("aws", 1, false),
+                ("cold", 1, false),
+                ("third", 1_000, false),
+            ]),
+        )
+        .unwrap();
+
+        // the next store call rides the window and picks the document up
+        store
+            .put(put_request("new/b", &[7u8; 10]), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let rows = store
+            .catalog()
+            .read(|catalog| {
+                catalog
+                    .read(|conn| s3drive_catalog::federation::objects::locations_of(conn, "new/b"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].member_id, "third",
+            "the new write lands on the member the reload added"
+        );
+        assert_eq!(third.object_count(), 1);
+        assert_eq!(store.pool().epoch, 2, "one membership epoch bump");
+        assert_eq!(store.catalog().membership_epoch().unwrap(), 2);
+        let report = store.last_reload().unwrap();
+        assert!(report.applied);
+        assert_eq!(report.epoch, 2);
+        assert!(
+            report.added.iter().any(|member| member.as_str() == "third"),
+            "{report:?}"
+        );
+        // the changed limits reached the live capacity view: the old members report
+        // the 1-byte ceiling and the pool total is the new one (1 + 1 + 1000)
+        let view = assembly.capacity().view(NOW).unwrap();
+        assert_eq!(view.member(&id("aws")).unwrap().capacity.limit, Some(1));
+        assert_eq!(
+            view.member(&id("third")).unwrap().capacity.limit,
+            Some(1_000)
+        );
+        assert_eq!(view.totals.total, Some(1_002));
+
+        // the old object is still served by the member that holds it
+        let read = store
+            .get_range(
+                GetRangeRequest::new(ObjectKey::new("old/a").unwrap(), ByteRange::open_ended(0)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&read.data[..], b"hello");
+
+        // an edit adding a member with no usable keys is refused by name and the
+        // set that runs keeps serving
+        std::fs::write(
+            &config_path,
+            reloadable_document(&[
+                ("aws", 1, false),
+                ("cold", 1, false),
+                ("third", 1_000, false),
+                ("fourth", 1_000, true),
+            ]),
+        )
+        .unwrap();
+        store
+            .put(put_request("new/c", &[1u8; 5]), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.members().count(),
+            3,
+            "the refused reload changed nothing"
+        );
+        assert_eq!(store.pool().epoch, 2, "and bumped no epoch");
+        assert!(store.member(&id("fourth")).is_none());
+        assert_eq!(store.catalog().membership_epoch().unwrap(), 2);
+        assert_eq!(third.object_count(), 2, "the old set took the write");
     });
 }

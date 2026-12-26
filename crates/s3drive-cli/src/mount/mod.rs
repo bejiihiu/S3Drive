@@ -150,6 +150,7 @@ fn mount_in(
         )));
     }
     let text = live::mount(
+        config_path,
         &config,
         &resolved,
         recovery,
@@ -186,7 +187,15 @@ fn mount_all(
     if targets.len() == 1 {
         let only = &targets[0];
         let resolved = volumes::resolve(config, config_path, Some(&only.name))?;
-        let text = live::mount(config, &resolved, recovery, false, listen, false)?;
+        let text = live::mount(
+            config_path,
+            config,
+            &resolved,
+            recovery,
+            false,
+            listen,
+            false,
+        )?;
         return Ok(MountReport {
             text,
             outcome: Outcome::DONE,
@@ -283,6 +292,7 @@ mod live {
 
     /// Build, settle, mount, wait, unmount.
     pub fn mount(
+        config_path: &Path,
         config: &Config,
         resolved: &Resolved<'_>,
         recovery: Recovery,
@@ -351,6 +361,7 @@ mod live {
             ))?,
             Target::Pool(pool) => mount_pool(
                 &runtime,
+                config_path,
                 name,
                 pool,
                 config,
@@ -531,8 +542,10 @@ mod live {
     /// before the fs journal that describes them, and both happen before the
     /// drive letter exists. `readonly` makes this mount settle nothing, which
     /// `engine::open_pool` refuses to do over an open journal.
+    #[allow(clippy::too_many_arguments)]
     fn mount_pool(
         runtime: &tokio::runtime::Runtime,
+        config_path: &Path,
         name: &str,
         pool: &PoolConfig,
         config: &Config,
@@ -555,7 +568,13 @@ mod live {
             ));
         }
         runtime.block_on(engine::open_pool(
-            name, pool, config, layout, recovery, readonly,
+            name,
+            pool,
+            config,
+            layout,
+            recovery,
+            readonly,
+            config_path,
         ))
     }
 
@@ -655,6 +674,8 @@ mod live {
 
 #[cfg(not(feature = "winfsp-host"))]
 mod live {
+    use std::path::Path;
+
     use s3drive_config::Config;
 
     use super::volumes::Resolved;
@@ -664,6 +685,7 @@ mod live {
 
     /// This build has no host linked in, so there is nothing to mount with.
     pub fn mount(
+        _config_path: &Path,
         _config: &Config,
         resolved: &Resolved<'_>,
         _recovery: Recovery,
