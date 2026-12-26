@@ -5,7 +5,7 @@
 //! configuration document, the service, the cache directory. The `engine`
 //! block is what a mount leaves on disk -- journal, staging, conflicts, cache
 //! shard -- read without opening an engine (see [`crate::engine_state`]). The
-//! `pool` block is the chunk-aware pool report from [`crate::pool::status`]:
+//! `pool` block is the chunk-aware pool report from `crate::pool::status`:
 //! the members, Logical/Unique/Physical/Allocation, chunks/pieces/generations,
 //! open transactions, GC candidates and declared domains, all read from the
 //! local pool catalog without a mount (see [`pool`]).

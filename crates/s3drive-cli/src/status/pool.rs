@@ -1,7 +1,7 @@
 //! The `pool` block of `s3drive status`: the same chunk-aware report
 //! `s3drive pool status` prints, read without a mount behind it.
 //!
-//! The screen itself is built once in [`crate::pool::status`]; this module
+//! The screen itself is built once in `crate::pool::status`; this module
 //! only opens the pool catalog read-only under the data directory and hands
 //! the facts over. Nothing here touches a bucket: the document and the local
 //! `pools/<pool>/catalog.db` are the whole input.

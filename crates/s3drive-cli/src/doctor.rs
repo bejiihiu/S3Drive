@@ -17,7 +17,7 @@
 //! the only thing that makes the command exit 1.
 //!
 //! The pool checks answer the same question for a storage pool on the chunk
-//! model, in [`pool`]: the document and the local catalog are the whole input
+//! model, in `pool`: the document and the local catalog are the whole input
 //! (the one bucket question, old `.s3drive/journal/` records, goes through an
 //! injected probe). They cover the schema this build reads (v2 fails naming
 //! `pool migrate`), the control member's sealed key and confirmed conditional
