@@ -1,17 +1,21 @@
-//! `s3drive pool members`: the member set, as the document and the catalog have it.
+//! `s3drive pool members`: the member set, as the document and the catalog
+//! have it.
 //!
 //! Two sources, one table. The document says what the operator described -- id,
 //! provider, endpoint, bucket, prefix, mode, weight, declared limit, declared
 //! failure domain -- and the catalog says what the pool has observed -- health,
-//! lifecycle, and how many copies each member really holds. A member in one and
+//! lifecycle, and how many pieces each member really holds. A member in one and
 //! not the other is printed rather than hidden: a document that names a member
 //! the catalog does not know yet is a pool that has not mounted since, and a
-//! catalog member the document dropped still holds bytes.
+//! catalog member the document dropped still holds pieces.
 //!
 //! Nothing here guesses: a member with no catalog row prints "health not
 //! recorded", and a failure domain the document leaves out prints as derived
 //! from the provider rather than as a value somebody typed.
 
+use std::collections::BTreeMap;
+
+use super::capacity::{self, MemberNumbers};
 use super::catalog::Catalog;
 use super::{Context, Report, bytes_of, pool_of_document, shown};
 use crate::error::CliError;
@@ -44,10 +48,16 @@ pub struct MemberView {
     pub health: Option<String>,
     /// what the catalog recorded, when it has a row.
     pub lifecycle: Option<String>,
-    /// Σ copies this member holds, from the catalog.
-    pub copies: Option<u64>,
-    /// Σ the bytes those copies account for.
+    /// pieces this member holds in `chunk_pieces`.
+    pub pieces: Option<u64>,
+    /// bytes those pieces account for.
     pub bytes: Option<u64>,
+    /// the used side the capacity arithmetic enforces.
+    pub used: Option<u64>,
+    /// reservations that have not landed.
+    pub reserved: Option<u64>,
+    /// what may still be written here.
+    pub free: Option<u64>,
     /// the sealed key file, when the document names one.
     pub credentials_file: Option<String>,
     /// whether that file exists.
@@ -77,10 +87,21 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
         Some(catalog) => Some(catalog.facts()?),
         None => None,
     };
+    let numbers: BTreeMap<String, MemberNumbers> =
+        capacity::lines(&pool, facts.as_ref(), context.now_ms)?
+            .iter()
+            .map(|line| {
+                (
+                    line.id.as_str().to_owned(),
+                    MemberNumbers::of(line, context.now_ms),
+                )
+            })
+            .collect();
+
     let mut views: Vec<MemberView> = Vec::new();
     for member in &pool.members {
         let row = facts.as_ref().and_then(|facts| facts.member(&member.id));
-        let (copies, bytes) = facts
+        let (pieces, bytes) = facts
             .as_ref()
             .map(|facts| facts.held_by(&member.id))
             .unwrap_or((0, 0));
@@ -88,6 +109,7 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
             .credentials_file
             .clone()
             .or_else(|| s3drive_credentials::member_file_path(&context.data_dir, &member.id).ok());
+        let number = numbers.get(&member.id);
         views.push(MemberView {
             id: member.id.clone(),
             documented: true,
@@ -109,8 +131,11 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
                 .map(super::catalog::lifecycle_of)
                 .transpose()?
                 .map(|lifecycle| lifecycle.as_str().to_owned()),
-            copies: facts.as_ref().map(|_| copies),
+            pieces: facts.as_ref().map(|_| pieces),
             bytes: facts.as_ref().map(|_| bytes),
+            used: number.and_then(|number| number.used),
+            reserved: number.and_then(|number| number.reserved),
+            free: number.and_then(|number| number.free),
             credentials_file: key_file.as_ref().map(|path| shown(path)),
             keys_present: key_file.as_ref().map(|path| path.is_file()),
         });
@@ -120,7 +145,8 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
             if pool.members.iter().any(|member| member.id == row.id) {
                 continue;
             }
-            let (copies, bytes) = facts.held_by(&row.id);
+            let (pieces, bytes) = facts.held_by(&row.id);
+            let number = numbers.get(&row.id);
             views.push(MemberView {
                 id: row.id.clone(),
                 documented: false,
@@ -135,8 +161,11 @@ pub(crate) fn list(context: &Context, name: Option<&str>, json: bool) -> Result<
                     .filter(|domain| !domain.is_empty()),
                 health: Some(super::catalog::health_of(row)?.as_str().to_owned()),
                 lifecycle: Some(super::catalog::lifecycle_of(row)?.as_str().to_owned()),
-                copies: Some(copies),
+                pieces: Some(pieces),
                 bytes: Some(bytes),
+                used: number.and_then(|number| number.used),
+                reserved: number.and_then(|number| number.reserved),
+                free: number.and_then(|number| number.free),
                 credentials_file: None,
                 keys_present: None,
             });
@@ -196,11 +225,18 @@ fn text(report: &MembersReport) -> String {
             (Some(health), Some(lifecycle)) => notes.push(format!("{health}/{lifecycle}")),
             _ => notes.push("health not recorded".to_owned()),
         }
-        if let (Some(copies), Some(bytes)) = (member.copies, member.bytes) {
+        if let (Some(pieces), Some(bytes)) = (member.pieces, member.bytes) {
             notes.push(format!(
-                "holds {copies} {} ({})",
-                if copies == 1 { "copy" } else { "copies" },
+                "holds {pieces} {} ({})",
+                if pieces == 1 { "piece" } else { "pieces" },
                 crate::cache::human_bytes(bytes)
+            ));
+        }
+        if let (Some(used), Some(free)) = (member.used, member.free) {
+            notes.push(format!(
+                "used {}, free {}",
+                crate::cache::human_bytes(used),
+                crate::cache::human_bytes(free)
             ));
         }
         if !member.prefix.is_empty() {

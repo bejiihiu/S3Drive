@@ -94,6 +94,13 @@ pub struct CapabilitiesConfig {
     /// answer differently from a put.
     #[serde(default)]
     pub conditional_complete: CapabilityState,
+    /// `If-Match` on `DeleteObject`. A separate axis from the put conditions:
+    /// an endpoint may honour one and not the other, and the adapter default
+    /// only assumes it for Amazon S3 itself. A member that has not been probed
+    /// or confirmed stays `unknown` and the adapter refuses to send a condition
+    /// on a delete rather than risking an unconditional one.
+    #[serde(default, skip_serializing_if = "is_unknown_state")]
+    pub conditional_delete: CapabilityState,
     /// Multipart upload at all. Without it a commit larger than the
     /// single-put threshold cannot land: the engine refuses the shape before
     /// it asks the endpoint for an upload.
@@ -104,6 +111,12 @@ pub struct CapabilitiesConfig {
     pub checksums: Vec<ChecksumAlgorithm>,
     #[serde(default)]
     pub addressing: Addressing,
+}
+
+/// Keep the default `unknown` out of rendered documents so adding the knob
+/// does not rewrite every existing `[capabilities]` table it never set.
+fn is_unknown_state(state: &CapabilityState) -> bool {
+    *state == CapabilityState::Unknown
 }
 
 impl CapabilitiesConfig {

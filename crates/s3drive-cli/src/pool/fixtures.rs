@@ -1,35 +1,44 @@
-//! The fixtures every pool test builds on: a scratch document, a scratch data
-//! directory, and a catalog restored from a snapshot document the crate itself
-//! wrote. No mount, no network, no bucket.
+//! Fixtures for the `pool` verbs: a scratch document and data directory, a
+//! real chunk catalog over a fake member fleet, and files written through the
+//! real chunk store.
 //!
-//! The catalog is built the way a real one is, which keeps these tests honest
-//! about the schema: a rename in the catalog's rows breaks the compile here.
+//! No mount, no network, no sealed keys: a fake adapter supplies the member
+//! stores and the control chain secret, so every assembled path is the
+//! production one with only the transports replaced.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use s3drive_catalog::federation::model::{
-    JournalOp, JournalRow, JournalState, LocationRole, LocationRow, LocationState, MemberRow,
-    ObjectOrigin, ObjectRow, ObjectState,
-};
-use s3drive_catalog::federation::schema::FORMAT_VERSION;
-use s3drive_catalog::federation::snapshot::{
-    RestoreCheck, SnapshotDoc, SnapshotObject, snapshot_restore,
-};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use s3drive_config::pool::PoolMember as MemberEntry;
+use s3drive_config::{Config, PoolConfig};
+use s3drive_core::{ObjectKey, WriteCondition};
+use s3drive_fault_tests::fleet::{FakeMember, MemberProfile};
+use s3drive_storage::{ObjectStore, PutRequest};
+use s3drive_testkit::TestDir;
+use tokio_util::sync::CancellationToken;
 
 use super::Context;
 use super::command::NewMember;
+use crate::engine::Layout;
+use crate::engine::pool::{Adapters, Assembly};
+use crate::error::CliError;
+
 pub(super) const NOW: u64 = 1_700_000_000_000;
 pub(super) const GIB: u64 = 1 << 30;
 
 /// A scratch document plus a scratch data directory, both under one guard.
 pub(super) struct Fixture {
-    pub(super) dir: s3drive_testkit::TestDir,
+    pub(super) dir: TestDir,
 }
 
 impl Fixture {
     pub(super) fn new(tag: &str) -> Self {
         Self {
-            dir: s3drive_testkit::TestDir::new(&format!("cli-pool-{tag}")),
+            dir: TestDir::new(&format!("cli-pool-{tag}")),
         }
     }
 
@@ -53,126 +62,8 @@ impl Fixture {
     }
 }
 
-// ---------------------------------------------------------------------------
-// the fixture catalog
-// ---------------------------------------------------------------------------
-
-pub(super) fn member_row(id: &str, health: &str, lifecycle: &str, limit: Option<u64>) -> MemberRow {
-    MemberRow {
-        id: id.to_owned(),
-        provider: if id == "r2" { "r2" } else { "s3" }.to_owned(),
-        endpoint: format!("https://{id}.example.com"),
-        region: "auto".to_owned(),
-        bucket: format!("{id}-bucket"),
-        prefix: String::new(),
-        mode: "managed".to_owned(),
-        weight: 1,
-        capacity_limit: limit,
-        failure_domain: format!("provider:{id}"),
-        health: health.to_owned(),
-        lifecycle: lifecycle.to_owned(),
-        health_at_ms: Some(NOW - 3_600_000),
-        added_at_ms: NOW - 86_400_000,
-        detached_at_ms: None,
-    }
-}
-
-pub(super) fn object(key: &str, size: u64, expected: u8) -> ObjectRow {
-    ObjectRow {
-        key: key.to_owned(),
-        size,
-        version: 1,
-        checksum: None,
-        content_type: None,
-        created_at_ms: NOW - 1_000,
-        modified_at_ms: NOW - 1_000,
-        state: ObjectState::Live,
-        deleted_at_ms: None,
-        copies_expected: expected,
-        origin: ObjectOrigin::Created,
-    }
-}
-
-pub(super) fn location(key: &str, member: &str, size: u64, state: LocationState) -> LocationRow {
-    LocationRow {
-        object_key: key.to_owned(),
-        member_id: member.to_owned(),
-        physical_key: format!("{member}/{key}"),
-        key_digest: None,
-        endpoint_fingerprint: None,
-        member_etag: Some("etag".to_owned()),
-        member_size: Some(size),
-        role: LocationRole::Primary,
-        state,
-        verified_at_ms: None,
-        written_at_ms: NOW - 1_000,
-    }
-}
-
-pub(super) fn journal(seq: u64, state: JournalState) -> JournalRow {
-    JournalRow {
-        seq,
-        op: JournalOp::Move,
-        object_key: "a.bin".to_owned(),
-        src_member: Some("aws".to_owned()),
-        dst_member: Some("r2".to_owned()),
-        src_physical: Some("aws/a.bin".to_owned()),
-        dst_physical: Some("r2/a.bin".to_owned()),
-        expected_version: Some(1),
-        bytes: Some(1 << 20),
-        checksum: None,
-        state,
-        attempts: 0,
-        created_at_ms: NOW - 60_000,
-        touched_at_ms: NOW - 60_000,
-        detail: None,
-    }
-}
-
-/// Two members, one healthy object with two copies, one object missing its
-/// replica, and one open journal row.
-pub(super) fn fixture_doc() -> SnapshotDoc {
-    SnapshotDoc {
-        format_version: FORMAT_VERSION,
-        epoch: "epoch-1".to_owned(),
-        pool: "prod".to_owned(),
-        membership_epoch: 3,
-        seq: 7,
-        members: vec![
-            member_row("aws", "healthy", "attached", Some(100 * GIB)),
-            member_row("r2", "degraded", "attached", Some(100 * GIB)),
-        ],
-        objects: vec![
-            SnapshotObject {
-                object: object("a.bin", 1 << 20, 2),
-                locations: vec![
-                    location("a.bin", "aws", 1 << 20, LocationState::Present),
-                    location("a.bin", "r2", 1 << 20, LocationState::Present),
-                ],
-            },
-            SnapshotObject {
-                object: object("b.bin", 2 << 20, 2),
-                locations: vec![location("b.bin", "aws", 2 << 20, LocationState::Missing)],
-            },
-        ],
-        journal: vec![
-            journal(5, JournalState::Committed),
-            journal(7, JournalState::Pending),
-        ],
-    }
-}
-
-/// Restore `doc` into the catalog path the context would use.
-pub(super) fn seed_catalog(context: &Context, doc: &SnapshotDoc) {
-    let path = context.catalog_path(&doc.pool);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let json = serde_json::to_vec(doc).unwrap();
-    snapshot_restore(&path, json.as_slice(), &RestoreCheck::bare(), NOW).unwrap();
-}
-
-/// The document every read verb is run against.
+/// The document every read verb is run against: two members in two derived
+/// failure domains, no sealed keys (the tests use fake adapters).
 pub(super) fn pool_document() -> String {
     "\
 # my own machine
@@ -215,8 +106,22 @@ bucket = \"r2-bucket\"
 capacity_limit = \"100GiB\"
 use_installer_credentials = false
 cost = { storage_per_gib_month = 0.015, currency = \"USD\" }
+
+[pool.members.capabilities]
+conditional_writes = \"confirmed\"
 "
     .to_owned()
+}
+
+/// The same document with a `[pool.chunks]` section.
+pub(super) fn chunk_document(protection: &str, chunk_size: &str) -> String {
+    pool_document().replace(
+        "[pool.metadata]",
+        &format!(
+            "[pool.chunks]\nprotection = \"{protection}\"\nchunk_size = \"{chunk_size}\"\ndedup \
+             = \"off\"\n\n[pool.metadata]"
+        ),
+    )
 }
 
 pub(super) const EMPTY_DOCUMENT: &str = "\
@@ -232,22 +137,250 @@ drive_letter = \"W:\"
 namespace = \"native\"
 ";
 
+/// Member adapters and the control chain secret, looked up by id.
+pub(super) struct FakeAdapters {
+    by_id: BTreeMap<String, Arc<dyn ObjectStore>>,
+    secret: Option<Vec<u8>>,
+}
+
+impl FakeAdapters {
+    fn new(secret: Option<Vec<u8>>) -> Self {
+        Self {
+            by_id: BTreeMap::new(),
+            secret,
+        }
+    }
+
+    fn add(&mut self, member: &str, store: Arc<dyn ObjectStore>) {
+        self.by_id.insert(member.to_owned(), store);
+    }
+}
+
+impl Adapters for FakeAdapters {
+    fn store(
+        &self,
+        entry: &MemberEntry,
+        _config: &Config,
+        _data_dir: &Path,
+    ) -> Result<Arc<dyn ObjectStore>, CliError> {
+        self.by_id.get(&entry.id).cloned().ok_or_else(|| {
+            CliError::PoolMount(format!(
+                "member {:?} has no sealed keys in this test",
+                entry.id
+            ))
+        })
+    }
+
+    fn chain_secret(
+        &self,
+        _entry: &MemberEntry,
+        _data_dir: &Path,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.secret.clone())
+    }
+}
+
+/// One assembled pool world: document, fake members, chunk store and catalog.
+#[allow(dead_code)]
+pub(super) struct World {
+    pub(super) context: Context,
+    pub(super) config: Config,
+    pub(super) document: PoolConfig,
+    pub(super) members: BTreeMap<String, Arc<FakeMember>>,
+    pub(super) adapters: Arc<FakeAdapters>,
+    pub(super) assembly: Option<Assembly>,
+    /// Last field on purpose: the catalog connection drops before the
+    /// directory can be removed on Windows.
+    dir: Option<TestDir>,
+}
+
+#[allow(dead_code)]
+impl World {
+    /// A fresh world in its own directory, with `files` written through the
+    /// chunk store.
+    pub(super) fn new(tag: &str, document: &str, files: &[(&str, usize)]) -> Self {
+        let dir = TestDir::new(&format!("cli-pool-chunk-{tag}"));
+        let context = Context {
+            config_path: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            now_ms: NOW,
+        };
+        std::fs::write(&context.config_path, document).unwrap();
+        let world = Self::build(context, document, files);
+        Self {
+            dir: Some(dir),
+            ..world
+        }
+    }
+
+    fn build(context: Context, document_text: &str, files: &[(&str, usize)]) -> Self {
+        let config = Config::from_toml_str(document_text).unwrap();
+        let document = config.pool.clone().unwrap();
+        let mut members = BTreeMap::new();
+        let adapters = {
+            let mut adapters = FakeAdapters::new(Some(b"test-control-secret".to_vec()));
+            for entry in &document.members {
+                let fake = Arc::new(FakeMember::new(
+                    MemberProfile::new(&entry.id).domain(&entry.id),
+                ));
+                adapters.add(&entry.id, Arc::clone(&fake) as Arc<dyn ObjectStore>);
+                members.insert(entry.id.clone(), fake);
+            }
+            Arc::new(adapters)
+        };
+        let layout = Layout::under(context.data_dir.clone());
+        let assembly = crate::engine::pool::open(
+            &document.name,
+            &document,
+            &config,
+            &layout,
+            context.now_ms,
+            adapters.as_ref(),
+        )
+        .map_err(|error| panic!("world assembly refused: {error}"))
+        .unwrap();
+        let world = Self {
+            context,
+            config,
+            document,
+            members,
+            adapters,
+            assembly: Some(assembly),
+            dir: None,
+        };
+        for (key, size) in files {
+            world.put(key, &vec![7u8; *size]);
+        }
+        world
+    }
+
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().unwrap()
+    }
+
+    pub(super) fn store(&self) -> &Arc<s3drive_chunk::ChunkStore> {
+        self.assembly
+            .as_ref()
+            .expect("assembly is still open")
+            .store()
+    }
+
+    pub(super) fn put(&self, key: &str, bytes: &[u8]) {
+        let mut request =
+            PutRequest::new(ObjectKey::new(key).unwrap(), Bytes::copy_from_slice(bytes));
+        request.condition = WriteCondition::CreateNew;
+        Self::runtime().block_on(async {
+            self.store()
+                .put(request, CancellationToken::new())
+                .await
+                .unwrap();
+        });
+    }
+
+    pub(super) fn read(&self, key: &str) -> Vec<u8> {
+        Self::runtime()
+            .block_on(async {
+                self.store()
+                    .get_range(
+                        s3drive_storage::GetRangeRequest::new(
+                            ObjectKey::new(key).unwrap(),
+                            s3drive_core::ByteRange::open_ended(0),
+                        ),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            })
+            .data
+            .to_vec()
+    }
+
+    pub(super) fn fake(&self, member: &str) -> &FakeMember {
+        self.members
+            .get(member)
+            .unwrap_or_else(|| panic!("the world has no member {member}"))
+            .as_ref()
+    }
+
+    pub(super) fn control_member(&self) -> &str {
+        self.document.metadata.member.as_str()
+    }
+
+    /// Close the store (signed catalog snapshot) and drop the assembly, so the
+    /// catalog file is free for a restore or a rename.
+    pub(super) fn close_and_drop(&mut self) {
+        if let Some(assembly) = self.assembly.take() {
+            Self::runtime()
+                .block_on(assembly.store().close(NOW, CancellationToken::new()))
+                .unwrap();
+            drop(assembly);
+        }
+    }
+
+    /// The catalog file path for the pool.
+    pub(super) fn catalog_path(&self) -> std::path::PathBuf {
+        self.context.catalog_path(&self.document.name)
+    }
+}
+
+/// Seed a chunk catalog for `context` (the edit tests have their own fixture
+/// document and context): a mirror-2 pool with one 1 MiB file so both members
+/// hold a piece.
+pub(super) fn seed_chunk_catalog(context: &Context) {
+    let text = chunk_document("mirror-2", "4MiB");
+    let config = Config::from_toml_str(&text).unwrap();
+    let document = config.pool.clone().unwrap();
+    let mut adapters = FakeAdapters::new(Some(b"test-control-secret".to_vec()));
+    for entry in &document.members {
+        let fake = Arc::new(FakeMember::new(
+            MemberProfile::new(&entry.id).domain(&entry.id),
+        ));
+        adapters.add(&entry.id, Arc::clone(&fake) as Arc<dyn ObjectStore>);
+    }
+    let layout = Layout::under(context.data_dir.clone());
+    let assembly = crate::engine::pool::open(
+        &document.name,
+        &document,
+        &config,
+        &layout,
+        context.now_ms,
+        &adapters,
+    )
+    .map_err(|error| panic!("seed assembly refused: {error}"))
+    .unwrap();
+    let bytes = vec![7u8; 1 << 20];
+    let mut request = PutRequest::new(
+        ObjectKey::new("s3drive/data/a").unwrap(),
+        Bytes::from(bytes),
+    );
+    request.condition = WriteCondition::CreateNew;
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        assembly
+            .store()
+            .put(request, CancellationToken::new())
+            .await
+            .unwrap();
+    });
+    drop(assembly);
+}
+
 /// One member as the command line would describe it, with the control member's
 /// statement about conditional writes already made.
 pub(super) fn new_member(id: &str) -> NewMember {
     NewMember {
         id: id.to_owned(),
-        provider: "s3".to_owned(),
-        endpoint: "https://s3.example.com".to_owned(),
-        bucket: "assets".to_owned(),
+        provider: if id == "r2" { "r2" } else { "s3" }.to_owned(),
+        endpoint: format!("https://{id}.example.com"),
+        bucket: format!("{id}-bucket"),
         prefix: String::new(),
         region: "auto".to_owned(),
         mode: "managed".to_owned(),
-        capacity_limit: None,
+        capacity_limit: Some("100GiB".to_owned()),
         weight: 1,
         failure_domain: None,
         allow_insecure: false,
         allow_private_addresses: false,
         conditional_writes: "confirmed".to_owned(),
+        conditional_delete: "unknown".to_owned(),
     }
 }

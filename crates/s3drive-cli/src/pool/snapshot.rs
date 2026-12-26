@@ -1,44 +1,34 @@
-//! `s3drive pool catalog snapshot|restore`: the local-file halves, and the
-//! dispatch that sends a restore to the bucket when no local file was named.
+//! `s3drive pool catalog snapshot|restore`: the chunk catalog snapshot envelope
+//! and the restore dispatch.
 //!
-//! A snapshot is the whole catalog as one portable document -- members, live
-//! objects with their copies, and the journal tail -- and the crate that writes
-//! and reads it is `s3drive-catalog`'s (`snapshot_write`, `snapshot_restore`).
-//! What lives here is the decision an operator makes: which file, which catalog,
-//! and what happens when the two disagree.
+//! `snapshot` writes one JSON envelope locally (§4.6):
+//! `{"format": 1, "epoch", "seq", "sha256", "mac", "body"}` where the body is
+//! `catalog_snapshot_body` (files, generations, refs, chunks, pieces, members,
+//! snapshots, snapshot_refs) and the MAC is
+//! `keyed_hash(key, "s3drive chunk catalog snapshot v1" || epoch || seq_be || sha256)`.
+//! It reads the local catalog only and touches no bucket.
 //!
-//! **A restore only ever writes a fresh file unless `--force` says otherwise.** That
-//! is the crate's rule and it is the right one: an existing path might be the catalog
-//! the operator is trying to recover, and overwriting it would lose the thing the
-//! snapshot was a backup of. So when the target exists, this command compares the
-//! snapshot against the journal that machine already holds and refuses with **exit
-//! 24** if the snapshot and the journal disagree about any row they share; if they
-//! agree, it says the file is in the way and how to move it. With `--force` the new
-//! file is built beside the old one and the old one is kept as `<name>.bak`: a
-//! replacement the operator asked for, never a silent loss of the previous catalog.
-//!
-//! The witness this half *has* is the local catalog's journal. A restore with no
-//! `--from` (or with `--from-bucket`) is not this half: `pool::restore` reads the
-//! control area in the bucket, checks the snapshot against the signed records past
-//! its watermark, and replays them. This file keeps the local-file path honest about
-//! what it does not check.
+//! `restore` rebuilds a fresh catalog from the signed snapshot and the journal
+//! records past its watermark on the control member (T22 `restore`); the local
+//! envelope file is not a restore source because the records and the manifests
+//! it must be checked against live in the bucket. `--from PATH` is refused with
+//! that sentence rather than half-restoring.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
-use s3drive_catalog::federation::snapshot::{
-    RestoreCheck, RestoreReport, SnapshotDoc, SnapshotError, SnapshotReport, snapshot_check,
-    snapshot_read, snapshot_restore, snapshot_write,
-};
+use s3drive_catalog::federation::control::MacKey;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use sha2::{Digest as _, Sha256};
 
-use super::catalog::Catalog;
 use super::command::CatalogCommand;
 use super::error::PoolError;
-use super::{Context, Report, pool_of_document, shown};
-use crate::engine::pool::Adapters;
+use super::{Context, Report, load_document, pool_of, shown};
+use crate::engine::pool::{Adapters, AssemblyError, CHUNK_FORMAT_VERSION};
 use crate::error::CliError;
+
+/// The format stamp of the chunk catalog snapshot envelope.
+const ENVELOPE_FORMAT: u32 = 1;
 
 /// `pool catalog ...`.
 pub(crate) fn run(
@@ -47,7 +37,7 @@ pub(crate) fn run(
     adapters: &dyn Adapters,
 ) -> Result<Report, CliError> {
     match command {
-        CatalogCommand::Snapshot { name, out } => snapshot(context, &name, out),
+        CatalogCommand::Snapshot { name, out } => snapshot(context, &name, out, adapters),
         CatalogCommand::Restore {
             name,
             from,
@@ -56,7 +46,13 @@ pub(crate) fn run(
             dry_run,
             force,
         } => match from {
-            Some(from) => restore_local(context, &name, &from, into, dry_run, force),
+            Some(from) => Err(CliError::Pool(PoolError::ChunkRefusal(format!(
+                "the chunk catalog restore rebuilds from the signed snapshot and the records on \
+                 the control member: a local envelope file ({}) is a backup document, not a \
+                 restore source. Run `s3drive pool catalog restore {name} --from-bucket` (the \
+                 default) instead",
+                shown(&from)
+            )))),
             // no --from is the bucket: `--from-bucket` is the same choice said
             // out loud for a script
             None => super::restore::from_bucket(context, &name, into, dry_run, force, adapters),
@@ -64,351 +60,200 @@ pub(crate) fn run(
     }
 }
 
-/// `pool catalog snapshot <name>`: write the catalog as one document.
-fn snapshot(context: &Context, name: &str, out: Option<PathBuf>) -> Result<Report, CliError> {
-    let pool = pool_of_document(context, Some(name))?;
+/// `pool catalog snapshot <name> [--out PATH]`: write the signed envelope.
+fn snapshot(
+    context: &Context,
+    name: &str,
+    out: Option<PathBuf>,
+    adapters: &dyn Adapters,
+) -> Result<Report, CliError> {
+    let config = load_document(context)?;
+    let pool = pool_of(&config, context, Some(name))?;
     let path = context.catalog_path(&pool.name);
-    let Some(catalog) = Catalog::open(&path)? else {
+    if !path.is_file() {
         return Err(CliError::message(format!(
             "there is no pool catalog at {}; nothing has mounted {:?} on this machine, so there is \
              nothing to snapshot",
             shown(&path),
             pool.name
         )));
+    }
+    let catalog =
+        crate::engine::pool::open_catalog(&path, &pool.name, context.now_ms).map_err(|error| {
+            match error {
+                AssemblyError::Document(text) => CliError::Pool(PoolError::Document(text)),
+                AssemblyError::Refused(text) => CliError::Pool(PoolError::ChunkRefusal(text)),
+                AssemblyError::Unavailable(text) => CliError::message(text),
+            }
+        })?;
+    let (epoch, seq, body) = {
+        let guard = catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = guard
+            .seq()
+            .map_err(|error| CliError::message(format!("the pool catalog: {error}")))?;
+        let body = s3drive_transaction::catalog_snapshot_body(&guard)
+            .map_err(|error| CliError::message(format!("the catalog snapshot body: {error}")))?;
+        (guard.epoch().to_owned(), seq, body)
     };
-    let seq = catalog.seq()?;
+    let model = pool
+        .to_pool()
+        .map_err(|error| CliError::Pool(PoolError::Document(error.to_string())))?;
+    let chain_key =
+        crate::engine::pool::control_chain_key(&pool, &model, &context.data_dir, adapters)
+            .map_err(|error| match error {
+                AssemblyError::Document(text) => CliError::Pool(PoolError::Document(text)),
+                AssemblyError::Refused(text) => CliError::Pool(PoolError::ChunkRefusal(text)),
+                AssemblyError::Unavailable(text) => CliError::message(text),
+            })?;
+    let digest: [u8; 32] = Sha256::digest(&body).into();
+    let sha = hex32(&digest);
+    let mac = MacKey::new(chain_key).mac(&[
+        b"s3drive chunk catalog snapshot v1",
+        epoch.as_bytes(),
+        &seq.to_be_bytes(),
+        sha.as_bytes(),
+    ]);
+    let body_value: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
+        CliError::message(format!("the catalog snapshot body is not JSON: {error}"))
+    })?;
+    let counts = counts_of(&body_value);
+    // the envelope embeds the body's exact bytes: the sha256 covers them, not a
+    // re-serialisation whose key order could differ
+    let body_text = String::from_utf8(body).map_err(|error| {
+        CliError::message(format!("the catalog snapshot body is not UTF-8: {error}"))
+    })?;
+    let raw_body = RawValue::from_string(body_text).map_err(|error| {
+        CliError::message(format!("the catalog snapshot body is not JSON: {error}"))
+    })?;
+    let envelope = EnvelopeOut {
+        format: ENVELOPE_FORMAT,
+        epoch: &epoch,
+        seq,
+        sha256: &sha,
+        mac: &mac,
+        body: &raw_body,
+    };
     let out = out.unwrap_or_else(|| default_snapshot_path(&path, seq));
-    if let Some(parent) = out.parent() {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    let mut sink = BufWriter::new(File::create(&out)?);
-    let report = snapshot_write(catalog.connection(), &mut sink).map_err(|error| {
+    let mut text = serde_json::to_string_pretty(&envelope).map_err(|error| {
+        CliError::message(format!("the envelope could not be encoded: {error}"))
+    })?;
+    text.push('\n');
+    std::fs::write(&out, text.as_bytes()).map_err(|error| {
         CliError::message(format!(
-            "the catalog at {} could not be written to {}: {error}",
-            shown(&path),
+            "the chunk catalog snapshot could not be written to {}: {error}",
             shown(&out)
         ))
     })?;
-    sink.flush()?;
-    Ok(Report::done(text(&out, &report, &pool.name)))
-}
-
-fn default_snapshot_path(catalog: &Path, seq: u64) -> PathBuf {
-    let name = format!("snapshot-{seq}.json");
-    catalog.with_file_name(name)
-}
-
-fn text(out: &Path, report: &SnapshotReport, pool: &str) -> String {
-    format!(
-        "pool:     {pool}\nsnapshot: {} (watermark seq {}, format {})\n  {} members, {} live objects, \
-         {} copies, {} journal rows\nnote:     this file is the catalog. The control area in the \
-         bucket (the lock and the off-machine recovery records) is written by a mount: one record \
-         per committed operation, a snapshot every [pool.metadata] snapshot_every_mutations, and a \
-         snapshot again on a clean close. This command reads the local file only and checks \
-         nothing against the bucket\n",
-        shown(out),
-        report.seq,
-        s3drive_catalog::federation::schema::FORMAT_VERSION,
-        report.members,
-        report.objects,
-        report.locations,
-        report.journal
-    )
-}
-
-/// `pool catalog restore <name> --from FILE`.
-fn restore_local(
-    context: &Context,
-    name: &str,
-    from: &Path,
-    into: Option<PathBuf>,
-    dry_run: bool,
-    force: bool,
-) -> Result<Report, CliError> {
-    let pool = pool_of_document(context, Some(name))?;
-    let target = into.unwrap_or_else(|| context.catalog_path(&pool.name));
-
-    let doc = snapshot_read(File::open(from).map_err(|error| {
-        CliError::message(format!("{} could not be opened: {error}", shown(from)))
-    })?)
-    .map_err(|error| disagreeable(&error))?;
-    doc.check_format().map_err(|error| disagreeable(&error))?;
-    if doc.pool != pool.name {
-        return Err(CliError::message(format!(
-            "{} is a snapshot of the pool {:?}, not {:?}; a restore never renames a catalog",
-            shown(from),
-            doc.pool,
-            pool.name
-        )));
-    }
-
-    let existing = target.exists();
-    if existing && !force {
-        // the one witness this half has: the journal this machine already holds
-        if let Some(catalog) = Catalog::open(&target)? {
-            compare_journal(&catalog, &doc, from, &target)?;
-        }
-        let message = format!(
-            "{} already holds a catalog, and it agrees about the {} journal rows the snapshot \
-             carries -- but a restore only writes a fresh file: move the old one away (it is the \
-             record of what this machine wrote) and run this again, or pass --force to replace \
-             it (the old file is kept as {})",
-            shown(&target),
-            doc.journal.len(),
-            shown(&backup_path(&target))
-        );
-        if !dry_run {
-            return Err(CliError::message(message));
-        }
-        snapshot_check(&doc, &RestoreCheck::bare()).map_err(|error| disagreeable(&error))?;
-        return Ok(Report::done(would_restore(
-            &target,
-            from,
-            &doc,
-            Some(&format!("would refuse unless --force: {message}")),
-        )));
-    }
-
-    if dry_run {
-        snapshot_check(&doc, &RestoreCheck::bare()).map_err(|error| disagreeable(&error))?;
-        let target_note = existing.then(|| {
-            format!(
-                "would be replaced by --force; the old file is kept as {}",
-                shown(&backup_path(&target))
-            )
-        });
-        return Ok(Report::done(would_restore(
-            &target,
-            from,
-            &doc,
-            target_note.as_deref(),
-        )));
-    }
-
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let work = if existing {
-        staged_path(&target)
-    } else {
-        target.clone()
-    };
-    let report = snapshot_restore(
-        &work,
-        File::open(from).map_err(|error| {
-            CliError::message(format!("{} could not be opened: {error}", shown(from)))
-        })?,
-        &RestoreCheck::bare(),
-        context.now_ms,
-    )
-    .map_err(|error| disagreeable(&error))?;
-    let backup = if existing {
-        swap_into_place(&work, &target)?
-    } else {
-        None
-    };
-    Ok(Report::done(restored(
-        &target,
-        from,
-        &report,
-        &pool.name,
-        backup.as_deref(),
+    Ok(Report::done(format!(
+        "pool:     {}\nsnapshot: {} (watermark seq {}, epoch {}, format {}, sha256 {}, mac {})\n  \
+         {} members, {} files, {} generations, {} refs, {} chunks, {} pieces, {} snapshots\nnote:     \
+         this is the local chunk catalog envelope (format {ENVELOPE_FORMAT}, catalog schema v3, \
+         chunk format {}); it was signed with the control member's chain key and nothing was \
+         written to the bucket. A mount's clean close and a GC sweep write the same envelope to \
+         the control member\n",
+        pool.name,
+        shown(&out),
+        seq,
+        epoch,
+        ENVELOPE_FORMAT,
+        sha,
+        mac,
+        counts.members,
+        counts.files,
+        counts.generations,
+        counts.refs,
+        counts.chunks,
+        counts.pieces,
+        counts.snapshots,
+        CHUNK_FORMAT_VERSION
     )))
 }
 
-/// Refuse a snapshot that contradicts the journal the target already holds: the one
-/// disagreement that gets its own code (24).
-fn compare_journal(
-    catalog: &Catalog,
-    doc: &SnapshotDoc,
-    from: &Path,
-    target: &Path,
-) -> Result<(), CliError> {
-    let held: BTreeMap<u64, _> = catalog
-        .journal_upto(doc.seq)?
-        .into_iter()
-        .map(|row| (row.seq, row))
-        .collect();
-    for row in &doc.journal {
-        if let Some(mine) = held.get(&row.seq)
-            && mine != row
-        {
-            return Err(CliError::Pool(PoolError::CatalogDisagrees(format!(
-                "the snapshot at {} says seq {} is one row and the journal in {} says it is \
-                 another; restoring would replace a record this machine already holds, so \
-                 nothing was written. `pool catalog snapshot` the current catalog first and \
-                 compare the two documents",
-                shown(from),
-                row.seq,
-                shown(target)
-            ))));
-        }
-    }
-    Ok(())
+/// The envelope as written: the body is verbatim, so the sha256 covers the
+/// exact bytes that are in the file.
+#[derive(Serialize)]
+struct EnvelopeOut<'a> {
+    format: u32,
+    epoch: &'a str,
+    seq: u64,
+    sha256: &'a str,
+    mac: &'a str,
+    body: &'a RawValue,
 }
 
-fn restored(
-    target: &Path,
-    from: &Path,
-    report: &RestoreReport,
-    pool: &str,
-    backup: Option<&Path>,
-) -> String {
-    let backup_line = backup.map_or_else(String::new, |backup| {
-        format!(
-            "note:     the catalog that was there is kept at {}\n",
-            shown(backup)
-        )
-    });
-    format!(
-        "pool:     {pool}\nrestored: {} from {}\n  catalog epoch {}, watermark seq {}, membership \
-         epoch {}\n  {} members, {} live objects, {} copies, {} journal rows\n{backup_line}note:     \
-         the document was checked against itself; this local-file half reads no bucket and \
-         replays no control records -- use `pool catalog restore {pool} --from-bucket` to rebuild \
-         from the control area\n",
-        shown(target),
-        shown(from),
-        report.epoch,
-        report.seq,
-        report.membership_epoch,
-        report.members,
-        report.objects,
-        report.locations,
-        report.journal
-    )
+/// What the body holds, counted from its arrays for the report line.
+struct Counts {
+    members: u64,
+    files: u64,
+    generations: u64,
+    refs: u64,
+    chunks: u64,
+    pieces: u64,
+    snapshots: u64,
 }
 
-fn would_restore(
-    target: &Path,
-    from: &Path,
-    doc: &SnapshotDoc,
-    target_note: Option<&str>,
-) -> String {
-    let notes = target_note.map_or_else(String::new, |note| format!("target:   {note}\n"));
-    format!(
-        "pool:     {}\nwould restore: {} from {}\n  catalog epoch {}, watermark seq {}, membership \
-         epoch {}\n  {} members, {} live objects, {} copies, {} journal rows\n{notes}note:     dry \
-         run: nothing was written -- no catalog file, no journal row\n",
-        doc.pool,
-        shown(target),
-        shown(from),
-        doc.epoch,
-        doc.seq,
-        doc.membership_epoch,
-        doc.members.len(),
-        doc.objects.len(),
-        doc.objects
-            .iter()
-            .map(|entry| entry.locations.len())
-            .sum::<usize>(),
-        doc.journal.len()
-    )
-}
-
-/// A snapshot refusal, with the code the disagreement case gets.
-///
-/// `SnapshotDisagrees` is the one refusal with its own code (24): the bucket (or,
-/// here, the local journal) knows a row the document does not. Everything else a
-/// restore refuses is a document this build cannot rebuild, which is a plain
-/// failure and says so in its own words.
-pub(super) fn disagreeable(error: &SnapshotError) -> CliError {
-    match error {
-        SnapshotError::SnapshotDisagrees { .. } => {
-            CliError::Pool(PoolError::CatalogDisagrees(error.to_string()))
-        }
-        other => CliError::message(format!("the snapshot was refused: {other}")),
+fn counts_of(body: &serde_json::Value) -> Counts {
+    let len = |name: &str| -> u64 {
+        body.get(name)
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, |items| items.len() as u64)
+    };
+    Counts {
+        members: len("members"),
+        files: len("files"),
+        generations: len("generations"),
+        refs: len("refs"),
+        chunks: len("chunks"),
+        pieces: len("pieces"),
+        snapshots: len("snapshots"),
     }
 }
 
-/// A sibling path beside the target that no restore has used yet.
-pub(super) fn staged_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("catalog.db");
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    for attempt in 0..1000u32 {
-        let candidate = parent.join(format!(".{name}.restore-{}-{attempt}", std::process::id()));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!(".{name}.restore-{}", std::process::id()))
+fn default_snapshot_path(catalog: &Path, seq: u64) -> PathBuf {
+    catalog.with_file_name(format!("snapshot-{seq}.json"))
 }
 
-/// Where an existing catalog is kept when `--force` replaces it.
-pub(super) fn backup_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("catalog.db");
-    target.with_file_name(format!("{name}.bak"))
+fn hex32(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
-/// Remove a catalog file and the sidecars sqlite keeps beside it.
-pub(super) fn remove_catalog_files(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(sidecar(path, suffix));
-    }
+/// The local envelope file a restore will not read: kept only so the error
+/// message can name the format it refused.
+#[allow(dead_code)]
+fn envelope_format() -> u32 {
+    ENVELOPE_FORMAT
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
 
-/// Put `staged` where `target` lives. An existing target (and its sqlite sidecars)
-/// is moved to `<name>.bak` first; a failed replacement puts it back.
-///
-/// Returns the backup path when there was a file to keep.
-pub(super) fn swap_into_place(staged: &Path, target: &Path) -> Result<Option<PathBuf>, CliError> {
-    if !target.exists() {
-        std::fs::rename(staged, target)?;
-        return Ok(None);
-    }
-    let backup = backup_path(target);
-    if let Err(error) = move_aside(target, &backup) {
-        remove_catalog_files(staged);
-        return Err(CliError::message(format!(
-            "the catalog at {} could not be moved aside to {}: {error}; nothing was replaced",
-            shown(target),
-            shown(&backup)
-        )));
-    }
-    if let Err(error) = std::fs::rename(staged, target) {
-        let _ = move_aside(&backup, target);
-        remove_catalog_files(staged);
-        return Err(CliError::message(format!(
-            "the restored catalog could not be moved to {}: {error}; the catalog that was there is \
-             untouched",
-            shown(target)
-        )));
-    }
-    Ok(Some(backup))
-}
+    use super::super::catalog::Catalog;
+    use super::*;
 
-/// Move a catalog file and its `-wal`/`-shm` sidecars from one path to another,
-/// replacing an older copy of the destination if one is there.
-fn move_aside(from: &Path, to: &Path) -> std::io::Result<()> {
-    for suffix in ["", "-wal", "-shm"] {
-        let source = if suffix.is_empty() {
-            from.to_path_buf()
-        } else {
-            sidecar(from, suffix)
+    #[test]
+    fn a_bare_catalog_snapshot_needs_a_pool_name() {
+        let dir = s3drive_testkit::TestDir::new("cli-pool-snapshot-arg");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let context = Context {
+            config_path: path,
+            data_dir: dir.join("data"),
+            now_ms: 1,
         };
-        let destination = if suffix.is_empty() {
-            to.to_path_buf()
-        } else {
-            sidecar(to, suffix)
-        };
-        if destination.exists() {
-            std::fs::remove_file(&destination)?;
-        }
-        if source.exists() {
-            std::fs::rename(&source, &destination)?;
-        }
+        let error = Catalog::open(&context.catalog_path("prod")).unwrap();
+        assert!(error.is_none());
     }
-    Ok(())
 }

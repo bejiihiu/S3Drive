@@ -18,6 +18,12 @@ pub const EXIT_REFUSED_CAPACITY: u8 = 22;
 pub const EXIT_MEMBER_HOLDS_LOCATIONS: u8 = 23;
 /// Catalog restore refused: snapshot and journal disagree.
 pub const EXIT_CATALOG_DISAGREES: u8 = 24;
+/// Integrity: a manifest does not match the digest the catalog recorded, or a
+/// piece/digest check failed.
+pub const EXIT_INTEGRITY: u8 = 25;
+/// Chunk-model refusal: a runtime config refusal (domains, missing control
+/// credentials, a v2 catalog before migration) or a verb not converted yet.
+pub const EXIT_CHUNK_REFUSAL: u8 = 26;
 
 /// A refusal that has its own exit code.
 ///
@@ -41,6 +47,14 @@ pub enum PoolError {
     /// 24: the snapshot and the journal this machine holds disagree.
     #[error("{0}")]
     CatalogDisagrees(String),
+    /// 25: the catalog, a manifest or the bytes on a member disagree with the
+    /// digest that was recorded.
+    #[error("{0}")]
+    Integrity(String),
+    /// 26: the chunk model refuses the pool: a domain shortfall, missing
+    /// control credentials, a v2 catalog, or a verb not converted yet.
+    #[error("{0}")]
+    ChunkRefusal(String),
 }
 
 impl PoolError {
@@ -52,6 +66,8 @@ impl PoolError {
             Self::RefusedForCapacity(_) => EXIT_REFUSED_CAPACITY,
             Self::MemberHoldsLocations(_) => EXIT_MEMBER_HOLDS_LOCATIONS,
             Self::CatalogDisagrees(_) => EXIT_CATALOG_DISAGREES,
+            Self::Integrity(_) => EXIT_INTEGRITY,
+            Self::ChunkRefusal(_) => EXIT_CHUNK_REFUSAL,
         }
     }
 }

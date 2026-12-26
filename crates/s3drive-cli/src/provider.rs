@@ -33,6 +33,22 @@ pub fn capabilities(config: &CapabilitiesConfig) -> Capabilities {
     }
 }
 
+/// Whether a document explicitly confirmed conditional deletes (`If-Match` on
+/// `DeleteObject`), in the adapter's own tri-state.
+///
+/// `None` means the document said nothing: the adapter's default applies (only
+/// an Amazon S3 endpoint is confirmed on its own, every other endpoint stays
+/// unknown and refuses a conditioned delete). `Confirmed` is an explicit
+/// operator opt-in for an endpoint the operator has verified; `Unavailable`
+/// stops the adapter from ever sending the condition.
+pub fn conditional_delete(config: &CapabilitiesConfig) -> Option<ConditionalWriteSupport> {
+    match config.conditional_delete {
+        CapabilityState::Confirmed => Some(ConditionalWriteSupport::Confirmed),
+        CapabilityState::Unavailable => Some(ConditionalWriteSupport::Unavailable),
+        CapabilityState::Unknown => None,
+    }
+}
+
 fn write_support(state: CapabilityState) -> ConditionalWriteSupport {
     match state {
         CapabilityState::Confirmed => ConditionalWriteSupport::Confirmed,
@@ -106,6 +122,7 @@ mod tests {
         let profile = CapabilitiesConfig {
             conditional_writes: CapabilityState::Confirmed,
             conditional_complete: CapabilityState::Unavailable,
+            conditional_delete: CapabilityState::Unknown,
             multipart: CapabilityState::Confirmed,
             checksums: vec![ChecksumAlgorithm::Sha256],
             addressing: s3drive_config::Addressing::Path,
@@ -161,6 +178,27 @@ mod tests {
         let mut accepted = mount(CapabilitiesConfig::default());
         accepted.unconditional_commits = true;
         assert!(unproven_notice("work", &accepted).is_none());
+    }
+
+    #[test]
+    fn conditional_delete_is_only_wired_from_an_explicit_opt_in() {
+        use s3drive_config::CapabilityState;
+        let mut profile = CapabilitiesConfig::default();
+        assert_eq!(
+            conditional_delete(&profile),
+            None,
+            "silence keeps the adapter's own default (AWS only)"
+        );
+        profile.conditional_delete = CapabilityState::Confirmed;
+        assert_eq!(
+            conditional_delete(&profile),
+            Some(ConditionalWriteSupport::Confirmed)
+        );
+        profile.conditional_delete = CapabilityState::Unavailable;
+        assert_eq!(
+            conditional_delete(&profile),
+            Some(ConditionalWriteSupport::Unavailable)
+        );
     }
 
     #[test]

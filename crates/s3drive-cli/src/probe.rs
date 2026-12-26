@@ -39,6 +39,9 @@ pub fn profile(report: &ProbeReport) -> CapabilitiesConfig {
     CapabilitiesConfig {
         conditional_writes: state(report.conditional_writes),
         conditional_complete: state(report.conditional_complete),
+        // the probe does not measure conditional deletes (a separate axis from
+        // the put conditions); leave it to the document's own opt-in
+        conditional_delete: CapabilityState::Unknown,
         multipart: state(report.multipart),
         checksums: report.checksums.clone(),
         addressing: if report.path_style {

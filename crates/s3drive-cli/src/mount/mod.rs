@@ -513,14 +513,16 @@ mod live {
         let Some(pool) = pool else {
             return String::new();
         };
-        if pool.store.control_area().is_none() {
-            return String::new();
-        }
-        match runtime.block_on(pool.store.close()) {
-            Ok(()) => "\n  control area: snapshot of the pool catalog written".to_owned(),
+        let now_ms = crate::pool::now_ms();
+        match runtime.block_on(pool.store.close(now_ms, pool.cancel.clone())) {
+            Ok(()) => format!(
+                "\n  chunk catalog: signed snapshot of the pool catalog written (journal behind: {})",
+                pool.store.journal_behind()
+            ),
             Err(note) => format!(
-                "\n  warning: {name}'s control snapshot did not land ({note}); the records still \
-                 describe the last mutation that committed"
+                "\n  warning: {name}'s chunk catalog snapshot did not land ({note}); the records \
+                 still describe the last mutation that committed (journal behind: {})",
+                pool.store.journal_behind()
             ),
         }
     }
