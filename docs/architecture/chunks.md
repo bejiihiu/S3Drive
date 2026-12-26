@@ -116,7 +116,7 @@ where `mac = blake3::keyed_hash(chain_key, prev_mac ‖ seq ‖ payload)` and
 the chain key is derived from the control member's sealed secret. A
 record whose MAC or link fails refuses the restore at that seq
 (`ChainBroken`) rather than replaying past it. The old
-`.s3drive/journal/` records a pre-chunk pool wrote are ignored —
+`.s3drive/journal/` records left behind by a pre-chunk pool are ignored —
 harmless leftovers a doctor check points at.
 
 ## The catalog: schema v3
@@ -607,11 +607,8 @@ The invariants the engine enforces, and the honest edges around them:
   merge is not promised.
 - **Every byte served is verified.** Block digests on every read, piece
   checksums on every write, move and repair, manifest digests on every
-  fetch, a digest re-derivation on every piece row use. The one gap:
-  wrong bytes of the right length in a *piece* are caught by the block
-  or piece digest — which is the same check — but a piece whose recorded
-  checksum row itself was tampered with is caught by the provenance
-  re-derivation, not by chance.
+  fetch, and a re-derivation of each piece row's key digest and endpoint
+  fingerprint before the row is trusted.
 - **No silent overwrite.** Pieces, manifests, heads, transaction records
   and journal records are all conditional writes; a member that has not
   confirmed conditional writes is never asked for one.

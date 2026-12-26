@@ -776,7 +776,7 @@ lands by rename — so a crash cannot leave half a document. The edit is
 confined to the `[pool]` region; comments and ordering around it survive.
 
 `pool create <name> <id>` writes the whole table with its first member
-and creates the fresh v3 chunk catalog on the next mount. The chunk
+and creates the fresh v3 chunk catalog right away. The chunk
 policy travels with it: `--chunk-size` (one of `4MiB`, `8MiB`, `16MiB`,
 `32MiB`, `64MiB` — 16 MiB by default), `--protection`
 (`single`/`mirror-2`/`ec-4-2`) and `--dedup` (`off`/`pool`). A protection
