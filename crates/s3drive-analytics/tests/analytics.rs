@@ -50,7 +50,7 @@ impl Pool {
         let path = dir.path().join("catalog.db");
         {
             let catalog = PoolCatalog::open(&path, PoolMeta::new("test"), TODAY_MS).unwrap();
-            assert_eq!(catalog.schema_version(), 2);
+            assert_eq!(catalog.schema_version(), 3);
         }
         let conn = Connection::open(&path).unwrap();
         Self { conn, dir }
