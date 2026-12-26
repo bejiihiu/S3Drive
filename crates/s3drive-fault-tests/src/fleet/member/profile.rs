@@ -38,6 +38,7 @@ pub struct MemberProfile {
     capacity_bytes: u64,
     conditional_writes: bool,
     conditional_complete: Option<bool>,
+    conditional_delete: bool,
     multipart: bool,
     copy: bool,
     range_reads: bool,
@@ -61,6 +62,7 @@ impl MemberProfile {
             capacity_bytes: 0,
             conditional_writes: true,
             conditional_complete: None,
+            conditional_delete: true,
             multipart: true,
             copy: true,
             range_reads: true,
@@ -109,6 +111,15 @@ impl MemberProfile {
     #[must_use]
     pub fn conditional_complete(mut self, supported: Option<bool>) -> Self {
         self.conditional_complete = supported;
+        self
+    }
+
+    /// Whether the member honours `If-Match` on `DeleteObject` (a conditional
+    /// delete). This is a separate axis from `conditional_writes`: a provider
+    /// may confirm creating gates on a put and ignore them on a delete.
+    #[must_use]
+    pub fn conditional_delete(mut self, supported: bool) -> Self {
+        self.conditional_delete = supported;
         self
     }
 
@@ -212,6 +223,12 @@ impl MemberProfile {
     #[must_use]
     pub fn honours_conditional_writes(&self) -> bool {
         self.conditional_writes
+    }
+
+    /// Whether this member honours `If-Match` on `DeleteObject`.
+    #[must_use]
+    pub fn honours_conditional_delete(&self) -> bool {
+        self.conditional_delete
     }
 
     /// Whether the member implements server-side copy.

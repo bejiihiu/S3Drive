@@ -454,6 +454,16 @@ pub(super) async fn discard(
         );
         return;
     }
+    if !ends.destination.conditional_delete().is_confirmed() {
+        tracing::warn!(
+            seq,
+            member = %request.to_member,
+            "a refused piece move left bytes at the destination and the member has not \
+             confirmed conditional deletes; the intent stays open and no unconditional delete \
+             is issued"
+        );
+        return;
+    }
     let started = Instant::now();
     let removed = ends
         .destination
@@ -484,6 +494,16 @@ pub(super) async fn drop_source(
     request: &MoveRequest,
     cancel: &CancellationToken,
 ) -> (bool, Option<String>) {
+    if !ends.source.conditional_delete().is_confirmed() {
+        return (
+            false,
+            Some(format!(
+                "member {} has not confirmed conditional deletes (If-Match on DeleteObject); \
+                 the source piece is kept instead of deleted unconditionally",
+                request.from_member
+            )),
+        );
+    }
     let started = Instant::now();
     let answer = ends
         .source
