@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::federation::model::shown;
 use crate::federation::{FederationError, Result};
 
-pub use crate::federation::model::validate_key;
+use super::validate_key;
 
 /// Refuse a value that is not 64 lowercase hex characters.
 ///
@@ -154,6 +154,21 @@ impl FileRef {
     pub fn parse(value: &str) -> Result<Self> {
         validate_hex64("file ref", value)?;
         Ok(Self(value.to_owned()))
+    }
+
+    /// The one file reference a logical key derives: `blake3(file_key)` as 64
+    /// lowercase hex. The catalog never accepts a caller's spelling of this
+    /// value; it re-derives it and compares (design §4.1/§5.9, security M5).
+    #[must_use]
+    pub fn of_key(file_key: &str) -> Self {
+        let digest = blake3::hash(file_key.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest.as_bytes() {
+            use std::fmt::Write as _;
+            // writing into a String cannot fail
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Self(hex)
     }
 
     /// The reference as stored.

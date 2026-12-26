@@ -3,8 +3,9 @@
 use rusqlite::Row;
 
 use super::super::vocabulary::{
-    CHUNK_BLOCK_SIZE, Checksum, ChunkEncoding, ChunkId, MAX_CHUNK_BYTES, MAX_PIECE_INDEX,
-    PieceRole, PieceState, validate_key, validate_member_id,
+    CHUNK_BLOCK_SIZE, Checksum, ChunkEncoding, ChunkId, ENDPOINT_FINGERPRINT_PREFIX,
+    KEY_DIGEST_PREFIX, MAX_CHUNK_BYTES, MAX_PIECE_INDEX, PieceRole, PieceState,
+    check_piece_key_row, validate_digest_spelling, validate_key, validate_member_id,
 };
 use super::common::{bool_of, checksum_of, corrupt, opt_u64_of, u8_of, u32_of, u64_of};
 use crate::federation::Result;
@@ -156,12 +157,17 @@ impl PieceRow {
         }
         validate_member_id(&member_id).map_err(|error| bad(error.to_string()))?;
         let physical_key: String = row.get("physical_key")?;
-        validate_key("physical key", &physical_key).map_err(|error| bad(error.to_string()))?;
+        check_piece_key_row(&chunk_id, role, piece_index, &physical_key).map_err(&bad)?;
         let key_digest: String = row.get("key_digest")?;
-        validate_key("key digest", &key_digest).map_err(|error| bad(error.to_string()))?;
-        let endpoint_fingerprint: String = row.get("endpoint_fingerprint")?;
-        validate_key("endpoint fingerprint", &endpoint_fingerprint)
+        validate_digest_spelling("key digest", &key_digest, KEY_DIGEST_PREFIX)
             .map_err(|error| bad(error.to_string()))?;
+        let endpoint_fingerprint: String = row.get("endpoint_fingerprint")?;
+        validate_digest_spelling(
+            "endpoint fingerprint",
+            &endpoint_fingerprint,
+            ENDPOINT_FINGERPRINT_PREFIX,
+        )
+        .map_err(|error| bad(error.to_string()))?;
         let checksum = checksum_of(row.get("checksum")?, "chunk_pieces", &id_text)?;
         let member_etag: Option<String> = row.get("member_etag")?;
         if let Some(etag) = &member_etag {

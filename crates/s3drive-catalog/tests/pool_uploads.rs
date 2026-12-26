@@ -20,7 +20,6 @@ use s3drive_catalog::pool::{FederationError, PoolCatalog, PoolMeta};
 use s3drive_testkit::TestDir;
 
 const NOW: u64 = 1_700_000_000_000;
-const FILE_REF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const CHUNK_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const CHUNK_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -40,7 +39,7 @@ impl Fixture {
     fn open_upload(&mut self, key: &str, now_ms: u64) -> String {
         let new = NewUpload {
             file_key: key.to_owned(),
-            file_ref: FileRef::parse(FILE_REF).unwrap(),
+            file_ref: FileRef::of_key(key),
             base_generation: 0,
             base_etag: None,
             chunk_size: 4,
@@ -114,7 +113,7 @@ fn create_and_get_round_trip_and_defaults_are_zero() {
         .unwrap();
     assert_eq!(row.upload_id, id);
     assert_eq!(row.file_key, "s3drive/data/f1");
-    assert_eq!(row.file_ref.as_str(), FILE_REF);
+    assert_eq!(row.file_ref, FileRef::of_key("s3drive/data/f1"));
     assert_eq!(row.base_generation, 0);
     assert_eq!(row.new_generation, 1);
     assert_eq!(row.base_etag, None);
@@ -130,7 +129,7 @@ fn create_and_get_round_trip_and_defaults_are_zero() {
     // a full shape: base generation 2, base etag, mirror-2
     let new = NewUpload {
         file_key: "s3drive/data/f2".to_owned(),
-        file_ref: FileRef::parse(FILE_REF).unwrap(),
+        file_ref: FileRef::of_key("s3drive/data/f2"),
         base_generation: 2,
         base_etag: Some("\"c2-abc\"".to_owned()),
         chunk_size: 16_777_216,
@@ -159,7 +158,7 @@ fn create_refuses_bad_shape_before_the_insert() {
     let mut f = Fixture::new("pool-uploads-create-bad");
     let base = NewUpload {
         file_key: "s3drive/data/f1".to_owned(),
-        file_ref: FileRef::parse(FILE_REF).unwrap(),
+        file_ref: FileRef::of_key("s3drive/data/f1"),
         base_generation: 0,
         base_etag: None,
         chunk_size: 0,

@@ -22,6 +22,16 @@ const FILE_REF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const SHA_HEX: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const DIGEST_HEX: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+/// The derived file ref of a logical key (64 lowercase hex).
+fn ref_of(key: &str) -> String {
+    FileRef::of_key(key).to_string()
+}
+
+/// A 64-hex digest body for a provenance column the row mapper only shape-checks.
+fn hex_digest(fill: char) -> String {
+    fill.to_string().repeat(64)
+}
+
 struct Fixture {
     catalog: PoolCatalog,
     db: Connection,
@@ -71,7 +81,7 @@ impl Fixture {
                  manifest_sha256, head_etag, state, created_at_ms, modified_at_ms,
                  deleted_at_ms)
              VALUES ('s3drive/data/f1', ?1, 1, 1234, 4, ?2, '\"etag\"', 'live', 10, 20, NULL)",
-            params![FILE_REF, SHA_HEX],
+            params![ref_of("s3drive/data/f1"), SHA_HEX],
         );
     }
 
@@ -93,7 +103,7 @@ impl Fixture {
                  manifest_sha256, control_etag, detail, created_at_ms, touched_at_ms)
              VALUES ('txn-1', 'put', 's3drive/data/f1', ?1, NULL, 0, 1, 'prepare', 4, 1234,
                  NULL, NULL, NULL, NULL, 10, 20)",
-            params![FILE_REF],
+            params![ref_of("s3drive/data/f1")],
         );
     }
 
@@ -104,7 +114,7 @@ impl Fixture {
                  chunks_finalized, spool_dir, created_at_ms, touched_at_ms)
              VALUES ('chk1:up1', 's3drive/data/f1', ?1, 0, 1, NULL, 4, 'single', 'open', 0, 0,
                  NULL, 10, 20)",
-            params![FILE_REF],
+            params![ref_of("s3drive/data/f1")],
         );
     }
 
@@ -216,13 +226,16 @@ fn chunk_round_trips_and_refuses_broken_rows() {
 fn piece_round_trips_with_optional_fields_and_role_states() {
     let f = Fixture::new("pool-model-piece");
     f.chunk(CHUNK_ID);
+    let shard_key = format!("s3drive/chunks/e/aa/{CHUNK_ID}/2");
+    let digest = format!("blake3:{}", hex_digest('c'));
+    let fingerprint = format!("sha256:{}", hex_digest('d'));
     f.exec(
         "INSERT INTO chunk_pieces(chunk_id, piece_index, role, member_id, physical_key,
              key_digest, endpoint_fingerprint, checksum, member_etag, member_size, state,
              verified_at_ms, written_at_ms)
-         VALUES (?1, 2, 'shard', 'aws', 's3drive/chunks/e/aa/x/2', 'blake3:cc', 'sha256:dd',
+         VALUES (?1, 2, 'shard', 'aws', ?2, ?3, ?4,
              'sha256:EEEE', '\"e9\"', 512, 'present', 30, 20)",
-        params![CHUNK_ID],
+        params![CHUNK_ID, shard_key, digest, fingerprint],
     );
     let row = f.read(
         "SELECT * FROM chunk_pieces WHERE chunk_id = ?1",
@@ -233,9 +246,9 @@ fn piece_round_trips_with_optional_fields_and_role_states() {
     assert_eq!(row.piece_index, 2);
     assert_eq!(row.role, PieceRole::Shard);
     assert_eq!(row.member_id, "aws");
-    assert_eq!(row.physical_key, "s3drive/chunks/e/aa/x/2");
-    assert_eq!(row.key_digest, "blake3:cc");
-    assert_eq!(row.endpoint_fingerprint, "sha256:dd");
+    assert_eq!(row.physical_key, shard_key);
+    assert_eq!(row.key_digest, digest);
+    assert_eq!(row.endpoint_fingerprint, fingerprint);
     assert_eq!(row.checksum.to_string(), "sha256:EEEE");
     assert_eq!(row.member_etag.as_deref(), Some("\"e9\""));
     assert_eq!(row.member_size, Some(512));
@@ -245,12 +258,13 @@ fn piece_round_trips_with_optional_fields_and_role_states() {
 
     // nullable fields stay None and the defaults match the DDL
     f.chunk(OTHER_CHUNK_ID);
+    let raw_key = format!("s3drive/chunks/r/ee/{OTHER_CHUNK_ID}");
     f.exec(
         "INSERT INTO chunk_pieces(chunk_id, role, member_id, physical_key, key_digest,
              endpoint_fingerprint, checksum, state, written_at_ms)
-         VALUES (?1, 'primary', 'aws', 's3drive/chunks/r/ee/x', 'blake3:cc', 'sha256:dd',
+         VALUES (?1, 'primary', 'aws', ?2, ?3, ?4,
              'sha256:AAAA', 'unverified', 21)",
-        params![OTHER_CHUNK_ID],
+        params![OTHER_CHUNK_ID, raw_key, digest, fingerprint],
     );
     let other = f.read(
         "SELECT * FROM chunk_pieces WHERE chunk_id = ?1",
@@ -312,7 +326,7 @@ fn file_and_generation_and_ref_round_trip() {
         FileRow::from_row,
     );
     assert_eq!(file.file_key, "s3drive/data/f1");
-    assert_eq!(file.file_ref.as_str(), FILE_REF);
+    assert_eq!(file.file_ref.as_str(), ref_of("s3drive/data/f1"));
     assert_eq!(file.generation, 1);
     assert_eq!(file.size, 1234);
     assert_eq!(file.chunk_size, 4);
@@ -329,7 +343,7 @@ fn file_and_generation_and_ref_round_trip() {
         "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
              created_at_ms, modified_at_ms, deleted_at_ms)
          VALUES ('s3drive/data/gone', ?1, 0, 0, 4, 'live', 10, 10, NULL)",
-        params!["f".repeat(64)],
+        params![ref_of("s3drive/data/gone")],
     );
     let zero = f.read(
         "SELECT * FROM chunk_files WHERE file_key = 's3drive/data/gone'",
@@ -453,7 +467,7 @@ fn transaction_and_its_chunks_round_trip() {
     assert_eq!(row.id, "txn-1");
     assert_eq!(row.kind, TxnKind::Put);
     assert_eq!(row.file_key, "s3drive/data/f1");
-    assert_eq!(row.file_ref.as_str(), FILE_REF);
+    assert_eq!(row.file_ref.as_str(), ref_of("s3drive/data/f1"));
     assert_eq!(row.upload_id, None);
     assert_eq!(row.base_generation, 0);
     assert_eq!(row.new_generation, 1);
@@ -476,7 +490,7 @@ fn transaction_and_its_chunks_round_trip() {
          VALUES ('txn-2', 'multipart', 's3drive/data/f1', ?1, 'chk1:up1', 1, 2, 'commit',
              16777216, 2048, '.s3drive/chunks/manifests/r/2.cbor', ?2, '\"head\"', '{}',
              30, 40)",
-        params![FILE_REF, SHA_HEX],
+        params![ref_of("s3drive/data/f1"), SHA_HEX],
     );
     let full = f.read(
         "SELECT * FROM chunk_transactions WHERE id = 'txn-2'",
@@ -527,7 +541,7 @@ fn upload_parts_and_upload_chunks_round_trip() {
     );
     assert_eq!(upload.upload_id, "chk1:up1");
     assert_eq!(upload.file_key, "s3drive/data/f1");
-    assert_eq!(upload.file_ref.as_str(), FILE_REF);
+    assert_eq!(upload.file_ref.as_str(), ref_of("s3drive/data/f1"));
     assert_eq!(upload.base_generation, 0);
     assert_eq!(upload.new_generation, 1);
     assert_eq!(upload.base_etag, None);
@@ -547,7 +561,7 @@ fn upload_parts_and_upload_chunks_round_trip() {
              chunks_finalized, spool_dir, created_at_ms, touched_at_ms)
          VALUES ('chk1:up2', 's3drive/data/f2', ?1, 2, 3, '\"prev\"', 16777216, 'mirror-2',
              'completed', 4096, 4, 'C:/data/spool/chk1:up2', 100, 200)",
-        params!["9".repeat(64)],
+        params![ref_of("s3drive/data/f2")],
     );
     let full = f.read(
         "SELECT * FROM chunk_uploads WHERE upload_id = 'chk1:up2'",
@@ -876,7 +890,7 @@ fn file_keys_refuse_the_reserved_and_chunk_prefixes() {
         "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size, state,
              created_at_ms, modified_at_ms)
          VALUES ('.s3drive/heads/r.json', ?1, 0, 0, 4, 'live', 10, 10)",
-        params![FILE_REF],
+        params![ref_of(".s3drive/heads/r.json")],
     );
     let error = query_err(
         &f.db,
@@ -927,7 +941,7 @@ fn the_row_types_ride_the_existing_catalog_doors() {
             "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size,
                  manifest_sha256, state, created_at_ms, modified_at_ms)
              VALUES ('s3drive/data/rolled-back', ?1, 1, 4, 4, ?2, 'live', 10, 10)",
-            params![FILE_REF, SHA_HEX],
+            params![ref_of("s3drive/data/rolled-back"), SHA_HEX],
         )?;
         Err::<(), FederationError>(FederationError::CorruptRow {
             table: "chunk_files",
@@ -949,7 +963,7 @@ fn the_row_types_ride_the_existing_catalog_doors() {
                 "INSERT INTO chunk_files(file_key, file_ref, generation, size, chunk_size,
                      manifest_sha256, state, created_at_ms, modified_at_ms)
                  VALUES ('s3drive/data/f1', ?1, 1, 4, 4, ?2, 'live', 10, 10)",
-                params![FILE_REF, SHA_HEX],
+                params![ref_of("s3drive/data/f1"), SHA_HEX],
             )?;
             Ok::<(), FederationError>(())
         })
@@ -965,7 +979,7 @@ fn the_row_types_ride_the_existing_catalog_doors() {
             )
         })
         .unwrap();
-    assert_eq!(file.file_ref.as_str(), FILE_REF);
+    assert_eq!(file.file_ref.as_str(), ref_of("s3drive/data/f1"));
 }
 
 #[test]

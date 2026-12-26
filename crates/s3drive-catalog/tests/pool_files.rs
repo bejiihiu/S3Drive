@@ -141,7 +141,7 @@ fn commit_for(
     let generation = base + 1;
     GenerationCommit {
         file_key: key.to_owned(),
-        file_ref: file_ref(ref_id),
+        file_ref: FileRef::of_key(key),
         base_generation: base,
         manifest_key: format!("s3drive/chunks/manifests/{ref_id}/{generation:020}.cbor"),
         manifest_sha256: sha(manifest),
@@ -408,11 +408,13 @@ fn base_generation_conflicts_are_typed_and_write_nothing() {
         )
     };
     match f.commit(wrong_ref).unwrap_err() {
-        FilesError::FileRefMismatch { stored, given, .. } => {
-            assert_eq!(stored, file_ref(1).to_string());
+        FilesError::FileRefNotDerived {
+            given, expected, ..
+        } => {
+            assert_eq!(expected, FileRef::of_key("s3drive/data/a").to_string());
             assert_eq!(given, file_ref(99).to_string());
         }
-        other => panic!("expected FileRefMismatch, got {other}"),
+        other => panic!("expected FileRefNotDerived, got {other}"),
     }
 }
 
@@ -911,7 +913,7 @@ fn reachability_counts_snapshots_open_txns_and_open_uploads() {
                      manifest_sha256, control_etag, detail, created_at_ms, touched_at_ms)
                  VALUES ('txn-open', 'put', 's3drive/data/b', ?1, NULL, 0, 1, 'upload', 4, 100,
                      NULL, NULL, NULL, NULL, 10, 20)",
-                params![file_ref(2).as_str()],
+                params![FileRef::of_key("s3drive/data/b").as_str()],
             )?;
             tx.execute(
                 "INSERT INTO chunk_txn_chunks(txn_id, chunk_index, chunk_id, size, checksum,
@@ -926,7 +928,7 @@ fn reachability_counts_snapshots_open_txns_and_open_uploads() {
                      manifest_sha256, control_etag, detail, created_at_ms, touched_at_ms)
                  VALUES ('txn-done', 'put', 's3drive/data/c', ?1, NULL, 0, 1, 'aborted', 4, 100,
                      NULL, NULL, NULL, NULL, 10, 20)",
-                params![file_ref(3).as_str()],
+                params![FileRef::of_key("s3drive/data/c").as_str()],
             )?;
             tx.execute(
                 "INSERT INTO chunk_txn_chunks(txn_id, chunk_index, chunk_id, size, checksum,
@@ -941,7 +943,7 @@ fn reachability_counts_snapshots_open_txns_and_open_uploads() {
                      chunks_finalized, spool_dir, created_at_ms, touched_at_ms)
                  VALUES ('chk1:open', 's3drive/data/d', ?1, 0, 1, NULL, 4, 'single', 'open', 0, 0,
                      NULL, 10, 20)",
-                params![file_ref(4).as_str()],
+                params![FileRef::of_key("s3drive/data/d").as_str()],
             )?;
             tx.execute(
                 "INSERT INTO chunk_upload_chunks(upload_id, chunk_index, chunk_id, size, checksum,

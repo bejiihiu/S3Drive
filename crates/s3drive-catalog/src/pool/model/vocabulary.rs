@@ -14,8 +14,49 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::federation::model::{
-    Checksum, MAX_KEY_BYTES, MAX_POOL_NAME_CHARS, validate_key, validate_member_id,
+    Checksum, MAX_KEY_BYTES, MAX_POOL_NAME_CHARS, validate_member_id,
 };
+
+/// Refuse a key that is not one path-like spelling: non-empty, at most 1024
+/// bytes, no control characters, no backslash, and no empty, `.` or `..`
+/// segment (so no `..`, `\`, `//`, leading or trailing slash).
+///
+/// This is the chunk catalog's stricter spelling; the whole-object tables keep
+/// their own `validate_key` in `federation::model` for the legacy rows.
+///
+/// # Errors
+///
+/// [`FederationError::InvalidKey`] naming the field and the escaped value.
+pub fn validate_key(field: &'static str, value: &str) -> crate::federation::Result<()> {
+    let refuse = |reason: &'static str| {
+        Err(crate::federation::FederationError::InvalidKey {
+            field,
+            value: crate::federation::model::shown(value),
+            reason,
+        })
+    };
+    if value.is_empty() {
+        return refuse("it is empty");
+    }
+    if value.len() > MAX_KEY_BYTES {
+        return refuse("it is longer than 1024 bytes");
+    }
+    if value.chars().any(char::is_control) {
+        return refuse("it carries a control character");
+    }
+    if value.contains('\\') {
+        return refuse("it carries a backslash");
+    }
+    for segment in value.split('/') {
+        if segment.is_empty() {
+            return refuse("it has an empty segment");
+        }
+        if segment == "." || segment == ".." {
+            return refuse("it has a dot segment");
+        }
+    }
+    Ok(())
+}
 
 /// The largest chunk the schema stores (64 MiB).
 pub const MAX_CHUNK_BYTES: u64 = 67_108_864;
@@ -30,8 +71,10 @@ pub const MAX_PIECE_INDEX: u8 = 5;
 pub const MAX_UPLOAD_PARTS: u32 = 10_000;
 
 mod ids;
+mod provenance;
 
 pub use ids::*;
+pub use provenance::*;
 
 /// How a chunk's bytes are stored: one raw object per piece, or the six shards
 /// of a systematic Reed-Solomon 4+2 encode.
