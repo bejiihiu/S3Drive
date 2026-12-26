@@ -27,4 +27,20 @@ pub enum RebalanceError {
         /// the member not present in the view.
         member: MemberId,
     },
+    /// A piece row names a member id that does not parse; the scan is not a
+    /// snapshot of this pool's catalog.
+    #[error("chunk {chunk} names member {member:?}, which is not a member id")]
+    InvalidMember {
+        /// the chunk whose row carries the bad member.
+        chunk: String,
+        /// the raw member id from the row.
+        member: String,
+    },
+    /// A piece row names a chunk the scan's chunk rows do not describe, so the
+    /// planner cannot know how big the piece is or how many pieces are expected.
+    #[error("a piece names chunk {chunk}, which the scan does not describe")]
+    UnknownChunk {
+        /// the chunk id that has no chunk row.
+        chunk: String,
+    },
 }

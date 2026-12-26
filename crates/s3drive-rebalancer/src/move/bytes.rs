@@ -389,15 +389,7 @@ pub(super) async fn charge(
     bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<Permit, MoveError> {
-    let permitted = throttle.burst_bytes().max(1);
-    let permit = throttle.acquire(0, cancel).await?;
-    let mut left = bytes;
-    while left > 0 {
-        let step = left.min(permitted);
-        drop(throttle.acquire(step, cancel).await?);
-        left -= step;
-    }
-    Ok(permit)
+    Ok(throttle.acquire_bytes(bytes, cancel).await?)
 }
 
 fn range_at(offset: u64, window: u64) -> Result<ByteRange, MoveError> {

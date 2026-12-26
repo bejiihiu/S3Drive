@@ -736,7 +736,7 @@ impl Copy {
 }
 
 /// The members, sorted by id, refusing a duplicate.
-fn sorted_members(view: &CapacityView) -> Result<Vec<&MemberView>, RebalanceError> {
+pub(crate) fn sorted_members(view: &CapacityView) -> Result<Vec<&MemberView>, RebalanceError> {
     let mut members: Vec<&MemberView> = view.members.iter().collect();
     members.sort_by(|a, b| a.id.cmp(&b.id));
     for pair in members.windows(2) {
@@ -749,7 +749,7 @@ fn sorted_members(view: &CapacityView) -> Result<Vec<&MemberView>, RebalanceErro
     Ok(members)
 }
 
-fn member_index(members: &[&MemberView], id: &MemberId) -> Option<usize> {
+pub(crate) fn member_index(members: &[&MemberView], id: &MemberId) -> Option<usize> {
     members
         .binary_search_by(|member| member.id.as_str().cmp(id.as_str()))
         .ok()
@@ -758,7 +758,7 @@ fn member_index(members: &[&MemberView], id: &MemberId) -> Option<usize> {
 /// Each member's target share: `weight × pool_used / Σ weight`, floored. When no
 /// member states a weight the shares are uniform, which is the only honest reading
 /// of "equal".
-fn targets(members: &[&MemberView]) -> Vec<u128> {
+pub(crate) fn targets(members: &[&MemberView]) -> Vec<u128> {
     let weight_sum: u128 = members.iter().map(|m| m.weight as u128).sum();
     let uniform = weight_sum == 0;
     let divisor = if uniform {
@@ -780,7 +780,7 @@ fn targets(members: &[&MemberView]) -> Vec<u128> {
 }
 
 /// How far around its target a member counts as balanced, in bytes.
-fn tolerances(targets: &[u128], ratio: f64) -> Vec<i128> {
+pub(crate) fn tolerances(targets: &[u128], ratio: f64) -> Vec<i128> {
     let ratio = if ratio.is_finite() {
         ratio.clamp(0.0, 1.0)
     } else {
@@ -792,7 +792,7 @@ fn tolerances(targets: &[u128], ratio: f64) -> Vec<i128> {
         .collect()
 }
 
-fn domains_differ(from: &MemberView, to: &MemberView) -> bool {
+pub(crate) fn domains_differ(from: &MemberView, to: &MemberView) -> bool {
     match (&from.failure_domain, &to.failure_domain) {
         (Some(a), Some(b)) => a != b,
         _ => false,
@@ -801,7 +801,7 @@ fn domains_differ(from: &MemberView, to: &MemberView) -> bool {
 
 /// Is `candidate` a better pick than the current `best`? Better is a larger gap
 /// under target; ties keep the earlier (lower-id) member.
-fn better(candidate: i128, best: Option<usize>, dev: &[i128]) -> bool {
+pub(crate) fn better(candidate: i128, best: Option<usize>, dev: &[i128]) -> bool {
     match best {
         None => true,
         Some(member) => candidate > -dev[member],
