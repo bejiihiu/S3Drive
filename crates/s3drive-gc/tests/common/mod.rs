@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code, missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use s3drive_catalog::federation::control::MacKey;
+use s3drive_catalog::pool::gc::MAX_GC_BATCH;
 use s3drive_catalog::pool::model::{
     Checksum, ChunkEncoding, ChunkId, FileRef, PieceRole, PieceState,
 };
@@ -20,7 +21,7 @@ use s3drive_catalog::pool::{
     commit_generation, piece_upsert, tombstone_file,
 };
 use s3drive_core::{Etag, ObjectKey, ReadCondition, Revision, WriteCondition};
-use s3drive_gc::GcCtx;
+use s3drive_gc::{GcCtx, PieceDeleteOutcome, PieceDeleteRequest, PieceDeleter};
 use s3drive_storage::{
     AbortMultipartRequest, BoxFuture, Capabilities, CompleteMultipartOutcome,
     CompleteMultipartRequest, ConditionalWriteSupport, CopyOutcome, CopyRequest,
@@ -506,6 +507,79 @@ impl ObjectStore for FakeBucket {
 }
 
 // ---------------------------------------------------------------------------
+// scripted piece deleter
+// ---------------------------------------------------------------------------
+
+/// A `PieceDeleter` whose answers are scripted per `(member, piece_index,
+/// physical_key)`; the default answer is `Deleted`. Every call is recorded with
+/// the etag it carried so tests can pin the condition.
+pub struct FakeDeleter {
+    outcomes: Mutex<HashMap<String, VecDeque<PieceDeleteOutcome>>>,
+    calls: Mutex<Vec<PieceDeleteRequest>>,
+}
+
+impl FakeDeleter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outcomes: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn slot(member: &str, piece_index: u8, physical: &str) -> String {
+        format!("{member}:{piece_index}:{physical}")
+    }
+
+    /// Queue answers for one piece; the last one repeats.
+    pub fn script(
+        &self,
+        member: &str,
+        piece_index: u8,
+        physical: &str,
+        outcomes: Vec<PieceDeleteOutcome>,
+    ) {
+        self.outcomes
+            .lock()
+            .unwrap()
+            .insert(Self::slot(member, piece_index, physical), outcomes.into());
+    }
+
+    pub fn calls(&self) -> Vec<PieceDeleteRequest> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl PieceDeleter for FakeDeleter {
+    fn delete_piece<'a>(
+        &'a self,
+        request: &'a PieceDeleteRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, PieceDeleteOutcome> {
+        let request = request.clone();
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(request.clone());
+            if cancel.is_cancelled() {
+                return PieceDeleteOutcome::Cancelled;
+            }
+            let key = Self::slot(
+                &request.member_id,
+                request.piece_index,
+                &request.physical_key,
+            );
+            let mut outcomes = self.outcomes.lock().unwrap();
+            match outcomes.get_mut(&key) {
+                Some(queue) if queue.len() > 1 => queue.pop_front().unwrap(),
+                Some(queue) => queue
+                    .front()
+                    .cloned()
+                    .unwrap_or(PieceDeleteOutcome::Deleted),
+                None => PieceDeleteOutcome::Deleted,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // catalog + control fixture
 // ---------------------------------------------------------------------------
 
@@ -515,6 +589,7 @@ pub struct Fixture {
     pub catalog: Mutex<PoolCatalog>,
     pub bucket: Arc<FakeBucket>,
     pub control: ChunkControlPlane,
+    pub deleter: Arc<FakeDeleter>,
     pub path: PathBuf,
     pub _dir: TestDir,
 }
@@ -532,6 +607,7 @@ impl Fixture {
             catalog: Mutex::new(catalog),
             bucket,
             control,
+            deleter: FakeDeleter::new(),
             path,
             _dir: dir,
         };
@@ -544,6 +620,7 @@ impl Fixture {
     pub fn ctx(&self) -> GcCtx<'_> {
         GcCtx {
             catalog: &self.catalog,
+            pieces: self.deleter.clone(),
             control: &self.control,
             control_store: self.bucket.clone(),
         }
@@ -922,6 +999,26 @@ impl Fixture {
         s3drive_gc::mark(&self.ctx(), now_ms, "run-1", &CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    /// Run `sweep` with default limits and a fresh token.
+    pub async fn sweep(&self, now_ms: u64, grace_ms: u64) -> s3drive_gc::GcReport {
+        s3drive_gc::sweep(
+            &self.ctx(),
+            now_ms,
+            grace_ms,
+            &s3drive_gc::GcLimits::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+pub fn default_limits() -> s3drive_gc::GcLimits {
+    s3drive_gc::GcLimits {
+        max_candidates: MAX_GC_BATCH,
+        max_pieces: 10_000,
     }
 }
 
