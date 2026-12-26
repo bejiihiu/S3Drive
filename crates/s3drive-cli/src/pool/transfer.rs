@@ -1,11 +1,13 @@
-//! Running a list of moves and saying what happened to each one.
+//! Running a list of moves (and drops) and saying what happened to each one.
 //!
 //! One place executes moves for every verb that needs bytes to travel: `rebalance`
-//! moves an over-full member's objects, `repair` writes a copy of an object that
-//! lost one, `drain` empties a member on its way out. The difference between them
-//! is a [`MoveKind`] and where the requests came from, and nothing else, because a
-//! mover that sent a repair down a second code path would be a second place the
-//! "source goes only after the destination is proven" rule could be broken.
+//! moves an over-full member's objects and deletes its redundant copies, `repair`
+//! writes a copy of an object that lost one, `drain` empties a member on its way
+//! out. The difference between them is a [`MoveKind`] and where the requests came
+//! from, and nothing else, because a mover that sent a repair down a second code
+//! path would be a second place the "source goes only after the destination is
+//! proven" rule could be broken. Drops ride the same throttle and the same
+//! operation budget, and never spend the byte budget.
 //!
 //! ## What a run promises
 //!
@@ -22,7 +24,8 @@
 use std::collections::BTreeSet;
 
 use s3drive_rebalancer::{
-    MoveError, MoveKind, MoveOutcome, MoveRequest, Throttle, ThrottleConfig, execute_move,
+    DropOutcome, DropRequest, MoveError, MoveKind, MoveOutcome, MoveRequest, Throttle,
+    ThrottleConfig, execute_drop, execute_move,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +68,16 @@ pub(crate) struct TransferReport {
     pub bytes_written: u64,
     /// member calls this run made.
     pub requests: u64,
+    /// drops that finished (the copy is gone, or its row was already gone).
+    pub drops_done: u64,
+    /// drops that failed or were refused; each has a line saying why.
+    pub drops_failed: u64,
+    /// drops not started because the operation budget ran out.
+    pub drops_left: u64,
+    /// bytes freed by drops this run.
+    pub bytes_freed: u64,
+    /// member calls drops this run made (one delete each).
+    pub drop_requests: u64,
     /// members that refused or did not answer during the run.
     pub degraded: BTreeSet<String>,
     /// why the run stopped early, when it did.
@@ -103,6 +116,25 @@ impl TransferReport {
         }
         out
     }
+
+    /// The drops' own counters: what was freed and what it cost, never mixed with
+    /// the moves' byte counters.
+    pub(crate) fn drops_summary(&self) -> String {
+        let attempted = self.drops_done + self.drops_failed;
+        let mut out = format!(
+            "drops:    {attempted} drop(s) attempted: {} done, {} failed, {} left unstarted; \
+             bytes freed {}, {} request(s)\n",
+            self.drops_done,
+            self.drops_failed,
+            self.drops_left,
+            crate::cache::human_bytes(self.bytes_freed),
+            self.drop_requests
+        );
+        if let Some(reason) = &self.stopped {
+            out.push_str(&format!("          stopped: {reason}\n"));
+        }
+        out
+    }
 }
 
 /// Execute `requests` one at a time, paced by the byte throttle.
@@ -123,27 +155,71 @@ pub(crate) async fn run(
     budget: Budget,
     progress: &dyn Fn(&str),
 ) -> Result<TransferReport, CliError> {
+    run_with_drops(store, requests, &[], kind, budget, progress).await
+}
+
+/// Execute drops, then moves, under one throttle and one operation budget.
+///
+/// Drops go first: the plan prefers them over moves because not writing a byte is
+/// cheaper than moving one, and a drop spends the operation budget (`--max-moves`)
+/// but never the byte budget (`--max-bytes`). One throttle paces both, so the two
+/// halves of a run cannot each think they own the whole budget.
+///
+/// # Errors
+///
+/// a throttle that cannot be built from its config; one drop or move that refuses
+/// is reported in the [`TransferReport`] and the run carries on.
+pub(crate) async fn run_with_drops(
+    store: &Store,
+    requests: &[MoveRequest],
+    drops: &[DropRequest],
+    kind: MoveKind,
+    budget: Budget,
+    progress: &dyn Fn(&str),
+) -> Result<TransferReport, CliError> {
     let mut report = TransferReport::default();
     let cancel = CancellationToken::new();
-    let throttle = Throttle::new(
-        ThrottleConfig::default().with_max_ops(u64::try_from(budget.max_moves).unwrap_or(u64::MAX)),
-    )
-    .map_err(|error| CliError::message(format!("the move throttle could not be built: {error}")))?;
+    let op_cap = u64::try_from(budget.max_moves).unwrap_or(u64::MAX);
+    let throttle =
+        Throttle::new(ThrottleConfig::default().with_max_ops(op_cap)).map_err(|error| {
+            CliError::message(format!("the move throttle could not be built: {error}"))
+        })?;
+
+    // drops first: they cost a request, not a byte of the byte budget
+    for (index, drop) in drops.iter().enumerate() {
+        if ops_used(&report) >= op_cap {
+            report.drops_left = u64::try_from(drops.len() - index).unwrap_or(u64::MAX);
+            report.stopped = Some("the operation budget for this run is spent".to_owned());
+            break;
+        }
+        let line = match execute_drop(store.mover(), drop, &throttle, &cancel).await {
+            Ok(outcome) => {
+                report.drops_done += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(outcome.bytes_freed);
+                report.drop_requests = report.drop_requests.saturating_add(outcome.requests);
+                dropped(&outcome, drop)
+            }
+            Err(error) => {
+                report.drops_failed += 1;
+                report.degraded.insert(drop.member.as_str().to_owned());
+                format!(
+                    "failed:   {:?} (drop from {}): {error}",
+                    drop.key, drop.member
+                )
+            }
+        };
+        progress(&format!("{line}\n"));
+    }
 
     let mut spent = 0u64;
-    for request in requests {
-        if budget.max_moves == 0
-            || report.done + report.failed + report.replan
-                >= u64::try_from(budget.max_moves).unwrap_or(u64::MAX)
-        {
-            report.left = u64::try_from(requests.len()).unwrap_or(u64::MAX)
-                - (report.done + report.failed + report.replan);
+    for (index, request) in requests.iter().enumerate() {
+        if ops_used(&report) >= op_cap {
+            report.left = u64::try_from(requests.len() - index).unwrap_or(u64::MAX);
             report.stopped = Some("the operation budget for this run is spent".to_owned());
             break;
         }
         if spent.saturating_add(request.bytes) > budget.max_bytes {
-            report.left = u64::try_from(requests.len()).unwrap_or(u64::MAX)
-                - (report.done + report.failed + report.replan);
+            report.left = u64::try_from(requests.len() - index).unwrap_or(u64::MAX);
             report.stopped = Some(format!(
                 "the byte budget for this run is spent ({} of {})",
                 crate::cache::human_bytes(spent),
@@ -185,6 +261,30 @@ pub(crate) async fn run(
         progress(&format!("{line}\n"));
     }
     Ok(report)
+}
+
+/// How many operations the run has spent so far: a drop and a move each cost one.
+fn ops_used(report: &TransferReport) -> u64 {
+    report.drops_done + report.drops_failed + report.done + report.failed + report.replan
+}
+
+/// One finished drop, as a line.
+fn dropped(outcome: &DropOutcome, request: &DropRequest) -> String {
+    if outcome.removed {
+        format!(
+            "dropped  {size} {key:?} from {member} (copy deleted, row removed, {n} request(s))",
+            size = crate::cache::human_bytes(outcome.bytes_freed),
+            key = request.key,
+            member = outcome.member,
+            n = outcome.requests,
+        )
+    } else {
+        format!(
+            "nothing  {key:?} on {member}: no such copy is recorded any more (nothing to do)",
+            key = request.key,
+            member = request.member,
+        )
+    }
 }
 
 fn count(report: &mut TransferReport, outcome: &MoveOutcome) {
@@ -257,6 +357,7 @@ mod tests {
             requests: 9,
             degraded: BTreeSet::from(["r2".to_owned()]),
             stopped: Some("the byte budget for this run is spent (64 B of 64 B)".to_owned()),
+            ..TransferReport::default()
         };
         let text = report.summary(MoveKind::Move);
         assert!(text.contains("4 move(s) attempted"), "{text}");
@@ -281,5 +382,26 @@ mod tests {
         let text = report.summary(MoveKind::Replicate);
         assert!(text.contains("0 copy(s) attempted"), "{text}");
         assert!(text.contains("no member degraded"), "{text}");
+    }
+
+    /// Drops report their own counters: bytes freed and requests, never mixed with
+    /// the moves' read and written bytes.
+    #[test]
+    fn the_drop_summary_counts_bytes_freed_and_requests() {
+        let report = TransferReport {
+            drops_done: 2,
+            drops_failed: 1,
+            drops_left: 1,
+            bytes_freed: 48,
+            drop_requests: 3,
+            ..TransferReport::default()
+        };
+        let text = report.drops_summary();
+        assert!(text.contains("3 drop(s) attempted"), "{text}");
+        assert!(
+            text.contains("2 done, 1 failed, 1 left unstarted"),
+            "{text}"
+        );
+        assert!(text.contains("bytes freed 48 B, 3 request(s)"), "{text}");
     }
 }

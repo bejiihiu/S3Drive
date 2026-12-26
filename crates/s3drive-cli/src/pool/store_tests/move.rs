@@ -48,6 +48,115 @@ fn a_dry_run_plans_and_writes_nothing() {
     );
 }
 
+/// A plan's drops are executed, not only printed: a redundant copy on an over-full
+/// member goes under the same throttle as a move and costs a request, not a byte.
+#[test]
+fn a_rebalance_drop_executes_and_frees_the_copy() {
+    let world = World::new("rebalance-drop");
+    // a.bin has two copies, one promised; aws is over-full, so its copy is the
+    // redundant one the plan prefers to delete instead of moving x.bin or y.bin
+    world.seed("a.bin", b"aaaaa", &["aws", "r2"], 1);
+    world.seed("x.bin", b"xxxxx", &["aws"], 1);
+    world.seed("y.bin", b"yyyyy", &["aws"], 1);
+    let requests = world.fleet.total_requests();
+
+    let report = world.run(rebalance(false)).unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        report.text.contains("1 drop(s) attempted: 1 done"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("bytes freed 5 B, 1 request(s)"),
+        "{}",
+        report.text
+    );
+    assert!(
+        !report.text.contains("not executed"),
+        "the drop is no longer only planned: {}",
+        report.text
+    );
+
+    assert_eq!(
+        world.snapshot(),
+        vec![
+            ("a.bin".to_owned(), vec!["r2".to_owned()]),
+            ("x.bin".to_owned(), vec!["aws".to_owned()]),
+            ("y.bin".to_owned(), vec!["aws".to_owned()]),
+        ],
+        "the redundant copy is gone and the promised one stays"
+    );
+    assert!(
+        world.fleet.member("aws").object("a.bin").is_none(),
+        "the member deleted the copy"
+    );
+    assert!(
+        world.fleet.member("r2").object("a.bin").is_some(),
+        "the remaining copy is untouched"
+    );
+    assert_eq!(
+        world.fleet.total_requests() - requests,
+        1,
+        "a drop is one delete request, no read and no write"
+    );
+}
+
+/// A dry run still plans drops and deletes nothing.
+#[test]
+fn a_dry_run_plans_drops_and_deletes_nothing() {
+    let world = World::new("rebalance-drop-dry");
+    world.seed("a.bin", b"aaaaa", &["aws", "r2"], 1);
+    world.seed("x.bin", b"xxxxx", &["aws"], 1);
+    world.seed("y.bin", b"yyyyy", &["aws"], 1);
+    let before = world.snapshot();
+    let requests = world.fleet.total_requests();
+
+    let report = world.run(rebalance(true)).unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(report.text.contains("would go"), "{}", report.text);
+    assert!(report.text.contains("dry run"), "{}", report.text);
+    assert_eq!(world.snapshot(), before, "the catalog did not move");
+    assert_eq!(
+        world.fleet.total_requests(),
+        requests,
+        "a dry run does not call a member"
+    );
+}
+
+/// Drops cost requests, not bytes: a zero byte budget still lets the drop run.
+#[test]
+fn a_drop_runs_even_when_the_byte_budget_is_zero() {
+    let world = World::new("rebalance-drop-budget");
+    world.seed("a.bin", b"aaaaa", &["aws", "r2"], 1);
+    world.seed("x.bin", b"xxxxx", &["aws"], 1);
+    world.seed("y.bin", b"yyyyy", &["aws"], 1);
+
+    let report = world
+        .run(PoolCommand::Rebalance(RebalanceArgs {
+            name: "prod".to_owned(),
+            dry_run: false,
+            resume: false,
+            max_bytes: Some(0),
+            max_moves: None,
+        }))
+        .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        report.text.contains("1 drop(s) attempted: 1 done"),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        world.snapshot(),
+        vec![
+            ("a.bin".to_owned(), vec!["r2".to_owned()]),
+            ("x.bin".to_owned(), vec!["aws".to_owned()]),
+            ("y.bin".to_owned(), vec!["aws".to_owned()]),
+        ]
+    );
+}
+
 /// The plan runs against the fleet and the catalog ends balanced: two equal objects
 /// on one member become one each, through a move the mover journalled and verified.
 #[test]

@@ -148,6 +148,8 @@ impl Store {
                 Arc::clone(&member.store),
             );
         }
+        // a drop reads the copy count and failure-domain promise from the pool
+        let ctx = ctx.with_pool(assembly.pool().clone());
 
         Ok(Self {
             config: pool_config,
