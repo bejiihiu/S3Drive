@@ -185,4 +185,35 @@ pub trait NamespaceStore {
     /// name is taken, [`IndexError::CannotModifyRoot`] for the root (it
     /// already exists), [`IndexError::Mapping`] for an illegal key.
     fn restore_entry(&mut self, record: EntryRecord) -> Result<EntryRecord>;
+
+    /// Create a file entry bound to an object that already exists under
+    /// `object_key` — the pool rebuild path.
+    ///
+    /// A pool catalog knows its objects by key (`photos/a.jpg`), and an
+    /// imported or attached key is not an id-derived managed key. The entry is
+    /// created like any file (a legal segment, an active directory parent, a
+    /// free name, a fresh id) except that `object_key` is stored verbatim
+    /// instead of derived from the id. The key is checked against the same
+    /// rules: non-empty, within the S3 key limit, and **not** under the managed
+    /// service prefix, so an adoption cannot claim an id-namespace object.
+    ///
+    /// Managed mode only: native keys are the path and are never stored.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::MetadataError::AdoptRequiresManaged`] in native mode,
+    /// [`IndexError::Validation`] for a bad name,
+    /// [`IndexError::ParentNotFound`] / [`IndexError::NotDirectory`] /
+    /// [`IndexError::InvalidState`] for the parent,
+    /// [`IndexError::AlreadyExists`] / [`IndexError::CaseCollision`] when the
+    /// name is taken, [`IndexError::Mapping`] for an illegal key.
+    fn adopt_file(
+        &mut self,
+        parent_id: EntryId,
+        name: &str,
+        size: u64,
+        revision: Revision,
+        object_key: &str,
+        now: SystemTime,
+    ) -> Result<EntryRecord>;
 }

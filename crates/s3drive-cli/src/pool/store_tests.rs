@@ -29,9 +29,11 @@ use s3drive_catalog::federation::{
 use s3drive_config::Config;
 use s3drive_core::ChecksumAlgorithm;
 use s3drive_fault_tests::fleet::{Fleet, MemberProfile, gib};
+use s3drive_metadata::{MetadataDb, NamespaceStore};
+use s3drive_namespace::{EntryKind, NamespaceMode, Revision};
 use s3drive_storage::ObjectStore;
 
-use super::command::{ImportArgs, PoolCommand, VerifyArgs};
+use super::command::{ImportArgs, PoolCommand, RebuildIndexArgs, VerifyArgs};
 use super::store::Adapters;
 use super::{Context, Report, run_report_with};
 use crate::error::CliError;
@@ -204,6 +206,16 @@ impl World {
             state: LocationState::Present,
         }];
         self.catalog().write(|tx| commit_put(tx, put)).unwrap();
+    }
+
+    /// The managed namespace a pool mount uses, for reading its index in a test.
+    pub(super) fn mode(&self) -> NamespaceMode {
+        NamespaceMode::Managed(crate::engine::pool::pool_namespace().unwrap())
+    }
+
+    /// The index file a pool mount lists.
+    pub(super) fn index_path(&self) -> std::path::PathBuf {
+        crate::engine::Layout::under(self.context().data_dir.clone()).index("prod")
     }
 
     /// A member's lifecycle as the catalog has it, read without registering the
@@ -541,14 +553,14 @@ fn a_real_import_writes_rows_and_prints_the_mode_change() {
     assert!(again.text.contains("0 created"), "{}", again.text);
 }
 
-/// A catalog row is not a file, and the report now says so.
+/// The imported keys are bound into the volume's index, so they appear in `S:\`.
 ///
-/// Before this, the same pass printed `1 created` and said nothing else: the
-/// namespace sink was a `DiscardSink`, so the operator read a delta and found an
-/// empty `S:\`. The sink now counts keys per shape and the report names the number a
-/// mounted volume will list.
+/// Before this, the same pass printed `1 created` and left the volume empty: the
+/// sink was a `DiscardSink`. Now every key the pass adopts becomes an index entry
+/// at its logical path, bound to the catalog key itself, and the report says how
+/// many of them the volume lists.
 #[test]
-fn an_import_does_not_read_as_files_in_the_volume() {
+fn an_import_binds_the_keys_it_adopts_into_the_volume_index() {
     let world = World::new("import-volume");
     world.seed("shared.bin", b"one", &["aws"], 1);
     world.fleet.member("r2").put_external("shared.bin", b"two");
@@ -557,32 +569,160 @@ fn an_import_does_not_read_as_files_in_the_volume() {
     assert_eq!(report.outcome.code(), 0, "{}", report.text);
     assert!(report.text.contains("1 created"), "{}", report.text);
     assert!(
-        report.text.contains("volume:   0 of 1"),
-        "the volume count is stated and is zero: {}",
+        report.text.contains("volume:   1 of 1"),
+        "the volume count is stated and is one: {}",
         report.text
     );
     assert!(
-        report.text.contains("foreign/r2/shared.bin"),
-        "the example key is the namespace one: {}",
+        report.text.contains("appear in S:\\ at their key's path"),
+        "{}",
         report.text
     );
     assert!(
-        report
+        !report
             .text
             .contains("nothing in this build makes them appear"),
-        "the operator is told there is no command that would: {}",
+        "the old dead end is gone: {}",
         report.text
     );
 
-    // a dry run would create the same keys, and says the same thing about them
+    // the index the mount lists now holds an entry bound to the catalog key
+    let index = MetadataDb::open_read_only(&world.index_path(), world.mode()).unwrap();
+    let entry = index.resolve_path_str("foreign/r2/shared.bin").unwrap();
+    assert_eq!(entry.kind, EntryKind::File);
+    assert_eq!(
+        entry.object_key, "foreign/r2/shared.bin",
+        "the entry addresses the catalog key, not an id-shaped one"
+    );
+    assert_eq!(entry.size, 3);
+    assert_eq!(
+        entry.revision.etag.as_deref(),
+        Some("p1"),
+        "the pool revision the import committed"
+    );
+    assert!(
+        index.resolve_path_str("shared.bin").is_err(),
+        "the winner on aws was not part of this pass"
+    );
+
+    // a dry run writes neither the catalog nor the index and says so
     let dry = World::new("import-volume-dry");
     dry.seed("shared.bin", b"one", &["aws"], 1);
     dry.fleet.member("r2").put_external("shared.bin", b"two");
-    let dry = dry.run(import(true, false)).unwrap();
+    let dry_report = dry.run(import(true, false)).unwrap();
     assert!(
-        dry.text.contains("volume:   0 of 1"),
-        "a dry run is where the decision is made, so it says it too: {}",
-        dry.text
+        dry_report
+            .text
+            .contains("a dry run writes no index; the 1 key(s) it would put in the catalog"),
+        "{}",
+        dry_report.text
+    );
+    assert!(
+        !dry.index_path().is_file(),
+        "a dry run creates no index file on disk"
+    );
+}
+
+/// `pool rebuild-index` adopts what the catalog already holds — imported,
+/// attached, restored or written from another host — and never replaces a path
+/// the index already binds to a different key.
+#[test]
+fn rebuild_index_adopts_the_catalog_and_leaves_conflicts_alone() {
+    let world = World::new("rebuild-index");
+    world.seed("photos/a.jpg", b"aaa", &["aws"], 1);
+    world.seed("photos/b.jpg", b"bbb", &["aws"], 1);
+    world.seed("CON.txt", b"bad", &["aws"], 1);
+
+    // the index already holds a different key at photos/a.jpg
+    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(NOW);
+    std::fs::create_dir_all(world.index_path().parent().unwrap()).unwrap();
+    {
+        let mut index = MetadataDb::open(&world.index_path(), world.mode(), at).unwrap();
+        let root = index.root_id();
+        let dir = index.create_dir(root, "photos", at).unwrap();
+        index
+            .adopt_file(
+                dir.id,
+                "a.jpg",
+                1,
+                Revision::new(Some("p1"), None),
+                "elsewhere/a.jpg",
+                at,
+            )
+            .unwrap();
+    }
+
+    let report = world
+        .run(PoolCommand::RebuildIndex(RebuildIndexArgs {
+            pool: "prod".to_owned(),
+        }))
+        .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        report.text.contains("3 objects from the pool catalog"),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("1 file adopted"), "{}", report.text);
+    assert!(report.text.contains("1 conflict"), "{}", report.text);
+    assert!(
+        report.text.contains("unrepresentable on Windows"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("CON.txt"),
+        "the unusable name is named: {}",
+        report.text
+    );
+    assert!(
+        report.text.contains("a conflicting path is never replaced"),
+        "{}",
+        report.text
+    );
+
+    let index = MetadataDb::open_read_only(&world.index_path(), world.mode()).unwrap();
+    let adopted = index.resolve_path_str("photos/b.jpg").unwrap();
+    assert_eq!(adopted.object_key, "photos/b.jpg");
+    assert_eq!(adopted.size, 3);
+    assert_eq!(adopted.revision.etag.as_deref(), Some("p1"));
+    let kept = index.resolve_path_str("photos/a.jpg").unwrap();
+    assert_eq!(kept.object_key, "elsewhere/a.jpg", "the old binding stands");
+    assert!(index.resolve_path_str("CON.txt").is_err());
+
+    // a second run adopts nothing new
+    let again = world
+        .run(PoolCommand::RebuildIndex(RebuildIndexArgs {
+            pool: "prod".to_owned(),
+        }))
+        .unwrap();
+    assert!(again.text.contains("0 files adopted"), "{}", again.text);
+    assert!(again.text.contains("1 already bound"), "{}", again.text);
+    let after = MetadataDb::open_read_only(&world.index_path(), world.mode()).unwrap();
+    assert_eq!(after.entry_count().unwrap(), index.entry_count().unwrap());
+}
+
+/// A pool with no catalog yet has nothing to adopt, and the verb says so
+/// instead of creating an empty catalog on the way to a zero report.
+#[test]
+fn rebuild_index_refuses_a_pool_with_no_catalog() {
+    let world = World::new("rebuild-no-catalog");
+    // the World constructor opens a catalog, so point the context at a fresh
+    // data directory that has none
+    let mut context = world.context();
+    context.data_dir = world.dir.join("empty-data");
+    let error = super::run_report_with(
+        &context,
+        PoolCommand::RebuildIndex(RebuildIndexArgs {
+            pool: "prod".to_owned(),
+        }),
+        &world.adapters(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("has no catalog"), "{error}");
+    assert!(
+        !world.dir.join("empty-data/pools/prod/catalog.db").is_file(),
+        "a refusal creates nothing"
     );
 }
 

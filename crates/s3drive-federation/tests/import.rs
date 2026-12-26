@@ -46,8 +46,9 @@ fn mid(id: &str) -> MemberId {
 // the fixture
 // ---------------------------------------------------------------------------
 
-/// One row the sink was told about: pool key, member, physical key, size, how it arrived.
-type Announced = (String, String, String, u64, ImportVia);
+/// One row the sink was told about: pool key, member, physical key, size,
+/// revision, modified time, how it arrived.
+type Announced = (String, String, String, u64, u64, u64, ImportVia);
 
 /// One copy handed to the conflict area: key, member, holder, bytes.
 type Deposited = (String, String, Option<String>, Vec<u8>);
@@ -66,6 +67,8 @@ impl ImportSink for RecordingSink {
             entry.member.as_str().to_owned(),
             entry.physical_key.to_owned(),
             entry.size,
+            entry.version,
+            entry.modified_at_ms,
             entry.via,
         ));
         Ok(())
@@ -88,7 +91,16 @@ impl RecordingSink {
             .lock()
             .unwrap()
             .iter()
-            .map(|(key, _, physical, _, via)| (key.clone(), physical.clone(), *via))
+            .map(|(key, _, physical, _, _, _, via)| (key.clone(), physical.clone(), *via))
+            .collect()
+    }
+
+    fn revisions(&self) -> Vec<(String, u64, u64)> {
+        self.imports
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, _, _, _, version, modified, _)| (key.clone(), *version, *modified))
             .collect()
     }
 
@@ -502,6 +514,38 @@ async fn an_adopted_import_is_idempotent_and_moves_no_byte() {
         harness.fleet.total_requests(),
         2,
         "one listing page per pass"
+    );
+}
+
+/// The sink is told the revision and the time the row now carries, because a
+/// namespace entry built from it needs a base the next write can name.
+#[tokio::test]
+async fn an_import_announces_the_revision_and_time_it_committed() {
+    let harness = Harness::new(&[(CONTROL, MemberMode::Import), (OTHER, MemberMode::Import)]).await;
+    harness.seed(OTHER, "projects/notes.txt", b"one");
+
+    let report = harness
+        .run(ImportOptions::new(mid(OTHER), NOW))
+        .await
+        .unwrap();
+    assert_eq!(report.created, 1);
+    let revisions = harness.sink.revisions();
+    assert_eq!(
+        revisions,
+        vec![("projects/notes.txt".to_owned(), 1, 1_700_000_000_000)],
+        "a fresh row is at pool version 1 and carries the member's own last-modified time"
+    );
+    let stored: (i64, i64) = harness.query(|conn| {
+        conn.query_row(
+            "SELECT version, created_at_ms FROM objects WHERE key = ?1",
+            ["projects/notes.txt"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    });
+    assert_eq!(
+        stored,
+        (1, 1_700_000_000_000),
+        "the announced numbers are the row's"
     );
 }
 

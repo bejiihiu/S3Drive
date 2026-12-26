@@ -46,6 +46,7 @@ mod import;
 mod member;
 mod members;
 mod rebalance;
+mod rebuild;
 mod repair;
 mod snapshot;
 mod status;
@@ -186,6 +187,7 @@ pub(crate) fn run_report_with(
         PoolCommand::Repair(args) => repair::run(context, &args, adapters),
         PoolCommand::Verify(args) => verify::run(context, &args, adapters),
         PoolCommand::Import(args) => import::run(context, &args, adapters),
+        PoolCommand::RebuildIndex(args) => rebuild::run(context, &args),
     }
 }
 

@@ -144,6 +144,16 @@ always fails: service keys resolve to entries by id
 (`entry_id_from_service_key`), and non-service keys in a managed bucket
 are foreign objects (`NotManagedKey`). Managed buckets are dedicated.
 
+One exception exists for pools: a pool catalog knows objects by key, and an
+object imported, attached or restored has no id-shaped name. An index entry
+can be *adopted* with an explicit key (`NamespaceStore::adopt_file`, managed
+mode only): the key is stored verbatim in `entries.object_key`, never under
+the service prefix, and every later read, write, rename and delete resolves
+the entry through it. Creation and catalog restore are untouched — a file
+created through a mount still gets `<prefix>/data/<id>`, and a managed rename
+still rewrites names only. Rebuilding a pool's index from its catalog is a
+separate pass (`s3drive-catalog::pool_index`, see [federation.md](federation.md)).
+
 ## Discovery: a bucket that existed before the volume
 
 A mount starts from an empty local index, and an index that guesses is worse

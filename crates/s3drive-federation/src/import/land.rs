@@ -607,11 +607,11 @@ async fn commit(
                 location.member_size = Some(row.size);
                 put.locations.push(location);
                 match objects::commit_put(tx, put) {
-                    Ok(_) => out.push(None),
+                    Ok(outcome) => out.push(Ok(outcome.version)),
                     // the path was taken between the scan and the commit: a conflict, never
                     // an overwrite. Any other refusal is the catalog breaking, which aborts
                     // the batch instead of losing the rest silently.
-                    Err(error) if error.is_conflict() => out.push(Some(error.to_string())),
+                    Err(error) if error.is_conflict() => out.push(Err(error.to_string())),
                     Err(error) => return Err(StoreError::from(error)),
                 }
             }
@@ -622,7 +622,7 @@ async fn commit(
     let mut created = Vec::with_capacity(outcomes.len());
     for (land, failure) in landed.iter().zip(outcomes) {
         match failure {
-            None => {
+            Ok(version) => {
                 created.push(true);
                 report.created += 1;
                 let entry = ImportedEntry {
@@ -630,6 +630,8 @@ async fn commit(
                     member: &context.member,
                     physical_key: &land.physical_key,
                     size: land.scanned.size,
+                    version,
+                    modified_at_ms: land.scanned.modified_ms.unwrap_or(context.now_ms),
                     via: context.via(),
                 };
                 if let Err(message) = sink.imported(&entry) {
@@ -639,7 +641,7 @@ async fn commit(
                     ));
                 }
             }
-            Some(reason) => {
+            Err(reason) => {
                 created.push(false);
                 report.conflict(ConflictRecord {
                     key: reportable(&land.catalog_key),

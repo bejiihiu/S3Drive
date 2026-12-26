@@ -244,8 +244,11 @@ fn metadata_status(error: &MetadataError) -> NTSTATUS {
         | MetadataError::WrongOpType { .. }
         | MetadataError::StagingNotFound { .. }
         | MetadataError::InvalidStagingPath { .. } => STATUS_INTERNAL_ERROR,
-        // a caller asked to set a time the store cannot hold
-        MetadataError::TimestampOutOfRange { .. } => STATUS_INVALID_PARAMETER,
+        // a caller asked to set a time the store cannot hold, or to adopt an
+        // explicit key in a mode that has no explicit keys
+        MetadataError::TimestampOutOfRange { .. } | MetadataError::AdoptRequiresManaged => {
+            STATUS_INVALID_PARAMETER
+        }
     }
 }
 

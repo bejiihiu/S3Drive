@@ -290,6 +290,49 @@ stays visible under `foreign/<member>/…` (the default), the later copy is
 renamed (`name (2).txt`), or the loser goes to the mount's conflict area
 while the catalog keeps the winner.
 
+## The volume's index, and keys that are not entry ids
+
+A pool mount is a managed mount: its tree lives in `mounts/<pool>/index.db`,
+listings read the index, and each entry carries its own `object_key`. A file
+written through the mount gets `<service prefix>/data/<entry id>` as its key,
+which is what makes a rename metadata-only — the key does not follow the
+name.
+
+The catalog, however, knows objects by key, and an object that arrived by
+`pool import`, an attached bucket, another host's mount or a restored
+snapshot keeps the member's name (`photos/a.jpg`). It has no entry id. A pool
+has no bucket-discovery walk to mint one, and no entry id can be derived so
+that `<prefix>/data/<id>` equals a member path.
+
+The answer is **adoption**: an index entry may be bound to an existing
+catalog key instead of deriving one (`NamespaceStore::adopt_file`, managed
+mode only; `s3drive-catalog::pool_index`). The entry stores the key verbatim
+in `entries.object_key` — never a key under the service prefix — and every
+read, write, delete and revalidate already resolves an entry through that
+stored key, so no new path-to-key rule was needed in the fs layer. The
+managed invariants are untouched: `create_file` still derives the id-shaped
+key, a rename still rewrites names only (the adopted key is even more
+stable), and a write to an adopted entry overwrites the same member key in
+place.
+
+Two ways a key becomes an entry:
+
+- `pool import` binds every key it adopts into the pool's index as the pass
+  commits it, and its report says how many of the keys the volume now lists —
+  and why any of them did not (a path already bound to another file, a name
+  Windows cannot represent, a key under the managed service prefix).
+- `s3drive pool rebuild-index <pool>` walks the catalog's live rows in bounded
+  keyset pages and adopts what the index does not know yet: imported,
+  attached, restored or written from another host. It is local (no member is
+  asked), idempotent (a second run adopts nothing), cancellable, and it never
+  overwrites a path the index already holds for a different key — those are
+  counted conflicts.
+
+What it does not cover: a file written through the mount itself is keyed by
+entry id and counted as the pool's own layout, so adopting foreign keys is
+not a rebuild of a wiped managed tree; those entries come from the managed
+tree records, not from this pass.
+
 ## What this does not promise
 
 State the limits where they exist, so nobody discovers them on their own

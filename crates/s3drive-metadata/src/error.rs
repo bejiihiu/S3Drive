@@ -70,6 +70,12 @@ pub enum MetadataError {
         /// Lowest user_version this build can read.
         supported: i64,
     },
+    /// `adopt_file` binds an explicit object key to an entry. Native mode has
+    /// no such thing: its key is the path and is derived, never stored.
+    #[error(
+        "an explicit object key can only be adopted in managed mode; native keys follow the path"
+    )]
+    AdoptRequiresManaged,
     /// The database was created for a different namespace mode (native vs
     /// managed, different prefix, ...) than the one requested at open.
     #[error("database was created with namespace mode {stored:?}, not {requested:?}")]
