@@ -167,7 +167,10 @@ async fn direct_read(
             };
             match verify_block(shape.size, block_index, &bytes, &shape.digests) {
                 Ok(()) => return Ok(bytes),
-                Err(error) => last_integrity = Some(error),
+                Err(error) => {
+                    crate::observe::integrity_failure();
+                    last_integrity = Some(error);
+                }
             }
         }
         if tried == 0 {
@@ -411,6 +414,7 @@ async fn reconstruct_block(
         .map(|(index, bytes)| (*index, bytes.as_slice()))
         .collect();
     let content = reconstruct(&present_shards, shape.size)?;
+    crate::observe::erasure_reconstruct();
     verify_reconstructed(chunk, shape, &content)?;
 
     let Some((start, len)) = shape.block_range(block_index) else {

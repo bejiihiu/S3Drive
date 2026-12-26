@@ -98,6 +98,24 @@ impl ChunkControlPlane {
         expected_sha: &str,
         cancel: CancellationToken,
     ) -> Result<Manifest> {
+        let result = self
+            .read_manifest(file_ref, generation, expected_sha, cancel)
+            .await;
+        match &result {
+            Ok(_) => crate::observe::manifest_fetched(),
+            Err(ControlError::Cancelled) => {}
+            Err(_) => crate::observe::manifest_failed(),
+        }
+        result
+    }
+
+    async fn read_manifest(
+        &self,
+        file_ref: &FileRef,
+        generation: u64,
+        expected_sha: &str,
+        cancel: CancellationToken,
+    ) -> Result<Manifest> {
         ensure(&cancel)?;
         let key = self.manifest_key(file_ref, generation);
         let Some((bytes, _)) = self

@@ -59,7 +59,7 @@ pub async fn mark(
     // nothing in the catalog records a run label; the caller owns the log line
     let _ = run_id;
     let mut catalog = ctx.catalog.lock().unwrap_or_else(PoisonError::into_inner);
-    catalog.write_immediate(|tx| {
+    let plan = catalog.write_immediate(|tx| {
         let reachable = gc_reachable(tx)?;
         let sizes: HashMap<ChunkId, u64> = chunk_sizes(tx)?.into_iter().collect();
         let existing = gc_candidates(tx)?;
@@ -86,5 +86,7 @@ pub async fn mark(
             candidates: summary.candidates,
             bytes: summary.bytes_estimate,
         })
-    })
+    })?;
+    crate::observe::candidates(plan.candidates);
+    Ok(plan)
 }

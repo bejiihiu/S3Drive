@@ -395,6 +395,7 @@ pub async fn sweep(
             Err(error) => return Err(error),
         }
     }
+    crate::observe::swept(report.swept_chunks, report.bytes_freed);
     Ok(report)
 }
 

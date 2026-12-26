@@ -183,13 +183,94 @@ mod tests {
             .expect("the manifest has no metrics feature");
         for counted in [
             "s3drive-cache/metrics",
+            "s3drive-chunk/metrics",
             "s3drive-consistency/metrics",
             "s3drive-fs/metrics",
+            "s3drive-gc/metrics",
             "s3drive-telemetry/prometheus",
+            "s3drive-transaction/metrics",
         ] {
             assert!(
                 metrics.contains(counted),
                 "the metrics feature does not enable {counted}:\n{metrics}"
+            );
+        }
+    }
+
+    /// End to end through the binary's own feature: a chunk put and read
+    /// through the real `ChunkStore` over a fake fleet must show up in the
+    /// scrape this build renders. `s3drive-cli/metrics` is what enables the
+    /// counting features of `s3drive-chunk`, `s3drive-gc` and
+    /// `s3drive-transaction`; if any link drops, these families disappear.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_chunk_put_and_read_reach_the_scrape() {
+        use crate::pool::fixtures::{World, chunk_document};
+
+        let recorder = enabled::recorder().unwrap();
+        let mut world = World::new(
+            "metrics-chunk",
+            &chunk_document("single", "4MiB"),
+            &[("s3drive/data/a", 4096)],
+        );
+        let _ = world.read("s3drive/data/a");
+        let text = enabled::scrape(&recorder);
+        world.close_and_drop();
+
+        let sample = |name: &str| -> u64 {
+            text.lines()
+                .filter_map(|line| {
+                    line.strip_prefix(&format!("{name}{{"))
+                        .or_else(|| line.strip_prefix(&format!("{name} ")))
+                })
+                .filter_map(|rest| rest.rsplit(' ').next())
+                .filter_map(|value| value.trim().parse::<u64>().ok())
+                .sum()
+        };
+        assert!(
+            sample("s3drive_chunks_writes_total") >= 1,
+            "a put did not count a write:\n{text}"
+        );
+        assert!(
+            sample("s3drive_chunks_bytes_written_total") >= 4096,
+            "a put did not count its bytes:\n{text}"
+        );
+        assert!(
+            sample("s3drive_chunks_reads_total") >= 1,
+            "a read did not count:\n{text}"
+        );
+        assert!(
+            sample("s3drive_chunks_bytes_read_total") >= 4096,
+            "a read did not count its bytes:\n{text}"
+        );
+        assert!(
+            text.contains("s3drive_chunks_transactions_total"),
+            "the publish did not count a transaction outcome:\n{text}"
+        );
+        assert!(
+            text.contains("s3drive_chunks_block_cache_misses_total")
+                || text.contains("s3drive_chunks_block_cache_hits_total"),
+            "the block cache lookup was not counted:\n{text}"
+        );
+    }
+
+    /// The release line and the CLI feature are the two links that put the
+    /// chunk counter families into a shipped scrape: the release builds
+    /// `s3drive-cli/metrics`, and that feature must keep enabling the counting
+    /// feature of every chunk crate the binary links (`chunk`, `gc`,
+    /// `transaction`), or their emitters compile to identity functions.
+    #[test]
+    fn the_chunk_counting_features_hide_behind_the_cli_metrics_feature() {
+        for crate_name in ["s3drive-chunk", "s3drive-gc", "s3drive-transaction"] {
+            let manifest = repo_text(&format!("../{crate_name}/Cargo.toml"));
+            assert!(
+                manifest.contains("metrics = [\"dep:s3drive-telemetry\"]"),
+                "{crate_name} lost its metrics feature:\n{manifest}"
+            );
+            let cli = repo_text("Cargo.toml");
+            assert!(
+                cli.contains(&format!("\"{crate_name}/metrics\"")),
+                "s3drive-cli does not enable {crate_name}/metrics:\n{cli}"
             );
         }
     }

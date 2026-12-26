@@ -98,8 +98,11 @@ winfsp-host = ["s3drive-winfsp/winfsp-host"]
 metrics = [
     "s3drive-telemetry/prometheus",
     "s3drive-cache/metrics",
+    "s3drive-chunk/metrics",
     "s3drive-consistency/metrics",
     "s3drive-fs/metrics",
+    "s3drive-gc/metrics",
+    "s3drive-transaction/metrics",
     "s3drive-updater?/metrics",
 ]
 

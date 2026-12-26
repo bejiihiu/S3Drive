@@ -114,6 +114,27 @@ impl RecoveryOutcome {
     }
 }
 
+/// How a chunk transaction settled, used as the `outcome` label on
+/// `s3drive_chunks_transactions_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkTxnOutcome {
+    /// The catalog commit and its transaction row reached `complete`.
+    Committed,
+    /// The transaction was rolled back to `aborted`.
+    Aborted,
+}
+
+impl ChunkTxnOutcome {
+    /// The label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
 /// How a crash-recovery pass over the metadata journal went, used as the
 /// `outcome` label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +352,95 @@ impl Metrics {
     /// A cycle that put the previous binary back.
     pub fn updater_rollback(&self) {
         counter!(names::updater::ROLLBACKS).increment(1);
+    }
+
+    // -- chunks -----------------------------------------------------------
+
+    /// One chunk write that reached the members and came back, and the files'
+    /// payload bytes it committed.
+    pub fn chunks_write(&self, bytes: u64) {
+        counter!(names::chunks::WRITES).increment(1);
+        if bytes > 0 {
+            counter!(names::chunks::BYTES_WRITTEN).increment(bytes);
+        }
+    }
+
+    /// One chunk read served to the caller, and the bytes returned.
+    pub fn chunks_read(&self, bytes: u64) {
+        counter!(names::chunks::READS).increment(1);
+        if bytes > 0 {
+            counter!(names::chunks::BYTES_READ).increment(bytes);
+        }
+    }
+
+    /// `count` chunk writes that reused an existing chunk instead of
+    /// uploading it.
+    pub fn chunks_reused(&self, count: u64) {
+        if count > 0 {
+            counter!(names::chunks::REUSED).increment(count);
+        }
+    }
+
+    /// A 1 MiB block served from the in-process cache.
+    pub fn chunks_block_cache_hit(&self) {
+        counter!(names::chunks::BLOCK_CACHE_HITS).increment(1);
+    }
+
+    /// A 1 MiB block lookup that went to a piece.
+    pub fn chunks_block_cache_miss(&self) {
+        counter!(names::chunks::BLOCK_CACHE_MISSES).increment(1);
+    }
+
+    /// One Reed-Solomon 4+2 encode.
+    pub fn chunks_erasure_encode(&self) {
+        counter!(names::chunks::ERASURE_ENCODES).increment(1);
+    }
+
+    /// One Reed-Solomon 4+2 reconstruct on a degraded read.
+    pub fn chunks_erasure_reconstruct(&self) {
+        counter!(names::chunks::ERASURE_RECONSTRUCTS).increment(1);
+    }
+
+    /// A digest, checksum or size mismatch caught on read or write.
+    pub fn chunks_integrity_failure(&self) {
+        counter!(names::chunks::INTEGRITY_FAILURES).increment(1);
+    }
+
+    /// One chunk transaction settled, by outcome.
+    pub fn chunks_transaction(&self, outcome: ChunkTxnOutcome) {
+        counter!(names::chunks::TRANSACTIONS, labels::OUTCOME => outcome.as_str()).increment(1);
+    }
+
+    /// Chunks removed by a GC sweep and the logical bytes they freed.
+    pub fn chunks_gc_deleted(&self, chunks: u64, bytes: u64) {
+        if chunks > 0 {
+            counter!(names::chunks::GC_DELETED).increment(chunks);
+        }
+        if bytes > 0 {
+            counter!(names::chunks::GC_BYTES_FREED).increment(bytes);
+        }
+    }
+
+    /// How many chunks are marked as GC candidates right now (a gauge).
+    pub fn chunks_gc_candidates(&self, count: u64) {
+        gauge!(names::chunks::GC_CANDIDATES).set(count as f64);
+    }
+
+    /// Piece bytes moved by the rebalancer.
+    pub fn chunks_rebalance_bytes_moved(&self, bytes: u64) {
+        if bytes > 0 {
+            counter!(names::chunks::REBALANCE_BYTES_MOVED).increment(bytes);
+        }
+    }
+
+    /// One manifest fetched from the control member.
+    pub fn chunks_manifest_fetched(&self) {
+        counter!(names::chunks::MANIFEST_FETCHES).increment(1);
+    }
+
+    /// One manifest fetch that failed (decode, hash mismatch, control refusal).
+    pub fn chunks_manifest_failed(&self) {
+        counter!(names::chunks::MANIFEST_ERRORS).increment(1);
     }
 
     // -- the command line ------------------------------------------------

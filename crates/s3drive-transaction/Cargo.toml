@@ -17,6 +17,7 @@ s3drive-manifest = { path = "../s3drive-manifest" }
 # the piece key prefix (CHUNK_KEY_PREFIX) a piece intent has to sit under
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-storage = { path = "../s3drive-storage" }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 bytes = { workspace = true }
 # chunk_transactions rows have no catalog statement module yet; the publish
 # protocol writes them inside the same transaction as commit_generation
@@ -31,9 +32,17 @@ tokio-util = { workspace = true }
 # transaction ids are UUID v7 (time-ordered, path-safe)
 uuid = { workspace = true }
 
+[features]
+default = []
+# Push transaction outcomes and manifest fetch/failure counts into the process
+# metric surface. Off by default.
+metrics = ["dep:s3drive-telemetry"]
+
 [dev-dependencies]
 # the chain formula is pinned against a raw keyed hash in the parity test
 blake3 = { workspace = true }
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 tokio = { workspace = true }
 # temp directories for the file-backed restore tests
 s3drive-testkit = { path = "../s3drive-testkit" }

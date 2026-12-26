@@ -409,12 +409,13 @@ fn a_metrics_endpoint_names_one_volume_under_all() {
     let error = mount_in(
         &path,
         None,
-        true,
+        Options {
+            all: true,
+            ..Options::default()
+        },
         Recovery::default(),
         false,
         Some(listen),
-        false,
-        None,
         RunMode::Interactive,
     )
     .unwrap_err();
@@ -439,12 +440,13 @@ fn a_metrics_endpoint_is_refused_under_all_with_one_mount_too() {
     let error = mount_in(
         &path,
         None,
-        true,
+        Options {
+            all: true,
+            ..Options::default()
+        },
         Recovery::default(),
         false,
         Some(listen),
-        false,
-        None,
         RunMode::Interactive,
     )
     .unwrap_err();

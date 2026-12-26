@@ -25,6 +25,7 @@ s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-replication = { path = "../s3drive-replication" }
 s3drive-storage = { path = "../s3drive-storage" }
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 s3drive-transaction = { path = "../s3drive-transaction" }
 s3drive-utils = { path = "../s3drive-utils" }
 serde = { workspace = true }
@@ -34,7 +35,15 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
+[features]
+default = []
+# Push chunk writes/reads, block cache hits/misses, erasure operations and
+# integrity failures into the process metric surface. Off by default.
+metrics = ["dep:s3drive-telemetry"]
+
 [dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 proptest = { workspace = true }
 sha2 = { workspace = true }
 s3drive-fault-tests = { path = "../s3drive-fault-tests" }

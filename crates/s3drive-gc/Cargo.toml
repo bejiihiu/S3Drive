@@ -19,12 +19,21 @@ s3drive-storage = { path = "../s3drive-storage" }
 # the catalog doors hand out rusqlite transactions; the sweep's intent helpers take one
 rusqlite = { workspace = true }
 # the control plane owns the manifest/head key layout and the bounded listing
+s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 s3drive-transaction = { path = "../s3drive-transaction" }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
 
+[features]
+default = []
+# Push swept chunk counts, freed bytes and the candidate gauge into the process
+# metric surface. Off by default.
+metrics = ["dep:s3drive-telemetry"]
+
 [dev-dependencies]
 bytes = { workspace = true }
+metrics = { workspace = true }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 s3drive-pool = { path = "../s3drive-pool" }
 s3drive-testkit = { path = "../s3drive-testkit" }
 tokio = { workspace = true }
