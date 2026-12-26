@@ -43,7 +43,9 @@ enum DirectFailure {
     /// Try reconstruction; the fields are folded into the final error if
     /// reconstruction cannot supply four verified shards either.
     Failed {
-        last_integrity: Option<ChunkError>,
+        // boxed so this internal enum stays small while ChunkError carries
+        // the crate's full refusal vocabulary
+        last_integrity: Option<Box<ChunkError>>,
         reasons: Vec<String>,
     },
 }
@@ -84,7 +86,7 @@ pub(super) async fn fetch_ec_block(
                 ordered,
                 block_index,
                 shard_size,
-                last_integrity,
+                last_integrity.map(|boxed| *boxed),
                 reasons,
                 cancel,
             )
@@ -172,7 +174,7 @@ async fn direct_read(
             reasons.push(format!("no data shard {} piece holds bytes", slice.shard));
         }
         return Err(DirectFailure::Failed {
-            last_integrity,
+            last_integrity: last_integrity.map(Box::new),
             reasons,
         });
     }
@@ -183,11 +185,11 @@ async fn direct_read(
     // reconstruction, which verifies shard checksums individually.
     let Some(block_len) = shape.block_len(block_index) else {
         return Err(DirectFailure::Failed {
-            last_integrity: Some(ChunkError::Integrity {
+            last_integrity: Some(Box::new(ChunkError::Integrity {
                 what: "ec block length".to_owned(),
                 expected: "a mapped block".to_owned(),
                 actual: "out of range".to_owned(),
-            }),
+            })),
             reasons,
         });
     };
@@ -254,17 +256,17 @@ async fn direct_read(
                 reasons.push(format!("no data shard {} piece holds bytes", slice.shard));
             }
             return Err(DirectFailure::Failed {
-                last_integrity,
+                last_integrity: last_integrity.map(Box::new),
                 reasons,
             });
         };
         let Some(dest) = out.get_mut(slice.out_offset..slice.out_offset + slice.len) else {
             return Err(DirectFailure::Failed {
-                last_integrity: Some(ChunkError::Integrity {
+                last_integrity: Some(Box::new(ChunkError::Integrity {
                     what: "ec slice offset".to_owned(),
                     expected: format!("within {block_len}"),
                     actual: slice.out_offset.to_string(),
-                }),
+                })),
                 reasons,
             });
         };
@@ -273,7 +275,7 @@ async fn direct_read(
     match verify_block(shape.size, block_index, &out, &shape.digests) {
         Ok(()) => Ok(Bytes::from(out)),
         Err(error) => Err(DirectFailure::Failed {
-            last_integrity: Some(error),
+            last_integrity: Some(Box::new(error)),
             reasons,
         }),
     }
