@@ -7,6 +7,8 @@
 //! startup, or the SDK default chain -- and are never read from files by
 //! this crate and never logged.
 
+use std::time::Duration;
+
 use aws_credential_types::Credentials;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{
@@ -25,6 +27,13 @@ use crate::store::S3Store;
 /// say otherwise. Matches the `max_concurrent_requests` default in the
 /// s3drive-config global section, so both layers agree by default.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// Deadline for one provider attempt when the caller does not say otherwise:
+/// covers the whole request, streamed body included. A member that accepts a
+/// connection and then stalls (slowloris on headers or on a body chunk) is cut
+/// here instead of holding a semaphore permit until the OS TCP timeout. The
+/// retry budget may still run later attempts, each under its own deadline.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where signing credentials come from. Kept deliberately narrow: this
 /// crate never opens secret files itself.
@@ -59,6 +68,7 @@ pub struct S3StoreConfig {
     /// else. A capability probe may set either measured state.
     conditional_delete: Option<ConditionalWriteSupport>,
     max_concurrent_requests: usize,
+    request_timeout: Duration,
     retry_policy: RetryPolicy,
 }
 
@@ -76,6 +86,7 @@ impl S3StoreConfig {
             capabilities: Capabilities::default(),
             conditional_delete: None,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -171,6 +182,13 @@ impl S3StoreConfig {
         self
     }
 
+    /// Deadline for one provider attempt, body streaming included. Zero is
+    /// refused at build time; the default is [`DEFAULT_REQUEST_TIMEOUT`].
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     /// The one retry budget for every logical operation. The SDK's own
     /// retry layer is disabled in `build`, so attempts cannot multiply.
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
@@ -190,6 +208,10 @@ impl S3StoreConfig {
         self.max_concurrent_requests
     }
 
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
     }
@@ -199,6 +221,9 @@ impl S3StoreConfig {
         validate_bucket(&self.bucket)?;
         if self.max_concurrent_requests == 0 {
             return Err(invalid("max_concurrent_requests must be at least 1"));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(invalid("request_timeout must be greater than zero"));
         }
         self.retry_policy
             .validate()
@@ -265,6 +290,7 @@ impl S3StoreConfig {
             capabilities,
             conditional_delete,
             self.max_concurrent_requests,
+            self.request_timeout,
             self.retry_policy,
         ))
     }
@@ -340,6 +366,7 @@ mod tests {
             store.max_concurrent_requests(),
             DEFAULT_MAX_CONCURRENT_REQUESTS
         );
+        assert_eq!(store.request_timeout(), DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(store.retry_policy().max_attempts, 5);
     }
 
@@ -386,6 +413,18 @@ mod tests {
                 .build()
                 .is_err()
         );
+        assert!(
+            S3StoreConfig::new("b")
+                .with_request_timeout(Duration::ZERO)
+                .build()
+                .is_err(),
+            "a zero request timeout must be refused"
+        );
+        let timed = S3StoreConfig::new("b")
+            .with_request_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        assert_eq!(timed.request_timeout(), Duration::from_millis(250));
         assert!(S3StoreConfig::new("b").with_region("  ").build().is_err());
         assert!(
             S3StoreConfig::new("b")

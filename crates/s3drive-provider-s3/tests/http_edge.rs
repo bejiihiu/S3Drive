@@ -595,4 +595,97 @@ async fn an_https_endpoint_that_speaks_plaintext_fails_as_a_typed_dispatch_error
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
-// M7 deadlines section lands in its own commit below.
+// ---------------------------------------------------------------------------
+// M7: one stalled member must not hold a permit or a read path forever
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_stalled_member_is_cut_at_the_request_timeout_and_releases_the_slot() {
+    let (endpoint, hits) = spawn_server(|mut socket, number| async move {
+        let _ = read_head(&mut socket).await;
+        if number == 1 {
+            // accept the connection and never answer
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            return;
+        }
+        let response = "HTTP/1.1 200 OK\r\n\
+                        Content-Length: 0\r\n\
+                        ETag: \"e1\"\r\n\
+                        Connection: close\r\n\r\n";
+        let _ = write_raw(&mut socket, response.as_bytes()).await;
+    })
+    .await;
+    let store = config(&endpoint)
+        .with_max_concurrent_requests(1)
+        .with_request_timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.head(
+            HeadRequest::new(key("stalled.bin")),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the request deadline must fire, not wait for the member");
+    let error = answer.expect_err("a stalled member must time out");
+    assert_eq!(provider_code(&error), Some("SdkTimeout"), "{error:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "the deadline fired too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the deadline fired too late: {elapsed:?}"
+    );
+
+    // the semaphore slot must be free again: with a capacity of one, a
+    // leaked permit would make this second call hang until the outer timeout
+    let ok = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.head(
+            HeadRequest::new(key("stalled.bin")),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the second call must not wait on a leaked permit")
+    .expect("the second request is answered");
+    assert_eq!(ok.size, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_stalled_response_body_is_cut_at_the_request_timeout() {
+    let (endpoint, _hits) = spawn_server(|mut socket, _| async move {
+        let _ = read_head(&mut socket).await;
+        let head = "HTTP/1.1 200 OK\r\n\
+                    Content-Length: 100\r\n\
+                    ETag: \"e1\"\r\n\
+                    Connection: close\r\n\r\n\
+                    abc";
+        let _ = write_raw(&mut socket, head.as_bytes()).await;
+        // headers arrived, body never finishes
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    })
+    .await;
+    let store = config(&endpoint)
+        .with_request_timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.get_range(
+            GetRangeRequest::new(key("stalled-body.bin"), ByteRange::open_ended(0)),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("a slow body must be cut at the request deadline");
+    let error = answer.expect_err("a body that never finishes must time out");
+    assert_eq!(provider_code(&error), Some("SdkTimeout"), "{error:?}");
+}

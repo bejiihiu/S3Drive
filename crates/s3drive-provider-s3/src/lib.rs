@@ -100,6 +100,12 @@
 //!   writes: a cancelled put/complete may already have landed server-side,
 //!   so callers reconcile with `head` after a cancellation instead of
 //!   assuming it did not happen.
+//! - Every attempt also runs under `request_timeout` (default
+//!   [`DEFAULT_REQUEST_TIMEOUT`], configurable through
+//!   [`S3StoreConfig::with_request_timeout`]): the deadline covers sending
+//!   the request and streaming the response body, and a slow member that
+//!   accepts the connection and stalls is cut with the typed
+//!   `SdkTimeout` provider code, releasing its semaphore permit.
 //!
 //! # Capabilities and the boolean flags
 //!
@@ -137,7 +143,7 @@ pub mod probe;
 mod response;
 mod store;
 
-pub use config::S3StoreConfig;
+pub use config::{DEFAULT_REQUEST_TIMEOUT, S3StoreConfig};
 pub use objects::MAX_RANGE_BYTES;
 pub use probe::{ProbeCheck, ProbeCredentials, ProbeReport, ProbeRequest, ProbeState};
 pub use store::S3Store;
