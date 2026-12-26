@@ -272,6 +272,7 @@ namespace = \"native\"
             capacity: Default::default(),
             placement: Default::default(),
             replication: Default::default(),
+            chunks: Default::default(),
             metadata: MetadataSection {
                 member: control,
                 journal: true,

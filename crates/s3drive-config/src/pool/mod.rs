@@ -30,6 +30,9 @@
 //! of the document, so the change would be the field's type plus those two
 //! collision checks.
 
+mod chunks;
+pub use chunks::{ChunkDedup, ChunkProtection, ChunksRuleSection, ChunksSection};
+
 mod error_path;
 mod member;
 mod sections;
@@ -103,6 +106,9 @@ pub struct PoolConfig {
     pub placement: PlacementSection,
     #[serde(default)]
     pub replication: ReplicationSection,
+    /// the chunk storage policy; permanent, defaults apply when absent.
+    #[serde(default)]
+    pub chunks: ChunksSection,
     /// which member holds the control area. Required: a pool without one has no
     /// lock and no off-machine recovery.
     pub metadata: MetadataSection,
@@ -239,7 +245,9 @@ impl PoolConfig {
         for (index, rule) in self.replication.rules.iter().enumerate() {
             check_rule_path(&rule.path, format!("pool.replication.rules.{index}.path"))?;
         }
-        self.to_pool().map(|_| ())
+        let pool = self.to_pool()?;
+        self.chunks.validate(&pool.members)?;
+        Ok(())
     }
 
     /// Convert into the pool crate's model, which is the single source of truth
@@ -302,7 +310,7 @@ fn document_error(config: &PoolConfig, error: &s3drive_pool::PoolError) -> Confi
     ConfigError::invalid(error_path::document_path(config, error), error.to_string())
 }
 
-fn check_rule_path(path: &str, field: String) -> Result<(), ConfigError> {
+pub(super) fn check_rule_path(path: &str, field: String) -> Result<(), ConfigError> {
     // rule matching is literal prefix matching, so a glob would never match
     // anything and the rule would silently do nothing. The pool crate owns
     // normalization and duplicates; the glob is refused here because it is
