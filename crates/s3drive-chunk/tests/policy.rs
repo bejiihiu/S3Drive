@@ -324,6 +324,22 @@ fn one_protection_vocabulary_across_config_capacity_and_manifest() {
     assert_eq!(ChunkProtection::Mirror2, Protection::Mirror2);
     assert_eq!(s3drive_capacity::Protection::Ec42, Protection::Ec42);
     assert_eq!(s3drive_capacity::ChunkEncoding::Ec42, ChunkEncoding::Ec42);
+    // the wire labels are one set of strings across the whole tree
+    for (value, label) in [
+        (Protection::Single, "\"single\""),
+        (Protection::Mirror2, "\"mirror-2\""),
+        (Protection::Ec42, "\"ec-4-2\""),
+    ] {
+        assert_eq!(serde_json::to_string(&value).unwrap(), label);
+        assert_eq!(value.as_str(), label.trim_matches('"'));
+    }
+    for (value, label) in [
+        (ChunkEncoding::Raw, "\"raw\""),
+        (ChunkEncoding::Ec42, "\"ec-4-2\""),
+    ] {
+        assert_eq!(serde_json::to_string(&value).unwrap(), label);
+        assert_eq!(value.as_str(), label.trim_matches('"'));
+    }
     let section = ChunksSection {
         protection: ChunkProtection::Ec42,
         rules: vec![ChunksRuleSection {
