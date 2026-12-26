@@ -51,6 +51,16 @@ impl ChunkControlPlane {
                 reason: format!("the record names file {}, not {file_ref}", head.file_ref),
             });
         }
+        if !head.deleted && head.manifest_key != self.manifest_key(file_ref, head.generation) {
+            return Err(ControlError::Corrupt {
+                what: format!("head record {key}"),
+                reason: format!(
+                    "manifest_key {:?} is not the key derived from the file ref and generation {}",
+                    preview(&head.manifest_key),
+                    head.generation
+                ),
+            });
+        }
         let etag = etag.ok_or_else(|| ControlError::Corrupt {
             what: format!("head record {key}"),
             reason: "the member's answer carries no etag to write against".to_owned(),
@@ -90,6 +100,15 @@ impl ChunkControlPlane {
         }
         let key = self.head_key(&rec.file_ref);
         let body = Bytes::from(rec.to_json()?);
+        if prev_etag.is_none() && rec.generation != 1 {
+            return Err(ControlError::PreconditionFailed {
+                key,
+                reason: format!(
+                    "a CreateNew head must be generation 1, not {}",
+                    rec.generation
+                ),
+            });
+        }
         if let Some(prev) = prev_etag {
             match self.read_head(&rec.file_ref, cancel.clone()).await? {
                 None => {

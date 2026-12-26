@@ -612,6 +612,11 @@ async fn compaction_removes_only_below_the_watermark() {
             .await
             .unwrap();
     }
+    // compaction runs against a snapshot watermark; records below it are gone
+    plane
+        .write_catalog_snapshot(2, br#"{"files":[]}"#, token())
+        .await
+        .unwrap();
     let removed = plane.compact_before(3, token()).await.unwrap();
     assert_eq!(removed, 2, "records 1 and 2 go, 3 and 4 stay");
     assert!(
@@ -639,13 +644,19 @@ async fn compaction_removes_only_below_the_watermark() {
             .is_some()
     );
     let left: Vec<u64> = plane
-        .journal_since(0, token())
+        .journal_since(2, token())
         .await
         .unwrap()
         .into_iter()
         .map(|record| record.seq)
         .collect();
     assert_eq!(left, vec![3, 4]);
+    // a reader asking below the compacted gap still sees the hole
+    let error = plane.journal_since(0, token()).await.unwrap_err();
+    assert!(
+        matches!(error, ControlError::ChainBroken { seq: 3 }),
+        "got {error:?}"
+    );
     // the first record above the watermark is exempt from the link check
     assert_eq!(plane.compact_before(3, token()).await.unwrap(), 0);
     // and the chain keeps growing from the tip

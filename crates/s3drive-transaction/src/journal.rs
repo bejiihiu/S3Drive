@@ -214,6 +214,18 @@ impl ChunkControlPlane {
             .into_iter()
             .filter(|found| *found > seq)
             .collect();
+        // a record right above the watermark must be the very next seq: a hole
+        // there means the snapshot and the chain disagree about what was
+        // committed, and silently skipping it would restore an old state
+        if let Some(&first) = wanted.first() {
+            let expected = seq.checked_add(1).ok_or_else(|| ControlError::Corrupt {
+                what: "journal".to_owned(),
+                reason: "sequence number overflow".to_owned(),
+            })?;
+            if first != expected {
+                return Err(ControlError::ChainBroken { seq: first });
+            }
+        }
         let mut records: Vec<JournalRecord> = Vec::with_capacity(wanted.len());
         for record_seq in wanted {
             let key = self.journal_record_key(record_seq);
@@ -224,8 +236,23 @@ impl ChunkControlPlane {
             records.push(record);
         }
         for pair in records.windows(2) {
-            if pair[1].prev_mac != pair[0].mac {
+            if pair[1].seq != pair[0].seq.saturating_add(1) || pair[1].prev_mac != pair[0].mac {
                 return Err(ControlError::ChainBroken { seq: pair[1].seq });
+            }
+        }
+        if let Some(first) = records.first() {
+            if seq == 0 {
+                // no snapshot below: the chain has to start from an empty link
+                if !first.prev_mac.is_empty() {
+                    return Err(ControlError::ChainBroken { seq: first.seq });
+                }
+            } else if !first.prev_mac.is_empty()
+                && let Some(previous) = self.read_journal_record(seq, cancel.clone()).await?
+                && previous.mac != first.prev_mac
+            {
+                // the watermark record is still there: the first record above
+                // it must link to that exact MAC (a forged link is a break)
+                return Err(ControlError::ChainBroken { seq: first.seq });
             }
         }
         Ok(records)
