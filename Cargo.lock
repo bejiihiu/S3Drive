@@ -2999,6 +2999,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "s3drive-manifest"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "getrandom 0.4.4",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "s3drive-metadata"
 version = "0.1.0"
 dependencies = [
