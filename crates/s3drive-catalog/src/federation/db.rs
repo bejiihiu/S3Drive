@@ -533,12 +533,26 @@ mod tests {
             names,
             vec![
                 "capacity",
+                "chunk_files",
+                "chunk_gc_candidates",
+                "chunk_generations",
+                "chunk_pieces",
+                "chunk_refs",
+                "chunk_snapshot_refs",
+                "chunk_snapshots",
+                "chunk_transactions",
+                "chunk_txn_chunks",
+                "chunk_upload_chunks",
+                "chunk_upload_parts",
+                "chunk_uploads",
+                "chunks",
                 "counters_daily",
                 "journal",
                 "locations",
                 "members",
                 "multipart",
                 "objects",
+                "piece_journal",
                 "placement_counters",
                 "pool_state",
                 "reservations",
@@ -561,11 +575,24 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "chunk_files_state",
+                "chunk_gc_due",
+                "chunk_pieces_member",
+                "chunk_pieces_physical",
+                "chunk_refs_chunk",
+                "chunk_txn_chunks_chunk",
+                "chunk_txn_file",
+                "chunk_txn_one_active",
+                "chunk_txn_open",
+                "chunk_uploads_key",
+                "chunk_uploads_open",
                 "journal_object",
                 "journal_open",
                 "locations_member",
                 "locations_physical",
                 "objects_recent_del",
+                "piece_journal_chunk",
+                "piece_journal_open",
                 "reservations_key",
                 "reservations_member",
             ]
@@ -621,7 +648,7 @@ mod tests {
         }
 
         let mut catalog = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
-        assert_eq!(catalog.schema_version(), 2);
+        assert_eq!(catalog.schema_version(), 3);
         assert!(
             catalog.migrate(i64::from(SCHEMA_VERSION)).is_ok(),
             "the runner at the current version is a no-op, not a second ALTER"
@@ -658,7 +685,7 @@ mod tests {
         // and the file is a v2 file from here on: reopening it migrates nothing
         drop(catalog);
         let again = PoolCatalog::open(&path, PoolMeta::new("test-pool"), 1_000).unwrap();
-        assert_eq!(again.schema_version(), 2);
+        assert_eq!(again.schema_version(), 3);
         let kept: i64 = again
             .conn()
             .query_row("SELECT COUNT(*) FROM counters_daily", [], |row| row.get(0))
