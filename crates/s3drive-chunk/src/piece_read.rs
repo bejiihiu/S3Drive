@@ -87,12 +87,25 @@ pub type LatencyFn = dyn Fn(&MemberId) -> Option<u32> + Send + Sync;
 /// The name design §3.1 uses for the reader; same type.
 pub type ChunkReader = PieceReader;
 
+/// Callback for a confirmed integrity failure of one piece copy.
+///
+/// The reader holds no catalog: the store hands in a sink that records the
+/// copy as stale so degraded status, GC and repair can see it. Called only
+/// when the member answered bytes that failed the expected length, total
+/// size, block digest or piece checksum — never on transport failures, 404 or
+/// cancellation.
+pub trait PieceHealth: Send + Sync {
+    /// Record the copy behind `row` as corrupt.
+    fn mark_stale(&self, row: &PieceRow);
+}
+
 /// Facing of the chunk engine: reads verified blocks/ranges of one chunk from
 /// its pieces, through the optional block cache.
 pub struct PieceReader {
     members: Arc<dyn ReadMembers>,
     cache: Arc<BlockCache>,
     read_concurrency: usize,
+    health: Option<Arc<dyn PieceHealth>>,
 }
 
 impl PieceReader {
@@ -110,6 +123,21 @@ impl PieceReader {
             members,
             cache,
             read_concurrency: read_concurrency.max(1),
+            health: None,
+        }
+    }
+
+    /// Attach a health sink notified when a copy is proven corrupt.
+    #[must_use]
+    pub fn with_health(mut self, health: Arc<dyn PieceHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Notify the health sink that `row`'s bytes failed verification.
+    pub(super) fn note_corrupt(&self, row: &PieceRow) {
+        if let Some(health) = &self.health {
+            health.mark_stale(row);
         }
     }
 
@@ -137,6 +165,7 @@ impl PieceReader {
             members: Arc::clone(&self.members),
             cache: Arc::clone(&self.cache),
             read_concurrency: read_concurrency.max(1),
+            health: self.health.clone(),
         }
     }
 

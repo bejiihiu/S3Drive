@@ -59,7 +59,7 @@ pub use migrate::{
 };
 pub use multipart::StaleUploadSweep;
 pub use piece_read::{
-    ChunkReader, LatencyFn, PieceReader, ReadMembers, chunk_range, fleet_health_map,
+    ChunkReader, LatencyFn, PieceHealth, PieceReader, ReadMembers, chunk_range, fleet_health_map,
 };
 pub use piece_write::{
     CatalogDedupProbe, ChunkWrite, ChunkWriteState, PieceWriteError, PieceWriter, WrittenChunk,

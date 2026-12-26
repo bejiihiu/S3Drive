@@ -135,7 +135,6 @@ async fn mirror_with_every_copy_corrupt_is_checksum_mismatch_and_never_cached() 
 }
 
 #[tokio::test]
-#[ignore = "bug: a corrupt replica is not marked stale/degraded on read"]
 async fn corrupt_replica_is_marked_degraded_after_fallback() {
     let fx = Fixture::with_policy(
         "chunk-hostile-read-mirror-mark",
@@ -150,18 +149,45 @@ async fn corrupt_replica_is_marked_degraded_after_fallback() {
         .iter()
         .find(|row| row.role == pool::PieceRole::Primary)
         .unwrap();
+    let replica = pieces
+        .iter()
+        .find(|row| row.role == pool::PieceRole::Replica)
+        .unwrap();
+    let primary_used_before = fx.sql_i64(&format!(
+        "SELECT indexed_used FROM capacity WHERE member_id = '{}'",
+        primary.member_id
+    ));
     fx.set_read(&primary.member_id, ReadMode::WrongBytesSameLength);
-    fx.get_full("data/mark.bin").await.unwrap();
+    let outcome = fx.get_full("data/mark.bin").await.unwrap();
+    assert_eq!(outcome.data.as_ref(), data.as_slice());
     let after = fx.piece_rows(&chunk_id);
     let same = after
         .iter()
         .find(|row| row.member_id == primary.member_id)
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         same.state,
-        pool::PieceState::Present,
-        "the corrupt copy stayed Present after the read detected bad bytes"
+        pool::PieceState::Stale,
+        "the corrupt copy stayed {:?} after the read detected bad bytes",
+        same.state
     );
+    let healthy = after
+        .iter()
+        .find(|row| row.member_id == replica.member_id)
+        .unwrap();
+    assert_eq!(healthy.state, pool::PieceState::Present);
+    // the stale mark changes no bytes counted on the member
+    assert_eq!(
+        fx.sql_i64(&format!(
+            "SELECT indexed_used FROM capacity WHERE member_id = '{}'",
+            primary.member_id
+        )),
+        primary_used_before
+    );
+    // once the member tells the truth again the healthy copy still serves
+    fx.set_read(&primary.member_id, ReadMode::Pass);
+    let again = fx.get_full("data/mark.bin").await.unwrap();
+    assert_eq!(again.data.as_ref(), data.as_slice());
 }
 
 #[tokio::test]

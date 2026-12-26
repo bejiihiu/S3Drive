@@ -62,7 +62,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use s3drive_capacity::PoolLimits;
-use s3drive_catalog::pool::{FileRow, PoolCatalog, file_get};
+use s3drive_catalog::pool::{
+    FileRow, PieceRow, PieceState, PieceStateMark, PoolCatalog, file_get, piece_mark_state,
+};
 use s3drive_core::{ChecksumAlgorithm, ObjectKey};
 use s3drive_fleet::Fleet;
 use s3drive_pool::PiecePlacement;
@@ -87,6 +89,32 @@ use crate::policy::ChunkPolicy;
 pub trait LogicalPathResolver: Send + Sync {
     /// The pool-relative logical path of `key`, when known.
     fn path_of(&self, key: &ObjectKey) -> Option<String>;
+}
+
+/// Catalog-backed health sink of the piece reader: a copy the reader proves
+/// corrupt is marked `stale` in one short catalog transaction. Best effort: a
+/// failed mark never breaks the read that already fell back to a good copy.
+struct CatalogPieceHealth {
+    catalog: Arc<Mutex<PoolCatalog>>,
+}
+
+impl crate::piece_read::PieceHealth for CatalogPieceHealth {
+    fn mark_stale(&self, row: &PieceRow) {
+        let mark = PieceStateMark {
+            chunk_id: row.chunk_id.clone(),
+            piece_index: row.piece_index,
+            member_id: row.member_id.clone(),
+            state: PieceState::Stale,
+            member_etag: None,
+            member_size: None,
+            now_ms: convert::now_ms(),
+        };
+        let mut guard = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.write_immediate(|tx| -> Result<(), ChunkError> {
+            piece_mark_state(tx, mark)?;
+            Ok(())
+        });
+    }
 }
 
 /// Derive the pool-scoped dedup key from the control chain key (design §5.7):
@@ -240,7 +268,10 @@ impl ChunkStoreBuilder {
             members,
             Arc::new(BlockCache::new(self.policy.block_cache_bytes)),
             self.policy.read_concurrency,
-        );
+        )
+        .with_health(Arc::new(CatalogPieceHealth {
+            catalog: Arc::clone(&self.catalog),
+        }));
         let capabilities = Capabilities {
             conditional_writes: ConditionalWriteSupport::Confirmed,
             conditional_complete: ConditionalWriteSupport::Confirmed,
