@@ -6,10 +6,10 @@
 use bytes::Bytes;
 use s3drive_core::ObjectKey;
 use s3drive_storage::{
-    BoxFuture, Capabilities, CompleteMultipartOutcome, CompleteMultipartRequest, CopyOutcome,
-    CopyRequest, CreateMultipartOutcome, CreateMultipartRequest, DeleteRequest, GetRangeOutcome,
-    GetRangeRequest, HeadRequest, ListPageOutcome, ListRequest, ObjectStore, PutOutcome,
-    PutRequest, StorageError,
+    BoxFuture, Capabilities, CompleteMultipartOutcome, CompleteMultipartRequest,
+    ConditionalWriteSupport, CopyOutcome, CopyRequest, CreateMultipartOutcome,
+    CreateMultipartRequest, DeleteRequest, GetRangeOutcome, GetRangeRequest, HeadRequest,
+    ListPageOutcome, ListRequest, ObjectStore, PutOutcome, PutRequest, StorageError,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,14 @@ type StoreResult<T> = Result<T, StorageError>;
 impl ObjectStore for FakeMember {
     fn capabilities(&self) -> &Capabilities {
         &self.caps
+    }
+
+    fn conditional_delete(&self) -> ConditionalWriteSupport {
+        if self.profile.honours_conditional_delete() {
+            ConditionalWriteSupport::Confirmed
+        } else {
+            ConditionalWriteSupport::Unavailable
+        }
     }
 
     fn get_range<'a>(
@@ -404,6 +412,7 @@ impl FakeMember {
             return Ok(());
         };
         if let Some(if_match) = &request.condition.if_match
+            && self.profile.honours_conditional_delete()
             && object.etag != if_match.as_str()
         {
             return Err(StorageError::PreconditionFailed);

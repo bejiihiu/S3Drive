@@ -17,10 +17,86 @@ pub(crate) struct ContentRange {
     pub(crate) total: Option<u64>,
 }
 
+/// Synthetic provider code for a response body that outgrew the bound the
+/// adapter set for the request. Permanent: retrying the same request against
+/// the same endpoint would only stream the same too-large body again.
+pub(crate) const CODE_RESPONSE_TOO_LARGE: &str = "ResponseTooLarge";
+
 /// One spelling for every "the provider's range claim is unusable" refusal,
 /// so a caller can tell a lying provider from a transport or auth failure.
 fn mismatch(message: impl Into<String>) -> StorageError {
     StorageError::provider(Some("RangeHeaderMismatch".to_owned()), message)
+}
+
+/// The provider's response is larger than this call is allowed to
+/// materialise. Refused while streaming, so the body never lands in memory up
+/// to whatever size the provider chose.
+pub(crate) fn response_too_large(limit: u64, detail: impl Into<String>) -> StorageError {
+    StorageError::provider(
+        Some(CODE_RESPONSE_TOO_LARGE.to_owned()),
+        format!(
+            "provider response exceeded the {limit}-byte body cap: {}",
+            detail.into()
+        ),
+    )
+}
+
+/// Refuse a response whose declared length is already over `limit`, before a
+/// single body byte is read. A chunked response has no declared length and is
+/// caught by [`check_body_growth`] while it streams.
+pub(crate) fn check_declared_length(
+    content_length: Option<u64>,
+    content_range: Option<ContentRange>,
+    limit: u64,
+) -> Result<(), StorageError> {
+    if let Some(announced) = content_length
+        && announced > limit
+    {
+        return Err(response_too_large(
+            limit,
+            format!("provider announced a {announced}-byte body"),
+        ));
+    }
+    if let Some(cr) = content_range
+        && let Some(span) = cr
+            .end
+            .checked_sub(cr.start)
+            .and_then(|span| span.checked_add(1))
+        && span > limit
+    {
+        return Err(response_too_large(
+            limit,
+            format!(
+                "provider content-range {}-{} spans {span} bytes",
+                cr.start, cr.end
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Add one streamed chunk to what the body already holds, refusing as soon as
+/// the result would cross `limit`. Checked arithmetic on purpose: a hostile
+/// length must not be able to wrap the sum.
+pub(crate) fn check_body_growth(
+    held: usize,
+    incoming: usize,
+    limit: u64,
+) -> Result<(), StorageError> {
+    let held = u64::try_from(held)
+        .map_err(|_| response_too_large(limit, "body length does not fit in u64"))?;
+    let incoming = u64::try_from(incoming)
+        .map_err(|_| response_too_large(limit, "chunk length does not fit in u64"))?;
+    let total = held
+        .checked_add(incoming)
+        .ok_or_else(|| response_too_large(limit, "body length overflowed u64"))?;
+    if total > limit {
+        return Err(response_too_large(
+            limit,
+            format!("the body carried at least {total} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a provider `Content-Range` header.
@@ -107,12 +183,18 @@ pub(crate) fn check_range_response(
         }
         return Ok(cr.total);
     }
-    if let Some(want) = requested_len
-        && data_len > want
-    {
-        return Err(mismatch(format!(
-            "provider returned {data_len} bytes for a {want}-byte range (Range header ignored?)"
-        )));
+    if let Some(want) = requested_len {
+        if data_len > want {
+            return Err(mismatch(format!(
+                "provider returned {data_len} bytes for a {want}-byte range (Range header ignored?)"
+            )));
+        }
+        if data_len < want {
+            return Err(mismatch(format!(
+                "provider returned only {data_len} bytes for a {want}-byte range without a \
+                 content-range saying the object ended there"
+            )));
+        }
     }
     Ok(None)
 }
@@ -178,8 +260,59 @@ mod tests {
         assert!(check_range_response(0, Some(100), 100, Some(cr)).is_err());
         // no content-range and more bytes than asked: Range was ignored
         assert!(check_range_response(10, Some(5), 999, None).is_err());
+        // no content-range and fewer bytes than asked: a truncated answer
+        assert!(check_range_response(10, Some(5), 4, None).is_err());
+        // same with a closed range that names its length
+        assert!(check_range_response(0, Some(4096), 10, None).is_err());
         // open-ended range without headers: nothing to check against
         assert_eq!(check_range_response(10, None, 42, None).unwrap(), None);
+    }
+
+    #[test]
+    fn declared_lengths_over_the_cap_are_refused_before_the_body() {
+        assert!(check_declared_length(Some(4096), None, 4096).is_ok());
+        assert!(check_declared_length(None, None, 4096).is_ok());
+        let over = check_declared_length(Some(4097), None, 4096)
+            .expect_err("a declared length over the cap must be refused");
+        assert_eq!(
+            match &over {
+                StorageError::Provider { code, .. } => code.as_deref(),
+                _ => None,
+            },
+            Some(CODE_RESPONSE_TOO_LARGE)
+        );
+        // a content-range wider than the cap is refused even without a
+        // content-length header (a chunked answer can still claim a span)
+        let wide = ContentRange {
+            start: 0,
+            end: 8191,
+            total: Some(1024 * 1024),
+        };
+        assert!(check_declared_length(None, Some(wide), 4096).is_err());
+        // an inverted span is left for check_range_response to refuse
+        let inverted = ContentRange {
+            start: 10,
+            end: 9,
+            total: None,
+        };
+        assert!(check_declared_length(None, Some(inverted), 4096).is_ok());
+    }
+
+    #[test]
+    fn body_growth_is_checked_while_streaming() {
+        assert!(check_body_growth(0, 4096, 4096).is_ok());
+        assert!(check_body_growth(4096, 0, 4096).is_ok());
+        let over =
+            check_body_growth(4096, 1, 4096).expect_err("one byte past the cap must be refused");
+        assert_eq!(
+            match &over {
+                StorageError::Provider { code, .. } => code.as_deref(),
+                _ => None,
+            },
+            Some(CODE_RESPONSE_TOO_LARGE)
+        );
+        // a hostile chunk length cannot wrap the sum past the cap
+        assert!(check_body_growth(usize::MAX, 2, u64::MAX - 1).is_err());
     }
 
     #[test]

@@ -196,6 +196,29 @@ async fn orphan_sweep_keeps_an_object_whose_condition_failed() {
 }
 
 #[tokio::test]
+async fn orphan_sweep_skips_when_conditional_delete_is_not_confirmed() {
+    let f = Fixture::new("gc-orphans-no-cond-del");
+    let manifest = manifest_key(1, 1);
+    let head = head_key(1);
+    f.bucket.put_external_at(&manifest, b"m", NOW - OLD);
+    f.bucket.put_external_at(&head, b"h", NOW - OLD);
+    f.bucket.confirm_conditional_delete(false);
+
+    let removed = sweep_orphan_metadata(&f.ctx(), NOW, GRACE, &fresh())
+        .await
+        .unwrap();
+    assert_eq!(removed, (0, 0));
+    assert_eq!(
+        f.bucket.counts().deletes,
+        0,
+        "no delete may be attempted on a member that does not confirm If-Match on delete"
+    );
+    assert!(f.bucket.object(&manifest).is_some());
+    assert!(f.bucket.object(&head).is_some());
+    assert_eq!(f.bucket.counts().lists, 2);
+}
+
+#[tokio::test]
 async fn orphan_sweep_refuses_a_cancelled_token_and_leaves_everything() {
     let f = Fixture::new("gc-orphans-cancel");
     let manifest = manifest_key(1, 1);

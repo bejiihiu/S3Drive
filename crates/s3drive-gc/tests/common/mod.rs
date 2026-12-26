@@ -129,6 +129,7 @@ pub struct FakeBucket {
     reject_condition: AtomicBool,
     no_etag: AtomicBool,
     no_time: AtomicBool,
+    conditional_delete: AtomicBool,
 }
 
 impl FakeBucket {
@@ -153,6 +154,7 @@ impl FakeBucket {
             reject_condition: AtomicBool::new(false),
             no_etag: AtomicBool::new(false),
             no_time: AtomicBool::new(false),
+            conditional_delete: AtomicBool::new(true),
         })
     }
 
@@ -204,6 +206,11 @@ impl FakeBucket {
         self.no_time.store(hide, Ordering::SeqCst);
     }
 
+    /// Whether this member's adapter claims conditional deletes.
+    pub fn confirm_conditional_delete(&self, confirm: bool) {
+        self.conditional_delete.store(confirm, Ordering::SeqCst);
+    }
+
     pub fn counts(&self) -> BucketCounts {
         BucketCounts {
             deletes: self.deletes.load(Ordering::SeqCst),
@@ -240,6 +247,14 @@ fn metadata(key: &str, object: &FakeObject, with_time: bool, with_etag: bool) ->
 impl ObjectStore for FakeBucket {
     fn capabilities(&self) -> &Capabilities {
         &self.caps
+    }
+
+    fn conditional_delete(&self) -> ConditionalWriteSupport {
+        if self.conditional_delete.load(Ordering::SeqCst) {
+            ConditionalWriteSupport::Confirmed
+        } else {
+            ConditionalWriteSupport::Unavailable
+        }
     }
 
     fn get_range<'a>(
@@ -516,6 +531,7 @@ impl ObjectStore for FakeBucket {
 pub struct FakeDeleter {
     outcomes: Mutex<HashMap<String, VecDeque<PieceDeleteOutcome>>>,
     calls: Mutex<Vec<PieceDeleteRequest>>,
+    conditional_delete: Mutex<HashMap<String, ConditionalWriteSupport>>,
 }
 
 impl FakeDeleter {
@@ -523,7 +539,17 @@ impl FakeDeleter {
         Arc::new(Self {
             outcomes: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
+            conditional_delete: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Answer what this member's adapter says about `DeleteObject` with
+    /// `If-Match`. Members not mentioned here confirm it (the common fixture).
+    pub fn set_conditional_delete(&self, member: &str, support: ConditionalWriteSupport) {
+        self.conditional_delete
+            .lock()
+            .unwrap()
+            .insert(member.to_owned(), support);
     }
 
     fn slot(member: &str, piece_index: u8, physical: &str) -> String {
@@ -550,6 +576,15 @@ impl FakeDeleter {
 }
 
 impl PieceDeleter for FakeDeleter {
+    fn conditional_delete_support(&self, member_id: &str) -> ConditionalWriteSupport {
+        self.conditional_delete
+            .lock()
+            .unwrap()
+            .get(member_id)
+            .copied()
+            .unwrap_or(ConditionalWriteSupport::Confirmed)
+    }
+
     fn delete_piece<'a>(
         &'a self,
         request: &'a PieceDeleteRequest,

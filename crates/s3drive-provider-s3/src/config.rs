@@ -7,6 +7,8 @@
 //! startup, or the SDK default chain -- and are never read from files by
 //! this crate and never logged.
 
+use std::time::Duration;
+
 use aws_credential_types::Credentials;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{
@@ -14,7 +16,7 @@ use aws_sdk_s3::config::{
     SharedCredentialsProvider,
 };
 use s3drive_storage::StorageError;
-use s3drive_storage::capabilities::Capabilities;
+use s3drive_storage::capabilities::{Capabilities, ConditionalWriteSupport};
 use s3drive_utils::RetryPolicy;
 
 use crate::convert::invalid;
@@ -25,6 +27,13 @@ use crate::store::S3Store;
 /// say otherwise. Matches the `max_concurrent_requests` default in the
 /// s3drive-config global section, so both layers agree by default.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// Deadline for one provider attempt when the caller does not say otherwise:
+/// covers the whole request, streamed body included. A member that accepts a
+/// connection and then stalls (slowloris on headers or on a body chunk) is cut
+/// here instead of holding a semaphore permit until the OS TCP timeout. The
+/// retry budget may still run later attempts, each under its own deadline.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where signing credentials come from. Kept deliberately narrow: this
 /// crate never opens secret files itself.
@@ -54,7 +63,12 @@ pub struct S3StoreConfig {
     force_path_style: bool,
     credentials: CredentialsKind,
     capabilities: Capabilities,
+    /// Explicit answer for `DeleteObject` with `If-Match`; `None` derives
+    /// `Confirmed` only for Amazon S3 endpoints and `Unknown` everywhere
+    /// else. A capability probe may set either measured state.
+    conditional_delete: Option<ConditionalWriteSupport>,
     max_concurrent_requests: usize,
+    request_timeout: Duration,
     retry_policy: RetryPolicy,
 }
 
@@ -70,7 +84,9 @@ impl S3StoreConfig {
             force_path_style: false,
             credentials: CredentialsKind::DefaultChain,
             capabilities: Capabilities::default(),
+            conditional_delete: None,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             retry_policy: RetryPolicy::default(),
         }
     }
@@ -148,9 +164,28 @@ impl S3StoreConfig {
         self
     }
 
+    /// Set the answer for conditional deletes (`DeleteObject` with
+    /// `If-Match`). This is a separate axis from `capabilities.conditional_writes`
+    /// (PUT/complete) and has no safe default guess: with nothing set, only
+    /// an Amazon S3 endpoint is treated as `Confirmed`; every custom endpoint
+    /// (`R2`, `B2`, `MinIO`, `custom`) stays `Unknown` until a probe measures
+    /// it. `Unknown`/`Unavailable` means the adapter refuses to send a
+    /// condition on a delete instead of risking an unconditional one.
+    pub fn with_conditional_delete(mut self, support: ConditionalWriteSupport) -> Self {
+        self.conditional_delete = Some(support);
+        self
+    }
+
     /// Cap on simultaneous in-flight provider requests (semaphore permits).
     pub fn with_max_concurrent_requests(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = limit;
+        self
+    }
+
+    /// Deadline for one provider attempt, body streaming included. Zero is
+    /// refused at build time; the default is [`DEFAULT_REQUEST_TIMEOUT`].
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -173,6 +208,10 @@ impl S3StoreConfig {
         self.max_concurrent_requests
     }
 
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
     }
@@ -182,6 +221,9 @@ impl S3StoreConfig {
         validate_bucket(&self.bucket)?;
         if self.max_concurrent_requests == 0 {
             return Err(invalid("max_concurrent_requests must be at least 1"));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(invalid("request_timeout must be greater than zero"));
         }
         self.retry_policy
             .validate()
@@ -207,6 +249,13 @@ impl S3StoreConfig {
 
         let mut capabilities = self.capabilities.clone();
         capabilities.path_style = self.force_path_style;
+        let conditional_delete = self.conditional_delete.unwrap_or_else(|| {
+            if is_amazon_s3_endpoint(self.endpoint_url.as_deref()) {
+                ConditionalWriteSupport::Confirmed
+            } else {
+                ConditionalWriteSupport::Unknown
+            }
+        });
 
         let mut builder = aws_sdk_s3::config::Builder::new()
             // pinned explicitly: `latest()` would let an SDK minor silently
@@ -239,10 +288,33 @@ impl S3StoreConfig {
             client,
             self.bucket,
             capabilities,
+            conditional_delete,
             self.max_concurrent_requests,
+            self.request_timeout,
             self.retry_policy,
         ))
     }
+}
+
+/// Whether a configured endpoint is Amazon S3 itself.
+///
+/// Only Amazon S3 documents and honours `DeleteObject` with `If-Match` as a
+/// blanket contract; every other S3-compatible implementation is `Unknown`
+/// until probed (R2/Wasabi undocumented, B2 refuses conditional writes).
+/// No endpoint configured means the SDK's own Amazon S3 endpoint.
+fn is_amazon_s3_endpoint(endpoint_url: Option<&str>) -> bool {
+    let Some(endpoint) = endpoint_url else {
+        return true;
+    };
+    let rest = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint);
+    let authority = rest.split('/').next().unwrap_or_default();
+    // drop any userinfo, then the port (an IPv6 literal cannot be an AWS host)
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    host == "amazonaws.com" || host.ends_with(".amazonaws.com")
 }
 
 fn validate_bucket(bucket: &str) -> Result<(), StorageError> {
@@ -294,6 +366,7 @@ mod tests {
             store.max_concurrent_requests(),
             DEFAULT_MAX_CONCURRENT_REQUESTS
         );
+        assert_eq!(store.request_timeout(), DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(store.retry_policy().max_attempts, 5);
     }
 
@@ -340,6 +413,18 @@ mod tests {
                 .build()
                 .is_err()
         );
+        assert!(
+            S3StoreConfig::new("b")
+                .with_request_timeout(Duration::ZERO)
+                .build()
+                .is_err(),
+            "a zero request timeout must be refused"
+        );
+        let timed = S3StoreConfig::new("b")
+            .with_request_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        assert_eq!(timed.request_timeout(), Duration::from_millis(250));
         assert!(S3StoreConfig::new("b").with_region("  ").build().is_err());
         assert!(
             S3StoreConfig::new("b")
@@ -385,5 +470,69 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(store.bucket(), "b");
+    }
+
+    #[test]
+    fn conditional_delete_is_confirmed_only_for_amazon_s3_endpoints() {
+        use s3drive_storage::ConditionalWriteSupport;
+        // no endpoint -> SDK default AWS endpoint
+        let aws_default = S3StoreConfig::new("b").build().unwrap();
+        assert_eq!(
+            aws_default.conditional_delete(),
+            ConditionalWriteSupport::Confirmed
+        );
+        for endpoint in [
+            "https://s3.amazonaws.com",
+            "https://s3.us-east-1.amazonaws.com",
+            "https://bucket.s3.eu-west-1.amazonaws.com",
+        ] {
+            let store = S3StoreConfig::new("b")
+                .with_endpoint_url(endpoint)
+                .build()
+                .unwrap();
+            assert_eq!(
+                store.conditional_delete(),
+                ConditionalWriteSupport::Confirmed,
+                "{endpoint}"
+            );
+        }
+        // everything else is honest-unknown: a custom endpoint nobody probed
+        // must never be assumed to honour a conditional delete
+        for endpoint in [
+            "https://account.r2.cloudflarestorage.com",
+            "https://s3.us-west-004.backblazeb2.com",
+            "https://minio.example.com",
+            "http://127.0.0.1:9000",
+            "https://s3.evilamazonaws.com",
+            "https://amazonaws.com.evil.example",
+        ] {
+            let store = S3StoreConfig::new("b")
+                .with_endpoint_url(endpoint)
+                .build()
+                .unwrap();
+            assert_eq!(
+                store.conditional_delete(),
+                ConditionalWriteSupport::Unknown,
+                "{endpoint} must stay Unknown"
+            );
+        }
+        // an explicit probe answer wins either way
+        let probed = S3StoreConfig::new("b")
+            .with_endpoint_url("https://minio.example.com")
+            .with_conditional_delete(ConditionalWriteSupport::Confirmed)
+            .build()
+            .unwrap();
+        assert_eq!(
+            probed.conditional_delete(),
+            ConditionalWriteSupport::Confirmed
+        );
+        let refused = S3StoreConfig::new("b")
+            .with_conditional_delete(ConditionalWriteSupport::Unavailable)
+            .build()
+            .unwrap();
+        assert_eq!(
+            refused.conditional_delete(),
+            ConditionalWriteSupport::Unavailable
+        );
     }
 }

@@ -150,6 +150,44 @@ async fn sweep_defers_a_piece_without_an_etag_and_never_calls_the_deleter() {
 }
 
 #[tokio::test]
+async fn sweep_defers_when_the_member_does_not_confirm_conditional_delete() {
+    use s3drive_storage::ConditionalWriteSupport;
+
+    for (index, support) in [
+        ConditionalWriteSupport::Unknown,
+        ConditionalWriteSupport::Unavailable,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = Fixture::new(&format!("gc-sweep-no-cond-del-{index}"));
+        f.add_raw_chunk(1, 1_000, "m1", Some("\"e1\""));
+        f.mark(NOW).await;
+        f.deleter.set_conditional_delete("m1", support);
+
+        let report = f.sweep(NOW + GRACE, GRACE).await;
+        assert_eq!(report.swept_chunks, 0, "{support:?}");
+        assert_eq!(report.swept_pieces, 0, "{support:?}");
+        assert_eq!(report.deferred, 1, "{support:?}");
+        assert_eq!(report.errors, 0, "{support:?}");
+        assert!(
+            f.deleter.calls().is_empty(),
+            "a member that cannot delete under If-Match must never be called ({support:?})"
+        );
+        assert!(f.chunk_exists(1), "{support:?}");
+        assert_eq!(f.piece_count(1), 1, "{support:?}");
+        assert_eq!(f.indexed_used("m1"), 1_000, "{support:?}");
+        assert!(
+            f.all_intents(1).is_empty(),
+            "no delete intent is written when the delete could not be guarded ({support:?})"
+        );
+        let row = f.candidate(1).unwrap();
+        assert_eq!(row.attempts, 1, "{support:?}");
+        assert_eq!(row.marked_at_ms, NOW, "{support:?}");
+    }
+}
+
+#[tokio::test]
 async fn sweep_defers_an_offline_member_and_the_retry_reuses_the_intent() {
     let f = Fixture::new("gc-sweep-offline");
     f.add_raw_chunk(1, 1_000, "m1", Some("\"e1\""));

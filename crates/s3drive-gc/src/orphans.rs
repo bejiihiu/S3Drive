@@ -174,6 +174,11 @@ async fn evict_control_object(
         // a key the core refuses is not one this build wrote; never delete it
         return Ok(Evicted::Skipped);
     };
+    if !ctx.control_store.conditional_delete().is_confirmed() {
+        // the control member cannot delete under If-Match: skip, never fall
+        // back to an unconditional delete
+        return Ok(Evicted::Skipped);
+    }
     let head = match ctx
         .control_store
         .head(HeadRequest::new(object_key.clone()), cancel.clone())

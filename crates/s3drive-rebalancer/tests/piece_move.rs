@@ -868,6 +868,64 @@ async fn an_offline_source_member_reports_storage_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_source_that_does_not_confirm_conditional_delete_is_refused_before_any_call() {
+    let fx = Fixture::with_no_conditional_delete(
+        "rebalancer-piece-no-cond-delete",
+        &[("a", "d0"), ("b", "d1")],
+        "a",
+    );
+    let bytes = b"piece-bytes-1234";
+    let cid = chunk_id(0xaa, 77);
+    let chunk = fx.insert_chunk(
+        &cid,
+        bytes.len() as u64,
+        stored_checksum(bytes),
+        ChunkEncoding::Raw,
+        1,
+    );
+    fx.seed_piece(
+        &chunk,
+        0,
+        PieceRole::Primary,
+        "a",
+        bytes,
+        PieceState::Present,
+    );
+    let row = fx.pieces(&cid).remove(0);
+    let request = request_for(&chunk, &row, "b", bytes.len() as u64);
+    let before = fx.fleet.total_requests();
+    let ctx = fx.ctx(MoveOptions::default());
+    let error = execute_move(&ctx, &request, &throttle(), &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            MoveError::Storage(s3drive_storage::StorageError::Provider {
+                code: Some(code),
+                ..
+            }) if code == "ConditionalDeleteUnsupported"
+        ),
+        "expected a typed ConditionalDeleteUnsupported refusal, got {error:?}"
+    );
+    assert_eq!(
+        fx.fleet.total_requests(),
+        before,
+        "a source that cannot do a guarded delete must be refused before any member call"
+    );
+    assert!(
+        fx.open_intents().is_empty(),
+        "no intent is written for a refused move"
+    );
+    // the source piece is untouched and still catalogued
+    assert_eq!(fx.pieces(&cid).len(), 1);
+    assert_eq!(fx.pieces(&cid)[0].member_id, "a");
+    let key = raw_key(&cid);
+    assert_eq!(fx.member("a").object(&key).as_deref(), Some(&bytes[..]));
+    assert!(fx.member("b").object(&key).is_none());
+}
+
+#[tokio::test]
 async fn a_destination_that_ignores_conditions_is_refused_before_any_call() {
     let fx = Fixture::with_unconditional(
         "rebalancer-piece-unconditional",

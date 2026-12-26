@@ -29,7 +29,7 @@ use std::sync::Arc;
 use s3drive_catalog::pool::{ChunkEncoding, ChunkId, ChunkRow, PieceRow, PieceState};
 use s3drive_core::{Etag, ObjectKey, ReadCondition, WriteCondition};
 use s3drive_pool::MemberId;
-use s3drive_storage::ObjectStore;
+use s3drive_storage::{ObjectStore, StorageError};
 use tokio_util::sync::CancellationToken;
 
 use crate::piece::{MIN_EC_READABLE, MoveRequest};
@@ -250,6 +250,20 @@ fn preflight(
         return Err(MoveError::DestinationNotGuarded {
             member: request.to_member.as_str().to_owned(),
         });
+    }
+    // the source delete is part of the move protocol: without a confirmed
+    // `If-Match` on DeleteObject the source could only be left behind as an
+    // uncatalogued orphan or removed unconditionally, so refuse before any
+    // byte moves.
+    if !ends.source.conditional_delete().is_confirmed() {
+        return Err(MoveError::Storage(StorageError::provider(
+            Some("ConditionalDeleteUnsupported".to_owned()),
+            format!(
+                "member {} has not confirmed conditional deletes (If-Match on DeleteObject), \
+                 so the source piece of a move could not be removed safely",
+                request.from_member
+            ),
+        )));
     }
     if options.read_buffer == 0 || options.read_buffer > throttle.burst_bytes() {
         return Err(MoveError::WindowNotAdmissible {

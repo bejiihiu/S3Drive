@@ -156,6 +156,25 @@ impl Fixture {
     }
 
     fn assemble(tag: &str, members: &[(&str, &str)], conditional: impl Fn(&str) -> bool) -> Self {
+        Self::assemble_with(tag, members, conditional, |_| true)
+    }
+
+    /// The same fixture where the named member confirms conditional writes but
+    /// not conditional deletes (`If-Match` on `DeleteObject`).
+    pub fn with_no_conditional_delete(
+        tag: &str,
+        members: &[(&str, &str)],
+        no_delete: &str,
+    ) -> Self {
+        Self::assemble_with(tag, members, |_| true, |member| member != no_delete)
+    }
+
+    fn assemble_with(
+        tag: &str,
+        members: &[(&str, &str)],
+        conditional: impl Fn(&str) -> bool,
+        conditional_delete: impl Fn(&str) -> bool,
+    ) -> Self {
         let dir = TestDir::new(tag);
         let path = dir.join("catalog.db");
         let shared = Arc::new(Mutex::new(
@@ -167,6 +186,7 @@ impl Fixture {
                 MemberProfile::new(*member)
                     .domain(*dom)
                     .conditional_writes(conditional(member))
+                    .conditional_delete(conditional_delete(member))
                     .multipart(true)
             })
             .collect();

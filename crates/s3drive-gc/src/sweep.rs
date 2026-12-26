@@ -45,7 +45,7 @@ use s3drive_catalog::pool::model::{
 };
 use s3drive_catalog::pool::reach::gc_reachable;
 use s3drive_catalog::pool::{chunk_get, piece_delete_confirmed, pieces_of_chunk};
-use s3drive_storage::BoxFuture;
+use s3drive_storage::{BoxFuture, ConditionalWriteSupport};
 use tokio_util::sync::CancellationToken;
 
 use crate::{GcCtx, GcError, GcReport};
@@ -116,6 +116,19 @@ pub trait PieceDeleter: Send + Sync {
         request: &'a PieceDeleteRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, PieceDeleteOutcome>;
+
+    /// Whether `member_id`'s adapter confirms `DeleteObject` under
+    /// `If-Match` (the same axis as
+    /// [`ObjectStore::conditional_delete`](s3drive_storage::ObjectStore::conditional_delete)).
+    ///
+    /// The safe default is `Unknown`: the sweep then defers the candidate
+    /// with [`DeferReason::NoConditionalDelete`] and never calls
+    /// [`Self::delete_piece`], rather than risk an unconditional delete. A
+    /// real implementation overrides this and answers per member from its
+    /// adapter's [`ObjectStore::conditional_delete`](s3drive_storage::ObjectStore::conditional_delete).
+    fn conditional_delete_support(&self, _member_id: &str) -> ConditionalWriteSupport {
+        ConditionalWriteSupport::Unknown
+    }
 }
 
 /// Budgets for one sweep run.
@@ -271,6 +284,17 @@ pub async fn sweep(
                 ending = CandidateEnd::Deferred;
                 break;
             };
+            if !ctx
+                .pieces
+                .conditional_delete_support(&piece.member_id)
+                .is_confirmed()
+            {
+                // the member cannot delete under If-Match: never fall back to
+                // an unconditional delete, leave the candidate for a member
+                // that can (or for a probe to confirm)
+                ending = CandidateEnd::Deferred;
+                break;
+            }
             pieces_attempted += 1;
 
             let seq = {

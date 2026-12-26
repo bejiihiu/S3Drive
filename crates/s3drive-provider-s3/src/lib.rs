@@ -43,6 +43,14 @@
 //! conditional while overwriting somebody else's version. `Unknown`
 //! therefore behaves as unavailable for commit safety, by design.
 //!
+//! Conditional deletes (`DeleteObject` with `If-Match`) are a separate axis
+//! (`ObjectStore::conditional_delete`): a provider that honours conditions
+//! on `PutObject` may not honour them on a delete. With no explicit probe
+//! answer, only an Amazon S3 endpoint is `Confirmed`; custom endpoints are
+//! `Unknown` and a guarded delete is refused with `InvalidRequest` rather
+//! than sent unconditionally. `S3StoreConfig::with_conditional_delete`
+//! carries a measured answer.
+//!
 //! Known SDK surface limits, handled loudly rather than silently:
 //!
 //! - `DeleteObject` in 1.166.0 has `if_match` but no `if_none_match`
@@ -92,6 +100,12 @@
 //!   writes: a cancelled put/complete may already have landed server-side,
 //!   so callers reconcile with `head` after a cancellation instead of
 //!   assuming it did not happen.
+//! - Every attempt also runs under `request_timeout` (default
+//!   [`DEFAULT_REQUEST_TIMEOUT`], configurable through
+//!   [`S3StoreConfig::with_request_timeout`]): the deadline covers sending
+//!   the request and streaming the response body, and a slow member that
+//!   accepts the connection and stalls is cut with the typed
+//!   `SdkTimeout` provider code, releasing its semaphore permit.
 //!
 //! # Capabilities and the boolean flags
 //!
@@ -129,6 +143,7 @@ pub mod probe;
 mod response;
 mod store;
 
-pub use config::S3StoreConfig;
+pub use config::{DEFAULT_REQUEST_TIMEOUT, S3StoreConfig};
+pub use objects::MAX_RANGE_BYTES;
 pub use probe::{ProbeCheck, ProbeCredentials, ProbeReport, ProbeRequest, ProbeState};
 pub use store::S3Store;

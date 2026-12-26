@@ -13,6 +13,7 @@
 //! the upload lifecycle. The trait impl below only wires them up.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use s3drive_storage::{
     BoxFuture, ObjectStore, StorageError,
@@ -30,7 +31,7 @@ use s3drive_storage::{
 use s3drive_utils::retry::{RetryError, retry};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{classify_sdk, should_retry};
+use crate::error::{CODE_SDK_TIMEOUT, classify_sdk, should_retry};
 use crate::listing;
 use crate::multipart;
 use crate::objects;
@@ -45,8 +46,10 @@ pub struct S3Store {
     pub(crate) client: aws_sdk_s3::Client,
     pub(crate) bucket: String,
     pub(crate) capabilities: Capabilities,
+    pub(crate) conditional_delete: s3drive_storage::ConditionalWriteSupport,
     semaphore: Arc<tokio::sync::Semaphore>,
     max_concurrent_requests: usize,
+    request_timeout: Duration,
     retry_policy: s3drive_utils::RetryPolicy,
 }
 
@@ -56,8 +59,10 @@ impl Clone for S3Store {
             client: self.client.clone(),
             bucket: self.bucket.clone(),
             capabilities: self.capabilities.clone(),
+            conditional_delete: self.conditional_delete,
             semaphore: Arc::clone(&self.semaphore),
             max_concurrent_requests: self.max_concurrent_requests,
+            request_timeout: self.request_timeout,
             retry_policy: self.retry_policy.clone(),
         }
     }
@@ -69,15 +74,19 @@ impl S3Store {
         client: aws_sdk_s3::Client,
         bucket: String,
         capabilities: Capabilities,
+        conditional_delete: s3drive_storage::ConditionalWriteSupport,
         max_concurrent_requests: usize,
+        request_timeout: Duration,
         retry_policy: s3drive_utils::RetryPolicy,
     ) -> Self {
         Self {
             client,
             bucket,
             capabilities,
+            conditional_delete,
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             max_concurrent_requests,
+            request_timeout,
             retry_policy,
         }
     }
@@ -90,6 +99,11 @@ impl S3Store {
     /// Configured cap on simultaneous in-flight provider requests.
     pub fn max_concurrent_requests(&self) -> usize {
         self.max_concurrent_requests
+    }
+
+    /// Deadline applied to each provider attempt (body streaming included).
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// The one retry budget every operation on this store runs under.
@@ -137,6 +151,7 @@ impl S3Store {
         Fut: std::future::Future<Output = Result<T, StorageError>>,
     {
         let semaphore = Arc::clone(&self.semaphore);
+        let request_timeout = self.request_timeout;
         let result = retry(&self.retry_policy, cancel, is_retryable, || {
             // Build the operation future *before* the async block: an
             // async block is lazy, so nothing runs until we await it
@@ -157,6 +172,11 @@ impl S3Store {
                     Ok(p) => p,
                     Err(_) => return Err(StorageError::Cancelled),
                 };
+                // one attempt under a deadline that also covers reading the
+                // response body; a stalled member cannot hold the permit past
+                // it. no background task: the sleep future lives in this
+                // select and is dropped with it.
+                let attempt = tokio::time::timeout(request_timeout, op_fut);
                 // race the in-flight request against cancellation too:
                 // dropping `op_fut` aborts the SDK send / body stream,
                 // which is the only prompt stop available above the
@@ -164,7 +184,16 @@ impl S3Store {
                 // (the request may have landed) -- see crate docs.
                 let result = tokio::select! {
                     biased;
-                    res = op_fut => res,
+                    res = attempt => match res {
+                        Ok(result) => result,
+                        Err(_) => Err(StorageError::provider(
+                            Some(CODE_SDK_TIMEOUT.to_owned()),
+                            format!(
+                                "s3 request exceeded the {} ms request timeout",
+                                request_timeout.as_millis()
+                            ),
+                        )),
+                    },
                     _ = cancel.cancelled() => Err(StorageError::Cancelled),
                 };
                 drop(permit);
@@ -185,6 +214,10 @@ impl S3Store {
 impl ObjectStore for S3Store {
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    fn conditional_delete(&self) -> s3drive_storage::ConditionalWriteSupport {
+        self.conditional_delete
     }
 
     fn get_range<'a>(
