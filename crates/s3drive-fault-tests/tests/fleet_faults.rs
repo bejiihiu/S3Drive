@@ -3,7 +3,7 @@
 //! class a real provider would produce.
 //!
 //! If a knob here stops showing up, the harness has gone back to being a bucket
-//! that only ever says yes, and every federation test built on it is quietly
+//! that only ever says yes, and every fleet test built on it is quietly
 //! testing nothing.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

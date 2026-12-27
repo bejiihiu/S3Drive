@@ -1,6 +1,6 @@
 //! A multi-member fake provider fleet.
 //!
-//! The federation layer stands a virtual volume over several independent
+//! The fleet harness stands a virtual pool over several independent
 //! S3-compatible providers. Before any of it exists, the tests it will need
 //! have to be able to say "this member ignores conditional writes", "that one
 //! has an object ceiling", "this listing never ends", and get a deterministic
@@ -23,7 +23,7 @@
 //! [`Fleet::assert_no_writes_for`] is the "no member got bytes for this key"
 //! check a placement test ends with.
 //!
-//! ## a federation test, end to end
+//! ## a fleet test, end to end
 //!
 //! ```text
 //! let fleet = Fleet::example_four(7);

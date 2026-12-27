@@ -5,7 +5,7 @@
 //! The catalog's `chunk_transactions`/`chunk_txn_chunks` statements live in
 //! `s3drive-transaction`; the two `chunk_txn_chunks` writes the store
 //! needs have no statement module there, so they are plain SQL over the same
-//! `IMMEDIATE` door - the schema is the one in `federation/schema.rs` (v3).
+//! `IMMEDIATE` door - the schema is the one in `s3drive-catalog/src/pool/schema.rs` (v3).
 
 use std::sync::{Arc, Mutex, PoisonError};
 

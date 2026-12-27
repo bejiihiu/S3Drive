@@ -538,7 +538,7 @@ mod live {
         std::time::Duration::from_millis(commit_ms) + std::time::Duration::from_secs(60)
     }
 
-    /// Open a pool: the engine over the federated store, with the pool's own
+    /// Open a pool: the engine over the chunk store, with the pool's own
     /// journal settled first.
     ///
     /// The order is the whole point, again: the pool catalog's intents settle

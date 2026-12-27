@@ -1,6 +1,6 @@
 //! The pool: everything above, assembled and checked.
 //!
-//! A `Pool` is the whole description of a federated volume — its members, how
+//! A `Pool` is the whole description of a pool volume — its members, how
 //! capacity is claimed, where new objects go, how many copies a path keeps, and
 //! which member holds the control objects — plus the epoch that makes a
 //! placement decision checkable afterwards.

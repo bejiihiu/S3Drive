@@ -1,4 +1,4 @@
-//! The `[pool]` document: one federated volume, in text.
+//! The `[pool]` document: one pool volume, in text.
 //!
 //! The config layer has exactly two jobs here. It turns the document into the
 //! pool crate's types ([`PoolConfig::to_pool`]), and it refuses a document whose
@@ -15,8 +15,8 @@
 //! members and their money, `error_path` the map from a pool-crate refusal
 //! back to the key that caused it.
 //!
-//! Section 8.2 of the federation design lists the keys that are refused. Most of
-//! them are refused by `s3drive-pool`; the ones it cannot see are checked here:
+//! Most keys the document does not read are refused by `s3drive-pool`; the ones
+//! it cannot see are checked here:
 //! a pool is catalog-addressed (`namespace`, `volume_size` and `optimistic` are
 //! not settings), `import` without a prefix, a usage source that cannot report
 //! for its provider, and the two cross-document collisions with
@@ -65,7 +65,7 @@ fn default_pool_consistency() -> ConsistencyMode {
     ConsistencyMode::Exclusive
 }
 
-/// The `[pool]` table: one federated volume.
+/// The `[pool]` table: one pool volume.
 ///
 /// Unknown keys are refused at every level (`deny_unknown_fields`): this table
 /// is hand-written and will grow, so a key this build does not read is a typo or

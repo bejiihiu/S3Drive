@@ -10,7 +10,7 @@
 //!   Fault::Vanish)` fires on the third call and never again, which is what
 //!   "the object disappeared between two reads" means.
 //!
-//! Both end up in the same error vocabulary, so a federation test can assert
+//! Both end up in the same error vocabulary, so a fleet test can assert
 //! "unavailable, never not-found" without caring which knob produced it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

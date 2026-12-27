@@ -884,7 +884,7 @@ async fn tampered_txn_snapshot_and_catalog_snapshot_records_are_refused() {
     }
     fx.control_put(&envelope_key, &envelope);
 
-    // legacy federation snapshot is refused, not silently ignored
+    // legacy whole-object snapshot is refused, not silently ignored
     let legacy = Fixture::new("chunk-hostile-control-legacy", &[("only", "d1")]);
     legacy.control_put(".s3drive/snapshot.json", b"{}");
     assert!(matches!(

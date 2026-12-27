@@ -145,8 +145,8 @@ impl ChunkControlPlane {
     /// snapshot); its exact bytes are embedded as the envelope's `body` field
     /// so the SHA-256 written in `sha256` can be checked against them on
     /// read. The MAC is `keyed_hash(key, b"s3drive chunk catalog snapshot
-    /// v1" || epoch || seq_be || sha256_hex)`. Last writer wins, like the
-    /// federation snapshot before it.
+    /// v1" || epoch || seq_be || sha256_hex)`. Last writer wins, like the old
+    /// whole-object snapshot before it.
     ///
     /// # Errors
     ///

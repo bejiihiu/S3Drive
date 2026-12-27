@@ -2,8 +2,8 @@
 //!
 //! One classifier for every caller that talks to a member — the piece writer, the
 //! piece reader, recovery — so a 5xx counts the same wherever it came from and a `404`
-//! never takes a healthy member down. The rules are the ones the whole-object
-//! federation already used:
+//! never takes a healthy member down. The rules are the ones the old
+//! whole-object path used:
 //!
 //! * an unreachable member (`Unavailable`) is a transport fault;
 //! * a retryable provider error is a throttle when the code says slow down and a

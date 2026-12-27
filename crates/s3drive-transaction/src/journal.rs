@@ -5,10 +5,9 @@
 //! `{epoch, seq, kind, payload, prev_mac, mac}`. The MAC is
 //! [`chain_mac`](s3drive_catalog::pool::control::chain_mac) over
 //! `prev_mac || seq_be || signed`, where `signed` is canonical JSON of
-//! `{epoch, kind, payload_base64}` — the same chain recipe the federation
-//! control area used, so a record edited, removed or reordered by anything
-//! that does not hold the chain key fails verification with
-//! [`ControlError::ChainBroken`].
+//! `{epoch, kind, payload_base64}` — the chain recipe of the control area, so
+//! a record edited, removed or reordered by anything that does not hold the
+//! chain key fails verification with [`ControlError::ChainBroken`].
 
 use s3drive_catalog::pool::control::chain_mac;
 use s3drive_core::encoding::base64_encode;

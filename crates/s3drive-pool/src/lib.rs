@@ -14,7 +14,7 @@
 //! The one thing this crate cannot judge is what a hostname resolves to. The
 //! endpoint policy reads the URL text — scheme, authority, literals — and never
 //! asks DNS, so a name that resolves to a metadata service is only caught when
-//! it *is* a metadata name or a metadata address. The federation layer's own
+//! it *is* a metadata name or a metadata address. The S3 provider's own
 //! redirect and egress rules have to carry the rest.
 
 #![warn(missing_docs)]

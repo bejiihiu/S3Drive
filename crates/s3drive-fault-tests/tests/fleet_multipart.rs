@@ -1,6 +1,6 @@
 //! Multipart lifecycle and the capability matrix, proven through the trait.
 //!
-//! Two things federation depends on and neither is obvious: an upload id is a
+//! Two things the pool fleet depends on and neither is obvious: an upload id is a
 //! *member's* identifier (it does not resume on another member), and the
 //! capability matrix has to differ per member or a router has nothing to route
 //! on.

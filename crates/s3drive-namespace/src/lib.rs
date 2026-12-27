@@ -23,7 +23,7 @@
 //!   delete is two-phase windows-style: [`NamespaceIndex::delete`] marks
 //!   delete-pending, [`NamespaceIndex::purge`] actually removes.
 //!
-//! scope: one bucket, one mount. chunking and multi-bucket federation are
+//! scope: one bucket, one mount. chunking and multi-bucket pools are
 //! other crates' problems and intentionally absent here.
 
 #![warn(missing_docs)]

@@ -1,6 +1,6 @@
 //! The multipart lifecycle of one member, plus `list_uploads`.
 //!
-//! A member's upload ids are its own: they carry its name, so a federation test
+//! A member's upload ids are its own: they carry its name, so a fleet test
 //! can prove that resuming a 40 GB upload on a *different* member is not an
 //! upload resume at all -- it is `NoSuchUpload` and a restart.
 
