@@ -55,9 +55,10 @@ Build from source (below), then:
    problem; `s3drive doctor` additionally checks drive-letter
    availability, the provider profile and endpoint reachability.
 4. Measure the provider: `s3drive probe --mount production --write`
-   records what the endpoint honours (conditional writes, multipart,
-   checksums, addressing) in the document. That is the one answer a
-   commit depends on; `s3drive doctor` warns while it is missing.
+   records what the endpoint honours (conditional writes, conditional
+   deletes, multipart, checksums, addressing) in the document. That is
+   the one answer a commit depends on; `s3drive doctor` warns while it
+   is missing.
 5. Inspect or trim the cache: `s3drive cache inspect` is read-only;
    `s3drive cache clear --yes` removes clean blocks and never touches
    dirty or pinned data.

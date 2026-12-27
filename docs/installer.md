@@ -92,17 +92,26 @@ The wizard measures the **read** side only - it does not upload ten megabytes
 into the operator's bucket during setup. So a fresh install saves files up to
 the single-put threshold (8 MiB by default) immediately, and refuses a larger
 commit with a typed error until you run `s3drive probe --mount <name> --write`,
-which adds the multipart, conditional-complete and checksum probes and records
-what it saw. `s3drive doctor` reports an unproven multipart profile as a
-warning.
+which adds the multipart, conditional-complete, conditional-delete and checksum
+probes and records what it saw. `s3drive doctor` reports an unproven multipart
+profile as a warning.
 
 There are three outcomes, and the screen always says which one happened:
 
 | Outcome | What setup does |
 | --- | --- |
-| the endpoint answered | the measured profile goes into the document; the confirmation screen shows `Provider  conditional writes confirmed (measured)` |
+| the endpoint answered | the measured profile goes into the document; the confirmation screen shows `Provider  conditional writes confirmed (measured), conditional delete unknown` |
 | the endpoint said no (it ignores the condition headers) | the profile records `unavailable`, which is an answer: the volume mounts read-only and does not pretend otherwise |
 | the check could not run — no network, keys refused, a permission error | a screen names the reason and asks: continue with a read-only volume, or stop and fix the endpoint. Nothing is invented for the endpoint |
+
+The read-side check cannot say anything about conditional deletes — a
+guarded delete removes its scratch object, so the question is not asked
+during setup. When the endpoint confirmed conditional writes but the
+delete answer is still unknown, the endpoint-check screen carries a note
+rather than a refusal: the install proceeds, and releasing an exclusive
+lock (or garbage collection on a pool member) is refused until
+`s3drive probe --mount <name> --write` measures the delete condition or
+`conditional_delete = "confirmed"` states it.
 
 The check is read-side only; a two-part upload during somebody's install
 would spend 10 MiB of their bucket unasked. Run `s3drive probe --mount
@@ -305,6 +314,7 @@ probe = true
 # carries, so a fleet that already knows can hand it over.
 # [capabilities]
 # conditional_writes = "confirmed"
+# conditional_delete = "confirmed"
 # multipart = "confirmed"
 # checksums = ["sha256"]
 # addressing = "path"
