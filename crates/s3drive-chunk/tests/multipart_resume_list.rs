@@ -384,11 +384,8 @@ async fn a_second_upload_for_the_same_open_key_is_refused_until_the_first_ends()
     .await
     .unwrap_err();
     assert!(
-        matches!(
-            error,
-            StorageError::Provider { .. } | StorageError::InvalidRequest(_)
-        ),
-        "{error:?}"
+        matches!(error, StorageError::PreconditionFailed),
+        "the open upload holds the active slot: {error:?}"
     );
 
     abort(&fixture, key, &upload_id).await.unwrap();
