@@ -4,7 +4,7 @@
 //! over what the pool catalog already recorded**. The chunk queries live here
 //! and the `pool analytics` screen prints them.
 //!
-//! Where every figure comes from (design §5.10):
+//! Where every figure comes from:
 //!
 //! - `logical` is Σ `chunk_files.size` over live files: what a user sees. A
 //!   zero-byte file is one file and zero bytes.
@@ -36,11 +36,11 @@ use crate::error::{AnalyticsError, Result};
 
 /// The reachable-chunk set shared by every query in this module.
 ///
-/// Design §5.10: a chunk is reachable when a live file's current generation
+/// A chunk is reachable when a live file's current generation
 /// references it, or an active snapshot pins a generation that does. `UNION`
 /// deduplicates, so a chunk referenced twice or by both sources appears once.
 /// Open transactions and uploads also pin chunks from GC, but they are work in
-/// flight, not files the pool holds; the numbers here follow §5.10.
+/// flight, not files the pool holds; the numbers here count files only.
 const REACHABLE_CTE: &str = "WITH reachable(id) AS (
     SELECT r.chunk_id
       FROM chunk_refs r
@@ -58,7 +58,7 @@ const REACHABLE_CTE: &str = "WITH reachable(id) AS (
 
 /// What the chunk catalog holds right now.
 ///
-/// These are the fields design §3.2 lists for the chunk analytics report, in
+/// These are the fields of the chunk analytics report, in
 /// that order. Every byte sum saturates at [`u64::MAX`] rather than wrapping;
 /// nothing is padded with an invented zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

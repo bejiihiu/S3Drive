@@ -1,4 +1,4 @@
-//! GC crash, partial-delete, re-check, grace and pin tests (§5.8) driven
+//! GC crash, partial-delete, re-check, grace and pin tests driven
 //! through the real `s3drive-gc` over the chunk store's deleter.
 
 use super::crash_intents::{TestErr, dead_raw_chunk, indexed_total};

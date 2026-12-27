@@ -1,5 +1,5 @@
-//! Chunk engine crash/fault tests: every row of the design's crash-recovery
-//! matrix (§5.4) driven through the real `ChunkStore`, `ChunkControlPlane`,
+//! Chunk engine crash/fault tests: every row of the crash-recovery
+//! matrix driven through the real `ChunkStore`, `ChunkControlPlane`,
 //! `Fleet`, `PieceWriter`, GC and recovery over a real catalog file.
 //!
 //! A "crash" here is a dropped future (the member call hangs and the test
@@ -133,7 +133,7 @@ fn txn_id_of(world: &ChunkWorld) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// chunk transaction crash matrix (§5.4 B)
+// chunk transaction crash matrix
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

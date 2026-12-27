@@ -1,4 +1,4 @@
-//! Multipart crash/resume tests (§5.3.4, §5.4): fresh open upload left for fs,
+//! Multipart crash/resume tests: fresh open upload left for fs,
 //! stale upload swept, resume after a crash with a finalized chunk, lost answer
 //! on complete, repeated complete and abort after a crash.
 

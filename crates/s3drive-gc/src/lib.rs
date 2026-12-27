@@ -3,7 +3,7 @@
 //!
 //! # What lives here
 //!
-//! - [`mark`] records every unreachable chunk as a candidate (design §5.8);
+//! - [`mark`] records every unreachable chunk as a candidate;
 //! - [`sweep`] deletes due candidates after the grace period: it re-checks
 //!   reachability inside an `IMMEDIATE` snapshot, deletes each piece through
 //!   [`PieceDeleter`] under the etag the catalog recorded, confirms every piece
@@ -17,7 +17,7 @@
 //!
 //! Every pass runs on the caller's task, is bounded and checks the caller's
 //! cancellation token. `sweep` is meant to run under the pool's exclusive
-//! writer lock (design §5.8); the collector does not take that lock itself.
+//! writer lock; the collector does not take that lock itself.
 //!
 //! # Fields
 //!

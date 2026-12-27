@@ -1,4 +1,4 @@
-//! `delete`: tombstone a file and publish the deleted head (design §5.3.2).
+//! `delete`: tombstone a file and publish the deleted head.
 //!
 //! Order: the transaction is prepared and moved to `commit`, the deleted head
 //! is published under `If-Match` (the control-plane visibility point), then the

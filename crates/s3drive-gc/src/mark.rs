@@ -3,7 +3,7 @@
 //!
 //! # What pins a chunk
 //!
-//! Reachability is [`gc_reachable`]: the four design §5.8 sources (current
+//! Reachability is [`gc_reachable`]: the four sources (current
 //! generation of every live file, active snapshot refs, non-terminal chunk
 //! transactions, open uploads) plus chunks an open `write_piece`, `move_piece`
 //! or `repair_piece` intent still names, so recovery can settle those intents

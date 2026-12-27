@@ -1,6 +1,6 @@
 //! Where a member's total comes from, and how much of it is still free.
 //!
-//! The whole section of the design that matters is here, in three functions:
+//! The whole arithmetic that matters is here, in three functions:
 //!
 //! ```text
 //! Total    = limit                          (quota)

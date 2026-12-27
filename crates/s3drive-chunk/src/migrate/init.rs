@@ -29,8 +29,7 @@ use s3drive_catalog::pool::{PoolCatalog, PoolMeta};
 
 use super::MigrateError;
 
-/// The `pool_state.format_version` a migrated catalog carries (design §4.2,
-/// §4.7 step 2).
+/// The `pool_state.format_version` a migrated catalog carries.
 pub(super) const MIGRATE_FORMAT_VERSION: u32 = 3;
 
 /// Open the v3 catalog, creating it when it is not there. Answers whether the

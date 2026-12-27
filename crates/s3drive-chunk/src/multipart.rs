@@ -10,7 +10,7 @@
 //! `chunk_upload_chunks` and pinned through `chunk_txn_chunks` so GC sees what
 //! an open upload already wrote.
 //!
-//! The write condition lives only on `complete_multipart` (the seam's design:
+//! The write condition lives only on `complete_multipart` (the seam's contract:
 //! `create_multipart` has no condition): complete re-checks the condition
 //! against the current file revision, validates the base generation and the
 //! control head, finalizes the last short chunk, builds the manifest and runs

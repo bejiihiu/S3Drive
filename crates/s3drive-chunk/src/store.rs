@@ -1,4 +1,4 @@
-//! The chunk store: the pool's only `ObjectStore` (design §3.1, §5.2-5.4).
+//! The chunk store: the pool's only `ObjectStore`.
 //!
 //! A file is an immutable manifest generation over chunk ids; bytes live in
 //! pieces on the fleet's members; the pool catalog (schema v3) is the local
@@ -25,13 +25,13 @@
 //! its own current-thread runtime so the returned futures stay `Send`
 //! (`offload`).
 //!
-//! Two deliberate deviations from the design signature, recorded because the
-//! design predates the real types:
+//! Two deliberate deviations from the original type sketch, recorded because
+//! it predates the real types:
 //!
-//! - the design's `Arc<dyn CapacitySource>` lived in the federation crate the
-//!   cutover deletes; the piece writer only needs the pool's limits, so the
+//! - the planned `Arc<dyn CapacitySource>` lived in the old whole-object layer
+//!   the cutover removed; the piece writer only needs the pool's limits, so the
 //!   builder takes `PoolLimits` (from `[pool.capacity]` and its reserve);
-//! - the design's `CatalogHandle` was the federation wrapper around
+//! - the planned `CatalogHandle` was a wrapper around
 //!   `Arc<Mutex<PoolCatalog>>`; the store takes the shared catalog directly and
 //!   [`ChunkStore::chunk_catalog`] returns that `Arc`.
 //!
@@ -79,7 +79,7 @@ use crate::policy::ChunkPolicy;
 
 /// Resolves the logical pool path of a file key so protection rules
 /// (`policy.protection_for`) and placement rules see the same path the mount
-/// index knows (design §5.11).
+/// index knows.
 ///
 /// The pool crate itself keeps no path index; the mount's namespace index is
 /// the only place a `s3drive/data/<entry id>` key maps back to a path. T33
@@ -117,7 +117,7 @@ impl crate::piece_read::PieceHealth for CatalogPieceHealth {
     }
 }
 
-/// Derive the pool-scoped dedup key from the control chain key (design §5.7):
+/// Derive the pool-scoped dedup key from the control chain key:
 /// `blake3::derive_key("s3drive chunk dedup v1", chain_key)`.
 #[must_use]
 pub fn dedup_key_from_chain_key(chain_key: &[u8; 32]) -> [u8; 32] {
@@ -126,12 +126,12 @@ pub fn dedup_key_from_chain_key(chain_key: &[u8; 32]) -> [u8; 32] {
 
 /// Builds a [`ChunkStore`] and refuses what it cannot honour.
 ///
-/// The design's builder fields map onto the real types as documented on the
+/// The builder fields map onto the real types as documented on the
 /// module: `fleet` is the real [`Fleet`] over member adapters, `catalog` the
-/// shared `Arc<Mutex<PoolCatalog>>`, `plane` the T18 [`ChunkControlPlane`],
+/// shared `Arc<Mutex<PoolCatalog>>`, `plane` the [`ChunkControlPlane`],
 /// `placement` the piece chooser and `limits` the pool's capacity limits.
-/// The chain key is supplied with [`Self::with_chain_key`] (the design kept it
-/// as a struct field): the control plane embeds its own copy for signing, and
+/// The chain key is supplied with [`Self::with_chain_key`] instead of a struct
+/// field: the control plane embeds its own copy for signing, and
 /// the store needs the raw bytes to derive the dedup key. Manifests, heads and
 /// dedup all require it.
 pub struct ChunkStoreBuilder {
@@ -382,7 +382,7 @@ impl ChunkStore {
         &self.spool_dir
     }
 
-    /// The store's own piece delete half (design §3.1): conditionally delete
+    /// The store's own piece delete half: conditionally delete
     /// pieces of one chunk by chunk id and piece index.
     #[must_use]
     pub fn piece_deleter(&self) -> Arc<dyn PieceDeleter> {

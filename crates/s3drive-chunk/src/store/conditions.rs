@@ -1,5 +1,5 @@
 //! Revisions, read/write conditions and the expected-checksum rule of the
-//! chunk store (design §5.2 steps 2, 6 and `head`, §5.3.2).
+//! chunk store.
 //!
 //! The store's revision is `"c<generation>-<sha16>"`: the catalog spells the
 //! unquoted `c<gen>-<sha16>` ([`s3drive_catalog::pool::file_revision`]) and the
@@ -125,8 +125,8 @@ pub(crate) fn validate_expected_checksum(expected: &Checksum) -> Result<(), Stor
     Ok(())
 }
 
-/// Verify the bytes against the caller's `expected_checksum` (design §5.2
-/// step 6): only called when the range covers the whole file.
+/// Verify the bytes against the caller's `expected_checksum`: only called
+/// when the range covers the whole file.
 pub(crate) fn verify_expected_checksum(
     expected: &Checksum,
     data: &[u8],

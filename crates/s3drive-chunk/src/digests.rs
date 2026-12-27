@@ -1,6 +1,6 @@
 //! SHA-256 digests of chunks, 1 MiB blocks, the anchor and EC shards.
 //!
-//! One convention from design §5.13: SHA-256 is the integrity convention.
+//! One convention: SHA-256 is the integrity convention.
 //! For a chunk the engine keeps:
 //!
 //! - the content digest ([`Digest32`] in manifests, its wire form

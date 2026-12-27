@@ -188,7 +188,7 @@ impl MigrateReport {
 /// Everything a migration can refuse with.
 #[derive(Debug, thiserror::Error)]
 pub enum MigrateError {
-    /// A precondition of design §4.7 does not hold (no v2 catalog, wrong pool,
+    /// A migration precondition does not hold (no v2 catalog, wrong pool,
     /// attach member, existing backup, invalid policy, ...).
     #[error("migration precondition failed: {0}")]
     Precondition(String),

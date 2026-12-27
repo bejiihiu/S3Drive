@@ -1,5 +1,5 @@
 //! `complete_multipart`: finalize the upload under the write condition, build
-//! the manifest and publish the new generation (design §5.3.4, §5.14).
+//! the manifest and publish the new generation.
 //!
 //! Order:
 //!

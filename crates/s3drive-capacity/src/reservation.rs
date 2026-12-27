@@ -113,7 +113,7 @@ impl ReservationBook {
     }
 
     /// Everything reserved on one member: plain reservations plus unfinished
-    /// multipart parts, which is the `Reserved` number of the design.
+    /// multipart parts, which is the `Reserved` figure of the capacity account.
     pub fn reserved_bytes(&self, member: &MemberId) -> u64 {
         self.held
             .get(member)

@@ -38,7 +38,7 @@ pub struct MetadataPolicy {
     #[serde(default = "default_true")]
     pub snapshots: bool,
     /// namespace mutations between snapshots. `snapshot_every_mutations` is the
-    /// document key from the design.
+    /// previous document key.
     #[serde(default = "default_every", alias = "snapshot_every_mutations")]
     pub snapshot_every_ops: u32,
 }

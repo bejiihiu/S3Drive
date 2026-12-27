@@ -1,5 +1,5 @@
 //! The pool's exclusive writer lock on the control member, as the migration
-//! takes it (design §4.7 precondition "no live mount").
+//! takes it (precondition: no live mount).
 //!
 //! Same object the mount takes: `<bucket>/.s3drive/locks/exclusive.json`,
 //! written with `CreateNew` and removed under its etag. The record is the same

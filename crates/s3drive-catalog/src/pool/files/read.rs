@@ -95,7 +95,7 @@ pub fn refs_of_generation(
 
 /// The chunk ids the GC mark pass has to keep: the current generation of every
 /// live file, active snapshot refs, non-terminal chunk transactions and open
-/// uploads (design §5.8).
+/// uploads.
 ///
 /// Older generations of a live file are not reachable on their own; a snapshot
 /// pinning that generation is what makes them reachable.

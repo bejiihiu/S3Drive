@@ -32,8 +32,8 @@
 //! A `committed` intent does not touch `pool_state.seq`: the watermark is the
 //! control-journal sequence (one `FileCommit` or `FileDelete` record per file
 //! operation, written at the seq the file commit bumped), so a piece commit
-//! bumping it would open seq holes the chained journal refuses (design §4.3;
-//! `commit_generation` and `tombstone_file` are the bumpers). The explicit
+//! bumping it would open seq holes the chained journal refuses;
+//! `commit_generation` and `tombstone_file` are the bumpers. The explicit
 //! [`bump_seq`] is exported for a caller appending a control-journal record on
 //! its own.
 //!

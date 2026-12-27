@@ -1,7 +1,7 @@
 //! Property tests for the one thing this crate must never get wrong: the four
 //! numbers add up, and an admission never promises more than `free` says.
 //!
-//! The design states the invariant as `used + reserved + free <= total`. Written
+//! The invariant is `used + reserved + free <= total`. Written
 //! with saturating arithmetic that literal form cannot hold for an overcommitted
 //! member — when `used + reserved` already exceeds `total`, `free` is clamped to
 //! zero and the saturating sum is the overcommit, which is greater than `total`.

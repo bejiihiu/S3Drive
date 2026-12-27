@@ -1,4 +1,4 @@
-//! Piece intent crash matrix (design §5.4 A): write/repair/move/delete intents
+//! Piece intent crash matrix: write/repair/move/delete intents
 //! left pending while the member objects are absent, present and matching,
 //! foreign, offline or under a moved etag.
 

@@ -1,7 +1,7 @@
 //! Piece reader: verified 1 MiB block reads of one chunk, raw or ec-4-2.
 //!
 //! The reader sits below the chunk store and above the member adapters. It
-//! owns the rules of design §5.2 step 5 and §5.13 for one chunk:
+//! owns the read rules for one chunk:
 //!
 //! - every served block is verified against `chunks.block_digests` — there is
 //!   no path that returns unverified bytes, and a block enters the cache only
@@ -84,7 +84,7 @@ impl ReadMembers for Fleet {
 /// passes a hook and `read_order` uses it as the tie-break after health.
 pub type LatencyFn = dyn Fn(&MemberId) -> Option<u32> + Send + Sync;
 
-/// The name design §3.1 uses for the reader; same type.
+/// Alias kept for callers that name the reader `ChunkReader`; same type.
 pub type ChunkReader = PieceReader;
 
 /// Callback for a confirmed integrity failure of one piece copy.

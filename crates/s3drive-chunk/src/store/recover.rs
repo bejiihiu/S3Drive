@@ -1,5 +1,5 @@
 //! Recovery and close: the store's halves of the T21 crash-recovery matrix and
-//! the signed catalog snapshot cadence (design §3.1, §4.6, §5.4).
+//! the signed catalog snapshot cadence.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -70,7 +70,7 @@ impl ChunkStore {
     }
 
     /// Clean close: write the signed catalog snapshot at the current
-    /// `pool_state.seq` (design §4.6: a snapshot on clean close).
+    /// `pool_state.seq` (a snapshot on clean close).
     ///
     /// The snapshot body is built from the local catalog under one short lock
     /// and written to the control plane without holding it. A failed snapshot

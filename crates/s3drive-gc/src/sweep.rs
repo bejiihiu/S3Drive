@@ -19,7 +19,7 @@
 //! happens in that same transaction. A piece commit never moves `pool_state.seq`
 //! (that watermark is the control-journal seq, one bump per file commit). A crash
 //! between the member delete and this confirmation leaves a pending intent that
-//! recovery settles by HEADing the object (design §5.4).
+//! recovery settles by HEADing the object.
 //!
 //! # The chunk row goes last
 //!

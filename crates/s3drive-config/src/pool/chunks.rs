@@ -106,7 +106,7 @@ pub struct ChunksRuleSection {
 ///
 /// Unknown keys are refused (`deny_unknown_fields`), including `enabled`: the
 /// section is not a feature switch and never was. The defaults are the
-/// designed profile, so an existing document loads without the table.
+/// standard profile, so an existing document loads without the table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChunksSection {

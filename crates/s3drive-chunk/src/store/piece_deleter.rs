@@ -3,10 +3,10 @@
 //! The catalog's `member_etag` is the guard. A piece row without an etag, a
 //! member that does not confirm conditional deletes, or a detached member all
 //! defer (`Deferred`) - the store never falls back to an unconditional delete
-//! (design §5.3.1 "missing etag → refuse and defer").
+//! (a missing etag means refuse and defer).
 //!
 //! Two vocabularies live here: the crate's own [`PieceDeleter`] (chunk id +
-//! piece index, design §3.1) and the adapter for `s3drive_gc::PieceDeleter`
+//! piece index) and the adapter for `s3drive_gc::PieceDeleter`
 //! (which takes the concrete piece row the sweep already re-checked). Both
 //! run the same conditional delete through one helper.
 
@@ -56,7 +56,7 @@ pub enum DeletePieceOutcome {
     Failed(String),
 }
 
-/// The chunk store's piece-delete trait (design §3.1): conditionally delete
+/// The chunk store's piece-delete trait: conditionally delete
 /// the pieces of one chunk at `piece_index`.
 ///
 /// Raw chunks keep both mirror copies at `piece_index = 0`; the call walks

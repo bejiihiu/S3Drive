@@ -2,7 +2,7 @@
 //!
 //! Each one mirrors a type in `s3drive-pool` closely enough that the conversion
 //! is a field-by-field move, plus the document-only parts: byte sizes as written
-//! (`"500GB"`), and the keys the design lists but that are refused rather than
+//! (`"500GB"`), and the keys a pool document lists that are refused rather than
 //! silently dropped.
 
 use s3drive_pool::{
@@ -58,7 +58,7 @@ impl CapacitySection {
 
 /// `[pool.placement]`: the default strategy and what `least-used`/`round-robin`
 /// count. The directory rules live in `[[pool.rules]]`, at the pool level, which
-/// is the shape the design writes.
+/// is the shape the pool document uses.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementSection {

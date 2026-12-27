@@ -1,5 +1,5 @@
 //! `s3drive pool import <pool> <member>`: ingest foreign whole objects into
-//! chunked pool files (design §5.9).
+//! chunked pool files.
 //!
 //! The member must be declared `mode = "import"`; its keys under `--prefix` are
 //! listed in bounded pages, skipping the reserved control/chunk prefixes, keys

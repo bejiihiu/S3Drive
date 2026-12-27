@@ -1,5 +1,5 @@
 //! `upload_part`: receive one part into the spool and fold the contiguous
-//! prefix into chunks (design §5.3.4).
+//! prefix into chunks.
 //!
 //! Parts may arrive in any order. Each part is hashed (SHA-256, verified
 //! against the request checksum when one is sent), written atomically under

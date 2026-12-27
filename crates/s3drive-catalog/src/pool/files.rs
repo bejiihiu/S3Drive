@@ -31,7 +31,7 @@
 //!
 //! ## Reachability is the GC's mark set
 //!
-//! [`reachable_chunks`] answers the four sources design §5.8 marks: the current
+//! [`reachable_chunks`] answers the four sources the mark phase keeps: the current
 //! generation of every live file, active snapshot refs, non-terminal chunk
 //! transactions and open uploads. Old generations of a live file are not
 //! reachable on their own — a snapshot is what pins them.

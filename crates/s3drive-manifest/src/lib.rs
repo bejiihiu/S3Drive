@@ -1,5 +1,5 @@
 //! Chunk manifest and head record format: the pure contract every pool store
-//! speaks (design: canonical CBOR manifest, strict JSON head, closed ids).
+//! speaks (canonical CBOR manifest, strict JSON head, closed ids).
 //!
 //! What lives here and nowhere else:
 //!

@@ -11,7 +11,7 @@
 //!
 //! What the plan adds is the **chunk domain guard**: a mirror replica or an EC
 //! shard may not land in a failure domain that already holds another live piece
-//! of the same chunk (design §5.12). The plan tracks the projected member of
+//! of the same chunk. The plan tracks the projected member of
 //! every piece a prior move relocated, so two planned moves of one chunk cannot
 //! collide either. An EC shard additionally only moves when at least four other
 //! shards stay readable, so the chunk is never left below its read quorum in

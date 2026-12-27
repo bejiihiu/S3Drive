@@ -195,7 +195,7 @@ pub fn gc_candidates(conn: &Connection) -> CatalogResult<Vec<GcCandidateRow>> {
 /// oldest first, at most `limit` rows.
 ///
 /// A stamp in the future is never due: with `grace_ms == 0` the cutoff is
-/// `now_ms`, so a candidate marked exactly now is due (the design's `<=`) and
+/// `now_ms`, so a candidate marked exactly now is due (the `<=` comparison) and
 /// one marked ahead of the clock is not.
 ///
 /// # Errors
