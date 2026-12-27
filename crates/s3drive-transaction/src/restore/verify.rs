@@ -174,7 +174,19 @@ pub(crate) async fn verify_restored(
         // A live current generation or an active snapshot pin keeps every ref:
         // GC prunes refs only from generations no live file or active snapshot
         // reads (older, tombstoned, deleting), so those may be a subset.
-        let pinned = generation_is_pinned(&restored, &generation.file_key, generation.generation);
+        let pinned = s3drive_catalog::pool::snapshots::generation_is_pinned(
+            &generation.file_key,
+            generation.generation,
+            restored
+                .files
+                .iter()
+                .filter(|file| file.state == FileState::Live)
+                .map(|file| (file.file_key.as_str(), file.generation)),
+            restored
+                .active_snapshot_refs
+                .iter()
+                .map(|reference| (reference.file_key.as_str(), reference.generation)),
+        );
         if pinned {
             if derived.len() != stored.len() {
                 return Err(disagree(
@@ -523,19 +535,6 @@ fn collect(catalog: &PoolCatalog) -> Result<Restored, TxnError> {
             active_snapshot_refs,
         })
     })
-}
-
-fn generation_is_pinned(restored: &Restored, file_key: &str, generation: u64) -> bool {
-    let live_current = restored.files.iter().any(|file| {
-        file.file_key == file_key && file.state == FileState::Live && file.generation == generation
-    });
-    if live_current {
-        return true;
-    }
-    restored
-        .active_snapshot_refs
-        .iter()
-        .any(|reference| reference.file_key == file_key && reference.generation == generation)
 }
 
 fn same_ref(want: &NewChunkRef, have: &ChunkRefRow) -> bool {
