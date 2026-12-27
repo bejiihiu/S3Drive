@@ -36,6 +36,11 @@ s3drive-pool = { path = "../s3drive-pool" }
 rusqlite = { workspace = true }
 s3drive-catalog = { path = "../s3drive-catalog" }
 
+# the chunk engine: chunking/digests/CoW plan, erasure 4+2 and block cache
+s3drive-chunk = { path = "../s3drive-chunk" }
+s3drive-erasure = { path = "../s3drive-erasure" }
+s3drive-manifest = { path = "../s3drive-manifest" }
+
 [[bench]]
 name = "pure"
 harness = false
@@ -66,4 +71,8 @@ harness = false
 
 [[bench]]
 name = "catalog"
+harness = false
+
+[[bench]]
+name = "chunks"
 harness = false
