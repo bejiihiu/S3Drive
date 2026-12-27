@@ -92,8 +92,10 @@ pub use state::{
     new_txn_id,
 };
 
-/// Largest manifest generation the control plane writes or reads (64 MiB;
-/// the worst case 1.22 TiB file at 4 MiB chunks is about 56 MiB).
+/// Default largest manifest generation the control plane writes or reads
+/// (64 MiB; the worst case 1.22 TiB file at 4 MiB chunks is about 56 MiB). A
+/// pool's `[pool.chunks] max_manifest_bytes` may raise or lower the plane's
+/// cap with [`ChunkControlPlane::with_max_manifest_bytes`].
 pub const MAX_MANIFEST_BYTES: usize = 64 << 20;
 
 /// Head records are small (a pointer plus a few numbers) and a bigger object

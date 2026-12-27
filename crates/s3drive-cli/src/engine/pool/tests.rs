@@ -1099,6 +1099,29 @@ fn a_virtual_pool_claims_the_limit_the_operator_set() {
     assert_eq!(view.totals.free, 0);
 }
 
+/// `[pool.chunks] max_manifest_bytes` reaches the control plane's own cap: the
+/// plane the store publishes through reads and decodes manifests under the
+/// configured limit, not a hard-coded 64 MiB.
+#[test]
+fn the_configured_manifest_cap_reaches_the_control_plane() {
+    let default = Fixture::new(Some(1_000));
+    assert_eq!(
+        default.assembly.store().plane().max_manifest_bytes(),
+        64 << 20,
+        "the default stays 64 MiB"
+    );
+    let raised = Fixture::with_document(
+        document_with_chunks(Some(1_000), "max_manifest_bytes = \"128MiB\"\n"),
+        MemberProfile::new("aws").domain("aws"),
+        MemberProfile::new("cold").domain("cold"),
+    );
+    assert_eq!(
+        raised.assembly.store().plane().max_manifest_bytes(),
+        128 << 20,
+        "the configured 128 MiB cap is what publish and the plane accept"
+    );
+}
+
 /// Same document, same catalog, same fleet: the store a `pool` verb opens is the
 /// one a mount puts a volume on.
 #[test]

@@ -716,7 +716,8 @@ pub(crate) fn assemble(
             AssemblyError::Refused(format!(
                 "the pool's chunk control plane cannot be built: {error}"
             ))
-        })?,
+        })?
+        .with_max_manifest_bytes(policy.max_manifest_bytes),
     );
     // `pools/<pool>/chunks/spool`: the catalog sits in `pools/<pool>/catalog.db`
     let spool_dir = catalog_path
