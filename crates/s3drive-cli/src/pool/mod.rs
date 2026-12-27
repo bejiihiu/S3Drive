@@ -27,7 +27,7 @@
 //!
 //! The verbs that need the store are assembled over a real one (`store::Store`)
 //! through the same door a mount uses (`engine::pool::open`): the catalog, one
-//! adapter per member, the live capacity view and the federated store are built
+//! adapter per member, the live capacity view and the chunk store are built
 //! once, and the verb adds only its mover context. One seam (`store::Adapters`)
 //! lets a test replace the member adapters with a fake fleet.
 

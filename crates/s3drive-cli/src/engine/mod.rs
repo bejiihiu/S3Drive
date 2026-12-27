@@ -225,14 +225,14 @@ pub async fn open(
 }
 
 /// Open the engine for a pool: one managed namespace whose object plane is the
-/// federated store.
+/// chunk store.
 ///
-/// A pool mount is a managed mount whose store happens to be federated, so the
+/// A pool mount is a managed mount whose store is the chunk store, so the
 /// whole path below is the mount path with three differences, each decided
 /// before the drive letter exists:
 ///
-/// * the pool's own journal is settled *first* (`federation::recovery`), because
-///   the fs journal it is about to read describes objects in that catalog;
+/// * the pool's chunk recovery runs *first* (`ChunkStore::recover`), because
+///   the fs journal it is about to read describes bytes in that chunk catalog;
 /// * the volume advertises the ledger's numbers, not a configured size, so
 ///   Explorer's "x free of y" follows the pool;
 /// * `--readonly` settles nothing, takes no exclusive lock and refuses a catalog
