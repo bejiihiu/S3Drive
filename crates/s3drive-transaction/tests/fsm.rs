@@ -13,7 +13,7 @@ use s3drive_transaction::intent::MAX_PIECE_INDEX;
 use s3drive_transaction::state::{CurrentRevision, TxnChunk, TxnChunkState, TxnStart};
 use s3drive_transaction::{
     IntentOutcome, PieceEndpoint, PieceIntent, PieceIntentState, PieceOp, TXN_FORMAT_VERSION,
-    TxnError, TxnKind, TxnRecord, TxnState, abort_txn, advance_txn, begin_txn,
+    TxnError, TxnKind, TxnRecord, TxnState, TxnStateTransition, abort_txn, advance_txn, begin_txn,
     check_active_uniqueness, check_base_generation, check_condition, mark_txn_commit_in,
     new_txn_id, txn_get, txn_state,
 };

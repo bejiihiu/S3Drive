@@ -42,7 +42,7 @@ use crate::commit::{TxnComplete, abort_txn, commit_transaction, mark_txn_commit_
 use crate::control::ChunkControlPlane;
 use crate::errors::{ControlError, TxnError};
 use crate::records::{JournalKind, TxnState};
-use crate::state::check_base_generation;
+use crate::state::{TxnStateTransition, check_base_generation};
 
 mod checks;
 mod payload;

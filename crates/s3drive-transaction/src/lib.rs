@@ -88,8 +88,8 @@ pub use snapshot_types::{
     SnapshotRecord, SnapshotRef,
 };
 pub use state::{
-    CurrentRevision, TxnChunk, TxnChunkState, TxnStart, check_base_generation, check_condition,
-    new_txn_id,
+    CurrentRevision, TxnChunk, TxnChunkState, TxnStart, TxnStateTransition, check_base_generation,
+    check_condition, new_txn_id,
 };
 
 /// Default largest manifest generation the control plane writes or reads

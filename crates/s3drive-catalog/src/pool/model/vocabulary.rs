@@ -350,6 +350,44 @@ impl TxnState {
         matches!(self, Self::Complete | Self::Aborted)
     }
 
+    /// The normal next state on the happy path, `None` for a terminal state.
+    #[must_use]
+    pub const fn successor(self) -> Option<Self> {
+        match self {
+            Self::Prepare => Some(Self::Generate),
+            Self::Generate => Some(Self::Upload),
+            Self::Upload => Some(Self::Verify),
+            Self::Verify => Some(Self::Commit),
+            Self::Commit => Some(Self::Complete),
+            Self::Complete | Self::Aborted => None,
+        }
+    }
+
+    /// Is `next` a legal move from here?
+    ///
+    /// Legal: the next happy-path step, any non-terminal -> `Aborted`, and a
+    /// state onto itself (idempotent re-apply). Nothing leaves `Complete` or
+    /// `Aborted`, and nothing jumps over a step.
+    #[must_use]
+    pub const fn can_transition(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Complete, Self::Complete) | (Self::Aborted, Self::Aborted) => true,
+            (Self::Complete | Self::Aborted, _) => false,
+            (_, Self::Aborted) => true,
+            (Self::Prepare, Self::Prepare)
+            | (Self::Generate, Self::Generate)
+            | (Self::Upload, Self::Upload)
+            | (Self::Verify, Self::Verify)
+            | (Self::Commit, Self::Commit)
+            | (Self::Prepare, Self::Generate)
+            | (Self::Generate, Self::Upload)
+            | (Self::Upload, Self::Verify)
+            | (Self::Verify, Self::Commit)
+            | (Self::Commit, Self::Complete) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn from_db(value: &str) -> Option<Self> {
         match value {
             "prepare" => Some(Self::Prepare),

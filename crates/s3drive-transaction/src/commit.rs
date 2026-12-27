@@ -11,12 +11,11 @@ use s3drive_catalog::pool::txns::{
     self, NewTxnStart, TxnComplete as CatalogComplete, TxnTableError,
 };
 use s3drive_catalog::pool::{
-    ChunkTxnRow, CommitOutcome, FileRef as CatalogFileRef, FilesError, GenerationCommit,
-    PoolCatalog, TxnChunkRow, TxnKind as CatalogTxnKind, TxnState as CatalogTxnState,
+    ChunkTxnRow, CommitOutcome, FilesError, GenerationCommit, PoolCatalog, TxnChunkRow,
 };
 
 use crate::errors::TxnError;
-use crate::records::{TxnKind, TxnState};
+use crate::records::TxnState;
 use crate::state::TxnStart;
 
 /// What the local generation commit writes over the transaction row
@@ -41,12 +40,11 @@ pub struct TxnComplete<'a> {
 /// refusals, and catalog/sqlite failures.
 pub fn begin_txn(tx: &Transaction<'_>, start: &TxnStart) -> Result<(), TxnError> {
     start.validate()?;
-    let file_ref = CatalogFileRef::parse(start.file_ref.as_str())?;
     let new = NewTxnStart {
         id: &start.id,
-        kind: kind_to_catalog(start.kind),
+        kind: start.kind,
         file_key: &start.file_key,
-        file_ref: &file_ref,
+        file_ref: &start.file_ref,
         upload_id: start.upload_id.as_deref(),
         base_generation: start.base_generation,
         new_generation: start.new_generation,
@@ -101,9 +99,7 @@ pub fn txn_chunks(conn: &Connection, txn_id: &str) -> Result<Vec<TxnChunkRow>, T
 /// [`TxnError::Catalog`] for a row whose state is not one of the seven
 /// spellings, or a sqlite failure.
 pub fn txn_state(conn: &Connection, txn_id: &str) -> Result<Option<TxnState>, TxnError> {
-    Ok(txns::txn_state(conn, txn_id)
-        .map_err(map_err)?
-        .map(state_from_catalog))
+    txns::txn_state(conn, txn_id).map_err(map_err)
 }
 
 /// Refuse when another non-terminal transaction already holds the one active
@@ -136,9 +132,7 @@ pub fn advance_txn(
     next: TxnState,
     now_ms: u64,
 ) -> Result<TxnState, TxnError> {
-    txns::advance_txn(tx, txn_id, state_to_catalog(next), now_ms)
-        .map(state_from_catalog)
-        .map_err(map_err)
+    txns::advance_txn(tx, txn_id, next, now_ms).map_err(map_err)
 }
 
 /// Record COMMIT on one transaction row: `verify -> commit`, persisting the
@@ -297,46 +291,10 @@ fn map_err(error: TxnTableError) -> TxnError {
             existing,
         },
         TxnTableError::UnknownTxn { id } => TxnError::UnknownTxn { id },
-        TxnTableError::IllegalTransition { from, to } => TxnError::IllegalTransition {
-            from: state_from_catalog(from),
-            to: state_from_catalog(to),
-        },
+        TxnTableError::IllegalTransition { from, to } => TxnError::IllegalTransition { from, to },
         TxnTableError::Aborted { id } => TxnError::Aborted { id },
         TxnTableError::PreconditionFailed { reason } => TxnError::PreconditionFailed { reason },
         TxnTableError::OutOfRange { field, value } => TxnError::OutOfRange { field, value },
         TxnTableError::Files(error) => TxnError::Files(error),
-    }
-}
-
-fn state_from_catalog(state: CatalogTxnState) -> TxnState {
-    match state {
-        CatalogTxnState::Prepare => TxnState::Prepare,
-        CatalogTxnState::Generate => TxnState::Generate,
-        CatalogTxnState::Upload => TxnState::Upload,
-        CatalogTxnState::Verify => TxnState::Verify,
-        CatalogTxnState::Commit => TxnState::Commit,
-        CatalogTxnState::Complete => TxnState::Complete,
-        CatalogTxnState::Aborted => TxnState::Aborted,
-    }
-}
-
-fn state_to_catalog(state: TxnState) -> CatalogTxnState {
-    match state {
-        TxnState::Prepare => CatalogTxnState::Prepare,
-        TxnState::Generate => CatalogTxnState::Generate,
-        TxnState::Upload => CatalogTxnState::Upload,
-        TxnState::Verify => CatalogTxnState::Verify,
-        TxnState::Commit => CatalogTxnState::Commit,
-        TxnState::Complete => CatalogTxnState::Complete,
-        TxnState::Aborted => CatalogTxnState::Aborted,
-    }
-}
-
-fn kind_to_catalog(kind: TxnKind) -> CatalogTxnKind {
-    match kind {
-        TxnKind::Put => CatalogTxnKind::Put,
-        TxnKind::Multipart => CatalogTxnKind::Multipart,
-        TxnKind::Delete => CatalogTxnKind::Delete,
-        TxnKind::Copy => CatalogTxnKind::Copy,
     }
 }

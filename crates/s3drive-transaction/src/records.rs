@@ -24,47 +24,11 @@ pub const TXN_FORMAT_VERSION: u32 = 1;
 /// constant documents the contract and is reserved in the crate docs).
 pub const JOURNAL_RECORD_FORMAT_VERSION: u32 = 1;
 
-/// What a transaction is committing. Spellings match the catalog vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TxnKind {
-    /// A whole-file put.
-    Put,
-    /// A streaming multipart upload.
-    Multipart,
-    /// A delete tombstone.
-    Delete,
-    /// A reference clone of another file's current generation.
-    Copy,
-}
-
-/// Transaction FSM state, same spellings as `chunk_transactions.state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TxnState {
-    /// Row written, condition checked.
-    Prepare,
-    /// Chunking, hashing, planning pieces.
-    Generate,
-    /// Pieces going to members.
-    Upload,
-    /// Heads checked, chunks marked ready.
-    Verify,
-    /// Manifest put, head published.
-    Commit,
-    /// Local rows committed, control record settled.
-    Complete,
-    /// Rolled back or lost a conflict.
-    Aborted,
-}
-
-impl TxnState {
-    /// True for the two states a transaction never leaves.
-    #[must_use]
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Complete | Self::Aborted)
-    }
-}
+/// What a transaction is committing and where its FSM stands: the catalog
+/// vocabulary, re-exported so the control records spell
+/// `chunk_transactions.kind` and `chunk_transactions.state` the same way the
+/// rows do.
+pub use s3drive_catalog::pool::model::{TxnKind, TxnState};
 
 /// What one journal record is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

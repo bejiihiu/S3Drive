@@ -11,6 +11,7 @@ use crate::commit::abort_txn;
 use crate::control::ChunkControlPlane;
 use crate::errors::{ControlError, TxnError};
 use crate::records::{TxnRecord, TxnState};
+use crate::state::TxnStateTransition;
 use crate::validate::sha256_hex;
 
 use super::PublishRequest;
@@ -264,7 +265,7 @@ pub(super) fn check_catalog_txn(
             ),
         });
     }
-    match our_state(row.state) {
+    match row.state {
         TxnState::Aborted => Err(TxnError::Aborted { id: row.id.clone() }),
         TxnState::Complete => {
             if row.manifest_sha256.as_deref() == Some(manifest_sha256) {
@@ -281,19 +282,6 @@ pub(super) fn check_catalog_txn(
             let _ = state.advance(TxnState::Commit)?;
             Ok(())
         }
-    }
-}
-
-fn our_state(state: s3drive_catalog::pool::model::TxnState) -> TxnState {
-    use s3drive_catalog::pool::model::TxnState as Catalog;
-    match state {
-        Catalog::Prepare => TxnState::Prepare,
-        Catalog::Generate => TxnState::Generate,
-        Catalog::Upload => TxnState::Upload,
-        Catalog::Verify => TxnState::Verify,
-        Catalog::Commit => TxnState::Commit,
-        Catalog::Complete => TxnState::Complete,
-        Catalog::Aborted => TxnState::Aborted,
     }
 }
 

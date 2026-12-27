@@ -122,35 +122,14 @@ pub struct TxnComplete<'a> {
     pub now_ms: u64,
 }
 
-/// Is `next` a legal move from `from`? The happy path step by step, any
-/// non-terminal state to `aborted`, and a state onto itself (idempotent retry).
-#[must_use]
-pub const fn can_transition(from: TxnState, next: TxnState) -> bool {
-    match (from, next) {
-        (TxnState::Complete, TxnState::Complete) | (TxnState::Aborted, TxnState::Aborted) => true,
-        (TxnState::Complete | TxnState::Aborted, _) => false,
-        (_, TxnState::Aborted) => true,
-        (TxnState::Prepare, TxnState::Prepare)
-        | (TxnState::Generate, TxnState::Generate)
-        | (TxnState::Upload, TxnState::Upload)
-        | (TxnState::Verify, TxnState::Verify)
-        | (TxnState::Commit, TxnState::Commit)
-        | (TxnState::Prepare, TxnState::Generate)
-        | (TxnState::Generate, TxnState::Upload)
-        | (TxnState::Upload, TxnState::Verify)
-        | (TxnState::Verify, TxnState::Commit)
-        | (TxnState::Commit, TxnState::Complete) => true,
-        _ => false,
-    }
-}
-
-/// Move `from` to `next`, refusing every edge [`can_transition`] refuses.
+/// Move `from` to `next`, refusing every edge [`TxnState::can_transition`]
+/// refuses.
 ///
 /// # Errors
 ///
 /// [`TxnTableError::IllegalTransition`] naming both ends.
 pub fn advance_state(from: TxnState, next: TxnState) -> Result<TxnState, TxnTableError> {
-    if can_transition(from, next) {
+    if from.can_transition(next) {
         Ok(next)
     } else {
         Err(TxnTableError::IllegalTransition { from, to: next })
