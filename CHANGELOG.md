@@ -13,154 +13,161 @@ version bump and the tag ship together — see
 
 ## [Unreleased]
 
+### Breaking
+
+- **Pool storage is chunk-based, and the old whole-object pool is gone.**
+  A pool volume now stores every file as immutable chunks placed across
+  its members as pieces, with manifest generations, a copy-on-write plan,
+  garbage collection, per-piece rebalancing and repair. The whole-object
+  pool — the `s3drive-federation` crate, its `objects`/`locations` catalog
+  tables, its placement by file, its import/attach modes, its recovery and
+  its CLI semantics — is removed. See
+  [docs/architecture/chunks.md](docs/architecture/chunks.md).
+  An existing pool does not open until it is converted (below).
+- **The pool catalog is schema v3.** Opening a v2 catalog is a typed
+  refusal that names `s3drive pool migrate`; the conversion is offline,
+  resumable and keeps the old file as `catalog.v2.bak`. The old pool
+  snapshots are not restorable afterwards — the chunk snapshot format has
+  no compatibility with them — so take a fresh
+  `s3drive pool catalog snapshot` once migrated.
+- **A pool's control member needs sealed credentials and confirmed
+  conditional writes.** The control chain key (which signs the journal,
+  and with `dedup = "pool"` also derives chunk ids) is derived from the
+  control member's sealed secret, and heads and journal records are
+  conditional writes; a control member that signs with the SDK chain or
+  has not confirmed conditional writes now refuses to mount. `s3drive
+  doctor` checks both.
+- **Removed configuration keys.** `[pool.replication]`,
+  `[[pool.replication.rules]]` and `[[pool.members]] mode = "attach"` are
+  refused at load, each refusal naming the key and the replacement
+  (protection lives in `[pool.chunks]`; a foreign bucket is ingested with
+  `mode = "import"` plus `s3drive pool import`). `[pool] volume_size` is
+  refused too: a pool's total comes from its capacity mode.
+- **Changed JSON schemas.** `s3drive status --json` is schema 2 (the pool
+  block is back, on the chunk model), `s3drive pool status --json` is
+  schema 3, `doctor --bundle`'s `pool.json` is schema 2 and `bundle.json`
+  is schema 2. A script that parsed the whole-object shapes needs
+  updating.
+- **Flat pool CLI.** There is no `pool chunks` subtree and no
+  whole-object flags: `pool import` takes `--prefix/--remove-source`
+  (the old `--adopt/--copy/--policy` are gone), `pool verify` takes
+  `--deep/--sample/--chunk/--member`, and two new pool exit codes exist
+  (`25` integrity, `26` chunk-model refusal) beside the five the pool
+  already had.
+
 ### Added
 
-- Pools: several buckets as one drive letter. A document may now hold one
-  `[pool]` table — a set of S3-compatible buckets with a shared catalog —
-  and `s3drive mount <pool-name>` mounts it like any other volume;
-  `mount --all` includes it, `s3drive unmount` takes it down, and `s3drive
-  status` reports it next to the mounts. A pool keeps the copies of its
-  objects on more than one member when its replication policy says so,
-  reads from a copy that can be trusted (a member that is offline is
-  unreachable, not missing), and never serves bytes the catalog cannot
-  vouch for. One pool is one writer: it takes one exclusive lock on its
-  control member, and its revisions are the pool's own, so moving a copy
-  between members does not turn the next save into a conflict. See
-  [docs/architecture/federation.md](docs/architecture/federation.md) and
-  [docs/cli.md](docs/cli.md#s3drive-pool).
-- Pools: adding, changing or removing a member and changing limits or
-  placement rules no longer needs a remount. A running pool mount re-reads
-  the configuration document on its reload window (about 2 seconds, checked
-  by the next operation — no timer) and swaps the member set, limits and
-  placement live; a changed membership moves the membership epoch once so a
-  placement decision taken under the old epoch is made again, and removing a
-  member that still holds copies or has work in flight is refused with the
-  member named. Each change is printed as `pool <name>: reloaded — …` with
-  the epoch; see
-  [docs/architecture/federation.md](docs/architecture/federation.md#editing-a-pool-while-it-is-mounted).
-- `s3drive pool create` and `s3drive pool member add|update|remove|probe`
-  manage the pool document. Every edit validates first and writes last —
-  the previous file kept as `<config>.bak`, the change confined to the
-  pool region, the new text renamed into place. `member add` is a dry run
-  until `--write-config`, and keys are never on the command line: they are
-  sealed into a per-member key file. `member probe` measures what each
-  endpoint actually honours and records it, the way `s3drive probe --write`
-  does for a mount.
-- `s3drive pool status|members|capacity|analytics` show what the pool
-  holds, with the source each number comes from. A figure that does not
-  exist prints as words — "not stated", "no provider figure" — never as a
-  zero; a provider usage figure is a report with an age; and the modelled
-  cost comes from the prices the document states, so a member with no
-  stated price contributes no number.
-- `s3drive pool rebalance` evens the pool out: `--dry-run` prints the plan
-  with a reason for every object it leaves alone, and the real run moves
-  the copies under a byte throttle, within byte and operation budgets.
-  `--resume` finishes the moves an earlier run left open instead of
-  planning again.
-- `s3drive pool repair` puts the copies a write promised back where they
-  are missing: each one replicated from a verified copy in a different
-  failure domain.
-- `s3drive pool verify` asks the members what they really hold and
-  compares it with the catalog — copies that are gone, copies that changed,
-  calls that got no answer, keys the member holds that the catalog does
-  not know. It writes nothing, and only a full pass may be the basis of a
-  detach decision. With `--deep` the pass also reads every copy whole and
-  compares it with the digest the catalog recorded — the only check that
-  speaks about content, and the only depth a detach may rest on; a copy
-  the catalog holds no digest for is reported as such instead of counted
-  as verified. `member drain` runs that full, content pass itself before
-  it stops, so its `detach` step rests on real bytes.
-- A member's health is written down. Every write feeds the member's health
-  tracker, a run of unreachable or throttled calls degrades it, and a
-  member that refuses a write for space is marked full — the one health
-  state no error rate can infer, so it is set from the refusal itself. The
-  value lands in the catalog's members table, so a pool opened later starts
-  from what was observed instead of calling every member `healthy`. `pool
-  status` prints it and `pool member probe` records it.
-- `s3drive pool member drain|detach` retire a member: `drain` moves
-  everything off it and verifies, `detach` lets an emptied, verified
-  member go and is refused while any copy remains.
-- `s3drive pool import` takes a bucket that already has files into the
-  pool, with a policy for the paths two members both hold: keep the later
-  member's tree visible under its own prefix, rename the later copy, or
-  hand the loser to the conflict area. Every adopted key is bound into the
-  volume's index as the pass commits it, so it appears in `S:\` at its own
-  path without a byte moving; a key the index cannot take is counted and
-  reported, never renamed or overwritten.
-- `s3drive pool rebuild-index <pool>` adopts into that index what the
-  catalog already holds — keys imported before the binding existed, an
-  attached bucket, a snapshot restored on another host. It is bounded,
-  local (no member is asked) and idempotent, it never replaces a path the
-  index binds to a different key, and an interrupted run leaves what
-  landed in place for the next run to finish.
-- `s3drive pool catalog snapshot|restore` write the pool catalog as a
-  snapshot document and rebuild a catalog file from one — a fresh file
-  only (an existing one needs `--force`), refused when the snapshot and the
-  journal disagree. A restore with no `--from` (or `--from-bucket`) reads
-  the control area in the bucket: the newest snapshot plus the MAC-chained
-  records above its watermark, verified with the key derived from the
-  control member's sealed secret and replayed onto the restored catalog
-  with the recovery pass's settle decision; `--dry-run` writes nothing and
-  a wrong key or tampered record stops at the first record's seq.
-- Pool commands have their own exit codes (`20`-`24`), so a script can
-  tell a wrong document from an unreachable member from an out-of-room
-  refusal without parsing prose; see [docs/cli.md](docs/cli.md).
+- The chunk storage engine for pools (`s3drive-chunk` and its crates):
+  every file is cut into fixed-size chunks (16 MiB default; 4, 8, 32 and
+  64 MiB selectable), each chunk is immutable and digest-verified per
+  1 MiB block, and a file version is an immutable canonical-CBOR manifest
+  generation with its own revision (`c<generation>-<digest>`), so
+  editing a large file re-sends only the chunks that changed.
+- Durability modes for pool data (`[pool.chunks].protection`):
+  `single` (one piece), `mirror-2` (two pieces on distinct declared
+  failure domains) and `ec-4-2` (systematic Reed-Solomon 4+2 — six shard
+  objects, 1.5× storage, any four verified shards rebuild a missing one),
+  with per-directory rules (`[[pool.chunks.rules]]`, longest prefix wins).
+- Piece placement across members: the placement engine chooses a member
+  per piece under the directory rules, and the mirror/EC distinct-domain
+  rule is a hard filter, not a hope. A member that has not confirmed
+  conditional writes is never offered a piece.
+- Content dedup inside a pool: `dedup = "pool"` keys chunk ids from the
+  control chain key, so identical content is stored once; `off` (the
+  default) keeps ids random and stores no content hash anywhere.
+- Garbage collection for pool data: `s3drive pool gc` marks unreachable
+  chunks, sweeps them after a grace period with re-checks and conditional
+  deletes (a delete without a recorded etag is deferred, never sent
+  unconditionally), and sweeps orphaned manifests and heads on the
+  control member. `s3drive pool snapshot create/list/show/delete` pin
+  generations so their chunks survive GC.
+- Capacity that speaks chunks: the pool reports logical, unique, stored
+  data, parity and physical bytes, and the drive letter's total/free are
+  the allocation numbers under the default protection (a mirror divides
+  by two, EC by 1.5), so Windows sees how many logical bytes fit, not how
+  many raw ones.
+- `s3drive pool migrate` — the offline, resumable v2→v3 converter, with
+  `--dry-run` pricing and `--max-bytes` budgeting; old copies are deleted
+  only after the new generation verifies, and the v2 catalog is kept as
+  `catalog.v2.bak` for rollback.
+- `s3drive pool head` and `s3drive pool manifest` read a file's head
+  record and decode a manifest generation; `s3drive pool catalog
+  restore` rebuilds a catalog from the signed snapshot and MAC-chained
+  records on the control member (the chunk format only — a local
+  envelope file is not a restore source); `s3drive pool rebuild-index`
+  adopts the catalog's files into the mount index, including foreign
+  keys ingested by `pool import`.
+- Chunk crash, soak and hostile test suites: the crash matrix over piece
+  intents, transaction states, lost answers, GC windows and multipart
+  resumes; a seeded oracle soak; and hostile-member scenarios (wrong
+  bytes, tampered control records, forged restore envelopes) that pin
+  the engine's fail-closed answers.
+- Chunk metrics: seventeen names under `s3drive_chunks_` (writes, reads,
+  bytes, reuse, block cache, erasure, integrity failures, transactions by
+  outcome, GC, rebalance, manifest fetches) — see
+  [docs/observability.md](docs/observability.md).
 
-### Fixed
+### Changed
 
-- A pool no longer loses track of bytes it wrote (`s3drive-catalog`,
-  `s3drive-federation`). Nine defects found by a soak and fault pass over the
-  federated store are closed, and every one of them was a way for the catalog to
-  stop telling the truth about a member:
-  - a copy a failed overwrite could not rewrite stayed `unverified` and kept
-    serving the *previous* revision's bytes under the new pool revision. It is now
-    marked `stale`, and the read path serves no byte from a copy the catalog cannot
-    vouch for — a whole read steps to another copy, and a read with no trustworthy
-    copy is a typed `Unavailable`, never bytes under a revision they do not belong
-    to. (A ranged read still cannot see *wrong content of the right length*: a slice
-    carries no digest, and closing that needs the per-block digests of the deferred
-    chunk work — the one witness left `#[ignore]`, with the reason on it.)
-  - a member that stored the bytes and lost the answer was treated as a failed
-    write: the bytes stayed on the member unnamed and the ledger forgot them, so
-    `Free` overstated the room. The write path now asks the destination what it
-    holds and commits what is there, using one decision (`evidence`) that the
-    recovery pass asks the same way — digest first, size second, and the member etag
-    the catalog recorded before the write as the tie-break.
-  - `failed` was a trap. A replica rewrite that a member answered with an error left
-    a journal row recovery refused to commit *and* refused to abandon, and a read-only
-    mount refuses a pool with open rows; so one member hiccup during an overwrite
-    locked the pool out of read-only use until somebody edited the catalog by hand. A
-    `failed` row is now settled like any other — committed when the bytes are provably
-    ours (the journal has the `failed -> applied` edge for it, which its own transition
-    table refused), abandoned when they are not.
-  - a member that misreports the size of the object it holds could strand a write
-    that really landed; the content digest now outranks the member's size claim.
-  - a multipart `complete` that reached the member and not the catalog left the
-    user's finished file as an orphan named only in a report. A forgotten upload is
-    now asked about: if the object is there, it is committed under the upload's own
-    expected revision, and the claim ends in the same transaction.
-  - a delete a healthy member refused dropped the location row and kept the bytes,
-    so the volume over-reported free space. Only a *confirmed* delete removes a row;
-    a member that answers and refuses leaves its copy `unverified` and counted, and
-    the attempt is closed rather than left open for a pass that would only be refused
-    again.
-- A ranged read now refuses an answer shorter (or longer) than the range owes. The
-  seam's contract is "fewer bytes only at EOF", and the store was returning 31 bytes
-  for a 32-byte request as success.
-- A pool move no longer refuses its own bytes (`s3drive-core`, `s3drive-catalog`,
-  `s3drive-federation`, `s3drive-rebalancer`, `s3drive-provider-s3`). One digest
-  was being written in two encodings: the catalog stored the sha256 in base64 (as
-  `x-amz-checksum-sha256` carries it), the rebalancer computed hex and compared the
-  two strings, and the same hex went into the provider header where base64 is
-  required. On a real endpoint every `pool rebalance` move therefore failed with
-  `SourceChanged` and wrote nothing, or was answered `BadDigest`. `Checksum` now
-  *is* an algorithm plus a value in that algorithm's wire form: it refuses any
-  other spelling at construction, `from_digest` encodes, `hex` exists only for
-  display, and the catalog, the write path, the import path, the read path and the
-  move all speak that one spelling. A catalog row that still holds another shape
-  is a typed refusal naming both shapes, never a silent re-encode. The fake fleet
-  member now verifies a checksum against the body it received and answers with its
-  own, so the suite can catch this class again.
+- Pool volumes mount with their own recovery first: piece intents and
+  chunk transactions are settled before the filesystem journal, so a
+  piece that never landed cannot be mistaken for a file the drive should
+  show. `mount --sweep` also clears stale chunk spool directories and
+  uploads; `--readonly` is now a pool flag (no lock, no recovery, and
+  refused while unfinished work remains).
+- `s3drive status` and `s3drive doctor` are chunk-aware: the pool block
+  reports the chunk numbers, a `healthy`/`degraded` state with reasons,
+  and stale open work; doctor runs ten pool checks (catalog schema,
+  registry, the control key and its confirmed writes, declared domains,
+  open work, GC candidates, ledger-vs-pieces, refs, legacy records).
+- `pool verify` compares manifests, refs, pieces and the ledger, with
+  `--deep` reading every chunk and shard whole; `pool repair`
+  reconstructs missing EC shards from four verified ones and mirror
+  copies from a verified sibling, always onto a domain the survivors do
+  not hold; `pool rebalance` moves pieces under byte and operation
+  budgets, a rate cap and a concurrency cap.
+- Benchmarks follow the model: the placement, capacity and catalog
+  targets measure pieces and the v3 chunk catalog, and the federation
+  targets are gone.
+
+### Removed
+
+- The `s3drive-federation` crate and every whole-object pool path: the
+  whole-object `objects`/`locations` catalog tables, file-level
+  placement and admission, whole-object multipart/read/write/import/
+  recovery, the old pool CLI semantics and their tests and benchmarks.
+- The `attach` member mode and its passthrough, `[pool.replication]`,
+  `[[pool.replication.rules]]`, and the old `pool import`
+  `--adopt/--copy/--policy` flags (see Breaking above for the
+  replacements).
+
+### Migration notes
+
+For an existing pool, in order:
+
+1. Unmount it. The conversion takes the pool's exclusive lock.
+2. Edit the document: remove `[pool.replication]` and any
+   `mode = "attach"` member (the refused keys are named with their
+   replacement); `s3drive config validate` says what is left. Protections
+   move to `[pool.chunks].protection` and `[[pool.chunks.rules]]`.
+3. Make sure the control member has usable sealed credentials
+   (`s3drive pool member add <pool> <id> --write-config` seals them) and
+   states `conditional_writes = "confirmed"` — measure it with
+   `s3drive pool member probe <pool> <id>` if unsure.
+4. `s3drive pool migrate <name> --dry-run` to see the size, then the real
+   run (optionally split with `--max-bytes` and continued with
+   `--resume`). Exit `25` means some files failed and are listed;
+   re-run to finish them.
+5. After the swap: mount again (the first open adopts the new
+   revisions), run `s3drive pool rebuild-index <name>` so the drive
+   shows the converted files, and take a fresh
+   `s3drive pool catalog snapshot <name>`.
+6. Rollback, if needed: stop, restore `catalog.v2.bak` over
+   `catalog.db`, run the previous build. Bytes the migration wrote are
+   ignored by the old build and can be deleted by hand.
+
+Single-bucket mounts (`[mounts.<name>]`) are not affected: they do not
+go through the pool storage at all.
 
 ## [0.1.0] - 2026-12-25
 

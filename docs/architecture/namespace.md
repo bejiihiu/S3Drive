@@ -9,8 +9,9 @@ imposes component and path length limits.
 
 The `s3drive-namespace` crate is the layer that translates between the two
 worlds predictably. Scope is deliberately narrow: **one bucket, one mount,
-the core namespace**. Chunked storage and multi-bucket federation are out
-of scope here.
+the core namespace**. Chunked pool storage is out of scope here — a pool
+mount uses this same namespace layer over its catalog (see
+[chunks.md](chunks.md)).
 
 ## Principles
 
@@ -144,15 +145,17 @@ always fails: service keys resolve to entries by id
 (`entry_id_from_service_key`), and non-service keys in a managed bucket
 are foreign objects (`NotManagedKey`). Managed buckets are dedicated.
 
-One exception exists for pools: a pool catalog knows objects by key, and an
-object imported, attached or restored has no id-shaped name. An index entry
+One exception exists for pools: a pool catalog knows files by key, and a
+file that arrived by `pool import` or a catalog restore has no id-shaped
+name. An index entry
 can be *adopted* with an explicit key (`NamespaceStore::adopt_file`, managed
 mode only): the key is stored verbatim in `entries.object_key`, never under
 the service prefix, and every later read, write, rename and delete resolves
 the entry through it. Creation and catalog restore are untouched — a file
 created through a mount still gets `<prefix>/data/<id>`, and a managed rename
 still rewrites names only. Rebuilding a pool's index from its catalog is a
-separate pass (`s3drive-catalog::pool_index`, see [federation.md](federation.md)).
+separate pass (`s3drive-catalog::pool_index`, see
+[chunks.md](chunks.md#importing-foreign-objects)).
 
 ## Discovery: a bucket that existed before the volume
 

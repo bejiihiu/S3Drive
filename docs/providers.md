@@ -123,20 +123,36 @@ bytes.
 
 ## Inside a pool
 
-A pool mounts several buckets as one volume
-([architecture](architecture/federation.md),
+A pool mounts one or more buckets as one volume
+([architecture](architecture/chunks.md),
 [commands](cli.md#s3drive-pool)), and each bucket is a **member** with its
-own entry in the pool document. Three facts about members come straight
-from the single-bucket rules above:
+own entry in the pool document. The pool stores files as immutable chunks
+and writes every chunk as *pieces* — one member object per piece — so
+three facts about members come straight from the single-bucket rules
+above:
 
-- **A member's capabilities gate writes.** A pool write carries a
-  condition, and the member must confirm it honours conditions before it
-  is offered one: the placement engine filters a member whose profile says
-  otherwise out of every conditional write, and the write path refuses one
-  that somehow arrived. Taking a *new* object into the pool is a
-  conditional create, so a member without confirmed conditional writes
-  holds copies but takes no new ones. `s3drive pool member probe` measures
-  each member the way `s3drive probe --write` measures a mount.
+- **A member's capabilities gate writes.** Every piece write is a
+  conditional create (`If-None-Match: *`), and a member must confirm it
+  honours conditions before it is offered one: the placement engine
+  filters a member whose profile says otherwise out of every piece
+  placement. A member without confirmed conditional writes can hold
+  copies but takes no new ones. `s3drive pool member probe` measures
+  each member the way `s3drive probe --write` measures a mount; the
+  operator states the answer with
+  `pool member add --conditional-writes` when a probe is not possible.
+- **Conditional deletes are a second axis, stated not probed.** The pool
+  deletes pieces under the etag it recorded, so a member that ignores
+  `If-Match` on a delete is a member whose garbage never goes away. The
+  probe does not measure deletes; `pool member add|update
+  --conditional-delete confirmed` is the operator's opt-in, and a member
+  whose answer is not confirmed has its piece deletes deferred rather
+  than sent unconditionally.
+- **The control member is the strictest one.** Heads, manifests,
+  transaction records and the journal chain all live on the pinned
+  control member and are all conditional writes, so a pool refuses to
+  mount unless its control member states `conditional_writes =
+  "confirmed"` — and its sealed credentials have to be present, because
+  the chain key that signs the journal is derived from them.
 - **A member's usage figure is a report with an age, not a measurement.**
   Where a provider publishes one (AWS's `BucketSizeBytes`, R2's
   `payloadSize`, B2's `byteCount`, Wasabi's `RawStorageSizeBytes`, a MinIO
@@ -146,8 +162,7 @@ from the single-bucket rules above:
   none, the member simply has no reported figure: nothing is invented, and
   the pool's `Free` still exists from its own ledger. Either way the
   figure is kept strictly separate from the pool's arithmetic — `Used` is
-  the *larger* of the ledger and the report, never the sum, and a figure
-  older than a day is marked stale.
+  the *larger* of the ledger and the report, never the sum.
 - **One checksum, one wire form.** The pool's checksum convention is the
   adapter's: a digest is an algorithm plus a value in that algorithm's
   wire form — base64, which is what `x-amz-checksum-sha256` carries on the

@@ -3,9 +3,11 @@
 This page describes how to set S3Drive up and what you can do with it
 today. The short version: the storage core, the CLI and the mount path
 are real. A build compiled with the `winfsp-host` feature mounts a
-configured bucket as a drive letter; without that feature everything
-except mounting works (see the [roadmap](../README.md#roadmap) for
-where the remaining pieces stand).
+configured volume as a drive letter — a single bucket through a
+`[mounts.<name>]` table, or a chunk-based pool through `[pool]`;
+without that feature everything except mounting works (the
+[README's status section](../README.md#status) says what is still
+ahead).
 
 ## Prerequisites
 
@@ -125,6 +127,20 @@ Two things the pass will not do: it does not rewrite entries the index already
 holds (an object another client overwrote is noticed at the next open, not by a
 rebuild), and it does not run while the volume is mounted — two processes
 writing one index is what `consistency = "exclusive"` exists to prevent.
+
+## A pool over several buckets
+
+When one bucket is not enough, a `[pool]` table mounts several buckets as
+one drive letter and stores the files as immutable chunks across them —
+copies or erasure-coded pieces where the protection says so, with
+rebalancing, repair and garbage collection as explicit commands. The
+wizard covers single-bucket mounts; a pool is written into the document
+by hand or with `s3drive pool create`, which validates the protection
+against the declared failure domains and creates the chunk catalog right
+away. A pool built by an older release needs
+`s3drive pool migrate` before this build can open it. The
+[chunk storage page](architecture/chunks.md) is the design and the
+[pool commands](cli.md#s3drive-pool) are the surface.
 
 ## When something goes wrong
 

@@ -21,12 +21,9 @@ cargo bench -p s3drive-bench --bench cache      # L1, L2, single-flight, evictio
 cargo bench -p s3drive-bench --bench namespace  # index lookup, listing, subtree rename
 cargo bench -p s3drive-bench --bench sqlite     # the same index, persisted: WAL rename + reads
 cargo bench -p s3drive-bench --bench fs         # staging read/write, multipart commit
-cargo bench -p s3drive-bench --bench placement      # one placement decision as the pool grows
-cargo bench -p s3drive-bench --bench capacity       # free, totals, admission over N members
-cargo bench -p s3drive-bench --bench federated_read  # a 4 MiB read: healthy, corrupt primary, replicas
-cargo bench -p s3drive-bench --bench federated_write # a put end to end, 64 KiB and 4 MiB, 1-2 copies
-cargo bench -p s3drive-bench --bench catalog        # commit, locations, listing pages
-cargo bench -p s3drive-bench --bench multipart      # 12 MiB in 1 MiB parts
+cargo bench -p s3drive-bench --bench placement      # one piece placement decision as the pool grows
+cargo bench -p s3drive-bench --bench capacity       # free, totals, piece admission, footprints
+cargo bench -p s3drive-bench --bench catalog        # chunk catalog commits, piece lookups, listing pages
 ```
 
 Useful variations:
@@ -103,63 +100,43 @@ index-side change, so it would only dilute the SQL work these numbers are
 about. The file is created and deleted per suite; nothing here touches a
 real volume.
 
-### The federation targets
+### The pool targets
 
-The six `pool`/federation targets measure the store a pool mount serves.
-They share one harness: a real `FederatedStore` — the same document →
-builder → per-member adapters → `build()` path a mount runs, with the
-real placement engine — over the fake provider fleet the fault suite
-already maintains. The fleet's members are real `ObjectStore`
-implementations holding bytes in memory, with a per-call counter each,
-and the catalog is `open_in_memory`. So, like every suite here, these
-numbers are local CPU and SQL work: no network, no disk, no fsync.
+The `pool` targets measure the pieces of a pool volume that sit on hot
+paths and are pure arithmetic or catalog work: placement decisions, the
+capacity admission, and the chunk catalog's own statements. They run over
+an in-memory catalog and in-memory candidate sets, so — like every suite
+here — the numbers are local CPU and SQL work: no network, no disk, no
+fsync.
 
-The one rule that makes the numbers worth reading: **every target asserts
-the shape it measured from the fleet's counters.** A healthy read must ask
-exactly one member, a corrupt-primary fallback exactly two, a put one call
-per copy, a multipart upload exactly its parts on the one member the
-upload id names. A benchmark that got faster by doing nothing fails
-instead of reporting a win.
-
-- **`placement`** — one placement decision at 10, 100 and 1000 candidates,
-  all seven strategies, with no rules and with one `projects/` rule per
-  strategy. The candidates all pass every hard filter (ceilings and
-  `max_object_bytes` sized so nothing is filtered out), free, weight, cost
+- **`placement`** — one piece placement decision at 10, 100 and 1000
+  candidates, all seven strategies, with no rules and with one
+  `projects/` rule per strategy. The candidates all pass every hard
+  filter (ceilings sized so nothing is filtered out), free, weight, cost
   and latency vary per member, and every 16th member has no latency
   sample — the path where `latency-aware` substitutes the median. The
   per-decision cost at 1000 members is the number to watch; it should be
   flat against 10. `affinity` without a rule is benched too, as the
   refusal it is.
-- **`capacity`** — the three arithmetic shapes a pool pays on hot paths:
+- **`capacity`** — the arithmetic shapes a pool pays on hot paths:
   `free_of` summed over N members (what a status line does), `pool_totals`
-  as one pass, and `admit` for a 1 MiB object. Quota policy, no
-  reservations, no reported usage — the arithmetic must not depend on
-  either being present.
-- **`federated_read`** — a 4 MiB read through the store's `get_range` in
-  three shapes: the primary answers; the primary serves the right length
-  of wrong bytes — the fake corrupts the first byte, and the digest check
-  is what catches it — so a replica answers instead; and a healthy object
-  with three replicas, which must still cost one member call. The digest
-  verification is part of the number on purpose — it is what makes the
-  fallback safe.
-- **`federated_write`** — a put of an object nobody holds yet
-  (`CreateNew`, so placement really runs): 64 KiB and 4 MiB, one and two
-  copies. One iteration touches the whole subsystem in miniature —
-  capacity view, placement, intent row, ledger claim, member put, catalog
-  commit, pool revision — and each iteration deletes the object it wrote
-  a few iterations ago so a long run stays bounded. The catalog is in
-  memory, so these numbers carry no fsync.
-- **`catalog`** — the pool catalog calls a mount makes on almost every
-  operation: `commit_put` on a new key and on an overwrite, `locations_of`
-  at one and three copies, and `list_page` over a ten-thousand-key catalog
-  at three page sizes plus a page that starts from a cursor nine thousand
-  keys in. All through the same door the store pays (`spawn_blocking` and
-  its lock), so the numbers are the store's cost, not a sqlite
-  microbenchmark.
-- **`multipart`** — 12 MiB in 1 MiB parts: one create, twelve part
-  uploads, one complete, all asserted to land on the single member the
-  upload id names. This is where a small part size pays its per-part
-  bookkeeping (the upload map row, a ledger claim per part).
+  as one pass, `admit_piece` for a 1 MiB piece (placed anywhere, and on a
+  named member), plus the chunk-side shapes: the protection footprint at
+  1/16/64 MiB under `single`/`mirror-2`/`ec-4-2`, and `usage_of` over a
+  run of file and chunk rows. Quota policy, no reservations, no reported
+  usage — the arithmetic must not depend on either being present.
+- **`catalog`** — the chunk catalog calls a mount makes on almost every
+  operation: `commit_generation` on a new file and on an overwrite,
+  `pieces_of_chunk` for a raw and an EC-4-2 chunk, and
+  `list_live_files` over a ten-thousand-file catalog at three page sizes
+  plus a page that starts from a cursor nine thousand keys in. All
+  through the same door the store pays (`spawn_blocking` and its lock),
+  so the numbers are the store's cost, not a sqlite microbenchmark.
+
+A chunk-engine target (`chunking`, digests, EC encode/decode, the block
+read model) is being added with the live-provider wave; until it lands,
+the chunk paths are covered only indirectly, through `catalog` and the
+fs suite.
 
 No snapshot numbers for these are published here: run them on the machine
 that matters, and read criterion's interval, not the third digit.

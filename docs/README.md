@@ -28,11 +28,13 @@ why it was chosen.
   mounted volume stays the invariant, how `mount --all` supervises them
   with a job object and one wait call, and what `unmount --all`, `mounts`
   and an update do with them.
-- [The storage pool](architecture/federation.md) — several buckets as one
-  volume: what a pool is, the catalog as router and authority, the pool
-  revision, the write and read paths, capacity as an admission budget,
-  replication as copies rather than RAID, the rebalancer, recovery, the
-  three attach modes, and what the pool does not promise.
+- [Chunk-based pool storage](architecture/chunks.md) — several buckets as
+  one volume: immutable chunks and manifest generations, the piece
+  protocol, the schema-v3 catalog and the control plane on the control
+  member, durability modes (`single`/`mirror-2`/`ec-4-2`), dedup, capacity
+  as allocation, placement and rebalancing per piece, garbage collection,
+  snapshots and restore, migrating a pre-chunk pool, and what the pool
+  does not promise.
 - [Windows compatibility](compatibility.md) — what a mounted volume
   supports, what it refuses and with which status, and the known
   differences from NTFS.

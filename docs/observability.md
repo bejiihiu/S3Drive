@@ -45,12 +45,14 @@ cargo build -p s3drive-cli --features metrics
 ```
 
 which turns on `prometheus` in `s3drive-telemetry` and `metrics` in
-`s3drive-cache`, `s3drive-fs`, `s3drive-consistency` and `s3drive-updater` — the
+`s3drive-cache`, `s3drive-fs`, `s3drive-consistency`, `s3drive-updater`,
+`s3drive-chunk`, `s3drive-gc` and `s3drive-transaction` — the
 counting crates this binary actually drives. `s3drive-consistency` belongs in
 that list because `mount` is a caller: it settles the journal and sweeps orphans
 before the drive letter exists (see *Watching a mounted volume*), so leaving the
 feature out compiles those emitters to no-ops and the `s3drive_consistency_*`
-families silently disappear from the scrape. An embedding application asks for
+families silently disappear from the scrape; the chunk crates belong for the
+same reason, because a pool volume runs through them. An embedding application asks for
 them itself:
 
 ```toml
@@ -61,6 +63,9 @@ s3drive-cache = { path = "../../crates/s3drive-cache", features = ["metrics"] }
 s3drive-fs = { path = "../../crates/s3drive-fs", features = ["metrics"] }
 s3drive-consistency = { path = "../../crates/s3drive-consistency", features = ["metrics"] }
 s3drive-updater = { path = "../../crates/s3drive-updater", features = ["metrics"] }
+s3drive-chunk = { path = "../../crates/s3drive-chunk", features = ["metrics"] }
+s3drive-gc = { path = "../../crates/s3drive-gc", features = ["metrics"] }
+s3drive-transaction = { path = "../../crates/s3drive-transaction", features = ["metrics"] }
 ```
 
 Nothing in the workspace enables them by default on purpose: the default build
@@ -313,6 +318,35 @@ with the error enum.
 abandoned, or its upload aborted), `skipped` (left for a later pass: a fresh or
 undatable upload), `failed` (the pass itself errored and will be retried, once).
 A dry-run orphan `scan` removes nothing and therefore counts nothing.
+
+### Chunk storage (`s3drive-chunk`, `s3drive-gc`, `s3drive-transaction`)
+
+One closed family under `s3drive_chunks_`, emitted by the storage engine a
+pool volume runs on. The full story of what each one counts is on
+[the chunk storage page](architecture/chunks.md#metrics).
+
+| Name | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `s3drive_chunks_writes_total` | counter | - | chunks committed |
+| `s3drive_chunks_reads_total` | counter | - | chunks served |
+| `s3drive_chunks_bytes_written_total` | counter | - | logical bytes written |
+| `s3drive_chunks_bytes_read_total` | counter | - | logical bytes read back |
+| `s3drive_chunks_reused_total` | counter | - | chunks reused (CoW/dedup) instead of rewritten |
+| `s3drive_chunks_block_cache_hits_total` | counter | - | 1 MiB blocks served from the engine's cache |
+| `s3drive_chunks_block_cache_misses_total` | counter | - | blocks fetched from a member |
+| `s3drive_chunks_erasure_encodes_total` | counter | - | EC encodes |
+| `s3drive_chunks_erasure_reconstructs_total` | counter | - | EC reconstructions |
+| `s3drive_chunks_integrity_failures_total` | counter | - | digests that did not match |
+| `s3drive_chunks_transactions_total` | counter | `outcome` | file transactions settled: `committed` / `aborted` |
+| `s3drive_chunks_gc_deleted_total` | counter | - | chunks swept |
+| `s3drive_chunks_gc_bytes_freed_total` | counter | - | logical bytes freed by a sweep |
+| `s3drive_chunks_gc_candidates` | gauge | - | marked candidates right now |
+| `s3drive_chunks_rebalance_bytes_moved_total` | counter | - | piece bytes a rebalance or drain moved |
+| `s3drive_chunks_manifest_fetches_total` | counter | - | manifests fetched from the control plane |
+| `s3drive_chunks_manifest_errors_total` | counter | - | manifest fetches that failed verification |
+
+`0` is not recorded for the outcome-labelled transaction counter either: a
+clean run shows no `aborted` series at all, not a zero one.
 
 ### Updater (`s3drive-updater`)
 
