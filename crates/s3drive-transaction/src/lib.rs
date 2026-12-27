@@ -17,8 +17,8 @@
 //!
 //! ## the chain
 //!
-//! Journal records are chained with the same recipe the federation control
-//! area used ([`s3drive_catalog::pool::control::chain_mac`]): the MAC is
+//! Journal records are chained with the recipe
+//! [`s3drive_catalog::pool::control::chain_mac`] defines: the MAC is
 //! `blake3::keyed_hash(key, prev_mac || seq_be || signed)` over a signed
 //! payload that carries the epoch, the kind and the raw payload bytes. A
 //! record that does not verify is [`ControlError::ChainBroken`] naming its
