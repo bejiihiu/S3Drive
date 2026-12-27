@@ -1,4 +1,4 @@
-//! Chunk-transaction recovery (design §5.4 B): decide each non-terminal
+//! Chunk-transaction recovery: decide each non-terminal
 //! `chunk_transactions` row from the control head and the local file row.
 //!
 //! `prepare`/`generate`/`upload`/`verify` roll back locally (pieces stay for GC
