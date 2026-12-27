@@ -1,34 +1,31 @@
 //! `s3drive pool catalog snapshot|restore`: the chunk catalog snapshot envelope
 //! and the restore dispatch.
 //!
-//! `snapshot` writes one JSON envelope locally (§4.6):
+//! `snapshot` writes one JSON envelope locally:
 //! `{"format": 1, "epoch", "seq", "sha256", "mac", "body"}` where the body is
 //! `catalog_snapshot_body` (files, generations, refs, chunks, pieces, members,
-//! snapshots, snapshot_refs) and the MAC is
-//! `keyed_hash(key, "s3drive chunk catalog snapshot v1" || epoch || seq_be || sha256)`.
-//! It reads the local catalog only and touches no bucket.
+//! snapshots, snapshot_refs) and the envelope is sealed by
+//! [`CatalogSnapshot::seal`] — the same digest and MAC the control plane's
+//! `write_catalog_snapshot` writes to the bucket. It reads the local catalog
+//! only and touches no bucket.
 //!
 //! `restore` rebuilds a fresh catalog from the signed snapshot and the journal
-//! records past its watermark on the control member (T22 `restore`); the local
-//! envelope file is not a restore source because the records and the manifests
-//! it must be checked against live in the bucket. `--from PATH` is refused with
-//! that sentence rather than half-restoring.
+//! records past its watermark on the control member; the local envelope file is
+//! not a restore source because the records and the manifests it must be
+//! checked against live in the bucket. `--from PATH` is refused with that
+//! sentence rather than half-restoring.
 
 use std::path::{Path, PathBuf};
 
 use s3drive_catalog::pool::control::MacKey;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use sha2::{Digest as _, Sha256};
 
 use super::command::CatalogCommand;
 use super::error::PoolError;
 use super::{Context, Report, load_document, pool_of, shown};
 use crate::engine::pool::{Adapters, AssemblyError, CHUNK_FORMAT_VERSION};
 use crate::error::CliError;
-
-/// The format stamp of the chunk catalog snapshot envelope.
-const ENVELOPE_FORMAT: u32 = 1;
 
 /// `pool catalog ...`.
 pub(crate) fn run(
@@ -107,32 +104,29 @@ fn snapshot(
                 AssemblyError::Refused(text) => CliError::Pool(PoolError::ChunkRefusal(text)),
                 AssemblyError::Unavailable(text) => CliError::message(text),
             })?;
-    let digest: [u8; 32] = Sha256::digest(&body).into();
-    let sha = hex32(&digest);
-    let mac = MacKey::new(chain_key).mac(&[
-        b"s3drive chunk catalog snapshot v1",
-        epoch.as_bytes(),
-        &seq.to_be_bytes(),
-        sha.as_bytes(),
-    ]);
-    let body_value: serde_json::Value = serde_json::from_slice(&body).map_err(|error| {
+    let sealed =
+        s3drive_transaction::CatalogSnapshot::seal(&MacKey::new(chain_key), &epoch, seq, &body)
+            .map_err(|error| {
+                CliError::message(format!("the catalog snapshot could not be sealed: {error}"))
+            })?;
+    let body_value: serde_json::Value = serde_json::from_slice(&sealed.body).map_err(|error| {
         CliError::message(format!("the catalog snapshot body is not JSON: {error}"))
     })?;
     let counts = counts_of(&body_value);
     // the envelope embeds the body's exact bytes: the sha256 covers them, not a
     // re-serialisation whose key order could differ
-    let body_text = String::from_utf8(body).map_err(|error| {
+    let body_text = String::from_utf8(sealed.body.clone()).map_err(|error| {
         CliError::message(format!("the catalog snapshot body is not UTF-8: {error}"))
     })?;
     let raw_body = RawValue::from_string(body_text).map_err(|error| {
         CliError::message(format!("the catalog snapshot body is not JSON: {error}"))
     })?;
     let envelope = EnvelopeOut {
-        format: ENVELOPE_FORMAT,
-        epoch: &epoch,
-        seq,
-        sha256: &sha,
-        mac: &mac,
+        format: sealed.format,
+        epoch: &sealed.epoch,
+        seq: sealed.seq,
+        sha256: &sealed.sha256,
+        mac: &sealed.mac,
         body: &raw_body,
     };
     let out = out.unwrap_or_else(|| default_snapshot_path(&path, seq));
@@ -154,7 +148,7 @@ fn snapshot(
     Ok(Report::done(format!(
         "pool:     {}\nsnapshot: {} (watermark seq {}, epoch {}, format {}, sha256 {}, mac {})\n  \
          {} members, {} files, {} generations, {} refs, {} chunks, {} pieces, {} snapshots\nnote:     \
-         this is the local chunk catalog envelope (format {ENVELOPE_FORMAT}, catalog schema v3, \
+         this is the local chunk catalog envelope (format {}, catalog schema v3, \
          chunk format {}); it was signed with the control member's chain key and nothing was \
          written to the bucket. A mount's clean close and a GC sweep write the same envelope to \
          the control member\n",
@@ -162,9 +156,9 @@ fn snapshot(
         shown(&out),
         seq,
         epoch,
-        ENVELOPE_FORMAT,
-        sha,
-        mac,
+        sealed.format,
+        sealed.sha256,
+        sealed.mac,
         counts.members,
         counts.files,
         counts.generations,
@@ -172,6 +166,7 @@ fn snapshot(
         counts.chunks,
         counts.pieces,
         counts.snapshots,
+        sealed.format,
         CHUNK_FORMAT_VERSION
     )))
 }
@@ -218,15 +213,6 @@ fn counts_of(body: &serde_json::Value) -> Counts {
 
 fn default_snapshot_path(catalog: &Path, seq: u64) -> PathBuf {
     catalog.with_file_name(format!("snapshot-{seq}.json"))
-}
-
-fn hex32(bytes: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

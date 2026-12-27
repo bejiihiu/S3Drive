@@ -569,12 +569,9 @@ pub(crate) fn control_chain_key(
         }
         Err(message) => return Err(AssemblyError::Refused(message)),
     };
-    // the same derivation `MacKey::derive` does; the raw bytes are also what
+    // one derivation: the raw bytes are also what
     // `ChunkStoreBuilder::with_chain_key` takes for the dedup key
-    Ok(blake3::derive_key(
-        "s3drive pool control chain v1",
-        secret.as_slice(),
-    ))
+    Ok(MacKey::derive(secret.as_slice()).to_bytes())
 }
 
 /// Everything one pool store is made of.

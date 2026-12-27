@@ -32,6 +32,16 @@ impl MacKey {
         Self(blake3::derive_key("s3drive pool control chain v1", secret))
     }
 
+    /// The raw 32 chain-key bytes.
+    ///
+    /// Needed where the key bytes themselves are the input: the chunk store
+    /// derives its dedup key from them, and the control plane is built from
+    /// [`MacKey::new`] again.
+    #[must_use]
+    pub const fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
     /// Keyed MAC over `parts`, lowercase hex.
     ///
     /// Feeds the pieces to one keyed blake3 hasher in order, so the result is
