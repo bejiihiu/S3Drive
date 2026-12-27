@@ -1293,15 +1293,6 @@ fn unicode_long_keys_and_invalid_prefixes_are_handled_without_truncation() {
     let meta = block_on(store.head(HeadRequest::new(key(unicode_key)), token())).unwrap();
     assert_eq!(meta.key.as_str(), unicode_key);
 
-    // long keys are not silently truncated; the provider decides its own limit
-    let long_key = format!("dir/{}", "x".repeat(2_000));
-    let long_store = wrapped(&fake, "m/");
-    let outcome = block_on(long_store.put(put(&long_key), token())).unwrap();
-    assert_eq!(outcome.key.as_str(), long_key);
-    let physical = format!("m/{long_key}");
-    assert_eq!(physical.len(), 2_000 + 4 + 2);
-    assert!(fake.raw_keys().contains(&physical));
-
     // invalid prefixes fail typed on use, never panic and never mangle a key
     for bad in ["/abs/", "bad\\prefix/", "a//b/"] {
         let store = wrapped(&fake, bad);
@@ -1311,6 +1302,119 @@ fn unicode_long_keys_and_invalid_prefixes_are_handled_without_truncation() {
             "prefix {bad:?} should be refused, got {error:?}"
         );
     }
+}
+
+/// S3 caps an object key at 1024 UTF-8 bytes. `prefix + key` over the limit is
+/// refused as a typed `InvalidRequest` before the adapter is called, for every
+/// key-taking method; exactly 1024 bytes goes through.
+#[test]
+fn keys_over_the_s3_1024_byte_limit_are_refused_before_the_adapter() {
+    let fake = Fake::new("data/m0/");
+    let store = wrapped(&fake, "data/m0/");
+    let room = 1024 - "data/m0/".len();
+
+    let at_limit = "x".repeat(room);
+    let outcome = block_on(store.put(put(&at_limit), token())).unwrap();
+    assert_eq!(outcome.key.as_str(), at_limit);
+    assert!(fake.raw_keys().contains(&format!("data/m0/{at_limit}")));
+
+    let over_limit = "x".repeat(room + 1);
+    let events_before = fake.events().len();
+    let error = block_on(store.put(put(&over_limit), token())).unwrap_err();
+    assert!(
+        matches!(error, StorageError::InvalidRequest(_)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("1024"), "{error}");
+    assert_eq!(
+        fake.events().len(),
+        events_before,
+        "an oversized key never reaches the adapter"
+    );
+
+    // a pass-through store has the same ceiling
+    let pass = wrapped(&fake, "");
+    let ok_key = "y".repeat(1024);
+    block_on(pass.put(put(&ok_key), token())).unwrap();
+    let too_big = "y".repeat(1025);
+    let events_before = fake.events().len();
+    let refused = [
+        block_on(store.get_range(
+            GetRangeRequest::new(key_of(&over_limit), ByteRange::open_ended(0)),
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(store.head(HeadRequest::new(key_of(&over_limit)), token())).unwrap_err(),
+        block_on(store.delete(
+            DeleteRequest {
+                key: key_of(&over_limit),
+                condition: ReadCondition::unconditional(),
+            },
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(store.copy(
+            CopyRequest {
+                source: key_of(&over_limit),
+                destination: key("dst"),
+                source_condition: ReadCondition::unconditional(),
+                condition: WriteCondition::CreateNew,
+            },
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(store.copy(
+            CopyRequest {
+                source: key("src"),
+                destination: key_of(&over_limit),
+                source_condition: ReadCondition::unconditional(),
+                condition: WriteCondition::CreateNew,
+            },
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(store.create_multipart(CreateMultipartRequest::new(key_of(&over_limit)), token()))
+            .unwrap_err(),
+        block_on(pass.put(put(&too_big), token())).unwrap_err(),
+        block_on(pass.head(HeadRequest::new(key_of(&too_big)), token())).unwrap_err(),
+        block_on(pass.get_range(
+            GetRangeRequest::new(key_of(&too_big), ByteRange::open_ended(0)),
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(pass.create_multipart(CreateMultipartRequest::new(key_of(&too_big)), token()))
+            .unwrap_err(),
+        block_on(store.list_page(ListRequest::new(format!("x{}", "x".repeat(room))), token()))
+            .unwrap_err(),
+        block_on(pass.list_page(ListRequest::new(too_big.clone()), token())).unwrap_err(),
+        block_on(pass.list_uploads(
+            ListUploadsRequest {
+                prefix: Some(too_big.clone()),
+                ..ListUploadsRequest::default()
+            },
+            token(),
+        ))
+        .unwrap_err(),
+        block_on(pass.list_uploads(
+            ListUploadsRequest {
+                key_marker: Some(too_big.clone()),
+                ..ListUploadsRequest::default()
+            },
+            token(),
+        ))
+        .unwrap_err(),
+    ];
+    for error in refused {
+        assert!(
+            matches!(error, StorageError::InvalidRequest(_)),
+            "expected InvalidRequest, got {error:?}"
+        );
+    }
+    assert_eq!(
+        fake.events().len(),
+        events_before,
+        "no oversized request reached the adapter"
+    );
 }
 
 trait WithCondition {
