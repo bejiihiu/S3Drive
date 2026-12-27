@@ -96,7 +96,7 @@ fn decode_reports_bad_checksum_algorithm_typed() {
 #[test]
 fn decode_reports_duplicate_ids_typed() {
     let manifest = sample_manifest();
-    let duplicate = manifest.chunks[0].id;
+    let duplicate = manifest.chunks[0].id.clone();
     let source = manifest_value(&manifest);
     let Value::Array(items) = field(&source, "chunks") else {
         panic!("chunks array");
@@ -108,7 +108,7 @@ fn decode_reports_duplicate_ids_typed() {
     })
     .unwrap_err();
     assert!(
-        matches!(error, ManifestError::DuplicateChunk(found) if found == duplicate),
+        matches!(&error, ManifestError::DuplicateChunk(found) if found == &duplicate),
         "{error:?}"
     );
 }

@@ -226,6 +226,7 @@ fn concurrent_inserts_and_lookups_stay_within_the_budget() {
     let mut handles = Vec::new();
     for thread in 0_u8..4 {
         let cache = Arc::clone(&cache);
+        let chunk = chunk.clone();
         handles.push(std::thread::spawn(move || {
             for slot in 0..16_usize {
                 let data = block(thread.wrapping_add(slot as u8), 256);

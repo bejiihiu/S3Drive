@@ -143,7 +143,7 @@ fn dedup_probe_decides_reuse_collision_or_pending_miss() {
     )
     .unwrap_err();
     assert!(
-        matches!(error, ChunkError::DedupCollision(id) if id == candidate),
+        matches!(&error, ChunkError::DedupCollision(id) if id == &candidate),
         "{error:?}"
     );
 
@@ -158,7 +158,7 @@ fn dedup_probe_decides_reuse_collision_or_pending_miss() {
     )
     .unwrap_err();
     assert!(
-        matches!(error, ChunkError::DedupCollision(id) if id == candidate),
+        matches!(&error, ChunkError::DedupCollision(id) if id == &candidate),
         "{error:?}"
     );
 
@@ -228,7 +228,7 @@ fn repeated_content_is_refused_when_dedup_would_repeat_the_id() {
     .unwrap_err();
     let expected = ChunkId::content_keyed(&key, &a);
     assert!(
-        matches!(error, ChunkError::DuplicateChunk(id) if id == expected),
+        matches!(&error, ChunkError::DuplicateChunk(id) if id == &expected),
         "{error:?}"
     );
 }

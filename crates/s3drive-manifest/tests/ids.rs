@@ -72,7 +72,10 @@ fn random_chunk_ids_are_unique_and_well_formed() {
     for _ in 0..64 {
         let id = ChunkId::random().unwrap();
         assert_ne!(id.to_hex(), "0".repeat(64));
-        assert!(seen.insert(id), "the random source repeated a chunk id");
+        assert!(
+            seen.insert(id.clone()),
+            "the random source repeated a chunk id"
+        );
         assert_eq!(ChunkId::parse(&id.to_hex()).unwrap(), id);
     }
 }

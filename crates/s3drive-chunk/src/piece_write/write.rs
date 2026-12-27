@@ -350,9 +350,9 @@ impl PieceWriter {
         encoding: ChunkEncoding,
         copies: u8,
     ) -> Result<Option<Existing>, PieceWriteError> {
-        let cat_id = catalog::catalog_chunk_id(manifest_id)?;
+        let cat_id = manifest_id.clone();
         let checksum = catalog::catalog_checksum(&digests.checksum_wire);
-        let cat_encoding = catalog::catalog_encoding(encoding);
+        let cat_encoding = encoding;
         catalog::with_read(&self.catalog, |conn| {
             catalog::classify(conn, &cat_id, size, &checksum, cat_encoding, copies)
         })
@@ -440,7 +440,7 @@ impl PieceWriter {
         let expected_pieces = usize::from(protection_pieces(protection));
         if pieces.len() != expected_pieces {
             return Err(PieceWriteError::ChunkCorrupt {
-                chunk_id: write.chunk_id,
+                chunk_id: write.chunk_id.clone(),
                 reason: format!(
                     "ready chunk holds {} piece(s), {expected_pieces} expected",
                     pieces.len()
@@ -451,7 +451,7 @@ impl PieceWriter {
         for piece in pieces {
             let member = MemberId::new(piece.member_id.clone()).map_err(|_| {
                 PieceWriteError::ChunkCorrupt {
-                    chunk_id: write.chunk_id,
+                    chunk_id: write.chunk_id.clone(),
                     reason: format!("piece names an unusable member id {:?}", piece.member_id),
                 }
             })?;
@@ -476,7 +476,7 @@ impl PieceWriter {
             });
         }
         Ok(WrittenChunk {
-            chunk_id: write.chunk_id,
+            chunk_id: write.chunk_id.clone(),
             size: row.size,
             checksum: digests.checksum_wire.clone(),
             blocks_digest: digests.blocks_digest,

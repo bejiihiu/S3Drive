@@ -217,7 +217,7 @@ pub(super) fn place_pieces(
         let decision = placement.choose_piece(&request, &candidates.candidates)?;
         let Some(entry) = candidates.entries.get(&decision.member) else {
             return Err(PieceWriteError::UnexpectedMember {
-                chunk_id: chunk.chunk_id,
+                chunk_id: chunk.chunk_id.clone(),
                 piece_index,
                 member: decision.member.as_str().to_owned(),
             });
@@ -225,14 +225,14 @@ pub(super) fn place_pieces(
         let domain = entry.domain.clone();
         if excluded.iter().any(|taken| taken.same_domain(&domain)) {
             return Err(PieceWriteError::DomainExcluded {
-                chunk_id: chunk.chunk_id,
+                chunk_id: chunk.chunk_id.clone(),
                 piece_index,
                 domain: domain.key(),
             });
         }
         if !domains.insert(domain.clone()) {
             return Err(PieceWriteError::DuplicateDomain {
-                chunk_id: chunk.chunk_id,
+                chunk_id: chunk.chunk_id.clone(),
                 piece_index,
                 domain: domain.key(),
             });
@@ -272,7 +272,7 @@ pub(super) fn place_pieces(
             let checksum = piece_checksum(&bytes)?;
             let digest = shard_digest(&bytes);
             pieces.push(finish_piece(
-                chunk.chunk_id,
+                chunk.chunk_id.clone(),
                 pool.id.as_str(),
                 piece_index,
                 role,
@@ -289,7 +289,7 @@ pub(super) fn place_pieces(
         let bytes = Bytes::copy_from_slice(chunk.content);
         for (piece_index, role, shard, member, spec, physical_key) in placed {
             pieces.push(finish_piece(
-                chunk.chunk_id,
+                chunk.chunk_id.clone(),
                 pool.id.as_str(),
                 piece_index,
                 role,

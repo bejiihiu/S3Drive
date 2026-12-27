@@ -12,10 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rusqlite::params;
 use s3drive_catalog::pool::gc::delete_swept_chunk;
 use s3drive_catalog::pool::ledger::release_for_chunk;
-use s3drive_catalog::pool::{
-    Checksum as CatalogChecksum, ChunkEncoding as CatalogEncoding, ChunkId as CatalogChunkId,
-    PoolCatalog, chunk_get, pieces_of_chunk,
-};
+use s3drive_catalog::pool::{Checksum as CatalogChecksum, PoolCatalog, chunk_get, pieces_of_chunk};
 use s3drive_core::Etag;
 use s3drive_manifest::{ChunkEncoding, ChunkId, Digest32, FileRef};
 use s3drive_transaction::commit::txn_chunks;
@@ -54,19 +51,6 @@ pub(crate) fn catalog_checksum(digest: &Digest32) -> Result<String, ChunkError> 
     Ok(CatalogChecksum::from_core(&wire).to_string())
 }
 
-/// The catalog spelling of a chunk encoding (`raw` / `ec-4-2`).
-pub(crate) fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
-    match encoding {
-        ChunkEncoding::Raw => CatalogEncoding::Raw,
-        ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
-    }
-}
-
-/// The catalog's closed chunk id for a manifest chunk id.
-pub(crate) fn catalog_chunk_id(id: &ChunkId) -> Result<CatalogChunkId, ChunkError> {
-    Ok(CatalogChunkId::parse(&id.to_hex())?)
-}
-
 /// Insert every planned chunk row of a transaction in one catalog transaction.
 pub(crate) fn insert_txn_chunks(
     store: &ChunkStore,
@@ -90,7 +74,7 @@ pub(crate) fn insert_txn_chunks(
                 row.chunk_id.to_hex(),
                 size,
                 catalog_checksum(row.checksum)?,
-                catalog_encoding(row.encoding).as_str(),
+                row.encoding.as_str(),
                 i64::from(row.copies),
                 if row.reused { "reused" } else { "planned" },
             ))
@@ -285,7 +269,7 @@ pub(crate) fn read_pieces_for_index(
     chunk_id: &ChunkId,
     piece_index: u8,
 ) -> Result<Vec<s3drive_catalog::pool::PieceRow>, ChunkError> {
-    let cat_id = catalog_chunk_id(chunk_id)?;
+    let cat_id = chunk_id.clone();
     let guard = catalog.lock().unwrap_or_else(PoisonError::into_inner);
     let rows = guard
         .read_with(|conn| pieces_of_chunk(conn, &cat_id))

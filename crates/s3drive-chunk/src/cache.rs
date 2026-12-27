@@ -1,6 +1,6 @@
 //! Bounded in-process cache of verified chunk blocks.
 //!
-//! Design §5.2 calls this the `ChunkBlockCache`: one 1 MiB block of a chunk,
+//! The `ChunkBlockCache`: one 1 MiB block of a chunk,
 //! keyed by `(ChunkId, block_index)`. A chunk id is immutable content identity
 //! (copy-on-write always writes a new id), so a cached block never needs
 //! invalidation — a hit is the same bytes the chunk digest promised.
@@ -58,7 +58,7 @@ pub struct BlockCache {
     inner: Mutex<Inner>,
 }
 
-/// The name design §5.2 uses for this cache; same type.
+/// The cache's long-standing name; same type as [`BlockCache`].
 pub type ChunkBlockCache = BlockCache;
 
 /// One key is one block of one immutable chunk.
@@ -110,7 +110,7 @@ impl BlockCache {
             return None;
         }
         let mut inner = lock(&self.inner);
-        let key = (*chunk, block_index);
+        let key = (chunk.clone(), block_index);
         if !inner.entries.contains_key(&key) {
             inner.misses += 1;
             drop(inner);
@@ -159,14 +159,14 @@ impl BlockCache {
         }
 
         let mut inner = lock(&self.inner);
-        let key = (*chunk, block_index);
+        let key = (chunk.clone(), block_index);
         if let Some(old) = inner.entries.remove(&key) {
             inner.bytes = inner.bytes.saturating_sub(old.data.len());
         }
         inner.tick = inner.tick.wrapping_add(1);
         let tick = inner.tick;
         inner.bytes += data.len();
-        inner.entries.insert(key, Entry { data, tick });
+        inner.entries.insert(key.clone(), Entry { data, tick });
         inner.order.push_back((key, tick));
         evict(&mut inner, self.capacity_bytes);
         Ok(true)

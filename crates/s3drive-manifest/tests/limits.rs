@@ -592,8 +592,8 @@ fn size_chunk_and_anchor_rules_are_enforced() {
     ));
 
     let mut duplicate = sample_manifest();
-    duplicate.chunks[1].id = duplicate.chunks[0].id;
-    let dup_id = duplicate.chunks[0].id;
+    duplicate.chunks[1].id = duplicate.chunks[0].id.clone();
+    let dup_id = duplicate.chunks[0].id.clone();
     assert!(matches!(
         duplicate.validate().unwrap_err(),
         ManifestError::DuplicateChunk(id) if id == dup_id

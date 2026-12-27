@@ -87,6 +87,16 @@ impl ChunkEncoding {
             ChunkEncoding::Ec42 => "ec-4-2",
         }
     }
+
+    /// Parse the catalog spelling (`raw` or `ec-4-2`) back into a value.
+    #[must_use]
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "raw" => Some(Self::Raw),
+            "ec-4-2" => Some(Self::Ec42),
+            _ => None,
+        }
+    }
 }
 
 /// Durability mode of a pool or a rule. One vocabulary, re-exported by the
@@ -139,6 +149,18 @@ impl Protection {
     /// Whether the pieces are EC shards rather than whole raw chunks.
     pub const fn is_ec(self) -> bool {
         matches!(self, Protection::Ec42)
+    }
+
+    /// Parse the catalog spelling (`single`, `mirror-2` or `ec-4-2`) back into
+    /// a value.
+    #[must_use]
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "single" => Some(Self::Single),
+            "mirror-2" => Some(Self::Mirror2),
+            "ec-4-2" => Some(Self::Ec42),
+            _ => None,
+        }
     }
 }
 
@@ -441,8 +463,8 @@ impl Manifest {
                     ),
                 });
             }
-            if !seen.insert(chunk.id) {
-                return Err(ManifestError::DuplicateChunk(chunk.id));
+            if !seen.insert(chunk.id.clone()) {
+                return Err(ManifestError::DuplicateChunk(chunk.id.clone()));
             }
             total = total
                 .checked_add(actual)

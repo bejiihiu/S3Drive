@@ -1,6 +1,6 @@
 //! Migrating one live v2 object into a chunked generation in the v3 catalog.
 //!
-//! The shape is the normal write path, in one file (design §4.7 step 3):
+//! The shape is the normal write path, in one file:
 //! read the whole old object from the best v2 copy, split it by the chunk
 //! policy, plan the generation, open a `put` transaction on both planes,
 //! write every chunk through [`PieceWriter`] (placement, admission, reserve,
@@ -254,7 +254,7 @@ pub(super) async fn migrate_one(
                 abort_file_txn(&shared, ctx, &start.id, Some(&(record, etag))).await;
                 return Err("cancelled".to_owned());
             }
-            let mut write = ChunkWrite::new(planned_chunk.id, slice, protection);
+            let mut write = ChunkWrite::new(planned_chunk.id.clone(), slice, protection);
             if let Some(path) = logical_path.as_deref() {
                 write = write.with_path(path);
             }

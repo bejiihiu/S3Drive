@@ -23,6 +23,10 @@ rusqlite = { workspace = true }
 # than keeping a second copy of the same sum
 s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-core = { path = "../s3drive-core" }
+# the one chunk vocabulary: ChunkId, FileRef, ChunkEncoding and Protection are
+# defined in the manifest format and re-exported here, so catalog rows and
+# manifests can never drift apart in spelling
+s3drive-manifest = { path = "../s3drive-manifest" }
 s3drive-metadata = { path = "../s3drive-metadata" }
 s3drive-namespace = { path = "../s3drive-namespace" }
 # the pool's own description of a member: the member table is written from it, so the
