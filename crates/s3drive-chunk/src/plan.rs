@@ -6,7 +6,7 @@
 //! transaction layer (T24) turns the plan into `chunks` rows, uploads the
 //! `New` chunks and records `reused` ones without writing bytes.
 //!
-//! Rules (design §5.3.2, §5.3.3, §5.7):
+//! Rules:
 //!
 //! - a chunk equal to the base chunk at the same index in `(size, checksum,
 //!   encoding)` is **reused** (its id is the base chunk's id, nothing to
@@ -17,7 +17,7 @@
 //!   `ChunkId::content_keyed(key, content)` where the key comes from the pool
 //!   chain key;
 //! - when pool dedup is on, the optional [`DedupProbe`] models the catalog
-//!   lookahead from design §5.7: a ready chunk with the same `(size,
+//!   lookahead: a ready chunk with the same `(size,
 //!   checksum)` is a reuse hit, a ready chunk with different bytes is
 //!   [`ChunkError::DedupCollision`], a pending (`ready = 0`) row is a dedup
 //!   miss and the chunk falls back to a random id;
@@ -159,7 +159,7 @@ impl PlannedChunk {
     pub fn manifest_chunk(&self) -> ManifestChunk {
         ManifestChunk {
             index: self.index,
-            id: self.id,
+            id: self.id.clone(),
             size: self.size,
             checksum: self.checksum,
             encoding: self.encoding,
@@ -366,7 +366,7 @@ pub fn plan_generation(
                 });
             }
             (
-                reused_chunk.id,
+                reused_chunk.id.clone(),
                 ChunkDisposition::ReusedBase {
                     generation: parent_generation.unwrap_or(0),
                 },
@@ -396,7 +396,7 @@ pub fn plan_generation(
             (ChunkId::random()?, ChunkDisposition::New)
         };
 
-        if !seen_ids.insert(id) {
+        if !seen_ids.insert(id.clone()) {
             return Err(ChunkError::DuplicateChunk(id));
         }
         total_size = total_size

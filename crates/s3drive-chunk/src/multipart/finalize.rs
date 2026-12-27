@@ -1,4 +1,4 @@
-//! Finalizing the contiguous part prefix into chunks (design §5.3.4).
+//! Finalizing the contiguous part prefix into chunks.
 //!
 //! Parts are written to the spool and recorded in `chunk_upload_parts`. The
 //! contiguous prefix (1, 2, 3, ... without gaps) is folded into the tail file
@@ -29,10 +29,9 @@ use crate::piece_write::ChunkWrite;
 use crate::plan::{DedupProbe, ExistingChunk};
 use crate::spool::SpoolState;
 use crate::store::convert;
-use crate::store::txns;
 
 use super::super::ChunkStore;
-use super::{catalog_error, manifest_protection, txn_for_upload, upload_error};
+use super::{catalog_error, txn_for_upload, upload_error};
 
 /// Number of raw copies a protection expects in `chunk_txn_chunks`.
 pub(crate) fn copies_of(protection: Protection) -> u8 {
@@ -168,7 +167,7 @@ async fn emit_chunk(
         ));
     }
     let index = state.chunks_finalized;
-    let protection = manifest_protection(row.protection);
+    let protection = row.protection;
     let encoding = match protection {
         Protection::Ec42 => ChunkEncoding::Ec42,
         Protection::Single | Protection::Mirror2 => ChunkEncoding::Raw,
@@ -178,7 +177,7 @@ async fn emit_chunk(
     let choice = choose_chunk(store, row, index, content, &digests, encoding, copies, base)?;
     let now_ms = convert::now_ms();
     if choice.is_new {
-        let mut write = ChunkWrite::new(choice.id, content, protection);
+        let mut write = ChunkWrite::new(choice.id.clone(), content, protection);
         let logical_path = ObjectKey::new(row.file_key.clone())
             .ok()
             .and_then(|key| store.paths.as_ref().and_then(|paths| paths.path_of(&key)));
@@ -200,8 +199,8 @@ async fn emit_chunk(
     let wire = checksum_wire(&digests.checksum).map_err(convert::storage_error)?;
     let cat_checksum = CatalogChecksum::from_core(&wire);
     let checksum_text = cat_checksum.to_string();
-    let cat_id = txns::catalog_chunk_id(&choice.id).map_err(convert::storage_error)?;
-    let cat_encoding = txns::catalog_encoding(encoding);
+    let cat_id = choice.id.clone();
+    let cat_encoding = encoding;
     let upload_id = row.upload_id.clone();
     let txn_chunk_state = if choice.is_new { "uploaded" } else { "reused" };
     let size = u64::from(digests.size);
@@ -306,7 +305,7 @@ fn choose_chunk(
         ensure_not_duplicate(store, row, &reusable.id)?;
         ensure_reusable_ready(store, &reusable.id, digests, encoding, copies)?;
         return Ok(ChunkChoice {
-            id: reusable.id,
+            id: reusable.id.clone(),
             is_new: false,
         });
     }
@@ -372,7 +371,9 @@ fn ensure_not_duplicate(
         )
         .map_err(catalog_error)?;
     if exists {
-        return Err(convert::storage_error(ChunkError::DuplicateChunk(*id)));
+        return Err(convert::storage_error(ChunkError::DuplicateChunk(
+            id.clone(),
+        )));
     }
     Ok(())
 }
@@ -387,7 +388,7 @@ fn ensure_reusable_ready(
     encoding: ChunkEncoding,
     copies: u8,
 ) -> Result<(), StorageError> {
-    let cat_id = txns::catalog_chunk_id(id).map_err(convert::storage_error)?;
+    let cat_id = id.clone();
     let row = store
         .catalog_read(|conn| chunk_get(conn, &cat_id))
         .map_err(catalog_error)?;
@@ -400,14 +401,16 @@ fn ensure_reusable_ready(
     };
     let same = chunk.ready
         && chunk.size == u64::from(digests.size)
-        && chunk.encoding == txns::catalog_encoding(encoding)
+        && chunk.encoding == encoding
         && chunk.copies == copies
         && chunk.checksum.to_core().ok()
             == Some(
                 crate::digests::checksum_wire(&digests.checksum).map_err(convert::storage_error)?,
             );
     if !same {
-        return Err(convert::storage_error(ChunkError::DedupCollision(*id)));
+        return Err(convert::storage_error(ChunkError::DedupCollision(
+            id.clone(),
+        )));
     }
     Ok(())
 }

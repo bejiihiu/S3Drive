@@ -1,8 +1,11 @@
-//! The spellings the chunk catalog owns: closed ids, the 64-hex rule and the
-//! enums every schema v3 `CHECK` column is written in.
+//! The spellings the chunk catalog owns: the 64-hex rule, the chunk key/enum
+//! spellings and the validation every schema v3 `CHECK` column is written in.
 //!
-//! Key, member-id and checksum validation lives in `primitives` and is
-//! re-exported here, so chunk code has a single import path.
+//! The vocabulary itself — [`ChunkEncoding`], [`Protection`], [`ChunkId`] and
+//! [`FileRef`] — is defined once in `s3drive-manifest` and re-exported here, so
+//! chunk code has a single import path and one spelling across catalog rows and
+//! manifests. Key, member-id and checksum validation lives in `primitives` and
+//! is re-exported here too.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,36 +69,7 @@ pub use ids::*;
 pub use primitives::*;
 pub use provenance::*;
 
-/// How a chunk's bytes are stored: one raw object per piece, or the six shards
-/// of a systematic Reed-Solomon 4+2 encode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ChunkEncoding {
-    /// Raw chunk bytes, one piece (`single`) or two (`mirror-2`).
-    #[serde(rename = "raw")]
-    Raw,
-    /// Six EC shards over four data and two parity shards.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl ChunkEncoding {
-    /// The spelling stored in `chunks.encoding` and `chunk_refs.encoding`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::Ec42 => "ec-4-2",
-        }
-    }
-
-    pub(crate) fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "raw" => Some(Self::Raw),
-            "ec-4-2" => Some(Self::Ec42),
-            _ => None,
-        }
-    }
-}
+pub use s3drive_manifest::{ChunkEncoding, Protection};
 
 /// What one piece of a chunk is: the first raw copy, a mirror replica, or an EC
 /// shard.
@@ -422,42 +396,6 @@ impl TxnChunkState {
             "uploaded" => Some(Self::Uploaded),
             "verified" => Some(Self::Verified),
             "reused" => Some(Self::Reused),
-            _ => None,
-        }
-    }
-}
-
-/// Durability of a file's chunks: how many pieces each chunk is stored as and
-/// where they may land.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Protection {
-    /// One raw piece per chunk.
-    #[serde(rename = "single")]
-    Single,
-    /// Two raw pieces (`primary` + `replica`) in distinct failure domains.
-    #[serde(rename = "mirror-2")]
-    Mirror2,
-    /// Six systematic Reed-Solomon shards in six distinct failure domains.
-    #[serde(rename = "ec-4-2")]
-    Ec42,
-}
-
-impl Protection {
-    /// The spelling stored in `chunk_uploads.protection`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Single => "single",
-            Self::Mirror2 => "mirror-2",
-            Self::Ec42 => "ec-4-2",
-        }
-    }
-
-    pub(crate) fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "single" => Some(Self::Single),
-            "mirror-2" => Some(Self::Mirror2),
-            "ec-4-2" => Some(Self::Ec42),
             _ => None,
         }
     }

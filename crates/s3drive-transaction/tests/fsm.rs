@@ -604,17 +604,18 @@ fn the_four_piece_ops_validate_with_the_fields_they_need() {
     let cid = chunk_id();
     let sum = checksum(3);
 
-    let write = PieceIntent::write(cid, 0, 100, sum, "gcs", physical('r', CHUNK));
+    let write = PieceIntent::write(cid.clone(), 0, 100, sum, "gcs", physical('r', CHUNK));
     write.validate().unwrap();
 
-    let repair = PieceIntent::repair(cid, 2, 100, sum, "gcs", physical('e', CHUNK));
+    let repair = PieceIntent::repair(cid.clone(), 2, 100, sum, "gcs", physical('e', CHUNK));
     repair.validate().unwrap();
     let repair_with_src = repair
         .clone()
         .with_source(PieceEndpoint::destination("aws", physical('e', CHUNK)));
     repair_with_src.validate().unwrap();
 
-    let moved = PieceIntent::move_piece(cid, 0, 100, sum, src(), "gcs", physical('r', CHUNK));
+    let moved =
+        PieceIntent::move_piece(cid.clone(), 0, 100, sum, src(), "gcs", physical('r', CHUNK));
     moved.validate().unwrap();
 
     let deleted = PieceIntent::delete(cid, 1, 100, sum, src());
@@ -737,17 +738,18 @@ fn the_four_piece_ops_validate_with_the_fields_they_need() {
 fn piece_intent_conditions_and_catalog_conversion() {
     let cid = chunk_id();
     let sum = checksum(4);
-    let write = PieceIntent::write(cid, 0, 100, sum, "gcs", physical('r', CHUNK));
+    let write = PieceIntent::write(cid.clone(), 0, 100, sum, "gcs", physical('r', CHUNK));
     assert_eq!(write.write_condition(), Some(WriteCondition::CreateNew));
     assert!(write.delete_condition().unwrap().is_none());
     assert!(!write.touches_source());
     assert!(write.writes_destination());
 
-    let repair = PieceIntent::repair(cid, 3, 100, sum, "gcs", physical('e', CHUNK));
+    let repair = PieceIntent::repair(cid.clone(), 3, 100, sum, "gcs", physical('e', CHUNK));
     assert_eq!(repair.write_condition(), Some(WriteCondition::CreateNew));
     assert!(repair.delete_condition().unwrap().is_none());
 
-    let moved = PieceIntent::move_piece(cid, 0, 100, sum, src(), "gcs", physical('r', CHUNK));
+    let moved =
+        PieceIntent::move_piece(cid.clone(), 0, 100, sum, src(), "gcs", physical('r', CHUNK));
     assert!(moved.write_condition().is_none());
     assert!(moved.touches_source() && moved.writes_destination());
     let condition = moved.delete_condition().unwrap().unwrap();

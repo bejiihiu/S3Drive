@@ -243,7 +243,7 @@ impl TxnChunk {
     fn from_manifest_chunk(chunk: &ManifestChunk, copies: u8, state: TxnChunkState) -> Self {
         Self {
             chunk_index: chunk.index,
-            chunk_id: chunk.id,
+            chunk_id: chunk.id.clone(),
             size: u64::from(chunk.size),
             checksum: chunk.checksum,
             encoding: chunk.encoding,

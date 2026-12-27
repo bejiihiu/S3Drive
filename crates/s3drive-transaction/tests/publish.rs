@@ -938,7 +938,7 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
         block_size: BLOCK_SIZE,
         chunks: vec![ManifestChunk {
             index: 0,
-            id: chunk_id,
+            id: chunk_id.clone(),
             size: content.len() as u32,
             checksum,
             encoding: ChunkEncoding::Raw,
@@ -992,7 +992,7 @@ async fn catalog_commit_and_txn_complete_are_one_transaction() {
         block_size: BLOCK_SIZE,
         chunks: vec![ManifestChunk {
             index: 0,
-            id: chunk_id,
+            id: chunk_id.clone(),
             size: content.len() as u32,
             checksum,
             encoding: ChunkEncoding::Raw,
@@ -1078,7 +1078,7 @@ async fn publish_refuses_missing_unready_or_mismatched_chunks_before_the_head() 
         block_size: BLOCK_SIZE,
         chunks: vec![ManifestChunk {
             index: 0,
-            id: chunk_id,
+            id: chunk_id.clone(),
             size: content.len() as u32,
             checksum,
             encoding: ChunkEncoding::Raw,

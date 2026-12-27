@@ -1,4 +1,4 @@
-//! `put`: write a whole object as a new manifest generation (design §5.3.2).
+//! `put`: write a whole object as a new manifest generation.
 //!
 //! 1. check the write condition against the current file row;
 //! 2. plan chunks against the base manifest (CoW reuse, dedup ids);
@@ -322,7 +322,7 @@ pub(super) async fn put(
             continue;
         }
         let content = new_chunks[position].content;
-        let mut write = ChunkWrite::new(planned.id, content, protection);
+        let mut write = ChunkWrite::new(planned.id.clone(), content, protection);
         if let Some(path) = logical_path.as_deref() {
             write = write.with_path(path);
         }

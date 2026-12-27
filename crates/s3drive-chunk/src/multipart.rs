@@ -1,5 +1,5 @@
 //! Multipart on the seam: the six `ObjectStore` lifecycle methods backed by
-//! the chunk engine (design §5.3.4, §5.14).
+//! the chunk engine.
 //!
 //! An upload is a `chunk_uploads` row (`upload_id = "chk1:<uuid v7>"`) plus a
 //! `chunk_transactions` row of kind `multipart`, opened together at
@@ -46,11 +46,8 @@ pub(crate) use listing::{list_parts, list_uploads};
 pub(crate) use part::upload_part;
 
 use s3drive_catalog::pool::uploads::{UploadError, upload_get};
-use s3drive_catalog::pool::{
-    CatalogError, ChunkUploadRow, Protection as CatalogProtection, validate_file_key,
-};
+use s3drive_catalog::pool::{CatalogError, ChunkUploadRow, validate_file_key};
 use s3drive_core::{Etag, ObjectKey};
-use s3drive_manifest::Protection;
 use s3drive_storage::StorageError;
 use tokio_util::sync::CancellationToken;
 
@@ -62,24 +59,6 @@ use super::store::convert;
 /// this, but a hostile caller must not be able to ask for an unbounded spool
 /// file.
 pub(crate) const MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
-/// Manifest protection for a catalog upload row's protection.
-pub(crate) fn manifest_protection(protection: CatalogProtection) -> Protection {
-    match protection {
-        CatalogProtection::Single => Protection::Single,
-        CatalogProtection::Mirror2 => Protection::Mirror2,
-        CatalogProtection::Ec42 => Protection::Ec42,
-    }
-}
-
-/// Catalog role of a manifest protection.
-pub(crate) fn catalog_protection(protection: Protection) -> CatalogProtection {
-    match protection {
-        Protection::Single => CatalogProtection::Single,
-        Protection::Mirror2 => CatalogProtection::Mirror2,
-        Protection::Ec42 => CatalogProtection::Ec42,
-    }
-}
 
 /// Refuse an upload id that is not the canonical `chk1:<uuid v7>` spelling.
 pub(crate) fn validate_upload_id(upload_id: &str) -> Result<(), StorageError> {

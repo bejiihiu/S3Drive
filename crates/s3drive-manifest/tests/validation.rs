@@ -71,7 +71,7 @@ fn chunk_encoding_tags_roundtrip() {
 fn chunk_id_type_is_private_and_roundtrips_through_manifest() {
     let id = ChunkId::parse(&"ab".repeat(32)).unwrap();
     let mut manifest = single_short_manifest();
-    manifest.chunks[0].id = id;
+    manifest.chunks[0].id = id.clone();
     let decoded = Manifest::decode(&manifest.encode(1 << 20).unwrap(), 1 << 20).unwrap();
     assert_eq!(decoded.chunks[0].id, id);
 }
@@ -327,11 +327,11 @@ fn generation_must_start_at_one_and_parent_must_be_older() {
 #[test]
 fn duplicate_chunk_ids_are_refused() {
     let mut manifest = sample_manifest();
-    manifest.chunks[1].id = manifest.chunks[0].id;
-    let id = manifest.chunks[0].id;
+    manifest.chunks[1].id = manifest.chunks[0].id.clone();
+    let id = manifest.chunks[0].id.clone();
     let error = manifest.validate().unwrap_err();
     assert!(
-        matches!(error, ManifestError::DuplicateChunk(found) if found == id),
+        matches!(&error, ManifestError::DuplicateChunk(found) if found == &id),
         "{error:?}"
     );
 }

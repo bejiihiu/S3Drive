@@ -1,5 +1,5 @@
 //! `copy`: clone the source generation's manifest references into a new
-//! destination generation without moving bytes (design §5.2 step 8).
+//! destination generation without moving bytes.
 //!
 //! The source's current manifest is fetched from the control plane (metadata
 //! only, sha-verified), re-addressed to the destination `file_ref` and next
@@ -143,7 +143,7 @@ pub(super) async fn copy(
     }
     let mut facts: Vec<RefFacts> = Vec::with_capacity(manifest.chunks.len());
     for chunk in &manifest.chunks {
-        let cat_id = txns::catalog_chunk_id(&chunk.id).map_err(convert::storage_error)?;
+        let cat_id = chunk.id.clone();
         let (copies, ready) = store
             .catalog_read(|conn| -> Result<(u8, bool), ChunkError> {
                 let row = chunk_get(conn, &cat_id)?.ok_or_else(|| ChunkError::Integrity {
@@ -163,7 +163,7 @@ pub(super) async fn copy(
         }
         facts.push(RefFacts {
             index: chunk.index,
-            id: chunk.id,
+            id: chunk.id.clone(),
             size: u64::from(chunk.size),
             checksum: chunk.checksum,
             encoding: chunk.encoding,

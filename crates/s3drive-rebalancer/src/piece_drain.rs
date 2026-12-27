@@ -17,7 +17,9 @@ pub use plan::plan_drain;
 use std::collections::{BTreeMap, BTreeSet};
 
 use s3drive_catalog::pool::journal;
-use s3drive_catalog::pool::{ChunkId, ChunkRow, PieceIntentRow, chunk_get, pieces_of_chunk};
+use s3drive_catalog::pool::{
+    CatalogError, ChunkId, ChunkRow, PieceIntentRow, chunk_get, pieces_of_chunk, shown,
+};
 use s3drive_pool::{MemberId, MemberLifecycle};
 use tokio_util::sync::CancellationToken;
 
@@ -139,7 +141,12 @@ async fn load_member_scan(ctx: &MoveCtx, member: &MemberId) -> Result<DrainLoad,
             let mut rows = statement.query(rusqlite::params![member_text])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(0)?;
-                ids.push(ChunkId::parse(&raw)?);
+                let id = ChunkId::parse(&raw).map_err(|_| CatalogError::InvalidKey {
+                    field: "chunk id",
+                    value: shown(&raw),
+                    reason: "it must be 64 lowercase hex characters",
+                })?;
+                ids.push(id);
             }
             let mut chunks = Vec::new();
             let mut pieces = Vec::new();

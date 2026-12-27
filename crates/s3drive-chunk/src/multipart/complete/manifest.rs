@@ -1,13 +1,11 @@
 //! Part-list validation, the optional composite checksum, the PREPARE head
 //! check and the manifest builder used by `complete_multipart`.
 
-use s3drive_catalog::pool::{
-    ChunkEncoding as CatalogEncoding, ChunkUploadRow, UploadChunkRow, UploadPartRow, chunk_get,
-};
+use s3drive_catalog::pool::{ChunkUploadRow, UploadChunkRow, UploadPartRow, chunk_get};
 use s3drive_core::{Checksum, ChecksumAlgorithm, CompletedPart, Etag};
 use s3drive_manifest::{
-    BLOCK_SIZE, ChunkEncoding, ChunkId, FileRef, HeadRecord, MANIFEST_FORMAT_VERSION, Manifest,
-    ManifestChunk, blocks_digest_anchor,
+    BLOCK_SIZE, ChunkId, FileRef, HeadRecord, MANIFEST_FORMAT_VERSION, Manifest, ManifestChunk,
+    blocks_digest_anchor,
 };
 use s3drive_storage::StorageError;
 use sha2::{Digest as _, Sha256};
@@ -221,10 +219,7 @@ pub(super) fn build_manifest(
             id,
             size,
             checksum: digest,
-            encoding: match upload_chunk.encoding {
-                CatalogEncoding::Raw => ChunkEncoding::Raw,
-                CatalogEncoding::Ec42 => ChunkEncoding::Ec42,
-            },
+            encoding: upload_chunk.encoding,
             blocks_digest: anchor,
         });
     }

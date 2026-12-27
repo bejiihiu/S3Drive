@@ -2775,6 +2775,7 @@ dependencies = [
  "rusqlite",
  "s3drive-capacity",
  "s3drive-core",
+ "s3drive-manifest",
  "s3drive-metadata",
  "s3drive-namespace",
  "s3drive-pool",

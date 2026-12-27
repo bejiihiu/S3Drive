@@ -41,7 +41,7 @@ fn first_generation_is_all_new_and_builds_a_valid_manifest() {
         assert_eq!(chunk.disposition, ChunkDisposition::New);
         assert!(!chunk.is_reused());
         assert_eq!(chunk.encoding, ChunkEncoding::Raw);
-        assert!(ids.insert(chunk.id), "ids must be unique");
+        assert!(ids.insert(chunk.id.clone()), "ids must be unique");
         let digests = compute_chunk_digests(chunks[index].content).unwrap();
         assert_eq!(chunk.size, digests.size);
         assert_eq!(chunk.checksum, digests.checksum);
@@ -50,7 +50,7 @@ fn first_generation_is_all_new_and_builds_a_valid_manifest() {
         assert_eq!(chunk.digests().unwrap(), digests);
         assert_eq!(
             chunk.manifest_chunk(),
-            digests.manifest_chunk(index as u64, chunk.id, ChunkEncoding::Raw)
+            digests.manifest_chunk(index as u64, chunk.id.clone(), ChunkEncoding::Raw)
         );
     }
     assert_eq!(plan.chunks[0].size, CHUNK as u32);
@@ -257,7 +257,7 @@ fn chunk_size_change_makes_every_chunk_new() {
             .all(|chunk| chunk.disposition == ChunkDisposition::New)
     );
     for chunk in &plan.chunks {
-        let base_ids: Vec<_> = base.chunks.iter().map(|c| c.id).collect();
+        let base_ids: Vec<_> = base.chunks.iter().map(|c| c.id.clone()).collect();
         assert!(
             !base_ids.contains(&chunk.id),
             "no id may leak across profiles"

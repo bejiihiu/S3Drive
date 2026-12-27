@@ -1,6 +1,6 @@
 //! `create_multipart`: open a multipart upload for a logical key.
 //!
-//! No write condition lives here (design §5.14: the condition is evaluated on
+//! No write condition lives here (the condition is evaluated on
 //! complete). What the upload pins at creation is the base generation and the
 //! base revision etag of the file as it stands now; complete compares both
 //! against the file before it publishes anything.
@@ -12,7 +12,7 @@
 //! failure rolls the local rows back so no half-open upload is left behind.
 
 use s3drive_catalog::pool::uploads::{NewUpload, create_upload};
-use s3drive_catalog::pool::{ChunkUploadRow, FileRef as CatalogFileRef, file_get};
+use s3drive_catalog::pool::{ChunkUploadRow, file_get};
 use s3drive_core::{ChecksumAlgorithm, UploadId};
 use s3drive_manifest::FileRef;
 use s3drive_storage::{
@@ -28,7 +28,7 @@ use crate::store::convert;
 
 use super::super::ChunkStore;
 use super::super::store::conditions;
-use super::{catalog_protection, check_file_key, upload_error, validate_upload_id};
+use super::{check_file_key, upload_error, validate_upload_id};
 
 /// Open one multipart upload and return its id (`chk1:<uuid v7>`).
 pub(crate) async fn create_multipart(
@@ -69,11 +69,11 @@ pub(crate) async fn create_multipart(
 
     let new_upload = NewUpload {
         file_key: file_key.clone(),
-        file_ref: CatalogFileRef::of_key(&file_key),
+        file_ref: file_ref.clone(),
         base_generation,
         base_etag,
         chunk_size,
-        protection: catalog_protection(protection),
+        protection,
         // the spool directory is derived from the upload id alone; no path is
         // stored in the row
         spool_dir: None,

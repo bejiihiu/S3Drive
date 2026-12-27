@@ -5,6 +5,10 @@
 //! characters get through.
 
 use std::fmt;
+use std::str::FromStr;
+
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::ManifestError;
 
@@ -61,7 +65,8 @@ fn invalid(what: &'static str, value: &str) -> ManifestError {
 }
 
 /// A short quoted preview of a bad value, so an error never copies a huge
-/// hostile string back into memory or a log.
+/// hostile string back into memory or a log, and control characters arrive
+/// escaped instead of as raw bytes.
 pub(crate) fn preview(value: &str) -> String {
     if value.is_empty() {
         return "\"\"".to_owned();
@@ -70,16 +75,33 @@ pub(crate) fn preview(value: &str) -> String {
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    let tail = if end < value.len() { "..." } else { "" };
-    format!("\"{}{}\"", &value[..end], tail)
+    let mut out = String::with_capacity(end + 8);
+    out.push('"');
+    for c in value[..end].chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    if end < value.len() {
+        out.push_str("...");
+    }
+    out.push('"');
+    out
 }
 
 /// 256-bit chunk identity.
 ///
 /// Spelled as 64 lowercase hex characters wherever it crosses a text boundary
-/// (catalog rows, object keys) and as 32 raw bytes in CBOR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ChunkId([u8; 32]);
+/// (catalog rows, object keys) and as 32 raw bytes in CBOR. Serde and `FromStr`
+/// go through [`ChunkId::parse`], so a string that is not 64 lowercase hex is
+/// refused rather than landing in a row or a manifest.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChunkId {
+    bytes: [u8; 32],
+    hex: String,
+}
 
 impl ChunkId {
     /// A fresh random chunk id (32 bytes from the system random source).
@@ -88,37 +110,87 @@ impl ChunkId {
         getrandom::fill(&mut bytes).map_err(|error| {
             ManifestError::Malformed(format!("system random source failed: {error}"))
         })?;
-        Ok(Self(bytes))
+        Ok(Self::from_bytes(bytes))
     }
 
     /// Keyed BLAKE3 of the chunk content, for pool-scoped dedup. `key` is the
     /// pool's derived dedup key: the same bytes under another key get another id.
     pub fn content_keyed(key: &[u8; 32], content: &[u8]) -> Self {
-        Self(*blake3::keyed_hash(key, content).as_bytes())
+        Self::from_bytes(*blake3::keyed_hash(key, content).as_bytes())
     }
 
     /// Parse exactly 64 lowercase hex characters. Anything else is refused.
     pub fn parse(value: &str) -> Result<Self, ManifestError> {
-        Ok(Self(parse_hex32(value, "chunk id")?))
+        let bytes = parse_hex32(value, "chunk id")?;
+        Ok(Self {
+            bytes,
+            hex: value.to_owned(),
+        })
     }
 
     /// The 64 lowercase hex characters.
     pub fn to_hex(&self) -> String {
-        hex32_to_string(&self.0)
+        self.hex.clone()
+    }
+
+    /// The 64 lowercase hex characters as a borrowed string.
+    pub fn as_str(&self) -> &str {
+        &self.hex
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+        &self.bytes
     }
 
     pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        let hex = hex32_to_string(&bytes);
+        Self { bytes, hex }
     }
 }
 
 impl fmt::Display for ChunkId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str(&self.hex)
+    }
+}
+
+impl FromStr for ChunkId {
+    type Err = ManifestError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for ChunkId {
+    type Error = ManifestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<ChunkId> for String {
+    fn from(id: ChunkId) -> Self {
+        id.hex
+    }
+}
+
+impl Serialize for ChunkId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.hex)
+    }
+}
+
+impl<'de> Deserialize<'de> for ChunkId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(|_| {
+            de::Error::custom(format!(
+                "chunk id {} is not usable: it must be 64 lowercase hex characters",
+                preview(&raw)
+            ))
+        })
     }
 }
 
@@ -150,5 +222,45 @@ impl FileRef {
 impl fmt::Display for FileRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl FromStr for FileRef {
+    type Err = ManifestError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for FileRef {
+    type Error = ManifestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<FileRef> for String {
+    fn from(reference: FileRef) -> Self {
+        reference.0
+    }
+}
+
+impl Serialize for FileRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FileRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(|_| {
+            de::Error::custom(format!(
+                "file ref {} is not usable: it must be 64 lowercase hex characters",
+                preview(&raw)
+            ))
+        })
     }
 }

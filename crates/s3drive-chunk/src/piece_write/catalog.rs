@@ -70,22 +70,9 @@ fn with_write<T>(
     guard.write_immediate(f)
 }
 
-/// Convert a manifest chunk id to the catalog's closed id.
-pub(super) fn catalog_chunk_id(id: &ChunkId) -> CatResult<CatalogChunkId> {
-    CatalogChunkId::parse(&id.to_hex()).map_err(PieceWriteError::from)
-}
-
 /// The catalog spelling of a core checksum.
 pub(super) fn catalog_checksum(checksum: &Checksum) -> CatalogChecksum {
     CatalogChecksum::from_core(checksum)
-}
-
-/// The catalog spelling of an encoding.
-pub(super) fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
-    match encoding {
-        ChunkEncoding::Raw => CatalogEncoding::Raw,
-        ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
-    }
 }
 
 /// The catalog's piece role for a placement role.
@@ -165,9 +152,7 @@ pub(super) fn classify(
 /// planner's [`ExistingChunk`] vocabulary. A catalog that cannot answer is a
 /// dedup miss (`Pending`), so a broken read never turns into a wrong refusal.
 pub(super) fn dedup_lookup(catalog: &Arc<Mutex<PoolCatalog>>, id: &ChunkId) -> ExistingChunk {
-    let Ok(cat_id) = catalog_chunk_id(id) else {
-        return ExistingChunk::Pending;
-    };
+    let cat_id = id.clone();
     let looked = with_read(catalog, |conn| Ok(chunk_get(conn, &cat_id)?));
     match looked {
         Ok(None) => ExistingChunk::Absent,
@@ -234,9 +219,9 @@ pub(super) fn prepare_write(
     limits: &PoolLimits,
     now_ms: u64,
 ) -> CatResult<Prepared> {
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     let checksum = catalog_checksum(&digests.checksum_wire);
-    let cat_encoding = catalog_encoding(encoding);
+    let cat_encoding = encoding;
     let copies = copies_of(protection);
     let size = u64::from(digests.size);
     let block_digests: Vec<u8> = digests
@@ -250,15 +235,15 @@ pub(super) fn prepare_write(
             return match existing {
                 Existing::Ready { row, pieces } => Ok(Prepared::Reuse { row, pieces }),
                 Existing::Pending => Err(PieceWriteError::ChunkPending {
-                    chunk_id: *manifest_id,
+                    chunk_id: manifest_id.clone(),
                 }),
-                Existing::Collision => Err(ChunkError::DedupCollision(*manifest_id).into()),
+                Existing::Collision => Err(ChunkError::DedupCollision(manifest_id.clone()).into()),
             };
         }
         let open = journal::open_piece_intents_for_chunk(tx, &cat_id)?;
         if let Some(first) = open.first() {
             return Err(PieceWriteError::IntentOpen {
-                chunk_id: *manifest_id,
+                chunk_id: manifest_id.clone(),
                 seq: first.seq,
             });
         }
@@ -304,7 +289,7 @@ pub(super) fn prepare_write(
                 now_ms,
             )?;
             let intent = PieceIntent::write(
-                *manifest_id,
+                manifest_id.clone(),
                 piece.piece_index,
                 bytes,
                 piece.digest,
@@ -338,7 +323,7 @@ pub(super) fn commit_pieces(
         )
         .into());
     }
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     with_write(catalog, |tx| {
         for ((piece, slot), outcome) in pieces.iter().zip(slots).zip(landed) {
             let new = NewPiece {
@@ -375,7 +360,7 @@ pub(super) fn mark_present(
     size: u64,
     now_ms: u64,
 ) -> CatResult<()> {
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     let member = member.to_owned();
     let etag = etag.map(str::to_owned);
     with_write(catalog, |tx| {
@@ -405,7 +390,7 @@ pub(super) fn mark_stale(
     member: &str,
     now_ms: u64,
 ) -> CatResult<()> {
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     let member = member.to_owned();
     with_write(catalog, |tx| {
         piece_mark_state(
@@ -430,7 +415,7 @@ pub(super) fn mark_ready(
     manifest_id: &ChunkId,
     now_ms: u64,
 ) -> CatResult<()> {
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     with_write(catalog, |tx| {
         chunk_mark_ready(tx, &cat_id, now_ms)?;
         Ok(())
@@ -463,7 +448,7 @@ pub(super) fn rollback(
     intents: &[RollbackIntent],
     now_ms: u64,
 ) -> CatResult<()> {
-    let cat_id = catalog_chunk_id(manifest_id)?;
+    let cat_id = manifest_id.clone();
     with_write(catalog, |tx| {
         for reservation in reservations {
             ledger::release(tx, reservation)?;

@@ -408,7 +408,7 @@ async fn piece_writer_adopts_its_own_object_and_never_overwrites_a_foreign_one()
     let payload = content(0x11, 400);
     let err = writer
         .write_chunk(
-            ChunkWrite::new(foreign_id, &payload, Protection::Single),
+            ChunkWrite::new(foreign_id.clone(), &payload, Protection::Single),
             NOW,
             &cancel,
         )
@@ -438,7 +438,7 @@ async fn piece_writer_adopts_its_own_object_and_never_overwrites_a_foreign_one()
     let before_puts = fx.hostile("only").put_calls();
     let written = writer
         .write_chunk(
-            ChunkWrite::new(own_id, &own_bytes, Protection::Single),
+            ChunkWrite::new(own_id.clone(), &own_bytes, Protection::Single),
             NOW,
             &cancel,
         )

@@ -14,6 +14,7 @@ use s3drive_catalog::pool::model::{
     UploadChunkRow, UploadPartRow, UploadState, validate_file_key, validate_hex64, validate_key,
 };
 use s3drive_catalog::pool::{CatalogError, PoolCatalog, PoolMeta};
+use s3drive_manifest::ManifestError;
 use s3drive_testkit::TestDir;
 
 const CHUNK_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1055,8 +1056,8 @@ fn chunk_ids_and_file_refs_are_closed_and_escaped() {
         assert!(
             matches!(
                 error,
-                CatalogError::InvalidKey {
-                    field: "chunk id",
+                ManifestError::InvalidId {
+                    what: "chunk id",
                     ..
                 }
             ),
@@ -1068,8 +1069,8 @@ fn chunk_ids_and_file_refs_are_closed_and_escaped() {
         assert!(
             matches!(
                 error,
-                CatalogError::InvalidKey {
-                    field: "file ref",
+                ManifestError::InvalidId {
+                    what: "file_ref",
                     ..
                 }
             ),
