@@ -23,7 +23,7 @@ jobs:
       matrix:
         toolchain: [stable, pinned]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The pinned toolchain comes from rust-toolchain.toml (the MSRV);
       # "stable" catches breakage from toolchain drift early.
@@ -52,7 +52,7 @@ jobs:
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
@@ -85,7 +85,7 @@ jobs:
     name: Supply chain
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Pinned to the version deny.toml was written and proven against, not to
       # `latest`: the config schema moves between cargo-deny releases, and a
@@ -105,7 +105,7 @@ jobs:
       # caching it cannot hide a new advisory. Nothing here is compiled, hence
       # no target/ in the cache.
       - name: Cache cargo and the advisory database
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
@@ -134,7 +134,7 @@ jobs:
     name: Hygiene (no external references)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Refuse references to working notes
         shell: pwsh
@@ -224,14 +224,14 @@ jobs:
       # see the note on the `test` job: keep the target inside the workspace
       CARGO_TARGET_DIR: target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
@@ -275,12 +275,12 @@ jobs:
       # see the note on the `test` job: keep the target inside the workspace
       CARGO_TARGET_DIR: target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -310,7 +310,7 @@ jobs:
       # below actually carries the build.
       CARGO_TARGET_DIR: target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -344,7 +344,7 @@ jobs:
           "C:\Program Files (x86)\WinFsp\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
@@ -391,12 +391,12 @@ jobs:
       S3DRIVE_IT_KEY: s3drive
       S3DRIVE_IT_SECRET: s3drive-test-secret
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -547,7 +547,7 @@ jobs:
       # see the note on the `test` job: keep the target inside the workspace
       CARGO_TARGET_DIR: target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rustup is preinstalled on the runner; pin the msvc target explicitly
       # because the crate's delay-load path only really works there.
@@ -587,7 +587,7 @@ jobs:
           "C:\Program Files (x86)\WinFsp\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
