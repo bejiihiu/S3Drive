@@ -319,10 +319,12 @@ abandoned, or its upload aborted), `skipped` (left for a later pass: a fresh or
 undatable upload), `failed` (the pass itself errored and will be retried, once).
 A dry-run orphan `scan` removes nothing and therefore counts nothing.
 
-### Chunk storage (`s3drive-chunk`, `s3drive-gc`, `s3drive-transaction`)
+### Chunk storage (`s3drive-chunk`, `s3drive-gc`, `s3drive-transaction`, `s3drive-cli`)
 
 One closed family under `s3drive_chunks_`, emitted by the storage engine a
-pool volume runs on. The full story of what each one counts is on
+pool volume runs on — and by the pool's own commands: the piece bytes a
+`pool rebalance` or `pool member drain` actually moved count into the
+rebalance counter below. The full story of what each one counts is on
 [the chunk storage page](architecture/chunks.md#metrics).
 
 | Name | Type | Labels | Meaning |

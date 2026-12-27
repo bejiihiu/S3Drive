@@ -12,7 +12,7 @@ storage](chunks.md)).
 | Crate | Responsibility | May depend on |
 | --- | --- | --- |
 | `s3drive-core` | Validated value types: `ObjectKey`, `FileId`, `Revision`/`Etag`, byte ranges, conditional reads/writes, checksums, multipart part types, object metadata and listing outcomes | `serde`, `thiserror`, `uuid` |
-| `s3drive-utils` | The two utilities more than one crate needs: human byte-size parsing and the single centralized retry policy (exponential backoff, equal jitter, cap, cancellation-aware) | `tokio`, `tokio-util`, `rand`, `thiserror` |
+| `s3drive-utils` | The utilities more than one crate needs: human byte-size and bandwidth parsing, the single centralized retry policy (exponential backoff, equal jitter, cap, cancellation-aware), time helpers, encoding helpers, and reparse-safe filesystem primitives (atomic write, junction-safe open) | `tokio`, `tokio-util`, `rand`, `thiserror` |
 | `s3drive-storage` | The `ObjectStore` trait and its request/outcome types: ranged get, conditional put, head, list page, delete, copy, and the multipart lifecycle (create / upload-part / complete / abort / list-parts). Every call carries a `CancellationToken`; byte-range, `if_match`/`if_none_match` and expected-checksum verification are expressed in the request types. No provider SDK types appear here | `s3drive-core`, `bytes`, `tokio-util`, `thiserror` |
 | `s3drive-config` | TOML configuration: `[global]`, `[cache]`, `[mounts.<name>]` with `deadlines`, `multipart`, `retry` and `capabilities` sub-sections, validation, and `S3DRIVE_*` environment overrides. Secrets are never in the file by design — only the path of the key file | `s3drive-core`, `s3drive-namespace`, `s3drive-utils`, `serde`, `toml`, `thiserror` |
 | `s3drive-credentials` | The DPAPI-sealed key file: one payload format and one `CryptProtectData`/`CryptUnprotectData` pair, shared by `s3drive setup` (writes) and `s3drive mount` (reads) | `thiserror`, `windows` |
@@ -75,8 +75,9 @@ level description in the code:
 ## The pool crates
 
 The pool — one volume over one or more S3-compatible buckets, storing
-everything as immutable chunks — is fourteen crates wide and layered
-strictly. Each one has one job, and the jobs below never skip a layer:
+everything as immutable chunks — is thirteen production crates and a
+development-only bench crate, layered strictly. Each one has one job,
+and the jobs below never skip a layer:
 
 | Crate | Responsibility |
 | --- | --- |
@@ -93,7 +94,7 @@ strictly. Each one has one job, and the jobs below never skip a layer:
 | `s3drive-gc` | Mark-and-sweep over the catalog's reachability: candidates with a grace period, re-checked conditional piece deletes, and the orphan manifest/head sweep |
 | `s3drive-rebalancer` | Even the pool out, one piece at a time: the plan (a reason for every piece it leaves alone), the byte throttle, one move executed with verification, and the drain step that empties a member before it may leave |
 | `s3drive-analytics` | Usage history and modelled cost on the chunk model — logical/unique/physical bytes, files, chunks, pieces, per-member daily traffic — read-only over what the catalog already recorded; it writes only its own daily samples |
-| `s3drive-bench` | Criterion suites over the hot paths, including the pool's placement, capacity and catalog targets; development-only |
+| `s3drive-bench` | Criterion suites over the hot paths, including the pool's placement, capacity, catalog and chunks targets; development-only |
 
 The dependency direction is one-way, innermost first:
 `pool`, `manifest`, `erasure` <- `fleet`, `capacity`, `placement` <-
@@ -277,7 +278,8 @@ dedup = "off"                 # off | pool
 block_cache_mb = 64           # the engine's 1 MiB block cache, 0..=4096
 read_concurrency = 4          # 1..=16
 write_concurrency = 2         # 1..=8
-gc_grace_hours = 24           # 0..=720
+gc_grace_hours = 24           # 0..=720 (0 allowed; doctor warns)
+max_manifest_bytes = "64MiB"  # 1MiB..=256MiB
 
 [[pool.chunks.rules]]         # per-directory protection, longest prefix wins
 path = "media/"

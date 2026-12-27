@@ -5,13 +5,19 @@ reasons: to catch a regression before it ships, and to answer design
 questions (block size, cache layering, concurrency) with a number instead
 of a guess.
 
-Nothing here runs in CI. The benchmarks live in `crates/s3drive-bench`,
+The numbers are not produced in CI. A smoke pass of the four pool
+targets does run there: the `chunks-bench` job executes
+`chunks`, `catalog`, `capacity` and `placement` with `-- --test` on an
+ubuntu runner — every benchmark once, asserting instead of timing, so a
+bench that stopped building or drifted from the API it describes fails
+the job in seconds. The other targets (`pure`, `cache`, `namespace`,
+`fs`, `sqlite`) are compiled by `cargo clippy --all-targets` and never
+run in CI; the number-bearing runs stay a local command. The
+benchmarks live in `crates/s3drive-bench`,
 which is a `publish = false` package whose only job is measuring; the
 library crates keep their dependency trees clean, `criterion` is a
 `dev-dependency` and every target sets `harness = false`, so
-`cargo test --workspace` does not run them. `cargo clippy --all-targets`
-(which CI runs) still compiles every bench target, so a benchmark that stops
-building fails CI even though the numbers are never produced there.
+`cargo test --workspace` does not run them.
 
 ## Running
 
