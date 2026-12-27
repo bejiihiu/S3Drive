@@ -162,6 +162,7 @@ async fn execute_plan(
             Ok(outcome) => {
                 execution.moved += 1;
                 execution.moved_bytes = execution.moved_bytes.saturating_add(outcome.bytes);
+                crate::metrics::rebalance_bytes_moved(outcome.bytes);
             }
             Err(MoveError::Cancelled) | Err(MoveError::Throttle(ThrottleError::Cancelled)) => {
                 execution.cancelled = true;

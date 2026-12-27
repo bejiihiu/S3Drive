@@ -492,6 +492,26 @@ proptest! {
                 places.sort_unstable();
                 places.dedup();
                 prop_assert_eq!(count, places.len(), "two members share one place");
+                for (index, first) in set.iter().enumerate() {
+                    for second in set.iter().skip(index + 1) {
+                        if first.endpoint.as_str() == second.endpoint.as_str()
+                            && first.bucket == second.bucket
+                        {
+                            let under_forward =
+                                s3drive_pool::path::path_is_under(&first.prefix, &second.prefix);
+                            let under_back =
+                                s3drive_pool::path::path_is_under(&second.prefix, &first.prefix);
+                            prop_assert!(
+                                !under_forward && !under_back,
+                                "members {} ({:?}) and {} ({:?}) overlap on one bucket",
+                                first.id,
+                                first.prefix,
+                                second.id,
+                                second.prefix
+                            );
+                        }
+                    }
+                }
                 for member in set.iter() {
                     prop_assert!(
                         member.validate().is_ok(),
@@ -524,6 +544,28 @@ proptest! {
                         a.map(MemberSpec::location_key),
                         b.map(MemberSpec::location_key),
                         "the refusal names two members that are not one place"
+                    );
+                }
+                MemberSetError::OverlappingPrefix { first, second, .. } => {
+                    let a = specs.iter().find(|member| member.id == first);
+                    let b = specs.iter().find(|member| member.id == second);
+                    prop_assert!(
+                        a.is_some() && b.is_some(),
+                        "the refusal names a member that is not in the input: {} / {}",
+                        first,
+                        second
+                    );
+                    let (a, b) = (a.unwrap(), b.unwrap());
+                    prop_assert!(
+                        a.endpoint.as_str() == b.endpoint.as_str() && a.bucket == b.bucket,
+                        "the refusal names members on different buckets or endpoints"
+                    );
+                    prop_assert!(
+                        s3drive_pool::path::path_is_under(&a.prefix, &b.prefix)
+                            || s3drive_pool::path::path_is_under(&b.prefix, &a.prefix),
+                        "the refusal names prefixes that do not overlap: {:?} / {:?}",
+                        a.prefix,
+                        b.prefix
                     );
                 }
                 MemberSetError::Member { id, source } => {

@@ -862,6 +862,38 @@ fn gc_candidates_warn_and_name_the_grace() {
     world.close_and_drop();
 }
 
+/// `gc_grace_hours = 0` is allowed but doctor warns even when there are no
+/// candidates: without a grace, `pool gc` may delete a chunk the moment it
+/// becomes unreachable, with no window for a writer about to reference it.
+#[test]
+fn zero_gc_grace_warns_and_names_the_key() {
+    let zero_grace = sealed_world_doc("single").replace(
+        "chunk_size = \"4MiB\"",
+        "chunk_size = \"4MiB\"\ngc_grace_hours = 0",
+    );
+    let mut world = World::new("doctor-gc-zero", &zero_grace, &[]);
+    seal_world(&world);
+    let report = run(
+        &world.context.config_path,
+        &pool_probes(&world.context.data_dir, &no_legacy),
+    );
+    let check = &pool_checks_only(&report, "pool gc")[0];
+    assert_eq!(check.level, Level::Warn, "{check:?}");
+    assert!(check.detail.contains("gc_grace_hours is 0"), "{check:?}");
+    assert!(
+        check.detail.contains("pool.chunks.gc_grace_hours"),
+        "the warning carries the remedy: {check:?}"
+    );
+    assert!(check.detail.contains("no grace"), "{check:?}");
+    assert!(
+        report.all_ok(),
+        "a warning does not fail doctor: {}",
+        report.render()
+    );
+
+    world.close_and_drop();
+}
+
 #[test]
 fn ledger_drift_fails_the_run() {
     let mut world = World::new(

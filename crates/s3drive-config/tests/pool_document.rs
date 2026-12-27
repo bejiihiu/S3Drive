@@ -442,6 +442,110 @@ fn refused_duplicate_location() {
     assert_names(&message, "pool.members");
 }
 
+/// Overlapping (nested) `prefix` on one `(endpoint, bucket)` is not two
+/// namespaces: one member would see the other's control and data keys. Every
+/// prefix has to be disjoint, and the refusal names the nested member's key.
+#[test]
+fn refused_overlapping_member_prefixes() {
+    let nested = r#"
+[pool]
+name = "production"
+drive_letter = "P:"
+
+[pool.metadata]
+member = "aws-a"
+
+[[pool.members]]
+id = "aws-a"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "projects"
+prefix = "data/"
+capacity_limit = "100GB"
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+
+[[pool.members]]
+id = "aws-b"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "projects"
+prefix = "data/aws/"
+capacity_limit = "100GB"
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#;
+    let message = refusal(nested);
+    assert_names(&message, "pool.members.aws-b.prefix");
+    assert_names(&message, "aws-a");
+    assert_names(&message, "aws-b");
+    assert_names(&message, "disjoint");
+
+    // a trailing slash is normalized before the comparison: "data" and "data/aws/"
+    // are the same overlap as "data/"
+    let unnormalized = nested.replace("prefix = \"data/\"", "prefix = \"data\"");
+    let message = refusal(&unnormalized);
+    assert_names(&message, "pool.members.aws-b.prefix");
+    assert_names(&message, "disjoint");
+
+    // the bucket root overlaps every prefix on that bucket
+    let root = nested.replace("prefix = \"data/\"", "prefix = \"\"");
+    let message = refusal(&root);
+    assert_names(&message, "disjoint");
+}
+
+/// Disjoint prefixes on one bucket and the same prefix on another bucket or
+/// endpoint are separate namespaces and load cleanly.
+#[test]
+fn disjoint_prefixes_and_other_places_are_accepted() {
+    let base = r#"
+[pool]
+name = "production"
+drive_letter = "P:"
+
+[pool.metadata]
+member = "aws-a"
+
+[[pool.members]]
+id = "aws-a"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "projects"
+prefix = "data/a/"
+capacity_limit = "100GB"
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+
+[[pool.members]]
+id = "aws-b"
+provider = "s3"
+endpoint = "https://s3.example.com"
+bucket = "projects"
+prefix = "data/b/"
+capacity_limit = "100GB"
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#;
+    let config = Config::from_toml_str(base).unwrap();
+    assert_eq!(config.pool.unwrap().members.len(), 2);
+
+    let other_bucket = base.replace(
+        "bucket = \"projects\"\nprefix = \"data/b/\"",
+        "bucket = \"other\"\nprefix = \"data/a/\"",
+    );
+    assert!(Config::from_toml_str(&other_bucket).is_ok());
+
+    let other_endpoint = base.replace(
+        "endpoint = \"https://s3.example.com\"\nbucket = \"projects\"\nprefix = \"data/b/\"",
+        "endpoint = \"https://s3b.example.com\"\nbucket = \"projects\"\nprefix = \"data/a/\"",
+    );
+    assert!(Config::from_toml_str(&other_endpoint).is_ok());
+}
+
 /// `[pool.replication]` and `[[pool.replication.rules]]` were removed with the
 /// whole-object model: the refusal has to name the key and the replacement.
 #[test]

@@ -105,6 +105,13 @@ impl ChunkControlPlane {
         self
     }
 
+    /// The manifest byte cap this plane reads, writes and lets `publish`
+    /// decode under.
+    #[must_use]
+    pub fn max_manifest_bytes(&self) -> usize {
+        self.max_manifest_bytes
+    }
+
     /// The pool epoch this plane stamps on records and checks on reads.
     #[must_use]
     pub fn epoch(&self) -> &str {

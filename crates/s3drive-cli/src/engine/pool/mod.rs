@@ -569,12 +569,9 @@ pub(crate) fn control_chain_key(
         }
         Err(message) => return Err(AssemblyError::Refused(message)),
     };
-    // the same derivation `MacKey::derive` does; the raw bytes are also what
+    // one derivation: the raw bytes are also what
     // `ChunkStoreBuilder::with_chain_key` takes for the dedup key
-    Ok(blake3::derive_key(
-        "s3drive pool control chain v1",
-        secret.as_slice(),
-    ))
+    Ok(MacKey::derive(secret.as_slice()).to_bytes())
 }
 
 /// Everything one pool store is made of.
@@ -716,7 +713,8 @@ pub(crate) fn assemble(
             AssemblyError::Refused(format!(
                 "the pool's chunk control plane cannot be built: {error}"
             ))
-        })?,
+        })?
+        .with_max_manifest_bytes(policy.max_manifest_bytes),
     );
     // `pools/<pool>/chunks/spool`: the catalog sits in `pools/<pool>/catalog.db`
     let spool_dir = catalog_path

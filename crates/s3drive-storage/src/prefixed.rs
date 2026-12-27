@@ -31,6 +31,36 @@ use crate::objects::{
 };
 use crate::store::{BoxFuture, ObjectStore};
 
+/// S3's own object key ceiling, in UTF-8 bytes.
+const MAX_KEY_BYTES: usize = 1024;
+
+/// The head of a hostile-long key for an error message, never the whole value.
+fn preview_text(text: &str) -> String {
+    let mut out = String::new();
+    for character in text.chars() {
+        if out.len() + character.len_utf8() > 72 {
+            out.push('…');
+            break;
+        }
+        out.push(character);
+    }
+    out
+}
+
+/// A physical key over S3's ceiling would only fail at the provider after the
+/// caller has already planned and reserved bytes, so the decorator refuses it
+/// up front.
+fn ensure_key_fits(physical: &str) -> Result<(), StorageError> {
+    if physical.len() > MAX_KEY_BYTES {
+        return Err(StorageError::InvalidRequest(format!(
+            "physical key {:?} is {} bytes, over S3's {MAX_KEY_BYTES}-byte object key limit",
+            preview_text(physical),
+            physical.len()
+        )));
+    }
+    Ok(())
+}
+
 /// One member's view of a bucket, scoped to its configured key prefix.
 ///
 /// `prefix` is `""` for the bucket root; otherwise it ends with `/` and every
@@ -79,15 +109,20 @@ impl PrefixedStore {
     }
 
     fn physical_key(&self, key: &ObjectKey) -> Result<ObjectKey, StorageError> {
+        let physical = if self.prefix.is_empty() {
+            key.as_str().to_owned()
+        } else {
+            format!("{}{}", self.prefix, key.as_str())
+        };
+        ensure_key_fits(&physical)?;
         if self.prefix.is_empty() {
             return Ok(key.clone());
         }
-        let physical = format!("{}{}", self.prefix, key.as_str());
         ObjectKey::new(physical).map_err(|error| {
             StorageError::InvalidRequest(format!(
                 "member prefix {:?} + key {:?} is not a valid object key: {error}",
                 self.prefix,
-                key.as_str()
+                preview_text(key.as_str())
             ))
         })
     }
@@ -105,12 +140,20 @@ impl PrefixedStore {
         ObjectKey::new(stripped).ok()
     }
 
-    fn physical_prefix(&self, relative: &str) -> String {
-        if self.prefix.is_empty() {
+    fn physical_prefix(&self, relative: &str) -> Result<String, StorageError> {
+        let physical = if self.prefix.is_empty() {
             relative.to_owned()
         } else {
             format!("{}{}", self.prefix, relative)
+        };
+        if physical.len() > MAX_KEY_BYTES {
+            return Err(StorageError::InvalidRequest(format!(
+                "listing prefix {:?} is {} bytes, over S3's {MAX_KEY_BYTES}-byte key limit",
+                preview_text(&physical),
+                physical.len()
+            )));
         }
+        Ok(physical)
     }
 
     fn map_error(&self, error: StorageError) -> StorageError {
@@ -200,7 +243,7 @@ impl ObjectStore for PrefixedStore {
     ) -> BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
         Box::pin(async move {
             request.validate()?;
-            request.prefix = self.physical_prefix(&request.prefix);
+            request.prefix = self.physical_prefix(&request.prefix)?;
             let mut page = self
                 .inner
                 .list_page(request, cancel)
@@ -335,14 +378,12 @@ impl ObjectStore for PrefixedStore {
         Box::pin(async move {
             request.validate()?;
             request.prefix = match request.prefix {
-                Some(prefix) => Some(self.physical_prefix(&prefix)),
+                Some(prefix) => Some(self.physical_prefix(&prefix)?),
                 None if self.prefix.is_empty() => None,
-                None => Some(self.prefix.clone()),
+                None => Some(self.physical_prefix("")?),
             };
-            if !self.prefix.is_empty() {
-                request.key_marker = request
-                    .key_marker
-                    .map(|marker| self.physical_prefix(&marker));
+            if let Some(marker) = request.key_marker.take() {
+                request.key_marker = Some(self.physical_prefix(&marker)?);
             }
             let mut outcome = self
                 .inner

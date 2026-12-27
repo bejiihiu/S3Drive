@@ -250,6 +250,75 @@ async fn publish_first(world: &mut World, key: &str, now_ms: u64) -> PublishOutc
     .unwrap()
 }
 
+/// `publish` decodes the manifest under the control plane's own cap, not a
+/// constant: a manifest one byte over the plane's limit is refused before
+/// anything is written, and the same manifest at the limit is accepted.
+#[tokio::test]
+async fn publish_uses_the_planes_manifest_cap() {
+    let mut world = World::new();
+    let prepared = world.prepare(key(), 0, true).await;
+    let manifest = empty_manifest(&prepared.file_ref, 1, None, NOW as i64);
+    let (bytes, _) = encode(&manifest);
+    let bucket = world.bucket.clone();
+    let plane = move |cap: usize| {
+        s3drive_transaction::ChunkControlPlane::new(bucket.clone(), ".s3drive", EPOCH, mac_key())
+            .unwrap()
+            .with_max_manifest_bytes(cap)
+    };
+
+    let over = plane(bytes.len() - 1);
+    let error = publish(
+        &mut world.catalog,
+        &over,
+        &req(
+            &prepared.id,
+            key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW + 5,
+        ),
+        token(),
+    )
+    .await
+    .unwrap_err();
+    match error {
+        TxnError::Manifest(s3drive_manifest::ManifestError::TooLarge {
+            bytes: offered,
+            limit,
+        }) => {
+            assert_eq!(offered, bytes.len());
+            assert_eq!(limit, bytes.len() - 1);
+        }
+        other => panic!("expected Manifest TooLarge under the plane's cap, got {other:?}"),
+    }
+    assert_eq!(world.txn_state(&prepared.id), Some(TxnState::Aborted));
+    assert_eq!(world.seq(), 0, "a refused manifest publishes nothing");
+
+    let prepared = world.prepare(other_key(), 0, true).await;
+    let manifest = empty_manifest(&prepared.file_ref, 1, None, NOW as i64);
+    let (bytes, _) = encode(&manifest);
+    let at_limit = plane(bytes.len());
+    let outcome = publish(
+        &mut world.catalog,
+        &at_limit,
+        &req(
+            &prepared.id,
+            other_key(),
+            &prepared.file_ref,
+            0,
+            None,
+            &bytes,
+            NOW + 5,
+        ),
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.generation, 1);
+}
+
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

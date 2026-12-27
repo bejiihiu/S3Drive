@@ -110,6 +110,7 @@ pub(crate) fn drain(
             .map_err(drain_error)?;
         moved_pieces += progress.moved_pieces;
         moved_bytes = moved_bytes.saturating_add(progress.moved_bytes);
+        crate::metrics::rebalance_bytes_moved(progress.moved_bytes);
         failed.extend(progress.failed.iter().map(|failure| failure.error.clone()));
         skipped.extend(progress.skipped.iter().map(ToString::to_string));
         remaining_pieces = progress.remaining_pieces;
@@ -135,6 +136,7 @@ pub(crate) fn drain(
             .map_err(drain_error)?;
         moved_pieces += progress.moved_pieces;
         moved_bytes = moved_bytes.saturating_add(progress.moved_bytes);
+        crate::metrics::rebalance_bytes_moved(progress.moved_bytes);
         failed.extend(progress.failed.iter().map(|failure| failure.error.clone()));
         skipped.extend(progress.skipped.iter().map(ToString::to_string));
         remaining_pieces = progress.remaining_pieces;

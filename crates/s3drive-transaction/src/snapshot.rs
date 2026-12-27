@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::control::{ChunkControlPlane, ensure, is_condition_failure, object_key, storage};
 use crate::errors::{ControlError, Result};
 use crate::snapshot_types::{
-    CATALOG_SNAPSHOT_FORMAT_VERSION, CATALOG_SNAPSHOT_MAC_DOMAIN, CatalogSnapshot, RestoreReading,
-    SnapshotRecord,
+    CATALOG_SNAPSHOT_FORMAT_VERSION, CatalogSnapshot, RestoreReading, SnapshotRecord,
+    catalog_snapshot_mac,
 };
 use crate::validate::{check_format, is_lower_hex64, probe_format, sha256_hex};
 use crate::{MAX_CATALOG_SNAPSHOT_BYTES, MAX_SNAPSHOT_BYTES};
@@ -168,42 +168,22 @@ impl ChunkControlPlane {
                 limit,
             });
         }
-        let text = std::str::from_utf8(body).map_err(|error| ControlError::Corrupt {
-            what: "catalog snapshot body".to_owned(),
-            reason: format!("not UTF-8: {error}"),
-        })?;
-        let raw =
-            RawValue::from_string(text.to_owned()).map_err(|error| ControlError::Corrupt {
+        let sealed = CatalogSnapshot::seal(&self.key, &self.epoch, seq, body)?;
+        let text =
+            String::from_utf8(sealed.body.clone()).map_err(|error| ControlError::Corrupt {
                 what: "catalog snapshot body".to_owned(),
-                reason: format!("not JSON: {error}"),
+                reason: format!("not UTF-8: {error}"),
             })?;
-        if raw.get().as_bytes() != body {
-            return Err(ControlError::Corrupt {
-                what: "catalog snapshot body".to_owned(),
-                reason: "the body must be one compact JSON object without surrounding whitespace"
-                    .to_owned(),
-            });
-        }
-        let trimmed = raw.get().as_bytes();
-        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
-            return Err(ControlError::Corrupt {
-                what: "catalog snapshot body".to_owned(),
-                reason: "the body must be a JSON object".to_owned(),
-            });
-        }
-        let sha = sha256_hex(trimmed);
-        let mac = self.key.mac(&[
-            CATALOG_SNAPSHOT_MAC_DOMAIN,
-            self.epoch.as_bytes(),
-            &seq.to_be_bytes(),
-            sha.as_bytes(),
-        ]);
+        let raw = RawValue::from_string(text).map_err(|error| ControlError::Corrupt {
+            what: "catalog snapshot body".to_owned(),
+            reason: format!("not JSON: {error}"),
+        })?;
         let envelope = CatalogSnapshotOut {
-            format: CATALOG_SNAPSHOT_FORMAT_VERSION,
-            epoch: &self.epoch,
-            seq,
-            sha256: &sha,
-            mac: &mac,
+            format: sealed.format,
+            epoch: &sealed.epoch,
+            seq: sealed.seq,
+            sha256: &sealed.sha256,
+            mac: &sealed.mac,
             body: raw.as_ref(),
         };
         let bytes = serde_json::to_vec(&envelope).map_err(|error| ControlError::Corrupt {
@@ -283,12 +263,7 @@ impl ChunkControlPlane {
                 reason: format!("body sha256 is {actual}, envelope says {}", wire.sha256),
             });
         }
-        let expected_mac = self.key.mac(&[
-            CATALOG_SNAPSHOT_MAC_DOMAIN,
-            self.epoch.as_bytes(),
-            &wire.seq.to_be_bytes(),
-            wire.sha256.as_bytes(),
-        ]);
+        let expected_mac = catalog_snapshot_mac(&self.key, &self.epoch, wire.seq, &wire.sha256);
         if wire.mac != expected_mac {
             return Err(ControlError::Corrupt {
                 what: "catalog snapshot".to_owned(),

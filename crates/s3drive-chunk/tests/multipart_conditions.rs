@@ -246,12 +246,16 @@ async fn an_open_upload_holds_the_active_transaction_slot_for_its_generation() {
     let fixture = StoreFixture::new("mp-cond-slot", &[("a", "d1")]);
     let key = "s3drive/data/slot";
     let upload_id = create_upload(&fixture, key).await;
-    // a put to the same next generation is refused while the upload is open
+    // a put to the same next generation is refused while the upload is open:
+    // the upload holds the active transaction slot, a same-base conflict
     let error = fixture
         .put_raw(key, b"x".to_vec(), WriteCondition::CreateNew)
         .await
         .unwrap_err();
-    assert!(matches!(error, StorageError::Provider { .. }), "{error:?}");
+    assert!(
+        matches!(error, StorageError::PreconditionFailed),
+        "{error:?}"
+    );
     abort(&fixture, key, &upload_id).await.unwrap();
     // after abort the slot is free and a put succeeds
     fixture.put_new(key, b"x".to_vec()).await;

@@ -81,6 +81,19 @@ pub fn snapshot() -> Result<String, CliError> {
     }
 }
 
+/// Count piece bytes a rebalance or drain run moved. Without the `metrics`
+/// feature this is a no-op, like the crate-level metric hooks.
+pub fn rebalance_bytes_moved(bytes: u64) {
+    #[cfg(feature = "metrics")]
+    {
+        s3drive_telemetry::metrics::Metrics::new().chunks_rebalance_bytes_moved(bytes);
+    }
+    #[cfg(not(feature = "metrics"))]
+    {
+        let _ = bytes;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

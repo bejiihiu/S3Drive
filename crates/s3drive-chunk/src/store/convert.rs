@@ -49,11 +49,17 @@ pub(crate) fn storage_error(error: ChunkError) -> StorageError {
 
 /// Map a transaction refusal; conflicts are the caller's precondition failure,
 /// cancellation stays cancellation, transport storage errors stay as they are.
+///
+/// `ActiveTxnExists` is another writer holding the one active slot for the
+/// same `(file_key, new_generation)`: a concurrent write from the same base
+/// generation, so on the storage seam it is the same precondition failure as
+/// `Conflict`/`PreconditionFailed`, not an opaque catalog provider error.
 fn txn_storage(error: TxnError) -> StorageError {
     match error {
         TxnError::Conflict { .. }
         | TxnError::PreconditionFailed { .. }
-        | TxnError::Aborted { .. } => StorageError::PreconditionFailed,
+        | TxnError::Aborted { .. }
+        | TxnError::ActiveTxnExists { .. } => StorageError::PreconditionFailed,
         TxnError::Storage(error) => error,
         TxnError::Control(error) => control_storage(error),
         TxnError::Files(error) => files_storage(error),

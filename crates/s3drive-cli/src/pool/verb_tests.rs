@@ -929,6 +929,9 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     world
         .fake("r2")
         .put_external("raw/.s3drive/keep.json", b"control");
+    // objects outside the member's subtree are not listed, never ingested and
+    // never removed
+    world.fake("r2").put_external("outside.bin", b"not ours");
     let dry = run_world(
         &world,
         PoolCommand::Import(ImportArgs {
@@ -972,8 +975,13 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     .unwrap();
     assert_eq!(report.outcome.code(), 0, "{}", report.text);
     let json: serde_json::Value = serde_json::from_str(&report.text).unwrap();
+    assert_eq!(json["listed"], 2, "{}", report.text);
     assert_eq!(json["ingested"], 1, "{}", report.text);
     assert_eq!(json["skipped_reserved"], 1, "{}", report.text);
+    assert!(
+        objects_hold(&world, "r2", "outside.bin"),
+        "a key outside the member's prefix is out of import's reach"
+    );
     assert_eq!(
         catalog_value(
             &world,
@@ -1022,6 +1030,47 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     assert_eq!(json["sources_removed"], 1, "{}", removed.text);
     assert!(!objects_hold(&world, "r2", "raw/second.bin"));
     assert_eq!(world.read("foreign/r2/second.bin"), b"second");
+}
+
+#[test]
+#[should_panic(expected = "disjoint")]
+fn import_refuses_a_document_with_overlapping_member_prefixes() {
+    let overlapping = r#"
+[pool]
+name = "prod"
+drive_letter = "S:"
+consistency = "exclusive"
+capacity = { mode = "quota" }
+
+[pool.metadata]
+member = "aws"
+
+[[pool.members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/"
+capacity_limit = "100GiB"
+use_installer_credentials = false
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+
+[[pool.members]]
+id = "r2"
+provider = "r2"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/aws/"
+capacity_limit = "100GiB"
+mode = "import"
+use_installer_credentials = false
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#;
+    let _ = World::new("import-overlap", overlapping, &[]);
 }
 
 #[test]
@@ -1300,4 +1349,105 @@ fn migrate_refuses_missing_control_credentials_with_exit_26() {
         error.to_string().contains("sealed") || error.to_string().contains("control member"),
         "{error}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// metrics (the `metrics` feature)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "metrics")]
+fn moved_bytes_sample(text: &str) -> u64 {
+    text.lines()
+        .filter_map(|line| {
+            line.strip_prefix("s3drive_chunks_rebalance_bytes_moved_total{")
+                .or_else(|| line.strip_prefix("s3drive_chunks_rebalance_bytes_moved_total "))
+        })
+        .filter_map(|rest| rest.rsplit(' ').next())
+        .filter_map(|value| value.trim().parse::<u64>().ok())
+        .sum()
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn drain_counts_the_moved_piece_bytes_in_the_scrape() {
+    let mut world = World::new(
+        "metrics-drain",
+        &chunk_document("single", "4MiB"),
+        &[("s3drive/data/a", 1 << 20)],
+    );
+    let holder = catalog_value(&world, "SELECT member_id FROM chunk_pieces LIMIT 1");
+    let _ = crate::metrics::snapshot().unwrap();
+    let before = moved_bytes_sample(&crate::metrics::snapshot().unwrap());
+    let report = run_world(
+        &world,
+        PoolCommand::Member(MemberCommand::Drain(DrainArgs {
+            pool: "prod".to_owned(),
+            id: holder,
+            max_bytes: None,
+            max_moves: None,
+            max_bandwidth: None,
+            max_concurrency: None,
+            dry_run: false,
+        })),
+    )
+    .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    let text = crate::metrics::snapshot().unwrap();
+    let after = moved_bytes_sample(&text);
+    assert!(
+        after >= before + (1 << 20),
+        "a drained piece must count its moved bytes:\n{text}"
+    );
+    world.close_and_drop();
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn rebalance_counts_the_moved_piece_bytes_in_the_scrape() {
+    let mut world = World::new(
+        "metrics-rebalance",
+        &chunk_document("single", "4MiB"),
+        &[
+            ("s3drive/data/a", 131_072),
+            ("s3drive/data/b", 131_072),
+            ("s3drive/data/c", 131_072),
+            ("s3drive/data/d", 131_072),
+        ],
+    );
+    // make r2 heavier so the plan moves pieces toward it (or away from it if
+    // placement already filled r2); either way unequal weights force a move
+    let document = std::fs::read_to_string(&world.context.config_path).unwrap();
+    let weighted = document.replace(
+        "bucket = \"r2-bucket\"",
+        "bucket = \"r2-bucket\"\nweight = 4",
+    );
+    std::fs::write(&world.context.config_path, weighted).unwrap();
+    let _ = crate::metrics::snapshot().unwrap();
+    let before = moved_bytes_sample(&crate::metrics::snapshot().unwrap());
+    let report = run_world(
+        &world,
+        PoolCommand::Rebalance(RebalanceArgs {
+            name: "prod".to_owned(),
+            dry_run: false,
+            resume: false,
+            max_bytes: Some(1 << 30),
+            max_moves: Some(4),
+            max_bandwidth: Some(50 * 1024 * 1024),
+            max_concurrency: Some(1),
+        }),
+    )
+    .unwrap();
+    assert_eq!(report.outcome.code(), 0, "{}", report.text);
+    assert!(
+        !report.text.contains("0 of 0 move(s) done"),
+        "expected at least one move: {}",
+        report.text
+    );
+    let text = crate::metrics::snapshot().unwrap();
+    let after = moved_bytes_sample(&text);
+    assert!(
+        after >= before + 131_072,
+        "a rebalanced piece must count its moved bytes:\n{text}"
+    );
+    world.close_and_drop();
 }

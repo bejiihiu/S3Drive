@@ -7,7 +7,6 @@ use s3drive_core::Etag;
 use s3drive_manifest::{FileRef, HeadRecord, Manifest};
 use tokio_util::sync::CancellationToken;
 
-use crate::MAX_MANIFEST_BYTES;
 use crate::commit::abort_txn;
 use crate::control::ChunkControlPlane;
 use crate::errors::{ControlError, TxnError};
@@ -54,7 +53,7 @@ pub(super) fn validate_request(
             reason: "file_ref is not blake3(file_key)".to_owned(),
         });
     }
-    let manifest = Manifest::decode(req.manifest_bytes, MAX_MANIFEST_BYTES)?;
+    let manifest = Manifest::decode(req.manifest_bytes, plane.max_manifest_bytes())?;
     if manifest.file_ref != *req.file_ref {
         return Err(TxnError::InvalidRequest {
             reason: "the manifest names another file".to_owned(),

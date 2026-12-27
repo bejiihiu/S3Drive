@@ -107,6 +107,17 @@ pub(crate) fn run(
             "--prefix {prefix:?} must be a relative key prefix without dot segments"
         ))));
     }
+    let foreign_prefixes: Vec<String> = assembly
+        .pool()
+        .members
+        .iter()
+        .filter(|other| {
+            other.id != spec.id
+                && other.endpoint.as_str() == spec.endpoint.as_str()
+                && other.bucket == spec.bucket
+        })
+        .map(|other| other.prefix.clone())
+        .collect();
     let runtime = runtime()?;
     let cancel = CancellationToken::new();
     let mut report = ImportReport {
@@ -137,7 +148,8 @@ pub(crate) fn run(
     for entry in listing {
         let raw_key = entry.key.as_str().to_owned();
         report.listed += 1;
-        if is_reserved(&raw_key) {
+        if is_reserved(&raw_key) || is_foreign_prefix_key(&raw_key, &spec.prefix, &foreign_prefixes)
+        {
             report.skipped_reserved += 1;
             continue;
         }
@@ -253,6 +265,17 @@ async fn list_all(
 
 fn is_reserved(key: &str) -> bool {
     key == ".s3drive" || key.starts_with(".s3drive/") || key.starts_with("s3drive/chunks/")
+}
+
+/// Whether `raw_key` (relative to the member's own prefix) lands under
+/// another member's prefix on the same bucket. Overlapping prefixes are refused
+/// when the document loads; this is the belt-and-braces skip so an import can
+/// never ingest or delete another member's control or data objects.
+fn is_foreign_prefix_key(raw_key: &str, own_prefix: &str, foreign_prefixes: &[String]) -> bool {
+    let physical = format!("{own_prefix}{raw_key}");
+    foreign_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && s3drive_pool::path::path_is_under(&physical, prefix))
 }
 
 async fn ingest_one(
@@ -375,4 +398,25 @@ fn render(report: &ImportReport) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_under_a_foreign_prefix_is_not_ours() {
+        assert!(
+            is_foreign_prefix_key("secret.bin", "data/aws/", &["data/".to_owned()]),
+            "the outer member's view sees the nested member's subtree as foreign"
+        );
+        assert!(
+            !is_foreign_prefix_key("secret.bin", "data/other/", &["data/aws/".to_owned()]),
+            "data/other/ is disjoint from data/aws/"
+        );
+        assert!(
+            !is_foreign_prefix_key("x", "data/", &[String::new()]),
+            "the empty prefix is the whole bucket and never a foreign subtree"
+        );
+    }
 }

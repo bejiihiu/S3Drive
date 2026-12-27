@@ -1,6 +1,7 @@
 //! The snapshot-shaped records: the immutable file snapshot and the signed
 //! catalog snapshot envelope with what a restore reads from it.
 
+use s3drive_catalog::pool::control::MacKey;
 use s3drive_manifest::FileRef;
 use serde::{Deserialize, Serialize};
 
@@ -8,8 +9,8 @@ use crate::MAX_SNAPSHOT_BYTES;
 use crate::errors::{ControlError, preview};
 use crate::records::JournalRecord;
 use crate::validate::{
-    check_format, corrupt, is_lower_hex64, parse_file_ref, probe_format, validate_epoch,
-    validate_id,
+    check_format, corrupt, is_lower_hex64, parse_file_ref, probe_format, sha256_hex,
+    validate_epoch, validate_id,
 };
 
 /// File snapshot record format version written and read by this build.
@@ -206,6 +207,63 @@ pub struct CatalogSnapshot {
 
 /// Domain string the catalog snapshot MAC is keyed with.
 pub(crate) const CATALOG_SNAPSHOT_MAC_DOMAIN: &[u8] = b"s3drive chunk catalog snapshot v1";
+
+/// The keyed MAC over one catalog snapshot envelope: domain, epoch, seq and
+/// the body's sha256 hex, all under the control chain key.
+pub(crate) fn catalog_snapshot_mac(key: &MacKey, epoch: &str, seq: u64, sha256: &str) -> String {
+    key.mac(&[
+        CATALOG_SNAPSHOT_MAC_DOMAIN,
+        epoch.as_bytes(),
+        &seq.to_be_bytes(),
+        sha256.as_bytes(),
+    ])
+}
+
+impl CatalogSnapshot {
+    /// Seal `body` as the signed catalog snapshot envelope for `epoch` at
+    /// `seq` under `key`.
+    ///
+    /// The body must be one compact JSON object without surrounding whitespace:
+    /// its exact bytes go into the envelope and `sha256` covers them, so a read
+    /// verifies what was written. The MAC is
+    /// `keyed_hash(key, "s3drive chunk catalog snapshot v1" || epoch || seq_be
+    /// || sha256_hex)`. This is the one place the envelope's digest and MAC are
+    /// computed; the control plane's writer and a local snapshot both call it.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::Corrupt`] for a body that is not UTF-8, not JSON, not
+    /// one compact JSON object, or carries surrounding whitespace.
+    pub fn seal(key: &MacKey, epoch: &str, seq: u64, body: &[u8]) -> Result<Self, ControlError> {
+        let text = std::str::from_utf8(body)
+            .map_err(|error| corrupt("catalog snapshot body", format!("not UTF-8: {error}")))?;
+        let raw = serde_json::value::RawValue::from_string(text.to_owned())
+            .map_err(|error| corrupt("catalog snapshot body", format!("not JSON: {error}")))?;
+        if raw.get().as_bytes() != body {
+            return Err(corrupt(
+                "catalog snapshot body",
+                "the body must be one compact JSON object without surrounding whitespace",
+            ));
+        }
+        let trimmed = raw.get().as_bytes();
+        if trimmed.first() != Some(&b'{') || trimmed.last() != Some(&b'}') {
+            return Err(corrupt(
+                "catalog snapshot body",
+                "the body must be a JSON object",
+            ));
+        }
+        let sha256 = sha256_hex(trimmed);
+        let mac = catalog_snapshot_mac(key, epoch, seq, &sha256);
+        Ok(Self {
+            format: CATALOG_SNAPSHOT_FORMAT_VERSION,
+            epoch: epoch.to_owned(),
+            seq,
+            sha256,
+            mac,
+            body: trimmed.to_vec(),
+        })
+    }
+}
 
 /// What a restore reads from the control plane: the verified catalog snapshot
 /// and the verified journal records above its watermark.
