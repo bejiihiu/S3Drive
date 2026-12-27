@@ -313,6 +313,13 @@ pub enum TxnError {
     /// The bucket holds no signed chunk catalog snapshot to restore from.
     #[error("the control plane holds no chunk catalog snapshot")]
     NoCatalogSnapshot,
+    /// Restore has to HEAD the piece objects of every pinned chunk, and the
+    /// caller supplied no adapter for one of their members.
+    #[error("member adapters required for restore verification: member {member} has no adapter")]
+    MemberAdaptersRequired {
+        /// The member whose piece objects could not be checked.
+        member: String,
+    },
     /// The snapshot and the control plane disagree: a manifest, refs list,
     /// chunk digest or piece set does not match what the snapshot claims.
     #[error("the catalog snapshot disagrees with the control plane: {what}: {detail}")]

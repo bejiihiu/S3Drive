@@ -3209,6 +3209,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "rusqlite",
+ "s3drive-capacity",
  "s3drive-catalog",
  "s3drive-core",
  "s3drive-manifest",

@@ -57,6 +57,7 @@ pub struct FakeBucket {
     fresh_tokens: AtomicBool,
     fail_puts_under: Mutex<Option<String>>,
     fail_gets_under: Mutex<Option<String>>,
+    fail_heads_under: Mutex<Option<String>>,
 }
 
 impl FakeBucket {
@@ -80,6 +81,7 @@ impl FakeBucket {
             fresh_tokens: AtomicBool::new(false),
             fail_puts_under: Mutex::new(None),
             fail_gets_under: Mutex::new(None),
+            fail_heads_under: Mutex::new(None),
         })
     }
 
@@ -97,6 +99,17 @@ impl FakeBucket {
     /// Refuse every GET whose key starts with `prefix` with `Unavailable`.
     pub fn fail_gets_under(&self, prefix: &str) {
         *self.fail_gets_under.lock().unwrap() = Some(prefix.to_owned());
+    }
+
+    /// Refuse every HEAD whose key starts with `prefix` with `Unavailable`, as
+    /// an unreachable member would.
+    pub fn fail_heads_under(&self, prefix: &str) {
+        *self.fail_heads_under.lock().unwrap() = Some(prefix.to_owned());
+    }
+
+    /// Stop refusing HEADs under a prefix again.
+    pub fn allow_heads(&self) {
+        *self.fail_heads_under.lock().unwrap() = None;
     }
 
     /// Somebody else wrote an object (another client, a previous build).
@@ -329,6 +342,18 @@ impl ObjectStore for FakeBucket {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(StorageError::Cancelled);
+            }
+            if self
+                .fail_heads_under
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|prefix| request.key.as_str().starts_with(prefix))
+            {
+                return Err(StorageError::Unavailable {
+                    member: "control".to_owned(),
+                    reason: "injected head failure".to_owned(),
+                });
             }
             self.heads.fetch_add(1, Ordering::SeqCst);
             let state = self.state.lock().unwrap();
