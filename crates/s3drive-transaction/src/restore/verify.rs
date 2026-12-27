@@ -238,7 +238,7 @@ pub(crate) async fn verify_restored(
             };
             if row.size != u64::from(chunk.size)
                 || row.checksum.to_string() != format_chunk_checksum(chunk)?
-                || row.encoding != catalog_encoding(chunk.encoding)
+                || row.encoding != chunk.encoding
             {
                 return Err(disagree(
                     what.clone(),
@@ -574,11 +574,4 @@ fn format_chunk_checksum(chunk: &s3drive_manifest::ManifestChunk) -> Result<Stri
         detail: format!("chunk {} checksum is unusable: {error}", chunk.index),
     })?;
     Ok(s3drive_catalog::pool::model::Checksum::from_core(&core).to_string())
-}
-
-fn catalog_encoding(encoding: s3drive_manifest::ChunkEncoding) -> ChunkEncoding {
-    match encoding {
-        s3drive_manifest::ChunkEncoding::Raw => ChunkEncoding::Raw,
-        s3drive_manifest::ChunkEncoding::Ec42 => ChunkEncoding::Ec42,
-    }
 }
