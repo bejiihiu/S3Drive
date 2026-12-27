@@ -102,6 +102,32 @@ version bump and the tag ship together — see
   resumes; a seeded oracle soak; and hostile-member scenarios (wrong
   bytes, tampered control records, forged restore envelopes) that pin
   the engine's fail-closed answers.
+- The probe measures conditional deletes. `s3drive probe --write` and
+  `s3drive pool member probe <pool> <id> --write` ask the endpoint to
+  delete its scratch object under `If-Match` — first under an etag that
+  cannot match (`412` proves the header is read; a `204` there means it
+  was ignored), then under the fresh one (`204` = confirmed) — and
+  record the answer as `conditional_delete` in `[capabilities]`. Without
+  `--write` the question is not asked and the answer stays `unknown`
+  (a member probe keeps the operator's stated answer instead of
+  overwriting it). `s3drive doctor` warns while the axis is unanswered —
+  a new `pool conditional delete` pool check for members, and a mount
+  warning when commits are guarded but deletes are not — and the
+  installer's endpoint check notes the same without blocking the
+  install. Unattended files accept `conditional_delete` in
+  `[capabilities]`.
+- The chunk engine's live contract and benchmark: an environment-gated
+  `chunk_live` suite (`S3DRIVE_CHUNK_LIVE_*`) that runs a real S3
+  adapter over a real catalog, fleet and control plane through six
+  scenarios — raw round-trip with CoW/copy/list/delete, a mirror that
+  serves the surviving replica, EC reconstruction at five and four
+  shards, multipart resume across a remount, a concurrent head CAS with
+  exactly one winner, and conditional deletes with GC deferral — plus a
+  `cargo bench --bench chunks` target (13 measurements: chunk digests,
+  split/plan, the CoW plan, EC encode and reconstruct, the block cache).
+  Both skip or stay cheap without an endpoint; see
+  [docs/testing-providers.md](docs/testing-providers.md) and
+  [docs/benchmarks.md](docs/benchmarks.md).
 - Chunk metrics: seventeen names under `s3drive_chunks_` (writes, reads,
   bytes, reuse, block cache, erasure, integrity failures, transactions by
   outcome, GC, rebalance, manifest fetches) — see
@@ -117,9 +143,10 @@ version bump and the tag ship together — see
   refused while unfinished work remains).
 - `s3drive status` and `s3drive doctor` are chunk-aware: the pool block
   reports the chunk numbers, a `healthy`/`degraded` state with reasons,
-  and stale open work; doctor runs ten pool checks (catalog schema,
-  registry, the control key and its confirmed writes, declared domains,
-  open work, GC candidates, ledger-vs-pieces, refs, legacy records).
+  and stale open work; doctor runs eleven pool checks (catalog schema,
+  registry, the control key and its confirmed writes, confirmed
+  conditional deletes, declared domains, open work, GC candidates,
+  ledger-vs-pieces, refs, legacy records).
 - `pool verify` compares manifests, refs, pieces and the ledger, with
   `--deep` reading every chunk and shard whole; `pool repair`
   reconstructs missing EC shards from four verified ones and mirror
@@ -129,6 +156,24 @@ version bump and the tag ship together — see
 - Benchmarks follow the model: the placement, capacity and catalog
   targets measure pieces and the v3 chunk catalog, and the federation
   targets are gone.
+- The documentation matches what shipped: the provider guide, the CLI
+  reference and the installer describe the measured conditional delete
+  (the two-step `--write` probe, the doctor warnings, the installer
+  note), the benchmark guide carries the `chunks` target with indicative
+  numbers, the testing guide documents the chunk engine's live suite,
+  and the chunk storage page records the shipped read-path fixes.
+
+### Fixed
+
+- Three hostile findings closed. A read whose `expected_checksum` is not
+  SHA-256 over the whole file is refused before any member is asked,
+  instead of after the bytes arrived. A publish whose manifest
+  references a missing, unready or mismatched chunk is aborted before
+  the manifest or head is written — the head can no longer name a
+  generation the catalog cannot back. And a replica that answers wrong
+  bytes is marked `stale` in the catalog on the read path (best effort,
+  confirmed mismatches only), so the next read starts elsewhere without
+  waiting for `pool verify`.
 
 ### Removed
 
