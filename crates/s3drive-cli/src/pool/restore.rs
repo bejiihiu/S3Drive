@@ -5,18 +5,21 @@
 //! committed: the signed catalog snapshot and the keyed journal chain on the
 //! pinned control member. This verb finds the snapshot envelope's epoch, builds
 //! the control plane over it with the chain key derived from the control
-//! member's sealed secret, and hands the rebuild to T22's `restore`, which
-//! verifies the MAC/epoch/sha, replays the records above the watermark and
-//! cross-checks manifests, refs and pieces before writing a fresh catalog file.
+//! member's sealed secret, and hands the rebuild to `s3drive_transaction`'s
+//! `restore`, which verifies the MAC/epoch/sha, replays the records above the
+//! watermark and cross-checks manifests, refs, pieces and the piece objects on
+//! the members (HEAD through the fleet's prefix-applied member views) before
+//! writing a fresh catalog file.
 //!
 //! **An existing catalog is never overwritten without `--force`.** With
-//! `--force` T22 keeps the old file as `<path>.bak` and swaps the fresh one in.
-//! `--dry-run` validates and writes nothing.
+//! `--force` the transaction layer keeps the old file as `<path>.bak` and swaps
+//! the fresh one in. `--dry-run` validates and writes nothing.
 //!
-//! Exit codes: 0 restored (or a clean dry run), 24 snapshot/records/manifest
-//! disagree, 25 a manifest or digest failed verification, 1 a plain refusal
-//! (an existing target without `--force`, no snapshot at all, an unreachable
-//! control member).
+//! Exit codes: 0 restored (or a clean dry run), 24 snapshot/records/manifest or
+//! a piece object disagree, 25 a manifest or digest failed verification, 1 a
+//! plain refusal (an existing target without `--force`, no snapshot at all, an
+//! unreachable control member or a member whose piece object could not be
+//! HEADed).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,7 +66,7 @@ pub(crate) fn from_bucket(
     let epoch = match snapshot_epoch(&runtime, &control, &prefix)? {
         Some(epoch) => epoch,
         None => {
-            // let T22 answer the canonical refusal: a legacy snapshot is
+            // let the restore answer the canonical refusal: a legacy snapshot is
             // `LegacySnapshotUnsupported`, an empty control area is
             // `NoCatalogSnapshot`
             "00000000-0000-4000-8000-000000000000".to_owned()
@@ -76,6 +79,11 @@ pub(crate) fn from_bucket(
             ))
         })?;
     let mut options = RestoreOptions::new(pool_name.clone(), context.now_ms);
+    // the fleet's member views carry the member prefix exactly once; restore
+    // HEADs every pinned chunk's piece object through the member that holds it
+    for member in &built.members {
+        options = options.with_member(member.spec.id.as_str(), Arc::clone(&member.store));
+    }
     if dry_run {
         options = options.dry_run();
     }
@@ -90,9 +98,9 @@ pub(crate) fn from_bucket(
 
 /// Read the signed catalog snapshot envelope's epoch from the control member.
 ///
-/// `Ok(None)` means the envelope is absent (T22 will then refuse with its own
-/// typed answer). A body that is not JSON or carries no usable epoch is exit 24:
-/// the snapshot and the records disagree.
+/// `Ok(None)` means the envelope is absent (the restore will then refuse with
+/// its own typed answer). A body that is not JSON or carries no usable epoch is
+/// exit 24: the snapshot and the records disagree.
 fn snapshot_epoch(
     runtime: &tokio::runtime::Runtime,
     control: &Arc<dyn ObjectStore>,
@@ -211,9 +219,81 @@ fn text(pool: &str, prefix: &str, report: &RestoreReport) -> String {
         out.push_str(
             "note:     the snapshot's MAC, epoch, sha and the record chain above the watermark \
              were verified; every generation's manifest was fetched and sha-checked, its refs \
-             and piece rows cross-checked. Next: `s3drive namespace restore` and `s3drive pool \
-             rebuild-index` to bring the mount index back\n",
+             and piece rows cross-checked and every pinned piece object HEAD-checked on its \
+             member. Next: `s3drive namespace restore` and `s3drive pool rebuild-index` to bring \
+             the mount index back\n",
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::command::{CatalogCommand, PoolCommand};
+    use super::super::fixtures::{World, chunk_document};
+    use super::super::run_report_with;
+
+    fn restore_into(target: std::path::PathBuf) -> PoolCommand {
+        PoolCommand::Catalog(CatalogCommand::Restore {
+            name: "prod".to_owned(),
+            from: None,
+            from_bucket: true,
+            into: Some(target),
+            dry_run: false,
+            force: false,
+        })
+    }
+
+    #[test]
+    fn catalog_restore_heads_piece_objects_on_the_members_and_refuses_a_lie() {
+        // mirror-2: both members hold the piece, so one member lying about its
+        // object is enough to refuse the restore
+        let mut world = World::new(
+            "restore-head",
+            &chunk_document("mirror-2", "4MiB"),
+            &[("s3drive/data/a", 4096)],
+        );
+        world.close_and_drop();
+
+        // a lying HEAD size is a snapshot disagreement: exit 24, nothing written
+        world.fake("r2").set_head_size_delta(1);
+        let lied = world.context.data_dir.join("restored-lie/catalog.db");
+        let error = run_report_with(
+            &world.context,
+            restore_into(lied.clone()),
+            world.adapters.as_ref(),
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 24, "{error}");
+        assert!(error.to_string().contains("piece objects"), "{error}");
+        assert!(!lied.exists(), "a refused restore writes no catalog");
+
+        // an offline member is not counted as present: exit 1, nothing written
+        world.fake("r2").set_head_size_delta(0);
+        world.fake("r2").set_offline(true);
+        let offline = world.context.data_dir.join("restored-offline/catalog.db");
+        let error = run_report_with(
+            &world.context,
+            restore_into(offline.clone()),
+            world.adapters.as_ref(),
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert!(error.to_string().contains("not restored"), "{error}");
+        assert!(!offline.exists(), "a refused restore writes no catalog");
+
+        // the member is back: restore HEADs both piece objects and succeeds
+        world.fake("r2").set_offline(false);
+        let ok = world.context.data_dir.join("restored/catalog.db");
+        let report = run_report_with(
+            &world.context,
+            restore_into(ok.clone()),
+            world.adapters.as_ref(),
+        )
+        .unwrap();
+        assert!(report.text.contains("HEAD-checked"), "{}", report.text);
+        assert!(ok.is_file());
+    }
 }
