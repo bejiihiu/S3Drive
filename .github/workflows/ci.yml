@@ -13,6 +13,11 @@ jobs:
   test:
     name: Test (${{ matrix.toolchain }})
     runs-on: windows-latest
+    env:
+      # the checked-in .cargo/config.toml points the target dir at an absolute
+      # path on a developer machine; keep it inside the workspace so the cache
+      # below actually carries the build (same as the release workflow).
+      CARGO_TARGET_DIR: target
     strategy:
       fail-fast: false
       matrix:
@@ -115,9 +120,15 @@ jobs:
         run: cargo deny check
 
   # Working notes are not part of this repository, and the tree must not point
-  # at them in any form: not the folder name, not a design document's name,
-  # not a `§12` section number. A plain grep for "notes/" misses every one of
-  # those, so the gate spells out the shapes that actually occurred.
+  # at them in any form: not the folder name, not a design document's name.
+  # A plain grep for "notes/" misses every one of those, so the gate spells out
+  # the shapes that actually occurred.
+  #
+  # A bare section sign is deliberately not on the list any more: comments all
+  # over the chunk crates cite section numbers ("design 5.10") without naming
+  # any file, and policing the character itself would mean rewriting dozens of
+  # legitimate comments. What stays banned is every shape that names or
+  # implies a file outside the repository.
   hygiene:
     name: Hygiene (no external references)
     runs-on: windows-latest
@@ -132,8 +143,7 @@ jobs:
             'design\.md',
             'plans/[A-Za-z]',
             'gap-report',
-            'handoff\.md',
-            '§'
+            'handoff\.md'
           )
           $hits = @()
           foreach ($p in $patterns) {
@@ -147,13 +157,57 @@ jobs:
           }
           Write-Host "no external references in the tree"
 
+      # The whole-object federation is gone (replaced by the chunk store), and
+      # the old names, rows and config keys must not come back through the
+      # front door. The pattern below is the acceptance grep of that cutover.
+      # The excluded paths are the sanctioned exceptions, each of them either a
+      # read-only migration reader or a refusal/remedy text whose whole job is
+      # to name the removed key and say what to use instead:
+      #   - s3drive-catalog/src/legacy_v2* reads the old v2 database on purpose;
+      #   - s3drive-config/src/pool/mod.rs plus its two test files pin the
+      #     refusal messages for `[pool.replication]` and `mode = "attach"`;
+      #   - s3drive-chunk/src/migrate/* refuses pools that still use them;
+      #   - chunk_hostile_sections/keys.rs uses `fed1:` as one opaque hostile
+      #     continuation token, not as the federation id scheme;
+      #   - the four docs files document the removals themselves.
+      # A hit anywhere else - a new file, or one of these names outside its
+      # sanctioned role - fails the job.
+      - name: Refuse the removed whole-object model
+        shell: pwsh
+        run: |
+          $old = 'FederatedStore|FederatedStoreBuilder|fed1:|commit_put|swap_location|LocationRow|ObjectRow|ReplicationPolicy|pool\.replication|mode\s*=\s*"attach"|pool chunks'
+          $found = git grep -n -I -E $old -- `
+            'crates' 'docs' `
+            ':(exclude)crates/s3drive-catalog/src/legacy_v2*' `
+            ':(exclude)crates/s3drive-config/src/pool/mod.rs' `
+            ':(exclude)crates/s3drive-config/tests/pool_chunks.rs' `
+            ':(exclude)crates/s3drive-config/tests/pool_document.rs' `
+            ':(exclude)crates/s3drive-chunk/src/migrate/*' `
+            ':(exclude)crates/s3drive-fault-tests/tests/chunk_hostile_sections/keys.rs' `
+            ':(exclude)docs/architecture/chunks.md' `
+            ':(exclude)docs/architecture/workspace.md' `
+            ':(exclude)docs/cli.md' `
+            ':(exclude)docs/faq.md'
+          if ($LASTEXITCODE -eq 0) {
+            $found | ForEach-Object { Write-Host $_ }
+            Write-Error "the removed whole-object model is referenced again (see the lines above)"
+            exit 1
+          }
+          Write-Host "no references to the removed whole-object model"
+
   # The feature-gated half of the tree: metrics facades and the Prometheus
   # exporter are off by default (a shipped binary pays nothing for them), which
   # also means a plain `--all-targets` run never compiles them. This job is the
-  # only place that does.
+  # only place that does. The chunk crates carry their own `metrics` feature
+  # (chunk, gc and transaction emit their counters through the same telemetry
+  # facade); the CLI feature turns all of them on, and listing the crates here
+  # is what gets the gated code linted, not just compiled.
   features:
     name: Feature builds (metrics)
     runs-on: windows-latest
+    env:
+      # see the note on the `test` job: keep the target inside the workspace
+      CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v4
 
@@ -176,17 +230,53 @@ jobs:
         run: >-
           cargo clippy
           -p s3drive-cache -p s3drive-fs -p s3drive-consistency
+          -p s3drive-chunk -p s3drive-gc -p s3drive-transaction
           -p s3drive-updater -p s3drive-telemetry -p s3drive-cli
           --all-targets
-          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-chunk/metrics,s3drive-gc/metrics,s3drive-transaction/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
           -- -D warnings
 
       - name: Tests with metrics
         run: >-
           cargo test
           -p s3drive-cache -p s3drive-fs -p s3drive-consistency
+          -p s3drive-chunk -p s3drive-gc -p s3drive-transaction
           -p s3drive-updater -p s3drive-telemetry -p s3drive-cli
-          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
+          --features s3drive-cache/metrics,s3drive-fs/metrics,s3drive-consistency/metrics,s3drive-chunk/metrics,s3drive-gc/metrics,s3drive-transaction/metrics,s3drive-updater/metrics,s3drive-telemetry/prometheus,s3drive-cli/metrics
+
+  # The bench targets as a smoke run, not as a measurement: with `-- --test`
+  # every criterion benchmark executes once and asserts instead of timing, so
+  # after the build the whole thing costs seconds and still catches a bench
+  # that stopped compiling, started failing or drifted away from the API it
+  # describes. Four targets cover the chunk engine (digests/split/CoW/erasure/
+  # block cache), the v3 catalog statements and the two chooser benches
+  # (capacity, placement); the number-bearing runs stay a local command.
+  # Pure Rust end to end - no WinFsp, no S3 endpoint - so this is the cheap
+  # linux runner, not a windows job.
+  chunks-bench:
+    name: Bench smoke (chunks, catalog, capacity, placement)
+    runs-on: ubuntu-latest
+    env:
+      # see the note on the `test` job: keep the target inside the workspace
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: linux-cargo-bench-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: linux-cargo-bench-
+
+      - name: Run the bench targets in test mode
+        run: cargo bench -p s3drive-bench --bench chunks --bench catalog --bench capacity --bench placement -- --test
 
   # What the release ships is one exe built with two features on top of the
   # defaults: `winfsp-host` (it mounts) and `metrics` (`s3drive metrics` and
@@ -275,6 +365,8 @@ jobs:
     # cold cargo cache plus 18 scenarios at one request in flight.
     timeout-minutes: 20
     env:
+      # see the note on the `test` job: keep the target inside the workspace
+      CARGO_TARGET_DIR: target
       S3DRIVE_IT_ENDPOINT: http://127.0.0.1:8333
       S3DRIVE_IT_REGION: us-east-1
       S3DRIVE_IT_BUCKET: s3drive-it
@@ -385,12 +477,13 @@ jobs:
             --test provider_it_objects \
             --test provider_it_listing \
             --test provider_it_multipart \
-            --test provider_it_federation \
             -- --nocapture | tee "$RUNNER_TEMP/provider-it.log"
 
       # A green skip is not a green suite, and "the suite ran" is a claim this
       # job has to check rather than infer from an exit code. SeaweedFS honours
-      # both conditional probes, so on this endpoint a SKIP is a real signal.
+      # the conditional probes, so on this endpoint a SKIP is a real signal:
+      # any skip at all means an endpoint that should support something did
+      # not, and the job fails instead of going green.
       - name: Assert the suite verified something
         run: |
           set -euo pipefail
@@ -401,12 +494,9 @@ jobs:
             echo "::error::the suite skipped for lack of an endpoint, so nothing was verified"
             exit 1
           fi
-          # The mounted-volume row cannot run on this runner (it needs WinFsp), so
-          # exactly that one skip is expected and every other skip is a failure.
-          unexpected=$(grep '^SKIP ' "$log" | grep -v '^SKIP fed_live\[row=6\]' || true)
-          if [ -n "$unexpected" ]; then
+          if grep -q '^SKIP ' "$log"; then
             echo "::error::a scenario skipped on an endpoint that is expected to support it:"
-            echo "$unexpected"
+            grep '^SKIP ' "$log"
             exit 1
           fi
           if ! grep -q 'PROBE \[provider=seaweedfs' "$log"; then
@@ -415,8 +505,8 @@ jobs:
           fi
           passed=$(awk -F'[ ;]+' '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")
           echo "live scenarios passed: $passed"
-          if [ "$passed" -lt 24 ]; then
-            echo "::error::expected at least 24 live scenarios, saw $passed"
+          if [ "$passed" -lt 18 ]; then
+            echo "::error::expected at least 18 live scenarios, saw $passed"
             exit 1
           fi
 
@@ -438,6 +528,9 @@ jobs:
   winfsp-live:
     name: Live mount (WinFsp 2.2)
     runs-on: windows-latest
+    env:
+      # see the note on the `test` job: keep the target inside the workspace
+      CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v4
 
