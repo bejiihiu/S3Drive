@@ -3,7 +3,7 @@
 //!
 //! The source's current manifest is fetched from the control plane (metadata
 //! only, sha-verified), re-addressed to the destination `file_ref` and next
-//! generation, and published through T20. Every chunk id stays the same, so
+//! generation, and published through the publish protocol. Every chunk id stays the same, so
 //! the copy shares the source's chunks and costs no member read or write. The
 //! source `ReadCondition` is checked against the source revision and the
 //! destination `WriteCondition` before anything is written; `capabilities.copy`

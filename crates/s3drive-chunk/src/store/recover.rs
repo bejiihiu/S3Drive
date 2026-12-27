@@ -1,4 +1,4 @@
-//! Recovery and close: the store's halves of the T21 crash-recovery matrix and
+//! Recovery and close: the store's halves of the crash-recovery matrix and
 //! the signed catalog snapshot cadence.
 
 use std::sync::atomic::Ordering;
@@ -15,7 +15,7 @@ use super::ChunkStore;
 use super::offload;
 
 impl ChunkStore {
-    /// Run one crash-recovery pass (T21): piece intents, then chunk
+    /// Run one crash-recovery pass: piece intents, then chunk
     /// transactions, then the control reconcile and journal debt.
     ///
     /// The caller must hold the pool's exclusive lock. Member adapters and
@@ -38,7 +38,7 @@ impl ChunkStore {
         if cancel.is_cancelled() {
             return Err(ChunkError::Cancelled);
         }
-        // stale multipart uploads are torn down before the T21 matrix: an
+        // stale multipart uploads are torn down before the recovery matrix: an
         // aborted upload takes its transaction to `aborted` locally, so the
         // matrix does not keep it for fs recovery
         let _ = self

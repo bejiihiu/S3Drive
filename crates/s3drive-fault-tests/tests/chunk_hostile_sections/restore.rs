@@ -1,4 +1,4 @@
-//! C7: catalog restore from the control plane refuses forged snapshots,
+//! Catalog restore from the control plane refuses forged snapshots,
 //! tampered manifests, head-ahead rollbacks and writes nothing on failure.
 
 use std::sync::Arc;

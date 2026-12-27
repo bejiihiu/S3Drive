@@ -421,7 +421,7 @@ async fn head_if_match_generation_rules_and_lost_answer() {
     assert_eq!(adopted, e2, "lost answer resolves to the stored head");
 
     // CreateNew with a generation past 1 is refused: only generation 1 may be
-    // created with no predecessor (security m2)
+    // created with no predecessor
     let error = plane.publish_head(&gen2, None, token()).await.unwrap_err();
     assert!(
         matches!(

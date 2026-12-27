@@ -465,7 +465,7 @@ fn pool_name(conn: &rusqlite::Connection) -> std::result::Result<String, ChunksE
 
 /// Re-derive a piece's physical key, key digest and endpoint fingerprint from
 /// the chunk row, the member row and the pool name; anything else is refused
-/// before a single byte is written (design §4.1, security M3/C3/C12).
+/// before a single byte is written.
 fn validate_provenance(
     conn: &rusqlite::Connection,
     chunk: &ChunkRow,

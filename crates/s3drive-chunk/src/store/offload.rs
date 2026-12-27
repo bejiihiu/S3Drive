@@ -1,4 +1,4 @@
-//! Running the two catalog-exclusive jobs (`publish` and T21 `recover`) without
+//! Running the two catalog-exclusive jobs (`publish` and `recover`) without
 //! making the store's futures non-`Send`.
 //!
 //! Both take `&mut PoolCatalog` across awaits. The catalog is a single SQLite

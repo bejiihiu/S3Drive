@@ -3,7 +3,7 @@
 //!
 //! The planner is pure: it hashes the new chunk bytes, compares them with the
 //! base manifest and assigns ids. No catalog, no bucket, no clock. The
-//! transaction layer (T24) turns the plan into `chunks` rows, uploads the
+//! transaction layer turns the plan into `chunks` rows, uploads the
 //! `New` chunks and records `reused` ones without writing bytes.
 //!
 //! Rules:

@@ -2,7 +2,7 @@
 //! and remove spool directories no open upload owns.
 //!
 //! `sweep_stale_uploads` is the explicit entry point; [`ChunkStore::recover`]
-//! calls it before the T21 recovery matrix so a mount with `--sweep` (or a
+//! calls it before the recovery matrix so a mount with `--sweep` (or a
 //! normal recovery) does not leave abandoned uploads forever. An upload is
 //! stale when `touched_at_ms < stale_before_ms` or stamped in the future
 //! (`stale_uploads`); a fresh open upload is never touched. The sweep is

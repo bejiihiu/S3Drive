@@ -8,7 +8,7 @@
 //!    upload nothing);
 //! 6. VERIFY: mark the uploaded chunk rows verified (the piece writer already
 //!    head-checked every piece and marked the chunk ready);
-//! 7. COMMIT: build and encode the manifest, then hand it to the T20 publish
+//! 7. COMMIT: build and encode the manifest, then hand it to the publish
 //!    protocol (manifest CreateNew, conditional head, local generation commit,
 //!    control record settle, `file-commit` journal record).
 //!
@@ -398,7 +398,7 @@ pub(super) async fn put(
         return Err(convert::storage_error(error));
     }
 
-    // --- COMMIT (T20 publish: manifest, head, local commit, settle, journal) ---
+    // --- COMMIT (publish: manifest, head, local commit, settle, journal) ---
     let owned = txns::OwnedPublish {
         txn_id,
         file_key,

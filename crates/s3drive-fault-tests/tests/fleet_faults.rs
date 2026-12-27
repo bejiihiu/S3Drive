@@ -84,7 +84,7 @@ fn assert_unavailable(error: &StorageError, member_id: &str) {
 }
 
 /// An offline member answers "unavailable", never "not found": the difference
-/// between a network outage and a deleted file is the whole redteam objection.
+/// between a network outage and a deleted file.
 #[tokio::test]
 async fn an_offline_member_is_unavailable_and_never_not_found() {
     let member = one(MemberProfile::new("down"));

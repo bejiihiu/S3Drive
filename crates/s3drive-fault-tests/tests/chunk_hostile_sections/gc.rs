@@ -1,4 +1,4 @@
-//! C5: GC mark and sweep safety - reachability pins, grace, recheck, guarded
+//! GC mark and sweep safety - reachability pins, grace, recheck, guarded
 //! deletes, orphan metadata and hostile catalog rows.
 
 use std::sync::Arc;

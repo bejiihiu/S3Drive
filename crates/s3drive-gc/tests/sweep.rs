@@ -1,4 +1,4 @@
-//! T29 sweep: grace, re-check, conditional piece deletes, ledger deltas,
+//! Sweep: grace, re-check, conditional piece deletes, ledger deltas,
 //! partial shard deletes, crash resume and idempotency.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

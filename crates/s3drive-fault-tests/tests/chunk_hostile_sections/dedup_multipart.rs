@@ -1,4 +1,4 @@
-//! C6/C8 + hostile multipart: dedup scoping, collision/pending, spool paths
+//! Hostile multipart: dedup scoping, collision/pending, spool paths
 //! and the multipart lifecycle under hostile input and concurrency.
 
 use std::path::Path;

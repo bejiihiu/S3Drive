@@ -1,4 +1,4 @@
-//! T32 migration engine: the happy path over real pieces/control plane, dry
+//! Migration engine: the happy path over real pieces/control plane, dry
 //! run estimates, budget + resume, protection rules, and the rename/rollback
 //! story.
 

@@ -18,8 +18,8 @@
 //!   the intents and removes an empty chunk row when nothing pins it.
 //!
 //! A committed piece intent does **not** bump `pool_state.seq`: the watermark is
-//! the control-journal sequence, one record per file commit or delete; T19
-//! pinned that and the catalog statements follow it.
+//! the control-journal sequence, one record per file commit or delete, and the
+//! catalog statements follow that rule.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -437,8 +437,8 @@ pub(super) struct RollbackIntent {
 /// Give the reservations back, settle the intents and drop the chunk row when
 /// nothing pins it any more (no open intent, no piece row, unreferenced).
 ///
-/// A `Failed` intent is deliberately left open: `gc_reachable` (T28) pins the
-/// chunk row while a write intent is non-terminal, and recovery (T21) HEADs the
+/// A `Failed` intent is deliberately left open: `gc_reachable` pins the
+/// chunk row while a write intent is non-terminal, and recovery HEADs the
 /// key to either adopt our bytes or abandon them. Only when every intent is
 /// abandoned does this remove the empty chunk row.
 pub(super) fn rollback(

@@ -1,4 +1,4 @@
-//! T29 orphan metadata: manifests and heads without a catalog owner go after
+//! Orphan metadata: manifests and heads without a catalog owner go after
 //! the grace, under their listed etag; owned, young, open-txn, malformed and
 //! foreign keys stay.
 

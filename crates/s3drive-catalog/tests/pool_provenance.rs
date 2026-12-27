@@ -1,4 +1,4 @@
-//! Provenance invariants of the chunk catalog (security M3/M5):
+//! Provenance invariants of the chunk catalog:
 //!
 //! - every door that names a file, generation, upload or snapshot ref derives
 //!   `file_ref = blake3(file_key)` and refuses a row or argument that spells
@@ -49,7 +49,7 @@ fn endpoint(member: &str) -> String {
     format!("https://{member}.example")
 }
 
-/// The frozen T24 field encoding: big-endian u64 length then the bytes.
+/// The frozen field encoding: big-endian u64 length then the bytes.
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     out.extend_from_slice(&len.to_be_bytes());
@@ -65,7 +65,7 @@ fn hex_string(bytes: &[u8]) -> String {
     out
 }
 
-/// The frozen T24 key digest over an arbitrary prefix/pool/chunk/shard tuple.
+/// The frozen key digest over an arbitrary prefix/pool/chunk/shard tuple.
 fn digest_with(prefix: &str, pool: &str, chunk_hex: &str, shard: Option<u8>) -> String {
     let mut input = Vec::new();
     field(&mut input, b"s3drive piece key v1");
@@ -82,12 +82,12 @@ fn digest_with(prefix: &str, pool: &str, chunk_hex: &str, shard: Option<u8>) -> 
     format!("blake3:{}", hex_string(blake3::hash(&input).as_bytes()))
 }
 
-/// An independent copy of the frozen T24 `piece_key_digest` formula.
+/// An independent copy of the frozen `piece_key_digest` formula.
 fn key_digest(id: &ChunkId, shard: Option<u8>, member: &str) -> String {
     digest_with(&prefix(member), POOL, id.as_str(), shard)
 }
 
-/// The frozen T24 endpoint fingerprint over arbitrary member facts.
+/// The frozen endpoint fingerprint over arbitrary member facts.
 fn fingerprint_with(member: &str, endpoint: &str, bucket: &str, prefix: &str) -> String {
     use sha2::Digest as _;
     let mut input = Vec::new();
@@ -99,7 +99,7 @@ fn fingerprint_with(member: &str, endpoint: &str, bucket: &str, prefix: &str) ->
     format!("sha256:{}", hex_string(&sha2::Sha256::digest(&input)))
 }
 
-/// An independent copy of the frozen T24 `member_endpoint_fingerprint` formula.
+/// An independent copy of the frozen `member_endpoint_fingerprint` formula.
 fn fingerprint(member: &str) -> String {
     fingerprint_with(member, &endpoint(member), "pool", &prefix(member))
 }

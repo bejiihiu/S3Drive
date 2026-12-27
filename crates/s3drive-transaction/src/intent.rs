@@ -15,7 +15,7 @@
 //!
 //! A delete or a move without a recorded source etag is refused here: an
 //! unconditional delete is how a mover or GC removes somebody else's rewritten
-//! object (security C4/C5). Piece keys are checked to sit under the chunk data
+//! object. Piece keys are checked to sit under the chunk data
 //! prefix (`s3drive/chunks/`), never under the control prefix, so a bad intent
 //! cannot send bytes outside the piece namespace.
 

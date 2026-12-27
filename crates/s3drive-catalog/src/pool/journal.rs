@@ -9,8 +9,8 @@
 //! `dst_physical` is required at intent time for every op that writes (and
 //! `src_physical`/`src_etag` for every op that reads or removes): recovery must
 //! never recompute a physical key from a chunk id that may now point at another
-//! piece, and a delete under a missing etag would be the unconditional delete the
-//! security review forbids. A `delete_piece` intent without a source etag is
+//! piece, and a delete under a missing etag would be an unconditional delete.
+//! A `delete_piece` intent without a source etag is
 //! refused at the door.
 //!
 //! ## The states, and the only moves between them

@@ -3,7 +3,7 @@
 //! abort that rolls a failed attempt back on both planes.
 //!
 //! The catalog's `chunk_transactions`/`chunk_txn_chunks` statements live in
-//! `s3drive-transaction` (T20); the two `chunk_txn_chunks` writes the store
+//! `s3drive-transaction`; the two `chunk_txn_chunks` writes the store
 //! needs have no statement module there, so they are plain SQL over the same
 //! `IMMEDIATE` door - the schema is the one in `federation/schema.rs` (v3).
 
@@ -188,7 +188,7 @@ pub(crate) async fn abort_control(
 }
 
 /// Abort a failed local transaction: `aborted`, reservations released, empty
-/// unready chunk rows removed (the T21 rollback rule, applied locally when the
+/// unready chunk rows removed (the recovery rollback rule, applied locally when the
 /// writer already knows nothing was published).
 pub(crate) fn abort_local(store: &ChunkStore, txn_id: &str, now_ms: u64) -> Result<(), ChunkError> {
     store.catalog_write(|tx| -> Result<(), ChunkError> {
@@ -233,7 +233,7 @@ pub(crate) struct OwnedPublish {
     pub(crate) now_ms: u64,
 }
 
-/// Run the T20 publish protocol with the catalog held exclusively on the
+/// Run the publish protocol with the catalog held exclusively on the
 /// worker (see `offload`).
 ///
 /// Publish decides its own abort semantics: an explicit refusal aborts the

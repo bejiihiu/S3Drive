@@ -9,19 +9,19 @@
 //!   1 MiB blocks through the piece reader and its block cache (`read`);
 //! - writes plan a new generation against the base manifest (CoW, dedup),
 //!   upload chunks through the piece writer, then publish the manifest, head
-//!   and local commit through the T20 transaction protocol (`put`);
+//!   and local commit through the publish protocol (`put`);
 //! - delete tombstones the file locally and publishes the deleted head under
 //!   `If-Match`, then appends the `file-delete` journal record;
 //! - copy clones the source generation's manifest refs into the destination
 //!   without moving bytes;
 //! - listing pages over `chunk_files` (`state = 'live'`) by keyset;
-//! - recovery delegates to the T21 crash-recovery matrix; close writes the
+//! - recovery delegates to the crash-recovery matrix; close writes the
 //!   signed catalog snapshot.
 //!
 //! The local catalog is a single SQLite connection behind a `Mutex`. Every
 //! synchronous statement locks it for one short closure and releases it before
 //! any member or control call. The two places that hand `&mut PoolCatalog`
-//! across awaits (`publish` and T21 `recover`) run on a blocking worker with
+//! across awaits (`publish` and `recover`) run on a blocking worker with
 //! its own current-thread runtime so the returned futures stay `Send`
 //! (`offload`).
 //!
@@ -82,8 +82,8 @@ use crate::policy::ChunkPolicy;
 /// index knows.
 ///
 /// The pool crate itself keeps no path index; the mount's namespace index is
-/// the only place a `s3drive/data/<entry id>` key maps back to a path. T33
-/// wires its `IndexPaths` through [`ChunkStoreBuilder::with_paths`]. Without a
+/// the only place a `s3drive/data/<entry id>` key maps back to a path. The
+/// mount wires its `IndexPaths` through [`ChunkStoreBuilder::with_paths`]. Without a
 /// resolver every write gets the default protection and no path-based
 /// placement rule.
 pub trait LogicalPathResolver: Send + Sync {
@@ -315,7 +315,7 @@ pub struct ChunkStore {
     pub(super) reader: PieceReader,
     pub(super) policy: ChunkPolicy,
     pub(super) dedup_key: [u8; 32],
-    /// Kept for the multipart module (T27); the store itself writes nothing
+    /// Kept for the multipart module; the store itself writes nothing
     /// local for a whole-object put.
     pub(super) spool_dir: PathBuf,
     /// The multipart spool over `spool_dir` (paths derived from the upload id).
@@ -376,7 +376,7 @@ impl ChunkStore {
         self.journal_behind.load(Ordering::SeqCst)
     }
 
-    /// The local spool directory reserved for multipart uploads (T27).
+    /// The local spool directory reserved for multipart uploads.
     #[must_use]
     pub fn spool_dir(&self) -> &std::path::Path {
         &self.spool_dir

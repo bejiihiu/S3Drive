@@ -203,7 +203,7 @@ pub fn encrypt_for_member(
 /// Both checks are refusals, never warnings: a blob sealed for another member
 /// would sign as that member, and a blob sealed for another endpoint is what a
 /// hijacked member looks like once someone edits `endpoint =` and leaves the
-/// keys in place (threat T4). Fatal for pool members on purpose -- a warning on
+/// keys in place. Fatal for pool members on purpose -- a warning on
 /// that path is a warning nobody reads before the first upload.
 pub fn decrypt_for_member(
     blob: &[u8],

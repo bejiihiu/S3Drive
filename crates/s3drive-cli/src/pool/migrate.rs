@@ -1,6 +1,6 @@
 //! `s3drive pool migrate`: the offline v2 -> v3 whole-object converter.
 //!
-//! Wiring only: the converter itself is `s3drive_chunk::migrate_v2` (T32). This
+//! Wiring only: the converter itself is `s3drive_chunk::migrate_v2`. This
 //! verb loads the document, builds the same fleet the mount uses, derives the
 //! control chain key from the control member's sealed secret, hands the engine
 //! the request and prints its report.

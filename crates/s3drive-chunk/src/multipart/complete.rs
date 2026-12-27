@@ -15,7 +15,7 @@
 //!    written, chunks recorded);
 //! 5. the manifest is built from the finalized chunks and the local
 //!    transaction advances to VERIFY on both planes;
-//! 6. the T20 publish protocol puts the manifest, publishes the conditional
+//! 6. the publish protocol puts the manifest, publishes the conditional
 //!    head, commits the generation locally and appends the journal record.
 //!
 //! Any refusal after the open upload is found tears the upload down: rows

@@ -1,4 +1,4 @@
-//! C9-C12: secrets/PII, resource caps, hostile endpoints/members and supply
+//! Secrets/PII, resource caps, hostile endpoints/members and supply
 //! boundary behaviours observable from the chunk stack.
 
 use s3drive_catalog::pool::control::MacKey;

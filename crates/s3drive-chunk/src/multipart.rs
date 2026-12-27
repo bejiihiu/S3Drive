@@ -14,7 +14,7 @@
 //! `create_multipart` has no condition): complete re-checks the condition
 //! against the current file revision, validates the base generation and the
 //! control head, finalizes the last short chunk, builds the manifest and runs
-//! the T20 publish protocol. A refused complete forgets the upload and its
+//! the publish protocol. A refused complete forgets the upload and its
 //! spool, leaves already-written chunks to GC and returns a typed refusal; a
 //! complete that already succeeded answers idempotently with the committed
 //! revision.

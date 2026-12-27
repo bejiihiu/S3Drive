@@ -1,7 +1,7 @@
 //! GC candidates: the chunks the mark phase found unreachable and the sweep will
 //! delete after the grace period.
 //!
-//! Mark and sweep are `s3drive-gc` (T28/T29); this file owns only the
+//! Mark and sweep are `s3drive-gc`; this file owns only the
 //! `chunk_gc_candidates` table:
 //!
 //! - [`mark_candidate`] inserts a candidate, or refreshes its `bytes_estimate`
