@@ -66,7 +66,7 @@ pub enum CredentialsError {
         "the sealed file for member {member} was written for a different endpoint \
          (sealed for {sealed}, this configuration says {expected}). The endpoint changed \
          after the keys were stored, and signing the new endpoint with the old keys is how \
-         a member is hijacked (T4). Put the endpoint back, or store the keys again with \
+         a member is hijacked. Put the endpoint back, or store the keys again with \
          `s3drive setup reconfigure` / `pool member add` once you are sure the new endpoint \
          is the one you meant"
     )]
