@@ -124,11 +124,12 @@ jobs:
   # A plain grep for the folder name misses every one of those, so the gate spells out
   # the shapes that actually occurred.
   #
-  # A bare section sign is deliberately not on the list any more: comments all
-  # over the chunk crates cite section numbers ("design 5.10") without naming
-  # any file, and policing the character itself would mean rewriting dozens of
-  # legitimate comments. What stays banned is every shape that names or
-  # implies a file outside the repository.
+  # Section-number citations get their own check below: comments across the
+  # chunk crates used to explain rules as "design 5.10" or a bare "§4.6" -
+  # shapes that only make sense against a document outside the repository.
+  # Those citations are gone from the code, and the character stays policed,
+  # with one sanctioned exception: the manifest crate's citations of RFC 8949
+  # name a public standard, not a working note.
   hygiene:
     name: Hygiene (no external references)
     runs-on: windows-latest
@@ -147,7 +148,7 @@ jobs:
           )
           $hits = @()
           foreach ($p in $patterns) {
-            $found = git grep -n -I -E $p -- 'crates' 'docs' 'README.md' 'CHANGELOG.md' 'Cargo.toml'
+            $found = git grep -n -I -E $p -- 'crates' 'docs' 'README.md' 'CHANGELOG.md' 'Cargo.toml' 'crates/*/Cargo.toml'
             if ($LASTEXITCODE -eq 0) { $hits += $found }
           }
           if ($hits.Count -gt 0) {
@@ -156,6 +157,19 @@ jobs:
             exit 1
           }
           Write-Host "no external references in the tree"
+
+      - name: Refuse section-number citations
+        shell: pwsh
+        run: |
+          $found = git grep -n -I -E '§[0-9]' -- 'crates' 'docs' 'README.md' 'CHANGELOG.md'
+          # the RFC 8949 citations are a standard's own numbering, keep them
+          $hits = @($found | Where-Object { $_ -notmatch 'RFC 8949 §' })
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Host $_ }
+            Write-Error "the tree cites the working design by section number (see the lines above)"
+            exit 1
+          }
+          Write-Host "no section-number citations of the working design"
 
       # The whole-object federation is gone (replaced by the chunk store), and
       # the old names, rows and config keys must not come back through the
@@ -359,10 +373,10 @@ jobs:
   providers:
     name: Providers (SeaweedFS)
     runs-on: ubuntu-latest
-    # The adapter has no request timeout of its own (deadlines belong to the
-    # layer above), so an endpoint that accepts and never answers would hang the
-    # job instead of failing it. The budget is generous: it is a build from a
-    # cold cargo cache plus 18 scenarios at one request in flight.
+    # The adapter bounds every request attempt (a 60-second request timeout
+    # is the default), so a hanging endpoint fails a scenario instead of
+    # wedging the job - the ceiling below is still there for a cold build
+    # plus 18 scenarios and the server's own start-up, not for one request.
     timeout-minutes: 20
     env:
       # see the note on the `test` job: keep the target inside the workspace
