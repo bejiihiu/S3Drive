@@ -32,9 +32,11 @@ through `[pool]` — and `s3drive unmount` or Ctrl+C takes it down again;
 the mount lifecycle is exercised by live tests against a real volume.
 `s3drive setup` installs the machine from one exe, and `s3drive update
 check` asks GitHub for a newer release. What is still ahead: a scheduled
-update check, and the live provider contract of the chunk engine (the
-fault, crash and hostile suites are in; the env-gated run against real
-endpoints is being added). See the
+update check. The chunk engine's live contract — the env-gated run
+against real endpoints — is in the tree
+(`S3DRIVE_CHUNK_LIVE_*`, see
+[testing providers](testing-providers.md)); it skips without an endpoint
+and its first live run is still pending. See the
 [status section of the README](../README.md#status).
 
 Building without the `winfsp-host` feature gives you a binary that
@@ -74,7 +76,10 @@ says so, a catalog that says exactly where every piece is, and garbage
 collection, rebalancing and repair as explicit commands. A single bucket
 mounted directly is simpler and is the right shape for most cases; a
 pool is for when one bucket is not enough room, or when the bytes should
-survive more than one bucket failing. A pool is one writer: a second
+survive more than one bucket failing. Members do not have to be distinct
+buckets: each member's configured prefix is part of every physical key
+the pool derives, so two members can share one bucket as long as their
+prefixes differ. A pool is one writer: a second
 mount of the same pool is refused, not reconciled. The design is on
 [the chunk storage page](architecture/chunks.md) and the commands in
 [the CLI reference](cli.md#s3drive-pool).
@@ -102,12 +107,16 @@ about it:
 - **AWS S3**: conditional writes (`If-Match`/`If-None-Match`) are
   documented and atomic — the basis of S3Drive's optimistic
   concurrency, and the one answer a pool's control member must give.
+  Conditional deletes (`If-Match` on `DeleteObject`) are documented too.
 - **Cloudflare R2**: conditional writes are documented and atomic;
   create-only conditions must be sent on the multipart *complete*
-  call, which the adapter accounts for.
+  call, which the adapter accounts for. Conditional deletes are not
+  documented.
 - **MinIO** and **Backblaze B2**: conditional-write semantics are not
   documented in their official pages, so optimistic concurrency cannot
-  be promised there until probed against a live endpoint.
+  be promised there until probed against a live endpoint. (MinIO does
+  document `If-Match` on `DeleteObject`; B2 documents nothing
+  conditional.)
 
 The details, with sources, are in the
 [S3 provider research](research/s3-provider.md). A conformance probe
