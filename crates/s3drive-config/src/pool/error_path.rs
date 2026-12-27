@@ -104,6 +104,9 @@ pub(super) fn members_path(error: &MemberSetError) -> String {
         MemberSetError::Empty
         | MemberSetError::DuplicateMember { .. }
         | MemberSetError::DuplicateLocation { .. } => "pool.members".to_owned(),
+        MemberSetError::OverlappingPrefix { second, .. } => {
+            format!("pool.members.{second}.prefix")
+        }
     }
 }
 

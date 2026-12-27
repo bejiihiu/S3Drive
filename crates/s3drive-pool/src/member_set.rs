@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::failure_domain::DomainScope;
 use crate::ids::MemberId;
 use crate::member::{MemberError, MemberSpec};
+use crate::path::path_is_under;
 
 /// Why a member list was refused.
 /// `#[error]` carries the message; the enum is exempt from per-variant docs.
@@ -33,6 +34,19 @@ pub enum MemberSetError {
         endpoint: String,
         bucket: String,
         prefix: String,
+    },
+    #[error(
+        "member {first} prefix {first_prefix:?} and member {second} prefix {second_prefix:?} \
+         overlap on ({endpoint}, bucket {bucket:?}); members on one bucket need disjoint prefixes \
+         — change pool.members.{second}.prefix"
+    )]
+    OverlappingPrefix {
+        first: MemberId,
+        second: MemberId,
+        endpoint: String,
+        bucket: String,
+        first_prefix: String,
+        second_prefix: String,
     },
     #[error("member {id}: {source}")]
     Member {
@@ -69,15 +83,7 @@ impl MemberSet {
                 });
             }
             for earlier in &members[..index] {
-                if earlier.location_key() == member.location_key() {
-                    return Err(MemberSetError::DuplicateLocation {
-                        first: earlier.id.clone(),
-                        second: member.id.clone(),
-                        endpoint: member.endpoint.as_str().to_owned(),
-                        bucket: member.bucket.clone(),
-                        prefix: member.prefix.clone(),
-                    });
-                }
+                check_locations(earlier, member)?;
             }
         }
         Ok(Self { members })
@@ -152,9 +158,45 @@ impl MemberSet {
                     id: member.id.clone(),
                 });
             }
+            for earlier in &self.members[..index] {
+                check_locations(earlier, member)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Two members on one `(endpoint, bucket)` need disjoint prefixes: the exact
+/// same prefix is one namespace, and a nested prefix would let the outer
+/// member's listing see the inner member's control and data objects.
+fn check_locations(earlier: &MemberSpec, member: &MemberSpec) -> Result<(), MemberSetError> {
+    if earlier.endpoint.as_str() != member.endpoint.as_str() || earlier.bucket != member.bucket {
+        return Ok(());
+    }
+    if earlier.prefix == member.prefix {
+        return Err(MemberSetError::DuplicateLocation {
+            first: earlier.id.clone(),
+            second: member.id.clone(),
+            endpoint: member.endpoint.as_str().to_owned(),
+            bucket: member.bucket.clone(),
+            prefix: member.prefix.clone(),
+        });
+    }
+    // prefixes are normalized (trailing `/`, empty is the whole bucket), so a
+    // prefix boundary is a segment boundary
+    if path_is_under(&earlier.prefix, &member.prefix)
+        || path_is_under(&member.prefix, &earlier.prefix)
+    {
+        return Err(MemberSetError::OverlappingPrefix {
+            first: earlier.id.clone(),
+            second: member.id.clone(),
+            endpoint: member.endpoint.as_str().to_owned(),
+            bucket: member.bucket.clone(),
+            first_prefix: earlier.prefix.clone(),
+            second_prefix: member.prefix.clone(),
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Display for MemberSet {
@@ -291,14 +333,65 @@ mod tests {
 
     #[test]
     fn the_same_bucket_with_a_different_prefix_is_a_different_place() {
+        let mut a = member("aws-a", ProviderKind::S3, "https://s3.example.com", "one");
+        a.prefix = "first/".into();
         let mut b = member("aws-b", ProviderKind::S3, "https://s3.example.com", "one");
         b.prefix = "second/".into();
+        assert!(MemberSet::new([a, b]).is_ok());
+    }
+
+    #[test]
+    fn nested_prefixes_on_one_bucket_are_refused() {
+        let mut outer = member("aws-a", ProviderKind::S3, "https://s3.example.com", "one");
+        outer.prefix = "data/".into();
+        let mut inner = member("aws-b", ProviderKind::S3, "https://s3.example.com", "one");
+        inner.prefix = "data/aws/".into();
+        let error = MemberSet::new([outer, inner]).unwrap_err();
         assert!(
-            MemberSet::new([
-                member("aws-a", ProviderKind::S3, "https://s3.example.com", "one"),
-                b
-            ])
-            .is_ok()
+            matches!(error, MemberSetError::OverlappingPrefix { .. }),
+            "nested prefixes must be refused, got {error:?}"
+        );
+        let text = error.to_string();
+        for expected in ["aws-a", "aws-b", "pool.members.aws-b.prefix", "disjoint"] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_prefix_overlaps_every_prefix_on_one_bucket() {
+        let mut nested = member("aws-b", ProviderKind::S3, "https://s3.example.com", "one");
+        nested.prefix = "data/".into();
+        let root = member("aws-a", ProviderKind::S3, "https://s3.example.com", "one");
+        let error = MemberSet::new([root, nested]).unwrap_err();
+        assert!(
+            matches!(error, MemberSetError::OverlappingPrefix { .. }),
+            "the bucket root overlaps everything on that bucket, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn disjoint_prefixes_and_other_places_are_accepted() {
+        let mut a = member("aws-a", ProviderKind::S3, "https://s3.example.com", "one");
+        a.prefix = "data/a/".into();
+        let mut b = member("aws-b", ProviderKind::S3, "https://s3.example.com", "one");
+        b.prefix = "data/b/".into();
+        assert!(
+            MemberSet::new([a.clone(), b]).is_ok(),
+            "data/a/ and data/b/ are disjoint on one bucket"
+        );
+
+        let mut same_bucket = member("aws-b", ProviderKind::S3, "https://s3.example.com", "two");
+        same_bucket.prefix = "data/a/".into();
+        assert!(
+            MemberSet::new([a.clone(), same_bucket]).is_ok(),
+            "the same prefix on another bucket is another namespace"
+        );
+
+        let mut same_endpoint = member("aws-b", ProviderKind::S3, "https://s3b.example.com", "one");
+        same_endpoint.prefix = "data/a/".into();
+        assert!(
+            MemberSet::new([a, same_endpoint]).is_ok(),
+            "the same prefix on another endpoint is another bucket"
         );
     }
 

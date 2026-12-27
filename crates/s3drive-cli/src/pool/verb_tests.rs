@@ -929,6 +929,9 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     world
         .fake("r2")
         .put_external("raw/.s3drive/keep.json", b"control");
+    // objects outside the member's subtree are not listed, never ingested and
+    // never removed
+    world.fake("r2").put_external("outside.bin", b"not ours");
     let dry = run_world(
         &world,
         PoolCommand::Import(ImportArgs {
@@ -972,8 +975,13 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     .unwrap();
     assert_eq!(report.outcome.code(), 0, "{}", report.text);
     let json: serde_json::Value = serde_json::from_str(&report.text).unwrap();
+    assert_eq!(json["listed"], 2, "{}", report.text);
     assert_eq!(json["ingested"], 1, "{}", report.text);
     assert_eq!(json["skipped_reserved"], 1, "{}", report.text);
+    assert!(
+        objects_hold(&world, "r2", "outside.bin"),
+        "a key outside the member's prefix is out of import's reach"
+    );
     assert_eq!(
         catalog_value(
             &world,
@@ -1022,6 +1030,47 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     assert_eq!(json["sources_removed"], 1, "{}", removed.text);
     assert!(!objects_hold(&world, "r2", "raw/second.bin"));
     assert_eq!(world.read("foreign/r2/second.bin"), b"second");
+}
+
+#[test]
+#[should_panic(expected = "disjoint")]
+fn import_refuses_a_document_with_overlapping_member_prefixes() {
+    let overlapping = r#"
+[pool]
+name = "prod"
+drive_letter = "S:"
+consistency = "exclusive"
+capacity = { mode = "quota" }
+
+[pool.metadata]
+member = "aws"
+
+[[pool.members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/"
+capacity_limit = "100GiB"
+use_installer_credentials = false
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+
+[[pool.members]]
+id = "r2"
+provider = "r2"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/aws/"
+capacity_limit = "100GiB"
+mode = "import"
+use_installer_credentials = false
+
+[pool.members.capabilities]
+conditional_writes = "confirmed"
+"#;
+    let _ = World::new("import-overlap", overlapping, &[]);
 }
 
 #[test]

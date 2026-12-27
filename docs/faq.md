@@ -79,7 +79,8 @@ pool is for when one bucket is not enough room, or when the bytes should
 survive more than one bucket failing. Members do not have to be distinct
 buckets: each member's configured prefix is part of every physical key
 the pool derives, so two members can share one bucket as long as their
-prefixes differ. A pool is one writer: a second
+prefixes are disjoint — the same prefix, or one prefix nested inside the
+other, on one bucket is refused when the document loads. A pool is one writer: a second
 mount of the same pool is refused, not reconciled. The design is on
 [the chunk storage page](architecture/chunks.md) and the commands in
 [the CLI reference](cli.md#s3drive-pool).
