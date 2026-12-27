@@ -32,7 +32,7 @@ branch on them:
 | `21` | a `pool` verb needed a member and the member did not answer |
 | `22` | a `pool` verb was refused for capacity: the pool would over-account, or cannot state a total at all |
 | `23` | `pool member remove` / `drain` / `detach` refused: the member still holds pieces, so dropping it would drop the only record of where those bytes are |
-| `24` | `pool catalog restore` refused: the snapshot document and the journal it is checked against disagree — the control records in the bucket failed a MAC, an epoch or a digest check |
+| `24` | `pool catalog restore` refused: the snapshot document and the journal it is checked against disagree — the control records in the bucket failed a MAC, an epoch or a digest check, or a piece object a live generation references disagrees with the catalog (missing on its member, wrong size, wrong etag) |
 | `25` | integrity: a manifest does not match the digest the catalog recorded, or a piece/EC check failed — what `pool verify`, `pool repair` and `pool migrate` report as unreadable rather than paper over |
 | `26` | a chunk-model refusal: a protection the declared failure domains cannot support, a control member without usable sealed credentials, a v2 catalog that needs `pool migrate` first, `pool gc` while the pool is mounted, or another precondition of the chunk verbs |
 
@@ -306,7 +306,7 @@ three-second budget and reports "not checked" when it cannot ask:
 | `pool conditional delete (<name>)` | every member states `conditional_delete = "confirmed"` | members whose answer is not confirmed: garbage collection, piece moves and `import --remove-source` defer deletes on them; the line carries the `pool member probe … --write` / `member update --conditional-delete confirmed` recipe | — |
 | `pool domains (<name>)` | the declared failure domains cover the default protection and every rule | a shortfall (the load-time refusal names the same thing) | — |
 | `pool journal (<name>)` | no open chunk transactions or piece intents | open work, with the stale count and the oldest age | — |
-| `pool gc (<name>)` | no GC candidates | candidates, with the estimate and whether the oldest is inside or past the grace | — |
+| `pool gc (<name>)` | no GC candidates | a configured `gc_grace_hours` of 0 (a sweep would delete a chunk the moment it becomes unreachable — the line names the key and the remedy), or candidates, with the estimate and whether the oldest is inside or past the grace | — |
 | `pool ledger (<name>)` | every member's `indexed_used` is the sum of its piece bytes | — | a member whose ledger disagrees with its piece rows: a write path that forgot its hook, not a rounding difference |
 | `pool refs (<name>)` | every live generation agrees with its refs, every ref with its chunk row | — | a local disagreement (the line points at `pool verify`) |
 | `pool legacy journal (<name>)` | no old `.s3drive/journal/` records in the control member's bucket | some are still there (harmless — the chunk control plane ignores them) | — |
@@ -932,7 +932,7 @@ over — and plain report lines when a member simply did not answer.
 
 | Verb | What it does |
 | --- | --- |
-| `pool import <pool> <member>` | ingests the member's foreign whole objects into chunked pool files: list (skipping the pool's own prefixes), read, verify, cut into chunks, commit as `foreign/<member>/<original key>`. The source is kept unless `--remove-source` deletes it under its etag after the commit. Two members holding the same path both ingest under their own prefix; the later adoption into the mount index is first-wins and never overwrites. Idempotent: a key that already has a chunk file is skipped |
+| `pool import <pool> <member>` | ingests the member's foreign whole objects into chunked pool files: list (skipping the pool's own prefixes, and as a second guard behind the load-time refusal, keys under another member's prefix on the same bucket), read, verify, cut into chunks, commit as `foreign/<member>/<original key>`. The source is kept unless `--remove-source` deletes it under its etag after the commit. Two members holding the same path both ingest under their own prefix; the later adoption into the mount index is first-wins and never overwrites. Idempotent: a key that already has a chunk file is skipped |
 | `pool rebuild-index <name>` | adopts the catalog's live files into the mount's index and refreshes their sizes and revisions. Local (no member is asked), idempotent, and it never replaces a path the index already binds to a different key — those are reported as conflicts. It writes only the volume's index |
 
 After a migration or a restore, `pool rebuild-index` is the step that
@@ -948,9 +948,13 @@ snapshot's format, epoch and seq are checked against those records
 before anything is written, so a record that contradicts the snapshot
 refuses with exit `24`; a chain that fails stops at its seq. The restore
 cross-checks manifests, refs and pieces against the members before it
-writes, and a fresh file is built — an existing catalog needs `--force`,
+writes — the last step HEADs every piece object of a live generation or
+pinned snapshot on its member, so a piece whose bytes are gone, the
+wrong size or under a different etag is a refusal (exit `24`), and a
+member that cannot answer is a plain failure (exit `1`), never a
+silent pass. A fresh file is built — an existing catalog needs `--force`,
 which keeps the old one as `catalog.db.bak`. `--dry-run` runs every
-check and writes nothing.
+check, HEAD pass included, and writes nothing.
 
 The restore source is the bucket, always: `--from-bucket` says it out
 loud for a script, and `--from PATH` is refused (exit `26`) — a local

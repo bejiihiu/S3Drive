@@ -179,9 +179,15 @@ prefix, and never adopted as a file by an import or an index rebuild.
 Every piece is created `CreateNew` and never overwritten; a repair writes
 only a missing key. The physical key is derived from the chunk id and
 shard index **inside the member's own prefix** — the member table's
-`prefix` is part of every key the pool derives, which is what lets two
-members share one bucket — and each piece row records a digest of that
-derivation (prefix, pool name, chunk id, shard), re-checked on every
+`prefix` is part of every key the pool derives. Two members may share one
+bucket only when their prefixes are **disjoint**: prefixes of members on
+the same `(endpoint, bucket)` may not nest into one another or be equal
+(an empty prefix is the whole bucket, so it overlaps everything). A
+document with overlapping prefixes is refused when it loads, naming both
+members — otherwise a member importing foreign objects would list and
+possibly delete another member's control and data objects. Each piece
+row records a digest of the key derivation (prefix, pool name, chunk id,
+shard), re-checked on every
 read and move: a catalog row cannot silently point at a different
 object in the bucket.
 
@@ -255,7 +261,10 @@ transaction with a state machine — `prepare → generate → upload → verify
 
 Two writers on one file: one commits; the other's condition fails and it
 gets the filesystem's conflict, with its bytes kept in the mount's
-conflict area.
+conflict area. The active-transaction slot is one per file and next
+generation, so two writers that started from the same base generation
+meet the same refusal on the second commit — a precondition failure,
+naming the transaction that holds the slot, not an opaque server error.
 
 A **delete** tombstones the file (state, deleted time, generation bump, a
 delete head published under `If-Match`) and touches no chunk bytes — the
@@ -395,7 +404,9 @@ repaired. Runs are bounded by `--max-bytes` and `--max-moves`, throttled
 by `--max-bandwidth` and `--max-concurrency`, cancellable between
 operations, and `--resume` finishes what an earlier run left open.
 `s3drive pool member drain` empties a member the same way, and `detach`
-refuses while the member still holds a single piece row.
+refuses while the member still holds a single piece row. Both verbs
+count the bytes they actually moved into
+`s3drive_chunks_rebalance_bytes_moved_total`.
 
 ### Repair
 
@@ -509,12 +520,19 @@ The restore verifies the snapshot's MAC, epoch and digest, replays the
 journal records above its seq (each verified against the chain), and
 cross-checks the result before writing: every live generation's manifest
 is fetched and digest-checked, its refs match the rows, and every
-referenced chunk's pieces exist on their members. A disagreement refuses
-with exit 24; a chain that fails refuses at its seq. A fresh file is
+referenced chunk's pieces are **asked for on their members** — a HEAD of
+each piece object on the member's own adapter, comparing the size the
+catalog expects (the chunk's size for a raw piece, the EC shard size
+otherwise) and the etag where the catalog recorded one. A piece that is
+missing, the wrong size or under a different etag refuses with exit 24
+and nothing is written; a member that cannot answer at all is an honest
+failure (exit 1), not a silent pass — the restore would rather refuse
+than declare a catalog valid whose bytes may be gone. A chain that fails
+refuses at its seq. A fresh file is
 written only — an existing catalog needs `--force`, which keeps the old
-one as `catalog.db.bak`; `--dry-run` checks everything and writes
-nothing. Snapshots taken by the pre-chunk pool are refused: their format
-describes tables that no longer exist.
+one as `catalog.db.bak`; `--dry-run` checks everything, HEAD pass
+included, and writes nothing. Snapshots taken by the pre-chunk pool are
+refused: their format describes tables that no longer exist.
 
 ## Migrating a v2 pool
 
@@ -559,7 +577,9 @@ There is no whole-object passthrough: a member mode `attach` no longer
 exists. `mode = "import"` marks a member whose existing keys are foreign,
 and `s3drive pool import <pool> <member> [--prefix P] [--remove-source]
 [--dry-run] [--json]` **ingests** them: list the foreign keys (skipping
-the pool's own prefixes), read each object, verify what the provider
+the pool's own prefixes — and, as a second guard behind the load-time
+refusal, keys under another member's prefix on the same bucket), read
+each object, verify what the provider
 reports, cut it into chunks and commit it as a generation-1 file under
 `foreign/<member>/<original key>`. The source is kept unless
 `--remove-source` deletes it under its etag after the commit. Two
@@ -635,10 +655,15 @@ The invariants the engine enforces, and the honest edges around them:
   bearing for every pool.
 - **Domains are declared.** EC and mirror protections are as good as the
   labels the operator declares; nothing verifies them from the wire.
-- **Ceilings.** A chunk is at most 64 MiB; a manifest is capped (64 MiB
-  default, 256 MiB max); a file is still bounded by the filesystem layer's
-  `part_size × 10 000` (1.22 TiB at the default); a catalog snapshot
-  envelope has its own cap. Limits are checked before allocation.
+- **Ceilings.** A chunk is at most 64 MiB; a manifest is capped at
+  `[pool.chunks].max_manifest_bytes` (64 MiB default, 256 MiB ceiling),
+  and the same limit guards the manifest the control plane accepts on
+  publish and reads back; a file is still bounded by the filesystem
+  layer's `part_size × 10 000` (1.22 TiB at the default); a catalog
+  snapshot envelope has its own cap. Limits are checked before
+  allocation, and no physical key — including the member prefix — is
+  allowed to pass S3's 1024-byte object-key limit: it is refused before
+  any member is asked.
 - **Dedup privacy.** With dedup off, no content hash is stored anywhere
   a bucket operator could see; with `dedup = "pool"`, ids are keyed
   hashes, not plaintext digests. No key material appears in manifests,

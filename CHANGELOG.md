@@ -162,8 +162,42 @@ version bump and the tag ship together — see
   note), the benchmark guide carries the `chunks` target with indicative
   numbers, the testing guide documents the chunk engine's live suite,
   and the chunk storage page records the shipped read-path fixes.
+- `s3drive pool rebalance` and `s3drive pool member drain` now emit
+  `s3drive_chunks_rebalance_bytes_moved_total` — the metric was in the
+  documented surface, but nothing filled it until now.
+- A commit that finds the one active transaction slot for its file and
+  next generation already taken — two writers starting from the same
+  base generation — answers the filesystem's precondition failure,
+  naming the transaction that holds the slot, instead of an opaque
+  catalog error.
+- `s3drive doctor` warns when `pool.chunks.gc_grace_hours` is 0: without
+  a grace, a sweep deletes a chunk the moment it becomes unreachable.
+- Internal cleanups with no behaviour change: the pool `verify` and
+  `member` commands and the transaction recovery/restore modules were
+  split into single-responsibility files under the size rules, the piece
+  provenance formulas have one home in `s3drive-pool`, and the chunk
+  vocabulary (`ChunkId`/`FileRef`/`ChunkEncoding`/`Protection`) is owned
+  by `s3drive-manifest` and re-exported, not copied.
 
 ### Fixed
+
+- `s3drive pool catalog restore` now asks the members what they hold:
+  every piece object of a live generation or pinned snapshot is checked
+  on its member's adapter (a HEAD comparing presence, the expected size
+  and the recorded etag), and a disagreement refuses with exit `24`
+  writing nothing; a member that cannot answer is an honest failure
+  (exit `1`), not a silent pass. `--dry-run` runs the same pass.
+- Two members of one pool share a bucket only with disjoint prefixes:
+  equal or nested `prefix` values on the same `(endpoint, bucket)` are
+  refused when the document loads (the message names both members), and
+  `pool import` skips keys under another member's prefix on the same
+  bucket as a second guard.
+- `[pool.chunks].max_manifest_bytes` above the 64 MiB default now
+  reaches the publish path and the control plane: values up to 256 MiB
+  were accepted by the document but silently capped at 64 MiB before.
+- An object key over S3's 1024-byte limit — the member prefix included —
+  is refused before any member is asked, on every operation, instead of
+  failing late at the provider.
 
 - Three hostile findings closed. A read whose `expected_checksum` is not
   SHA-256 over the whole file is refused before any member is asked,
