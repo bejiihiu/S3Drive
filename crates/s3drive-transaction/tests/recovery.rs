@@ -1,4 +1,4 @@
-//! T21: the crash recovery matrix over the in-memory fake member buckets and a
+//! The crash recovery matrix over the in-memory fake member buckets and a
 //! real in-memory pool catalog.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

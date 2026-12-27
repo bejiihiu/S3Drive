@@ -130,7 +130,7 @@ pub fn release_for_piece(
 
 /// Link a reservation to the `piece_journal` row that owns it.
 ///
-/// The store reserves first and writes the intent next (see design §5.3.1), so
+/// The store reserves first and writes the intent next, so
 /// the reservation id starts with `seq = NULL`; this fills it in inside the same
 /// transaction that wrote the intent.
 ///

@@ -1,4 +1,4 @@
-//! T19: the transaction FSM, planned-chunk states, wire-condition mapping,
+//! The transaction FSM, planned-chunk states, wire-condition mapping,
 //! base-generation conflicts, active-transaction uniqueness and the piece
 //! intent protocol — through the public API, on a real in-memory catalog.
 

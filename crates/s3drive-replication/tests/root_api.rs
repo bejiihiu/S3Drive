@@ -1,4 +1,4 @@
-//! The design-named root paths of the piece API still resolve: `status_of`,
+//! The root paths of the piece API still resolve: `status_of`,
 //! `read_order`, `repair_tasks` and `ec_status` are re-exported at the crate
 //! root next to the `pieces`/`ec` modules the store and the CLI import from.
 

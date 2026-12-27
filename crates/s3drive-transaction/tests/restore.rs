@@ -1,4 +1,4 @@
-//! T22: restore from the signed catalog snapshot and the journal above its
+//! Restore from the signed catalog snapshot and the journal above its
 //! watermark, over the fake conditional bucket and real file-backed catalogs.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

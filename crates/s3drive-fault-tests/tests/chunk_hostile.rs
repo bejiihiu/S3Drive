@@ -1,4 +1,4 @@
-//! Hostile/security tests for the chunk stack (C1-C12): a real catalog,
+//! Hostile/security tests for the chunk stack: a real catalog,
 //! control plane, fleet and `ChunkStore` over fake members that lie, refuse,
 //! redirect and corrupt. Each section is a module; the fixture lives in
 //! `support`.

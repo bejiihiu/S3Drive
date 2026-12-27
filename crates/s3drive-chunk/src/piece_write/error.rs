@@ -76,7 +76,7 @@ pub enum PieceWriteError {
 
     /// A chunk row already exists with this id but is not ready: another
     /// writer is in flight or a crashed write's row is waiting for recovery.
-    /// An unready chunk is never reused (design §5.7).
+    /// An unready chunk is never reused.
     #[error("chunk {chunk_id} already has a write in flight or was left unverified")]
     ChunkPending {
         /// The chunk id that is taken but not ready.

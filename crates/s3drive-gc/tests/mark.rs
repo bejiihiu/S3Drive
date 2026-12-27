@@ -1,4 +1,4 @@
-//! T28 mark: reachability from every source, candidate insert/refresh/unmark,
+//! Mark: reachability from every source, candidate insert/refresh/unmark,
 //! the plan counters and cancellation.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

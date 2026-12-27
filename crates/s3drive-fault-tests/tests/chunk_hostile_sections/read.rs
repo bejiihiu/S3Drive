@@ -1,4 +1,4 @@
-//! C2: hostile reads, integrity failures, fallback and cache hygiene.
+//! Hostile reads, integrity failures, fallback and cache hygiene.
 
 use s3drive_catalog::pool;
 use s3drive_chunk::ChunkPolicy;

@@ -1,4 +1,4 @@
-//! Offline v2 -> v3 pool migration (design §4.7).
+//! Offline v2 -> v3 pool migration.
 //!
 //! One call converts a whole-object pool catalog into the chunk model:
 //!

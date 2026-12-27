@@ -1,4 +1,4 @@
-//! C3/C4: closed ids and keys, tampered piece provenance, CreateNew
+//! Closed ids and keys, tampered piece provenance, CreateNew
 //! immutability and base-generation conflicts.
 
 use std::sync::Arc;

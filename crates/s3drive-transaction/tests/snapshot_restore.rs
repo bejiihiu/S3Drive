@@ -79,7 +79,7 @@ async fn snapshot_put_get_idempotent_and_conflict() {
         .unwrap();
     assert_eq!(kept, snap);
 
-    // the wire is the design's field order
+    // the wire is the fixed field order
     let raw = fixture.bucket.object(&key).unwrap();
     let text = std::str::from_utf8(&raw).unwrap();
     assert!(

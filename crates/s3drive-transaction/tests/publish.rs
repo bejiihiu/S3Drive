@@ -1,4 +1,4 @@
-//! T20: the publish protocol over a real in-memory pool catalog and the
+//! The publish protocol over a real in-memory pool catalog and the
 //! in-memory conditional bucket: manifest CreateNew/adopt/collision, head
 //! CreateNew/If-Match/foreign/stale/lost-answer, one local catalog transaction
 //! for generation + txn complete, conflict/abort semantics, replay, journal

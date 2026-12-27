@@ -4,7 +4,7 @@
 //! The point is not to be a second general-purpose fake store -- the crate
 //! already has one -- but to be several of them at once, each with a different
 //! capability matrix, a different size ceiling and its own idea of when a call
-//! fails. Federation tests need to ask "what happens when the member that got
+//! fails. Fleet tests need to ask "what happens when the member that got
 //! this file cannot honour a conditional write" and get an answer that is
 //! really different from the member next door.
 //!

@@ -1,4 +1,4 @@
-//! The local spool of a seam multipart upload (design §5.3.4).
+//! The local spool of a seam multipart upload.
 //!
 //! One upload's bytes live under `<spool_root>/<sanitized upload id>/`:
 //!

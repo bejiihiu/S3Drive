@@ -7,7 +7,7 @@
 //! provider domains, which is what a failure-domain test needs: two members in
 //! one domain are expected to fail together, two in different domains are not.
 //!
-//! Nothing here depends on a federation crate. A placement, capacity or
+//! Nothing here depends on a pool store crate. A placement, capacity or
 //! catalog test takes members out of the fleet as `Arc<dyn ObjectStore>` and
 //! reads the call log back afterwards.
 
@@ -148,7 +148,7 @@ impl Fleet {
     }
 
     /// Members as trait objects, paired with their id. This is the shape a
-    /// federation store would take: `Vec<(id, Arc<dyn ObjectStore>)>`.
+    /// chunk store builder takes: `Vec<(id, Arc<dyn ObjectStore>)>`.
     #[must_use]
     pub fn stores(&self) -> Vec<(String, Arc<dyn ObjectStore>)> {
         self.members

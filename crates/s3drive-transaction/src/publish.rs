@@ -2,7 +2,7 @@
 //! catalog transaction, then the control settle and the `file-commit` journal
 //! record.
 //!
-//! Order (design §5.3.2 step 5, §5.4):
+//! Order:
 //!
 //! 1. validate the request and the manifest bytes, and derive the catalog refs
 //!    from the manifest (the manifest is the source of truth: what gets put

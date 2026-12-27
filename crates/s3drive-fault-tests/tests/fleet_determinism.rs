@@ -160,7 +160,7 @@ async fn a_shared_domain_is_declared_not_guessed() {
     assert!(!example.same_domain("aws", "r2"));
 }
 
-/// Members come out as `Arc<dyn ObjectStore>`, the shape a federation store
+/// Members come out as `Arc<dyn ObjectStore>`, the shape a chunk store
 /// actually consumes.
 #[tokio::test]
 async fn members_are_usable_as_trait_objects() {

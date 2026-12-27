@@ -265,7 +265,7 @@ mod tests {
     }
 
     /// The chunk names are one closed family under `s3drive_chunks_`. Every
-    /// name in §5.15 has its own constant, the gauges are here by identity,
+    /// chunk name has its own constant, the gauges are here by identity,
     /// and no constant borrows another family's prefix.
     #[test]
     fn chunk_names_are_one_family_with_listed_gauges() {

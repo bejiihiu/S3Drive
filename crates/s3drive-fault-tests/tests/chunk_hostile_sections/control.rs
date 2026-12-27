@@ -1,4 +1,4 @@
-//! C1/C7: tampered manifests, heads, journal chain, transaction and snapshot
+//! Tampered manifests, heads, journal chain, transaction and snapshot
 //! records on the control member.
 
 use s3drive_manifest::{HEAD_FORMAT_VERSION, HeadRecord, Manifest, ManifestError};
@@ -606,7 +606,7 @@ async fn tampered_journal_chain_and_watermark_gap_are_refused() {
         ControlError::PreconditionFailed { .. }
     ));
 
-    // M2: a gap immediately above the snapshot watermark is a ChainBroken,
+    // a gap immediately above the snapshot watermark is a ChainBroken,
     // not a silently skipped commit
     let gap = Fixture::new("chunk-hostile-control-journal-gap", &[("only", "d1")]);
     let key1 = gap.plane.journal_record_key(1);
@@ -884,7 +884,7 @@ async fn tampered_txn_snapshot_and_catalog_snapshot_records_are_refused() {
     }
     fx.control_put(&envelope_key, &envelope);
 
-    // legacy federation snapshot is refused, not silently ignored
+    // legacy whole-object snapshot is refused, not silently ignored
     let legacy = Fixture::new("chunk-hostile-control-legacy", &[("only", "d1")]);
     legacy.control_put(".s3drive/snapshot.json", b"{}");
     assert!(matches!(

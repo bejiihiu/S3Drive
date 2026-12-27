@@ -194,7 +194,7 @@ impl ChunkControlPlane {
         format!("{}/journal/{seq:020}.json", self.base)
     }
 
-    /// Key of the old whole-object federation snapshot, only ever looked at
+    /// Key of the old whole-object snapshot, only ever looked at
     /// to refuse a bucket that still holds one.
     pub(crate) fn legacy_snapshot_key(&self) -> String {
         format!("{}/snapshot.json", self.prefix)

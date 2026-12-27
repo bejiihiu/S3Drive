@@ -1,5 +1,5 @@
 //! The piece writer: turn one chunk into placed, reserved, uploaded, verified
-//! and committed pieces (design §5.3.1).
+//! and committed pieces.
 //!
 //! ## What one call does
 //!

@@ -279,10 +279,9 @@ impl Config {
     ///
     /// Mount-level names reach `[mounts.<name>]` and nothing else: a pool's
     /// member set is not an environment decision. Which buckets a pool writes to
-    /// is the threat model's T4 (an endpoint the attacker controls gets the
-    /// member's signature), so it is decided by the document, and a variable
-    /// that quietly re-pointed a member would be the exact hole the endpoint
-    /// policy exists to close.
+    /// is an endpoint the attacker controls getting the member's signature, so
+    /// it is decided by the document, and a variable that quietly re-pointed a
+    /// member would be the exact hole the endpoint policy exists to close.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         if let Some(value) = env_var("S3DRIVE_LOG_LEVEL") {
             self.global.log_level = value;

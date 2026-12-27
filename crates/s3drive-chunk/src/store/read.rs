@@ -1,11 +1,11 @@
-//! Read path: `get_range` (design §5.2) and `head`.
+//! Read path: `get_range` and `head`.
 //!
 //! `head` answers from the catalog only - no member is asked. `get_range`
 //! resolves the file row and its revision, checks the read condition, finds
 //! the chunks overlapping the range, reads each through the piece reader
 //! (verified blocks, block cache, raw fallback / EC reconstruct) bounded by
 //! `read_concurrency`, and reassembles them in chunk order. A short answer is
-//! legal only at EOF; the whole-file checksum rule is the design's: only a
+//! legal only at EOF; the whole-file checksum rule: only a
 //! range that covers the whole file may carry `expected_checksum`.
 
 use bytes::Bytes;
@@ -220,7 +220,7 @@ pub(super) async fn get_range(
     })
 }
 
-/// Metadata of one object, from the catalog only (design §5.2 step 7).
+/// Metadata of one object, from the catalog only.
 pub(super) async fn head(
     store: &ChunkStore,
     request: HeadRequest,

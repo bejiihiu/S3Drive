@@ -1,7 +1,7 @@
 //! GC candidates: the chunks the mark phase found unreachable and the sweep will
 //! delete after the grace period.
 //!
-//! Mark and sweep are `s3drive-gc` (T28/T29); this file owns only the
+//! Mark and sweep are `s3drive-gc`; this file owns only the
 //! `chunk_gc_candidates` table:
 //!
 //! - [`mark_candidate`] inserts a candidate, or refreshes its `bytes_estimate`
@@ -195,7 +195,7 @@ pub fn gc_candidates(conn: &Connection) -> CatalogResult<Vec<GcCandidateRow>> {
 /// oldest first, at most `limit` rows.
 ///
 /// A stamp in the future is never due: with `grace_ms == 0` the cutoff is
-/// `now_ms`, so a candidate marked exactly now is due (the design's `<=`) and
+/// `now_ms`, so a candidate marked exactly now is due (the `<=` comparison) and
 /// one marked ahead of the clock is not.
 ///
 /// # Errors

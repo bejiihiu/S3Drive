@@ -1,4 +1,4 @@
-//! The GC mark set: the design §5.8 reachability sources plus the chunks an
+//! The GC mark set: the four reachability sources plus the chunks an
 //! open piece intent still needs.
 //!
 //! [`reachable_chunks`] answers the four
@@ -7,7 +7,7 @@
 //! more thing on top, because a sweep runs under the pool lock and recovery is
 //! not the sweep's job: a chunk that an open `write_piece`, `move_piece` or
 //! `repair_piece` intent still names must survive until recovery settles that
-//! intent (design §5.4 recovery A).
+//! intent.
 //!
 //! `delete_piece` intents are deliberately **not** a pin: the sweep writes those
 //! itself right before asking the member to delete a piece. Pinning them would
@@ -24,7 +24,7 @@ use super::model::ChunkId;
 use crate::pool::model::shown;
 use crate::pool::{CatalogError, Result as CatalogResult};
 
-/// Every chunk id GC must keep: the four §5.8 sources plus chunks with an open
+/// Every chunk id GC must keep: the four mark sources plus chunks with an open
 /// `write_piece`/`move_piece`/`repair_piece` intent.
 ///
 /// # Errors

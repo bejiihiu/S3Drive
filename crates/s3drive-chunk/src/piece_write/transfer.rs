@@ -5,8 +5,7 @@
 //! Nothing here touches the catalog. Each function takes a member store and a
 //! piece plan, honours the caller's cancellation token (a cancelled select is
 //! reported as ambiguous, never as "not landed"), and never deletes an object
-//! without an etag: an unconditional delete is exactly the hole security C4/C5
-//! closes.
+//! without an etag: an unconditional delete is the hole this guard closes.
 
 use s3drive_core::{ByteRange, ChecksumAlgorithm, Etag, ObjectKey, ReadCondition, WriteCondition};
 use s3drive_fleet::MemberStore;

@@ -1,4 +1,4 @@
-//! C7: catalog restore from the control plane refuses forged snapshots,
+//! Catalog restore from the control plane refuses forged snapshots,
 //! tampered manifests, head-ahead rollbacks and writes nothing on failure.
 
 use std::sync::Arc;
@@ -122,7 +122,7 @@ async fn restore_honours_dry_run_target_exists_force_and_expected_epoch() {
         .forced
     );
 
-    // no snapshot at all and a legacy federation snapshot are typed refusals
+    // no snapshot at all and a legacy whole-object snapshot are typed refusals
     let none = Fixture::new("chunk-hostile-restore-none", &[("only", "d1")]);
     let target = none.dir.join("restore/none.db");
     let err = restore(&target, &none.plane, &options(&none, false), cancel.clone())

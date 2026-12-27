@@ -98,8 +98,8 @@ pub(crate) fn manifest(error: s3drive_manifest::ManifestError) -> StorageError {
     storage_error(ChunkError::Manifest(error))
 }
 
-/// The host clock, read once per operation (same convention as the federation
-/// write path: the seam carries no time, the store holds no clock).
+/// The host clock, read once per operation (the seam carries no time, the
+/// store holds no clock).
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

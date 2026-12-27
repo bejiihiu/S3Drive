@@ -1,4 +1,4 @@
-//! T32 migration engine: the happy path over real pieces/control plane, dry
+//! Migration engine: the happy path over real pieces/control plane, dry
 //! run estimates, budget + resume, protection rules, and the rename/rollback
 //! story.
 
@@ -104,7 +104,7 @@ async fn happy_path_migrates_managed_and_foreign_objects_and_deletes_old_copies(
     assert_ne!(state.epoch, "legacy-epoch");
     assert_eq!(state.epoch, report.epoch);
 
-    // members, capacity, counters and placement rows were copied as designed
+    // members, capacity, counters and placement rows were copied as intended
     assert_eq!(fixture.count(&catalog, "SELECT COUNT(*) FROM members"), 2);
     assert_eq!(
         fixture.count(

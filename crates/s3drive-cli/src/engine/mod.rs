@@ -724,7 +724,7 @@ async fn build(
 /// Settle the pool's chunk journal, before the fs journal is read.
 ///
 /// One pass over the piece intents and chunk transactions an earlier process
-/// left behind, with the stale-upload sweep first (T27). The pass never
+/// left behind, with the stale-upload sweep first. The pass never
 /// deletes a member's bytes: it finishes intents, rolls back what never landed,
 /// ends uploads nobody can resume and reports the rest.
 async fn pool_settle(

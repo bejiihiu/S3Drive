@@ -1,10 +1,10 @@
-//! `delete`: tombstone a file and publish the deleted head (design §5.3.2).
+//! `delete`: tombstone a file and publish the deleted head.
 //!
 //! Order: the transaction is prepared and moved to `commit`, the deleted head
 //! is published under `If-Match` (the control-plane visibility point), then the
 //! local tombstone and the transaction's `complete` land in one catalog
 //! transaction, and the `file-delete` journal record is appended at the bumped
-//! `pool_state.seq`. A crash after the head rolls forward through T21 recovery;
+//! `pool_state.seq`. A crash after the head rolls forward through recovery;
 //! a lost head race aborts the transaction with nothing changed locally. No
 //! chunk bytes are deleted here - the old chunks become unreachable and GC
 //! collects them after the grace period.

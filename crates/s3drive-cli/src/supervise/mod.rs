@@ -61,7 +61,7 @@ pub const START_STEP: Duration = Duration::from_millis(100);
 ///
 /// `WaitForMultipleObjects` accepts `MAXIMUM_WAIT_OBJECTS` (64) handles per call
 /// and nothing on Windows documents a higher limit for WinFsp volumes. 63 leaves
-/// the design room for one more handle without changing the shape of the wait.
+/// room for one more handle without changing the shape of the wait.
 pub const MAX_MOUNTS: usize = 63;
 
 /// One mount the supervisor manages.

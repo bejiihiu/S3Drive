@@ -1,6 +1,6 @@
 //! `[pool.chunks]` as a document: defaults, round-trip and every refusal.
 //!
-//! One test per row of the configuration section in the design, because a
+//! One test per row of the configuration section, because a
 //! refusal nobody pinned is a refusal that quietly turns into "parsed and
 //! ignored". Every refusal asserts the *document path* in the message.
 

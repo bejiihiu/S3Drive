@@ -26,7 +26,7 @@
 //!
 //! No I/O, no database, no async, no clock: rows in, decision out. The repair
 //! half ([`repair_tasks`], [`RepairTask`]) is defined beside this module and
-//! re-exported here under the names of the design.
+//! re-exported here at the crate root.
 
 use std::collections::{BTreeMap, BTreeSet};
 

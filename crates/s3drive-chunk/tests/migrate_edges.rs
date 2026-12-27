@@ -1,4 +1,4 @@
-//! T32 migration engine edge paths: per-file failures, hostile keys, v1 /
+//! Migration engine edge paths: per-file failures, hostile keys, v1 /
 //! attach / corrupt preconditions, partial cleanup + resume, crash between the
 //! renames, changed old-copy etags, cancellation.
 
