@@ -3,9 +3,9 @@
 //!
 //! Both values are derived, never taken from a row: a catalog row that names a
 //! different member prefix, pool, endpoint, bucket or shard no longer matches
-//! the derivation and is refused before its key is used (design §4.1, security
-//! C3/C12). Neither value is a secret: they name *where* and *under which
-//! identity* a piece lives, never the bytes or a credential.
+//! the derivation and is refused before its key is used. Neither value is a
+//! secret: they name *where* and *under which identity* a piece lives, never
+//! the bytes or a credential.
 //!
 //! ## The formulas (frozen)
 //!
@@ -36,10 +36,9 @@
 //! to notice a member that moved bucket or key prefix as well as one that moved
 //! host.
 //!
-//! The formulas live here so the catalog can verify a row without depending on
-//! `s3drive-chunk` (which depends on the catalog). `s3drive-chunk::piece_write`
-//! carries the same frozen formula; the golden vector in this module's tests is
-//! the contract between the two copies.
+//! This module owns the formulas: the catalog verifies a row against them
+//! without depending on `s3drive-chunk` (which depends on the catalog), and
+//! `s3drive-chunk::piece_write` wraps them with its `MemberSpec` signature.
 
 use std::fmt::Write as _;
 

@@ -3,15 +3,12 @@
 //!
 //! Both values are derived, never taken from a row: a catalog row that names a
 //! different member prefix, pool, endpoint, bucket or shard no longer matches
-//! the derivation and is refused before its key is used (design §4.1, security
-//! C3/C12). Neither value is a secret: they name *where* and *under which
-//! identity* a piece lives, never the bytes or a credential.
+//! the derivation and is refused before its key is used. Neither value is a
+//! secret: they name *where* and *under which identity* a piece lives, never the
+//! bytes or a credential.
 //!
-//! ## The formulas (frozen)
-//!
-//! Every field is length-prefixed with a big-endian `u64` byte count, so no two
-//! different tuples can produce the same input (a prefixing field cannot be
-//! confused with the next one).
+//! The formulas live in `s3drive_pool::provenance`; the functions here are the
+//! member-spec wrappers the chunk engine calls. The frozen formulas are:
 //!
 //! ```text
 //! key_digest               = "blake3:" + hex(blake3(
@@ -34,21 +31,12 @@
 //! The endpoint fingerprint intentionally differs from the credential blob's
 //! `endpoint_sha256` (which is only the normalized endpoint): a piece row has
 //! to notice a member that moved bucket or key prefix as well as one that moved
-//! host. T30 copies these two strings on a piece move only where the target
-//! member's own derivation is unavailable; T26/T32/T43 recompute them with the
-//! functions here.
-
-use std::fmt::Write as _;
+//! host.
 
 use s3drive_manifest::ChunkId;
 use s3drive_pool::MemberSpec;
-use sha2::{Digest, Sha256};
 
-/// Domain separator of [`piece_key_digest`]; bump it if the formula changes.
-pub const PIECE_KEY_DIGEST_DOMAIN: &[u8] = b"s3drive piece key v1";
-
-/// Domain separator of [`member_endpoint_fingerprint`].
-pub const PIECE_ENDPOINT_DOMAIN: &[u8] = b"s3drive piece endpoint v1";
+pub use s3drive_pool::provenance::{PIECE_ENDPOINT_DOMAIN, PIECE_KEY_DIGEST_DOMAIN};
 
 /// The digest of the key derivation for one piece: member prefix, pool, chunk
 /// id and shard, folded with BLAKE3.
@@ -63,21 +51,7 @@ pub fn piece_key_digest(
     chunk_id: &ChunkId,
     shard: Option<u8>,
 ) -> String {
-    let mut input = Vec::with_capacity(160);
-    field(&mut input, PIECE_KEY_DIGEST_DOMAIN);
-    field(&mut input, spec.prefix.as_bytes());
-    field(&mut input, pool_id.as_bytes());
-    let hex_id = chunk_id.to_hex();
-    field(&mut input, hex_id.as_bytes());
-    match shard {
-        None => input.push(0),
-        Some(index) => {
-            input.push(1);
-            input.push(index);
-        }
-    }
-    let digest = blake3::hash(&input);
-    format!("blake3:{}", hex(digest.as_bytes()))
+    s3drive_pool::piece_key_digest(&spec.prefix, pool_id, &chunk_id.to_hex(), shard)
 }
 
 /// The fingerprint of the member identity a piece was written for: member id,
@@ -87,30 +61,12 @@ pub fn piece_key_digest(
 /// the `chunk_pieces.endpoint_fingerprint` column.
 #[must_use]
 pub fn member_endpoint_fingerprint(spec: &MemberSpec) -> String {
-    let mut input = Vec::with_capacity(192);
-    field(&mut input, PIECE_ENDPOINT_DOMAIN);
-    field(&mut input, spec.id.as_str().as_bytes());
-    field(&mut input, spec.endpoint.as_str().as_bytes());
-    field(&mut input, spec.bucket.as_bytes());
-    field(&mut input, spec.prefix.as_bytes());
-    let digest = Sha256::digest(&input);
-    format!("sha256:{}", hex(&digest))
-}
-
-/// Append one length-prefixed field: big-endian `u64` byte count, then bytes.
-fn field(out: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        // writing into a String cannot fail
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    s3drive_pool::member_endpoint_fingerprint(
+        spec.id.as_str(),
+        spec.endpoint.as_str(),
+        &spec.bucket,
+        &spec.prefix,
+    )
 }
 
 #[cfg(test)]
