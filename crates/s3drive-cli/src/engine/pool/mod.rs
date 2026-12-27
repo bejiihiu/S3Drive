@@ -507,16 +507,22 @@ pub(crate) fn fleet(
         ))
     })?;
     // expose the fleet's prefix-applied member views, never the raw adapters:
-    // every pool verb (mover, import, verify, gc) talks pool keys
+    // every pool verb (mover, import, verify, gc) talks pool keys, and a
+    // missing view would silently route one member around its prefix
     let members: Vec<Member> = members
         .into_iter()
         .map(|mut member| {
-            if let Some(view) = fleet.member(&member.spec.id) {
-                member.store = Arc::clone(view.store());
-            }
-            member
+            let view = fleet.member(&member.spec.id).ok_or_else(|| {
+                AssemblyError::Refused(format!(
+                    "the pool fleet holds no view for member {:?}; refusing to use its raw \
+                     adapter without the member prefix",
+                    member.spec.id
+                ))
+            })?;
+            member.store = Arc::clone(view.store());
+            Ok(member)
         })
-        .collect();
+        .collect::<Result<Vec<_>, AssemblyError>>()?;
     let chain_key = control_chain_key(document, &pool, layout.root(), adapters)?;
     Ok(PoolFleet {
         pool,
