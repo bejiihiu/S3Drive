@@ -1,4 +1,4 @@
-//! Control-plane reconcile (design §5.4 B rows "after local commit, before
+//! Control-plane reconcile (the recovery matrix rows "after local commit, before
 //! COMPLETE/record" and "journal behind"): drive control transaction records
 //! that sit behind their local row to `complete`/`aborted`, and append the
 //! `file-commit`/`file-delete` journal records local commits still owe.

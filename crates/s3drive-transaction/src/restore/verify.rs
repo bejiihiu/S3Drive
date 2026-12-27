@@ -1,9 +1,12 @@
 //! Cross-checks after replay: every generation's manifest is fetched from the
 //! control plane and sha-verified, its refs and block-digest anchors match the
 //! restored rows, every chunk a live generation or active snapshot references
-//! has its piece rows, and the heads on the control member agree with the
+//! has its piece rows and its piece objects on the members (HEAD through the
+//! caller's adapters), and the heads on the control member agree with the
 //! restored file rows (a head ahead of the snapshot means the snapshot was
-//! rolled back and the restore is refused, security m7).
+//! rolled back and the restore is refused).
+//!
+//! The member HEAD pass lives in [`objects`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,9 +18,12 @@ use s3drive_catalog::pool::{
 use s3drive_manifest::{FileRef as ManifestFileRef, blocks_digest_anchor};
 use tokio_util::sync::CancellationToken;
 
+use super::RestoreOptions;
 use crate::control::ChunkControlPlane;
 use crate::errors::{ControlError, TxnError};
 use crate::publish::refs_from_manifest;
+
+mod objects;
 
 /// Everything the restored catalog holds, read once for the cross-checks.
 struct Restored {
@@ -35,6 +41,7 @@ struct Restored {
 pub(crate) async fn verify_restored(
     catalog: &PoolCatalog,
     plane: &ChunkControlPlane,
+    opts: &RestoreOptions,
     cancel: &CancellationToken,
 ) -> Result<(), TxnError> {
     let restored = collect(catalog)?;
@@ -287,6 +294,9 @@ pub(crate) async fn verify_restored(
             }
         }
     }
+
+    // every pinned piece object exists on its member with the expected size
+    objects::verify_piece_objects(&restored, &live_chunks, opts, cancel).await?;
 
     // snapshot refs point at restored generations with the same sha
     for reference in &restored.snapshot_refs {

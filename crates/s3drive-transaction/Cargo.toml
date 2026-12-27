@@ -16,6 +16,8 @@ s3drive-core = { path = "../s3drive-core" }
 s3drive-manifest = { path = "../s3drive-manifest" }
 # the piece key prefix (CHUNK_KEY_PREFIX) a piece intent has to sit under
 s3drive-pool = { path = "../s3drive-pool" }
+# the EC shard size a piece HEAD check expects on the member
+s3drive-capacity = { path = "../s3drive-capacity" }
 s3drive-storage = { path = "../s3drive-storage" }
 s3drive-telemetry = { path = "../s3drive-telemetry", optional = true }
 bytes = { workspace = true }

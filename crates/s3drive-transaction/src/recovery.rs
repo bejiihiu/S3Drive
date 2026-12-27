@@ -1,7 +1,8 @@
 //! Crash recovery: settle what the piece journal and the chunk transactions
 //! left open when the process died, and bring the control records in line.
 //!
-//! The matrix is design §5.4. Recovery never deletes chunk bytes: an aborted
+//! The matrix is the one documented above. Recovery never deletes chunk bytes:
+//! an aborted
 //! transaction leaves its chunks unreferenced for GC with grace, and a piece
 //! intent only ever writes/removes catalog rows after asking the member what is
 //! really there.
@@ -83,8 +84,8 @@ pub struct RecoveryOptions {
 }
 
 impl RecoveryOptions {
-    /// Options for a recovery run at `now_ms` with the design's default 60 s
-    /// stale window.
+    /// Options for a recovery run at `now_ms` with the default 60 s stale
+    /// window.
     #[must_use]
     pub fn new(now_ms: u64) -> Self {
         Self {

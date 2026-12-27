@@ -1,4 +1,4 @@
-//! Catalog restore from the control plane (design §4.5, §4.6).
+//! Catalog restore from the control plane.
 //!
 //! The signed catalog snapshot envelope is verified by
 //! [`ChunkControlPlane::read_for_restore`] (MAC, epoch, format, sha of the raw
@@ -8,7 +8,8 @@
 //! result is cross-checked against the control plane: every generation's
 //! manifest is fetched and sha-verified, its refs and block-digest anchors match
 //! the restored rows, every chunk a live generation or active snapshot names
-//! has its pieces, and the heads agree with the restored file rows.
+//! has its pieces, each of those piece objects is HEADed on its member, and
+//! the heads agree with the restored file rows.
 //!
 //! Nothing touches the target until the in-memory replay and every cross-check
 //! pass. `dry_run` stops after the checks and reports the plan; `force` moves
@@ -18,15 +19,32 @@
 //!
 //! ## What the body carries
 //!
-//! Design §4.6 names `files`, `generations`, `refs`, `chunks`, `snapshots`,
+//! The body names `files`, `generations`, `refs`, `chunks`, `snapshots`,
 //! `snapshot_refs`. The restorer also needs `pieces` (the cross-check is over
 //! `chunk_pieces`) and `members` (their foreign key); both are optional on
 //! parse (default empty) and are written by [`catalog_snapshot_body`].
+//!
+//! ## Piece objects on the members
+//!
+//! Every chunk a live generation or an active snapshot references must have
+//! its piece objects in the members' buckets. Restore HEADs each such piece
+//! through the member adapters in [`RestoreOptions::members`] and requires the
+//! object to be there with the size the chunk's encoding implies (raw chunk
+//! size, or the EC shard size), and the etag to match when the catalog recorded
+//! one and the member reports one. A missing object or a mismatch is
+//! [`TxnError::SnapshotDisagrees`]; an unreachable member is a storage refusal,
+//! never a pass; a pinned piece whose member has no adapter is
+//! [`TxnError::MemberAdaptersRequired`]. Chunks reachable only from older,
+//! unpinned generations are not checked: GC may already have swept them.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use s3drive_catalog::pool::{FileRef as CatalogFileRef, PoolCatalog, PoolMeta};
 use s3drive_manifest::FileRef as ManifestFileRef;
+use s3drive_storage::ObjectStore;
 use tokio_util::sync::CancellationToken;
 
 use crate::control::ChunkControlPlane;
@@ -43,7 +61,7 @@ mod verify;
 mod wire;
 
 /// Options for one catalog restore.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RestoreOptions {
     /// Pool name the restored catalog is stamped with (must match the document
     /// the pool is opened with later).
@@ -57,6 +75,25 @@ pub struct RestoreOptions {
     pub force: bool,
     /// Clock stamp for the fresh catalog row, ms since the Unix epoch.
     pub now_ms: u64,
+    /// Member adapters by member id, prefix-applied (one prefix per member, as
+    /// the fleet hands them out). Restore HEADs each pinned chunk's piece
+    /// objects through these; a pinned piece whose member has no adapter is
+    /// [`TxnError::MemberAdaptersRequired`].
+    pub members: BTreeMap<String, Arc<dyn ObjectStore>>,
+}
+
+impl fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the stores behind the Arcs have no Debug; the member ids are enough
+        f.debug_struct("RestoreOptions")
+            .field("pool_name", &self.pool_name)
+            .field("expected_epoch", &self.expected_epoch)
+            .field("dry_run", &self.dry_run)
+            .field("force", &self.force)
+            .field("now_ms", &self.now_ms)
+            .field("members", &self.members.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl RestoreOptions {
@@ -70,6 +107,7 @@ impl RestoreOptions {
             dry_run: false,
             force: false,
             now_ms,
+            members: BTreeMap::new(),
         }
     }
 
@@ -91,6 +129,15 @@ impl RestoreOptions {
     #[must_use]
     pub fn force(mut self) -> Self {
         self.force = true;
+        self
+    }
+
+    /// Register one member adapter used to HEAD piece objects during the
+    /// restore cross-check. Pass the fleet's prefix-applied store for the
+    /// member: the piece key is a pool key and the prefix is applied once.
+    #[must_use]
+    pub fn with_member(mut self, member: impl Into<String>, store: Arc<dyn ObjectStore>) -> Self {
+        self.members.insert(member.into(), store);
         self
     }
 }
@@ -154,8 +201,9 @@ pub fn catalog_snapshot_body(catalog: &PoolCatalog) -> Result<Vec<u8>, TxnError>
 /// Restore a fresh catalog at `target` from the control plane.
 ///
 /// Unknown fields, a wrong epoch, a broken chain, a manifest that does not hash
-/// to what the snapshot claims, a chunk without its pieces or a head ahead of
-/// the snapshot are all refused before the target is touched.
+/// to what the snapshot claims, a chunk without its pieces, a piece object the
+/// member does not hold (or holds with the wrong size or etag) and a head ahead
+/// of the snapshot are all refused before the target is touched.
 ///
 /// # Errors
 ///
@@ -163,7 +211,8 @@ pub fn catalog_snapshot_body(catalog: &PoolCatalog) -> Result<Vec<u8>, TxnError>
 /// [`TxnError::Control`] carrying [`ControlError::LegacySnapshotUnsupported`],
 /// [`ControlError::StaleEpoch`], [`ControlError::ChainBroken`] or
 /// [`ControlError::Corrupt`], [`TxnError::SnapshotDisagrees`],
-/// [`TxnError::UnsupportedJournalRecord`], and catalog/io failures.
+/// [`TxnError::MemberAdaptersRequired`], a storage refusal for an unreachable
+/// member, [`TxnError::UnsupportedJournalRecord`], and catalog/io failures.
 pub async fn restore(
     target: &Path,
     plane: &ChunkControlPlane,
@@ -200,7 +249,7 @@ pub async fn restore(
 
     // validate + replay + cross-check in memory before touching the target
     let (in_memory, mut counts) = build_in_memory(opts, snapshot, &body, &prepared)?;
-    verify::verify_restored(&in_memory, plane, &cancel).await?;
+    verify::verify_restored(&in_memory, plane, opts, &cancel).await?;
     drop(in_memory);
     counts.records = prepared.len() as u64;
     for record in &prepared {
@@ -265,13 +314,20 @@ pub async fn restore(
     })
 }
 
-/// The design-named entry point (§3.1): restore `target` from `plane`, with the
-/// pool name taken from the target's parent directory (`<data>/pools/<pool>/`)
-/// and `force` off.
+/// The entry point without member adapters: restore `target` from `plane`, with
+/// the pool name taken from the target's parent directory
+/// (`<data>/pools/<pool>/`) and `force` off.
+///
+/// It cannot HEAD piece objects because it has no member adapters: a snapshot
+/// that references chunks with pieces is refused with
+/// [`TxnError::MemberAdaptersRequired`]. Callers that can supply adapters use
+/// [`restore`] with [`RestoreOptions::with_member`]; a pool with no referenced
+/// chunks (an empty or zero-byte-only snapshot) restores here unchanged.
 ///
 /// # Errors
 ///
-/// As [`restore`].
+/// As [`restore`], plus [`TxnError::MemberAdaptersRequired`] when the snapshot
+/// pins a chunk whose piece object would have to be checked.
 pub async fn restore_catalog(
     target: &Path,
     plane: &ChunkControlPlane,

@@ -20,6 +20,7 @@ use s3drive_manifest::{
     BLOCK_SIZE, ChunkEncoding, ChunkId, Digest32, FileRef, HEAD_FORMAT_VERSION, HeadRecord,
     Manifest, ManifestChunk, blocks_digest_anchor,
 };
+use s3drive_storage::{ObjectStore, PrefixedStore, StorageError};
 use s3drive_transaction::{
     ControlError, PublishRequest, RestoreOptions, TXN_FORMAT_VERSION, TxnError, TxnKind, TxnRecord,
     TxnStart, TxnState, advance_txn, begin_txn, catalog_snapshot_body, publish, restore,
@@ -88,14 +89,41 @@ fn manifest_for(content: &[u8], generation: u64, parent: Option<u64>) -> (Vec<u8
 
 struct Source {
     bucket: Arc<FakeBucket>,
+    member: Arc<FakeBucket>,
+    member_prefix: String,
     plane: s3drive_transaction::ChunkControlPlane,
     catalog: PoolCatalog,
     sha1: String,
     etag1: String,
 }
 
+impl Source {
+    /// Restore options carrying the `m1` member adapter, prefix-wrapped the way
+    /// the fleet hands it out.
+    fn opts(&self) -> RestoreOptions {
+        let store: Arc<dyn ObjectStore> = if self.member_prefix.is_empty() {
+            self.member.clone()
+        } else {
+            Arc::new(PrefixedStore::new(self.member.clone(), &self.member_prefix))
+        };
+        RestoreOptions::new("restore-pool", NOW).with_member("m1", store)
+    }
+}
+
+fn member_piece_key(prefix: &str, chunk_id: &CatalogChunkId) -> String {
+    format!(
+        "{prefix}{}",
+        s3drive_catalog::pool::model::canonical_piece_key(chunk_id, None).unwrap()
+    )
+}
+
 async fn source() -> Source {
+    source_with_prefix("").await
+}
+
+async fn source_with_prefix(prefix: &str) -> Source {
     let bucket = FakeBucket::new();
+    let member = FakeBucket::new();
     let plane =
         s3drive_transaction::ChunkControlPlane::new(bucket.clone(), ".s3drive", EPOCH, mac_key())
             .unwrap();
@@ -106,9 +134,9 @@ async fn source() -> Source {
                 "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
                         capacity_limit, failure_domain, health, lifecycle, health_at_ms,
                         added_at_ms, detached_at_ms)
-                 VALUES ('m1','fake','http://m1','us','b1','','managed',1,NULL,'d1','healthy',
+                 VALUES ('m1','fake','http://m1','us','b1',?2,'managed',1,NULL,'d1','healthy',
                          'active',NULL,?1,NULL)",
-                rusqlite::params![NOW as i64],
+                rusqlite::params![NOW as i64, prefix],
             )?;
             Ok::<(), TxnError>(())
         })
@@ -117,6 +145,7 @@ async fn source() -> Source {
         let core = Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest32().bytes).unwrap();
         let checksum = CatalogChecksum::from_core(&core);
         let chunk_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+        let piece_etag = member.put_external(&member_piece_key(prefix, &chunk_id), CONTENT);
         let new = NewChunk::new(
             chunk_id.clone(),
             CONTENT.len() as u64,
@@ -142,7 +171,7 @@ async fn source() -> Source {
                         )
                         .unwrap(),
                         key_digest: s3drive_pool::piece_key_digest(
-                            "",
+                            prefix,
                             "restore-pool",
                             chunk_id.as_str(),
                             None,
@@ -151,10 +180,10 @@ async fn source() -> Source {
                             "m1",
                             "http://m1",
                             "b1",
-                            "",
+                            prefix,
                         ),
                         checksum,
-                        member_etag: Some("\"e1\"".to_owned()),
+                        member_etag: Some(piece_etag),
                         member_size: Some(CONTENT.len() as u64),
                         state: s3drive_catalog::pool::model::PieceState::Present,
                         verified_at_ms: Some(NOW),
@@ -170,10 +199,44 @@ async fn source() -> Source {
         commit_generation(&mut catalog, &plane, 1, "txn-gen1", 0, None, &bytes, &sha1).await;
     Source {
         bucket,
+        member,
+        member_prefix: prefix.to_owned(),
         plane,
         catalog,
         sha1,
         etag1: outcome.head_etag,
+    }
+}
+
+/// A source pool with its member row but no files, chunks or pieces.
+async fn empty_source() -> Source {
+    let bucket = FakeBucket::new();
+    let member = FakeBucket::new();
+    let plane =
+        s3drive_transaction::ChunkControlPlane::new(bucket.clone(), ".s3drive", EPOCH, mac_key())
+            .unwrap();
+    let mut catalog = PoolCatalog::open_in_memory(PoolMeta::new("restore-pool"), NOW).unwrap();
+    catalog
+        .write_immediate(|tx| {
+            tx.execute(
+                "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
+                        capacity_limit, failure_domain, health, lifecycle, health_at_ms,
+                        added_at_ms, detached_at_ms)
+                 VALUES ('m1','fake','http://m1','us','b1','','managed',1,NULL,'d1','healthy',
+                         'active',NULL,?1,NULL)",
+                rusqlite::params![NOW as i64],
+            )?;
+            Ok::<(), TxnError>(())
+        })
+        .unwrap();
+    Source {
+        bucket,
+        member,
+        member_prefix: String::new(),
+        plane,
+        catalog,
+        sha1: String::new(),
+        etag1: String::new(),
     }
 }
 
@@ -310,7 +373,7 @@ async fn restore_from_snapshot_and_journal_replays_and_verifies() {
     )
     .await;
 
-    let opts = RestoreOptions::new("restore-pool", NOW);
+    let opts = src.opts();
     let report = restore(&path, &src.plane, &opts, token()).await.unwrap();
     assert_eq!(report.snapshot_seq, 1);
     assert_eq!(report.journal_records, 1);
@@ -363,14 +426,9 @@ async fn dry_run_writes_nothing_and_target_exists_needs_force() {
     let mut src = source().await;
     snapshot_at(&mut src, 1).await;
 
-    let report = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW).dry_run(),
-        token(),
-    )
-    .await
-    .unwrap();
+    let report = restore(&path, &src.plane, &src.opts().dry_run(), token())
+        .await
+        .unwrap();
     assert!(report.dry_run);
     assert_eq!(report.files, 1);
     assert_eq!(report.snapshot_seq, 1);
@@ -380,24 +438,14 @@ async fn dry_run_writes_nothing_and_target_exists_needs_force() {
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "dry-run left files: {leftovers:?}");
 
-    restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap();
+    restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap();
     assert!(path.exists());
 
-    let error = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, TxnError::TargetExists { .. }),
         "got {error:?}"
@@ -411,25 +459,15 @@ async fn force_backs_up_and_replaces_idempotently() {
     let mut src = source().await;
     snapshot_at(&mut src, 1).await;
 
-    restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap();
+    restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap();
     let first = std::fs::read(&path).unwrap();
     assert!(!first.is_empty());
 
-    let report = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW).force(),
-        token(),
-    )
-    .await
-    .unwrap();
+    let report = restore(&path, &src.plane, &src.opts().force(), token())
+        .await
+        .unwrap();
     assert!(report.forced);
     let backup = report.backup.clone().expect("backup path reported");
     assert!(backup.exists(), "old catalog kept as .bak");
@@ -443,14 +481,9 @@ async fn force_backs_up_and_replaces_idempotently() {
     assert!(std::fs::metadata(&path).unwrap().len() > 0);
 
     // a third force pass replaces the .bak again and still restores the same
-    let again = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW).force(),
-        token(),
-    )
-    .await
-    .unwrap();
+    let again = restore(&path, &src.plane, &src.opts().force(), token())
+        .await
+        .unwrap();
     assert!(again.forced);
     assert_eq!(again.files, 1);
     let restored = PoolCatalog::open(&path, PoolMeta::new("restore-pool"), NOW + 2).unwrap();
@@ -467,7 +500,7 @@ async fn expected_epoch_and_foreign_epoch_are_refused() {
     let error = restore(
         &path,
         &src.plane,
-        &RestoreOptions::new("restore-pool", NOW).with_expected_epoch(OTHER_EPOCH),
+        &src.opts().with_expected_epoch(OTHER_EPOCH),
         token(),
     )
     .await
@@ -485,14 +518,9 @@ async fn expected_epoch_and_foreign_epoch_are_refused() {
         mac_key(),
     )
     .unwrap();
-    let error = restore(
-        &path,
-        &other_plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &other_plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, TxnError::Control(ControlError::StaleEpoch { .. })),
         "got {error:?}"
@@ -544,14 +572,9 @@ async fn snapshot_disagrees_on_pieces_refs_manifest_and_ahead_head() {
         .write_catalog_snapshot(1, &modified, token())
         .await
         .unwrap();
-    let error = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, TxnError::SnapshotDisagrees { .. }),
         "pieces missing: {error:?}"
@@ -566,14 +589,9 @@ async fn snapshot_disagrees_on_pieces_refs_manifest_and_ahead_head() {
         .write_catalog_snapshot(1, &modified, token())
         .await
         .unwrap();
-    let error = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, TxnError::SnapshotDisagrees { .. }),
         "ref mismatch: {error:?}"
@@ -591,14 +609,9 @@ async fn snapshot_disagrees_on_pieces_refs_manifest_and_ahead_head() {
         bytes[last] ^= 0x01;
         bytes
     });
-    let error = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, TxnError::SnapshotDisagrees { .. }),
         "manifest tampered: {error:?}"
@@ -624,14 +637,9 @@ async fn snapshot_disagrees_on_pieces_refs_manifest_and_ahead_head() {
     .await;
     assert_eq!(outcome2.generation, 2);
     src2.bucket.remove(&src2.plane.journal_record_key(2));
-    let error = restore(
-        &path,
-        &src2.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src2.plane, &src2.opts(), token())
+        .await
+        .unwrap_err();
     match error {
         TxnError::SnapshotDisagrees { what, detail } => {
             assert_eq!(what, "heads", "{detail}");
@@ -677,14 +685,9 @@ async fn chain_gap_right_above_watermark_is_refused() {
         matches!(reading, ControlError::ChainBroken { seq: 3 }),
         "read_for_restore: {reading:?}"
     );
-    let error = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap_err();
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -755,6 +758,9 @@ async fn restore_accepts_generations_whose_dead_refs_gc_pruned() {
 
     // the replacement chunk of generation 2, with its piece on m1
     let new_id = CatalogChunkId::parse(&sha256_hex(REPLACEMENT)).unwrap();
+    let new_etag = src
+        .member
+        .put_external(&member_piece_key("", &new_id), REPLACEMENT);
     {
         let core =
             Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest32_of(REPLACEMENT).bytes)
@@ -797,7 +803,7 @@ async fn restore_accepts_generations_whose_dead_refs_gc_pruned() {
                             "",
                         ),
                         checksum,
-                        member_etag: Some("\"e2\"".to_owned()),
+                        member_etag: Some(new_etag),
                         member_size: Some(REPLACEMENT.len() as u64),
                         state: s3drive_catalog::pool::model::PieceState::Present,
                         verified_at_ms: Some(NOW),
@@ -824,6 +830,10 @@ async fn restore_accepts_generations_whose_dead_refs_gc_pruned() {
     // GC pruned generation 1's dead ref and removed the old chunk (its piece
     // cascades); the generation row and manifest stay, exactly as sweep leaves it
     let old_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    assert!(
+        src.member.remove(&member_piece_key("", &old_id)),
+        "the old chunk's object is gone from the member too"
+    );
     src.catalog
         .write_immediate(|tx| -> Result<(), TxnError> {
             tx.execute(
@@ -841,14 +851,9 @@ async fn restore_accepts_generations_whose_dead_refs_gc_pruned() {
     // the snapshot body validates and the restore cross-checks accept the pruned
     // old generation while the live one stays complete
     snapshot_at(&mut src, 2).await;
-    let report = restore(
-        &path,
-        &src.plane,
-        &RestoreOptions::new("restore-pool", NOW),
-        token(),
-    )
-    .await
-    .unwrap();
+    let report = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap();
     assert_eq!(report.generations, 2);
     assert_eq!(report.refs, 1);
     assert_eq!(report.chunks, 1);
@@ -883,13 +888,523 @@ async fn restore_catalog_entry_point_derives_pool_name_from_parent() {
     let mut src = source().await;
     snapshot_at(&mut src, 1).await;
 
-    let report = restore_catalog(&path, &src.plane, Some(EPOCH), false, token())
+    // without member adapters the entry point refuses a snapshot whose pinned
+    // chunk has a piece object to verify
+    let error = restore_catalog(&path, &src.plane, Some(EPOCH), false, token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TxnError::MemberAdaptersRequired { ref member } if member == "m1"),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+
+    // a pool with no referenced chunks needs no member adapter: the wrapper
+    // still derives the pool name from the target's parent directory
+    let dir2 = s3drive_testkit::TestDir::new("restore-entry-empty");
+    let path2 = target(&dir2);
+    let mut empty = empty_source().await;
+    snapshot_at(&mut empty, 0).await;
+    let report = restore_catalog(&path2, &empty.plane, Some(EPOCH), false, token())
+        .await
+        .unwrap();
+    assert_eq!(report.files, 0);
+    assert!(report.target.ends_with("catalog.db"));
+    assert!(path2.exists());
+    let restored = PoolCatalog::open(&path2, PoolMeta::new("restore-pool"), NOW + 1).unwrap();
+    assert_eq!(restored.epoch(), EPOCH);
+    assert_eq!(restored.seq().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn restore_heads_each_pinned_piece_object_on_its_member() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-happy");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    let before = src.member.counts().heads;
+    let report = restore(&path, &src.plane, &src.opts(), token())
         .await
         .unwrap();
     assert_eq!(report.files, 1);
-    assert!(report.target.ends_with("catalog.db"));
+    assert_eq!(report.pieces, 1);
+    assert!(
+        src.member.counts().heads > before,
+        "restore must HEAD the piece object on the member"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_a_missing_piece_object_and_writes_nothing() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-missing");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    let chunk_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    let key = member_piece_key("", &chunk_id);
+    assert!(src.member.remove(&key));
+
+    // dry-run reports the refusal and writes nothing
+    let error = restore(&path, &src.plane, &src.opts().dry_run(), token())
+        .await
+        .unwrap_err();
+    match error {
+        TxnError::SnapshotDisagrees { what, detail } => {
+            assert_eq!(what, "piece objects");
+            assert!(detail.contains(&chunk_id_hex()), "{detail}");
+            assert!(detail.contains("missing"), "{detail}");
+            assert!(detail.contains("m1"), "{detail}");
+            assert!(detail.contains(&key), "{detail}");
+        }
+        other => panic!("expected SnapshotDisagrees, got {other:?}"),
+    }
+    assert!(!path.exists());
+    assert!(!path.parent().unwrap().exists());
+
+    // a real run refuses the same way and leaves no target either
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TxnError::SnapshotDisagrees { .. }),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_refuses_a_piece_object_of_the_wrong_size() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-size");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    let chunk_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    let key = member_piece_key("", &chunk_id);
+    src.member.tamper(&key, |_| b"short".to_vec());
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    match error {
+        TxnError::SnapshotDisagrees { what, detail } => {
+            assert_eq!(what, "piece objects");
+            assert!(detail.contains("5 bytes"), "{detail}");
+            assert!(
+                detail.contains(&format!("expected {}", CONTENT.len())),
+                "{detail}"
+            );
+        }
+        other => panic!("expected SnapshotDisagrees, got {other:?}"),
+    }
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_refuses_a_piece_object_whose_etag_moved() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-etag");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    let chunk_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    let key = member_piece_key("", &chunk_id);
+    // same bytes, a new etag: somebody rewrote the immutable object
+    let new_etag = src.member.put_external(&key, CONTENT);
+    assert_ne!(new_etag, "\"e1\"");
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    match error {
+        TxnError::SnapshotDisagrees { what, detail } => {
+            assert_eq!(what, "piece objects");
+            assert!(detail.contains("etag"), "{detail}");
+        }
+        other => panic!("expected SnapshotDisagrees, got {other:?}"),
+    }
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_refuses_an_unreachable_member_instead_of_counting_it_present() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-offline");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    src.member.fail_heads_under("s3drive/chunks/");
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TxnError::Storage(StorageError::Unavailable { .. })),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+    // dry-run refuses the same way
+    let error = restore(&path, &src.plane, &src.opts().dry_run(), token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TxnError::Storage(StorageError::Unavailable { .. })),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_requires_member_adapters_for_pinned_pieces() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-noadapter");
+    let path = target(&dir);
+    let mut src = source().await;
+    snapshot_at(&mut src, 1).await;
+    let error = restore(
+        &path,
+        &src.plane,
+        &RestoreOptions::new("restore-pool", NOW),
+        token(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, TxnError::MemberAdaptersRequired { ref member } if member == "m1"),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_without_adapters_accepts_a_snapshot_with_no_pieces() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-empty");
+    let path = target(&dir);
+    let mut src = empty_source().await;
+    snapshot_at(&mut src, 0).await;
+    let report = restore(
+        &path,
+        &src.plane,
+        &RestoreOptions::new("restore-pool", NOW),
+        token(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.files, 0);
+    assert_eq!(report.pieces, 0);
     assert!(path.exists());
-    let restored = PoolCatalog::open(&path, PoolMeta::new("restore-pool"), NOW + 1).unwrap();
-    assert_eq!(restored.epoch(), EPOCH);
-    assert_eq!(restored.seq().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn restore_heads_a_piece_object_through_a_prefix_wrapped_member_adapter() {
+    let dir = s3drive_testkit::TestDir::new("restore-head-prefix");
+    let path = target(&dir);
+    let mut src = source_with_prefix("tenant/").await;
+    snapshot_at(&mut src, 1).await;
+    // the object lives under the member's prefix in the bucket; the prefixed
+    // adapter applies the prefix exactly once
+    let report = restore(&path, &src.plane, &src.opts().dry_run(), token())
+        .await
+        .unwrap();
+    assert_eq!(report.pieces, 1);
+    let chunk_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    let pool_key = s3drive_catalog::pool::model::canonical_piece_key(&chunk_id, None).unwrap();
+    assert!(
+        src.member.object(&pool_key).is_none(),
+        "the object must sit under the member prefix"
+    );
+    // remove the prefixed object and leave a bare pool-key object behind: the
+    // adapter must not find it
+    assert!(src.member.remove(&member_piece_key("tenant/", &chunk_id)));
+    src.member.put_external(&pool_key, CONTENT);
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, TxnError::SnapshotDisagrees { .. }),
+        "got {error:?}"
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_heads_pieces_of_an_active_snapshot_pin_too() {
+    const REPLACEMENT: &[u8] = b"hello replace";
+    assert_eq!(REPLACEMENT.len(), CONTENT.len());
+    let dir = s3drive_testkit::TestDir::new("restore-head-pin");
+    let path = target(&dir);
+    let mut src = source().await;
+
+    // a file snapshot pins generation 1 before generation 2 replaces the chunk
+    let snap_id = new_snapshot_id();
+    let sha1 = src.sha1.clone();
+    {
+        let plane = &src.plane;
+        src.catalog
+            .write_immediate(|tx| -> Result<(), TxnError> {
+                create_snapshot(
+                    tx,
+                    NewSnapshot {
+                        id: snap_id.clone(),
+                        name: Some("pin-gen1".to_owned()),
+                        record_key: plane.snapshot_key(&snap_id)?,
+                    },
+                    NOW,
+                )?;
+                snapshot_add_ref(
+                    tx,
+                    &snap_id,
+                    NewSnapshotRef {
+                        file_key: KEY.to_owned(),
+                        generation: 1,
+                        manifest_sha256: sha1.clone(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    // gen2 with a different chunk, piece on m1
+    let new_id = CatalogChunkId::parse(&sha256_hex(REPLACEMENT)).unwrap();
+    let new_etag = src
+        .member
+        .put_external(&member_piece_key("", &new_id), REPLACEMENT);
+    {
+        let core =
+            Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest32_of(REPLACEMENT).bytes)
+                .unwrap();
+        let checksum = CatalogChecksum::from_core(&core);
+        let new = NewChunk::new(
+            new_id.clone(),
+            REPLACEMENT.len() as u64,
+            checksum.clone(),
+            CatalogEncoding::Raw,
+            1,
+            digest32_of(REPLACEMENT).bytes.to_vec(),
+            NOW,
+        )
+        .with_ready(true);
+        src.catalog
+            .write_immediate(|tx| -> Result<(), TxnError> {
+                s3drive_catalog::pool::chunk_insert(tx, new)?;
+                piece_upsert(
+                    tx,
+                    NewPiece {
+                        chunk_id: new_id.clone(),
+                        piece_index: 0,
+                        role: s3drive_catalog::pool::model::PieceRole::Primary,
+                        member_id: "m1".to_owned(),
+                        physical_key: s3drive_catalog::pool::model::canonical_piece_key(
+                            &new_id, None,
+                        )
+                        .unwrap(),
+                        key_digest: s3drive_pool::piece_key_digest(
+                            "",
+                            "restore-pool",
+                            new_id.as_str(),
+                            None,
+                        ),
+                        endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                            "m1",
+                            "http://m1",
+                            "b1",
+                            "",
+                        ),
+                        checksum,
+                        member_etag: Some(new_etag),
+                        member_size: Some(REPLACEMENT.len() as u64),
+                        state: s3drive_catalog::pool::model::PieceState::Present,
+                        verified_at_ms: Some(NOW),
+                        written_at_ms: NOW,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let (bytes2, sha2) = manifest_for(REPLACEMENT, 2, Some(1));
+    commit_generation(
+        &mut src.catalog,
+        &src.plane,
+        2,
+        "txn-gen2",
+        1,
+        Some(etag(&src.etag1)),
+        &bytes2,
+        &sha2,
+    )
+    .await;
+    snapshot_at(&mut src, 2).await;
+
+    // both pieces exist: the restore succeeds even though gen1 is not live
+    let report = restore(&path, &src.plane, &src.opts().dry_run(), token())
+        .await
+        .unwrap();
+    assert_eq!(report.chunks, 2);
+    assert_eq!(report.pieces, 2);
+    assert!(!path.exists());
+
+    // drop the gen1 chunk's object: it is pinned by the active snapshot, so
+    // restore must refuse even though the live generation is whole
+    let old_id = CatalogChunkId::parse(&chunk_id_hex()).unwrap();
+    assert!(src.member.remove(&member_piece_key("", &old_id)));
+    let error = restore(&path, &src.plane, &src.opts(), token())
+        .await
+        .unwrap_err();
+    match error {
+        TxnError::SnapshotDisagrees { what, detail } => {
+            assert_eq!(what, "piece objects");
+            assert!(detail.contains(&chunk_id_hex()), "{detail}");
+            assert!(detail.contains("missing"), "{detail}");
+        }
+        other => panic!("expected SnapshotDisagrees, got {other:?}"),
+    }
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn restore_heads_ec_shards_with_their_shard_size() {
+    const EC_CONTENT: &[u8] = b"hello ec data";
+    let dir = s3drive_testkit::TestDir::new("restore-head-ec");
+    let path = target(&dir);
+    let bucket = FakeBucket::new();
+    let plane =
+        s3drive_transaction::ChunkControlPlane::new(bucket.clone(), ".s3drive", EPOCH, mac_key())
+            .unwrap();
+    let mut catalog = PoolCatalog::open_in_memory(PoolMeta::new("restore-pool"), NOW).unwrap();
+    let mut members: Vec<(String, Arc<FakeBucket>)> = Vec::new();
+    for number in 1..=6u8 {
+        let name = format!("m{number}");
+        catalog
+            .write_immediate(|tx| {
+                tx.execute(
+                    "INSERT INTO members(id, provider, endpoint, region, bucket, prefix, mode, weight,
+                            capacity_limit, failure_domain, health, lifecycle, health_at_ms,
+                            added_at_ms, detached_at_ms)
+                     VALUES (?1,'fake',?2,'us',?3,'','managed',1,NULL,?4,'healthy',
+                             'active',NULL,?5,NULL)",
+                    rusqlite::params![
+                        name.as_str(),
+                        format!("http://{name}"),
+                        format!("b{number}"),
+                        format!("d{number}"),
+                        NOW as i64
+                    ],
+                )?;
+                Ok::<(), TxnError>(())
+            })
+            .unwrap();
+        members.push((name, FakeBucket::new()));
+    }
+    let chunk_id = CatalogChunkId::parse(&sha256_hex(EC_CONTENT)).unwrap();
+    let shard_size = u64::from(s3drive_capacity::shard_size_for(EC_CONTENT.len() as u64));
+    assert_eq!(shard_size, 4);
+    let core =
+        Checksum::from_digest(ChecksumAlgorithm::Sha256, &digest32_of(EC_CONTENT).bytes).unwrap();
+    let checksum = CatalogChecksum::from_core(&core);
+    // each shard object is shard_size bytes long on its member
+    let mut piece_rows = Vec::new();
+    for (index, (member_id, member_bucket)) in members.iter().enumerate() {
+        let shard = u8::try_from(index).unwrap();
+        let key =
+            s3drive_catalog::pool::model::canonical_piece_key(&chunk_id, Some(shard)).unwrap();
+        let etag = member_bucket.put_external(&key, &vec![0xA5u8; shard_size as usize]);
+        piece_rows.push((member_id.clone(), shard, key, etag));
+    }
+    catalog
+        .write_immediate(|tx| -> Result<(), TxnError> {
+            let new = NewChunk::new(
+                chunk_id.clone(),
+                EC_CONTENT.len() as u64,
+                checksum.clone(),
+                CatalogEncoding::Ec42,
+                1,
+                digest32_of(EC_CONTENT).bytes.to_vec(),
+                NOW,
+            )
+            .with_ready(true);
+            s3drive_catalog::pool::chunk_insert(tx, new)?;
+            for (index, (member_id, shard, key, etag)) in piece_rows.iter().enumerate() {
+                let number = u8::try_from(index + 1).unwrap();
+                piece_upsert(
+                    tx,
+                    NewPiece {
+                        chunk_id: chunk_id.clone(),
+                        piece_index: *shard,
+                        role: s3drive_catalog::pool::model::PieceRole::Shard,
+                        member_id: member_id.clone(),
+                        physical_key: key.clone(),
+                        key_digest: s3drive_pool::piece_key_digest(
+                            "",
+                            "restore-pool",
+                            chunk_id.as_str(),
+                            Some(*shard),
+                        ),
+                        endpoint_fingerprint: s3drive_pool::member_endpoint_fingerprint(
+                            member_id,
+                            &format!("http://{member_id}"),
+                            &format!("b{number}"),
+                            "",
+                        ),
+                        checksum: checksum.clone(),
+                        member_etag: Some(etag.clone()),
+                        member_size: Some(shard_size),
+                        state: s3drive_catalog::pool::model::PieceState::Present,
+                        verified_at_ms: Some(NOW),
+                        written_at_ms: NOW,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // manifest with an ec-4-2 chunk
+    let digest = digest32_of(EC_CONTENT);
+    let manifest = Manifest {
+        format: 1,
+        file_ref: FileRef::of_key(KEY),
+        generation: 1,
+        parent_generation: None,
+        size: EC_CONTENT.len() as u64,
+        chunk_size: CHUNK_SIZE,
+        block_size: BLOCK_SIZE,
+        chunks: vec![ManifestChunk {
+            index: 0,
+            id: ChunkId::parse(&sha256_hex(EC_CONTENT)).unwrap(),
+            size: EC_CONTENT.len() as u32,
+            checksum: digest,
+            encoding: ChunkEncoding::Ec42,
+            blocks_digest: blocks_digest_anchor(&[digest.bytes]),
+        }],
+        created_at_ms: NOW as i64,
+        enc: None,
+    };
+    let bytes = manifest.encode(1 << 20).unwrap();
+    let sha = sha256_hex(&bytes);
+    commit_generation(&mut catalog, &plane, 1, "txn-ec", 0, None, &bytes, &sha).await;
+    let body = catalog_snapshot_body(&catalog).unwrap();
+    plane
+        .write_catalog_snapshot(1, &body, token())
+        .await
+        .unwrap();
+
+    let mut opts = RestoreOptions::new("restore-pool", NOW);
+    for (member_id, member_bucket) in &members {
+        let store: Arc<dyn ObjectStore> = member_bucket.clone();
+        opts = opts.with_member(member_id.as_str(), store);
+    }
+    let report = restore(&path, &plane, &opts.clone().dry_run(), token())
+        .await
+        .unwrap();
+    assert_eq!(report.chunks, 1);
+    assert_eq!(report.pieces, 6);
+    assert!(!path.exists());
+
+    // shrink one shard object: its HEAD size no longer matches the EC shard size
+    let victim = &members[2].1;
+    let key = s3drive_catalog::pool::model::canonical_piece_key(&chunk_id, Some(2)).unwrap();
+    victim.tamper(&key, |_| vec![0u8; 2]);
+    let error = restore(&path, &plane, &opts, token()).await.unwrap_err();
+    match error {
+        TxnError::SnapshotDisagrees { what, detail } => {
+            assert_eq!(what, "piece objects");
+            assert!(detail.contains("expected 4"), "{detail}");
+            assert!(detail.contains("m3"), "{detail}");
+        }
+        other => panic!("expected SnapshotDisagrees, got {other:?}"),
+    }
+    assert!(!path.exists());
 }
