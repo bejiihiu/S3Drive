@@ -130,8 +130,8 @@ async fn conditional_head_cas_has_exactly_one_winner() {
     assert_eq!(world.get_full(SEQ).await.unwrap(), content(23, 64));
 
     // Concurrent same-base puts on one key: exactly one wins; the other is a
-    // precondition failure or the catalog's active-transaction refusal (mapped
-    // to Provider{code:"catalog"} today).
+    // precondition failure (a concurrent active transaction on the same
+    // file/generation is the same conflict).
     const RACE: &str = "cas/race.bin";
     let base = world.put_new(RACE, content(25, 64)).await;
     let base_rev = rev_etag(&base.revision);
@@ -147,21 +147,10 @@ async fn conditional_head_cas_has_exactly_one_winner() {
         (Err(error), Ok(_)) => (body_b, error),
         (Err(a), Err(b)) => panic!("both same-base puts failed: a={a:?} b={b:?}"),
     };
-    match &loser {
-        StorageError::PreconditionFailed => {}
-        StorageError::Provider {
-            code: Some(code), ..
-        } if code == "catalog" => {
-            println!(
-                "NOTE live same-base put race: loser refused by the catalog active-transaction \
-                 gate ({loser}), mapped to Provider{{catalog}} rather than PreconditionFailed"
-            );
-        }
-        other => panic!(
-            "the losing same-base put must be PreconditionFailed (or an active-transaction \
-             conflict), got {other:?}"
-        ),
-    }
+    assert!(
+        matches!(loser, StorageError::PreconditionFailed),
+        "the losing same-base put must be PreconditionFailed, got {loser:?}"
+    );
     assert_eq!(world.get_full(RACE).await.unwrap(), winner_body);
 
     // KEY's control head was deliberately moved to a synthetic generation 2

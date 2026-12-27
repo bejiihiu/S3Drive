@@ -232,7 +232,9 @@ pub enum TxnError {
         id: String,
     },
     /// Another transaction already holds the one active slot for this file
-    /// generation (`chunk_txn_one_active`).
+    /// generation (`chunk_txn_one_active`). On the storage seam this is a
+    /// concurrent write from the same base generation and maps to
+    /// `PreconditionFailed`, like [`Self::Conflict`].
     #[error(
         "file {file_key} generation {new_generation} already has an active transaction {existing}"
     )]

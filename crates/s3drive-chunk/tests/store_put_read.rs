@@ -520,3 +520,36 @@ async fn small_file_on_a_plain_policy_is_one_raw_piece() {
         .unwrap();
     assert_eq!(slice.data.as_ref(), &data[MIB - 1..=MIB + 1]);
 }
+
+/// A second put from the same base generation while another transaction holds
+/// the active slot is a concurrent write conflict: the storage seam answers
+/// `PreconditionFailed`, not an opaque provider error.
+#[tokio::test]
+async fn a_same_base_active_transaction_is_a_precondition_failure() {
+    let fixture = StoreFixture::new("store-active-txn", &[("a", "d1")]);
+    let key = "s3drive/data/contended";
+    {
+        let mut guard = fixture.shared.lock().unwrap();
+        guard
+            .write_immediate(|tx| -> Result<(), rusqlite::Error> {
+                tx.execute(
+                    "INSERT INTO chunk_transactions
+                        (id, kind, file_key, file_ref, base_generation, new_generation, state,
+                         chunk_size, size, created_at_ms, touched_at_ms)
+                     VALUES ('01900000-0000-7000-8000-000000000009', 'put', ?1, ?2, 0, 1,
+                             'prepare', 4194304, 0, 1, 1)",
+                    rusqlite::params![key, "a".repeat(64)],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let error = fixture
+        .put_raw(key, content(1, 100), WriteCondition::CreateNew)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, StorageError::PreconditionFailed),
+        "a concurrent same-base put is a conflict, got {error:?}"
+    );
+}
