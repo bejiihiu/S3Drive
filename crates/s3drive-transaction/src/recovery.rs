@@ -84,8 +84,8 @@ pub struct RecoveryOptions {
 }
 
 impl RecoveryOptions {
-    /// Options for a recovery run at `now_ms` with the design's default 60 s
-    /// stale window.
+    /// Options for a recovery run at `now_ms` with the default 60 s stale
+    /// window.
     #[must_use]
     pub fn new(now_ms: u64) -> Self {
         Self {
