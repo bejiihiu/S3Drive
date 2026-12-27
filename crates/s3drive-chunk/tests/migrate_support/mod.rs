@@ -221,6 +221,17 @@ impl Fixture {
     /// A pool with `members` (`(id, failure_domain)`) and `objects` seeded on
     /// the fake members and in a fresh v2 catalog.
     pub fn new(tag: &str, members: &[(&str, &str)], objects: Vec<ObjectSpec>) -> Self {
+        Self::new_with_prefix(tag, members, objects, |_| String::new())
+    }
+
+    /// The same fixture with each member's configured key prefix chosen by
+    /// `prefix_for`; old v2 copy keys stay raw bucket keys, as v2 wrote them.
+    pub fn new_with_prefix(
+        tag: &str,
+        members: &[(&str, &str)],
+        objects: Vec<ObjectSpec>,
+        prefix_for: impl Fn(&str) -> String,
+    ) -> Self {
         let mut specs = Vec::new();
         for (name, domain) in members {
             let id = MemberId::new(*name).unwrap();
@@ -237,7 +248,9 @@ impl Fixture {
                 format!("{name}-bucket"),
             )
             .unwrap();
-            spec.prefix = format!("data/{name}/");
+            // the fixture's baseline has no member prefix; `new_with_prefix`
+            // exercises the prefixed path explicitly
+            spec.prefix = prefix_for(name);
             spec.failure_domain = Some(FailureDomain::parse(&format!("named:{domain}")).unwrap());
             spec.conditional_writes = ConditionalWriteSupport::Confirmed;
             spec.capacity_limit = Some(1 << 30);
@@ -297,7 +310,7 @@ impl Fixture {
                     name,
                     format!("https://{name}.example.com"),
                     format!("{name}-bucket"),
-                    format!("data/{name}/"),
+                    prefix_for(name),
                     1_i64 << 30,
                     format!("named:{domain}"),
                 ],

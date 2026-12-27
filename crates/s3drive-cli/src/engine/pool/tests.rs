@@ -89,6 +89,45 @@ conditional_writes = "confirmed"
     toml::from_str(&text).unwrap()
 }
 
+/// The same two members on one bucket, separated only by their configured key
+/// prefixes.
+fn document_with_prefixes() -> PoolConfig {
+    let text = r#"
+name = "bulk"
+drive_letter = "U:"
+consistency = "exclusive"
+
+[capacity]
+mode = "quota"
+
+[metadata]
+member = "aws"
+
+[[members]]
+id = "aws"
+provider = "s3"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/aws/"
+failure_domain = "named:aws"
+capacity_limit = 100000
+[members.capabilities]
+conditional_writes = "confirmed"
+
+[[members]]
+id = "cold"
+provider = "s3"
+endpoint = "https://shared.example.com"
+bucket = "shared-bucket"
+prefix = "data/cold/"
+failure_domain = "named:cold"
+capacity_limit = 100000
+[members.capabilities]
+conditional_writes = "confirmed"
+"#;
+    toml::from_str(text).unwrap()
+}
+
 /// Member adapters and the control chain secret, looked up by id.
 struct FakeAdapters {
     by_id: BTreeMap<String, Arc<dyn ObjectStore>>,
@@ -356,6 +395,96 @@ fn a_pool_document_becomes_a_chunk_store_over_every_member() {
     assert!(
         fixture.aws.object_count() + fixture.cold.object_count() >= 2,
         "the piece bytes and the control-plane records are on the members"
+    );
+}
+
+/// The configured member prefix reaches the wire: two members on one bucket stay
+/// in their own key spaces, the piece bytes and the control lock both land under
+/// the member's prefix, and the store still answers with pool keys.
+#[test]
+fn a_member_prefix_reaches_every_member_key_and_the_control_pair() {
+    let fixture = Fixture::with_document(
+        document_with_prefixes(),
+        MemberProfile::new("aws").domain("aws"),
+        MemberProfile::new("cold").domain("cold"),
+    );
+    fixture.put("s3drive/data/one", &[7u8; 400]);
+    assert_eq!(fixture.read("s3drive/data/one"), vec![7u8; 400]);
+
+    for (name, member, prefix) in [
+        ("aws", &fixture.aws, "data/aws/"),
+        ("cold", &fixture.cold, "data/cold/"),
+    ] {
+        let keys: Vec<String> = member
+            .calls()
+            .into_iter()
+            .filter_map(|call| call.key)
+            .collect();
+        assert!(
+            keys.iter().all(|key| key.starts_with(prefix)),
+            "{name}: every key is under {prefix}, got {keys:?}"
+        );
+        if name == "aws" {
+            assert!(
+                !keys.is_empty(),
+                "the control member was asked for its control keys"
+            );
+        }
+        assert!(
+            keys.iter()
+                .all(|key| !key.starts_with(".s3drive/") && !key.starts_with("s3drive/chunks/")),
+            "{name}: nothing lands raw at the bucket root: {keys:?}"
+        );
+    }
+
+    let (member_id, physical_key): (String, String) = {
+        let guard = fixture.assembly.catalog().lock().unwrap();
+        guard
+            .read_with(|conn| {
+                conn.query_row(
+                    "SELECT member_id, physical_key FROM chunk_pieces LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap()
+    };
+    let (member, prefix) = if member_id == "aws" {
+        (&fixture.aws, "data/aws/")
+    } else {
+        (&fixture.cold, "data/cold/")
+    };
+    assert!(
+        member.object(&format!("{prefix}{physical_key}")).is_some(),
+        "piece {physical_key} of {member_id} lives under {prefix}"
+    );
+
+    // the control lock (written through control_store) is on the control
+    // member under that member's prefix
+    Fixture::runtime().block_on(async {
+        fixture
+            .assembly
+            .control_store()
+            .put(
+                put_request(".s3drive/locks/exclusive.json", b"{}"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    });
+    assert!(
+        fixture
+            .aws
+            .object("data/aws/.s3drive/locks/exclusive.json")
+            .is_some(),
+        "control lock keys follow the control member's prefix"
+    );
+    assert!(
+        fixture
+            .aws
+            .object(".s3drive/locks/exclusive.json")
+            .is_none(),
+        "and never land at the bucket root"
     );
 }
 

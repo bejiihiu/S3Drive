@@ -231,6 +231,74 @@ async fn happy_path_migrates_managed_and_foreign_objects_and_deletes_old_copies(
 }
 
 #[tokio::test]
+async fn member_prefix_applies_to_legacy_cleanup_and_new_v3_keys() {
+    let fixture = Fixture::new_with_prefix(
+        "mig-prefix",
+        &[("a", "da")],
+        vec![ObjectSpec::new(
+            "s3drive/data/plain",
+            b"prefixed migration",
+            vec![CopySpec::new("a", "s3drive/data/plain")],
+        )],
+        |name| format!("data/{name}/"),
+    );
+    let report = fixture
+        .run(&opts(false, None, false), token())
+        .await
+        .unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.old_copies_deleted, 1);
+    assert_eq!(report.old_copies_left, 0);
+
+    // the old v2 copy was a raw bucket key: it is read and deleted there, with
+    // no second member prefix put in front of it
+    assert!(
+        fixture.member_object("a", "s3drive/data/plain").is_none(),
+        "old v2 copy at its bucket key is gone"
+    );
+    assert!(
+        fixture
+            .member_object("a", "data/a/s3drive/data/plain")
+            .is_none(),
+        "the prefix is not applied twice to the legacy key"
+    );
+
+    // new pieces and control records go under the member's prefix
+    let calls = fixture.member_handle("a").calls();
+    let keys: Vec<&str> = calls
+        .iter()
+        .filter_map(|call| call.key.as_deref())
+        .collect();
+    assert!(
+        keys.iter()
+            .any(|key| key.starts_with("data/a/s3drive/chunks/r/")),
+        "new pieces under the member prefix: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.starts_with("data/a/.s3drive/chunks/manifests/")),
+        "manifests under the member prefix: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.starts_with("data/a/.s3drive/chunks/heads/")),
+        "heads under the member prefix: {keys:?}"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key.starts_with(".s3drive/chunks/") || key.starts_with("s3drive/chunks/")),
+        "nothing new lands raw at the bucket root: {keys:?}"
+    );
+
+    let catalog = fixture.open_migrated();
+    assert_eq!(
+        fixture.read_v3_file(&catalog, "s3drive/data/plain").await,
+        b"prefixed migration"
+    );
+}
+
+#[tokio::test]
 async fn dry_run_writes_nothing_and_reports_estimates_per_protection() {
     let mut fixture = Fixture::new(
         "mig-dry",

@@ -651,7 +651,9 @@ impl Fixture {
                 format!("{}-bucket", plan.name),
             )
             .unwrap();
-            spec.prefix = format!("data/{}/", plan.name);
+            // hostile tests inspect fake-bucket keys directly; member prefixes
+            // are covered by the storage/fleet/cli tests
+            spec.prefix = String::new();
             spec.failure_domain = Some(domain(&plan.domain));
             spec.conditional_writes = PoolConditionalWriteSupport::Confirmed;
             spec.capacity_limit = Some(plan.limit);

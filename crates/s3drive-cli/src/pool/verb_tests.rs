@@ -924,9 +924,11 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     world
         .fake("r2")
         .put_external("raw/photo.bin", b"foreign bytes");
+    // keys are relative to the member's configured prefix (`raw/`): both the
+    // foreign object and the member's reserved control key sit under it
     world
         .fake("r2")
-        .put_external(".s3drive/keep.json", b"control");
+        .put_external("raw/.s3drive/keep.json", b"control");
     let dry = run_world(
         &world,
         PoolCommand::Import(ImportArgs {
@@ -975,11 +977,11 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     assert_eq!(
         catalog_value(
             &world,
-            "SELECT COUNT(*) FROM chunk_files WHERE file_key = 'foreign/r2/raw/photo.bin'"
+            "SELECT COUNT(*) FROM chunk_files WHERE file_key = 'foreign/r2/photo.bin'"
         ),
         "1"
     );
-    assert_eq!(world.read("foreign/r2/raw/photo.bin"), b"foreign bytes");
+    assert_eq!(world.read("foreign/r2/photo.bin"), b"foreign bytes");
     assert!(
         objects_hold(&world, "r2", "raw/photo.bin"),
         "source kept by default"
@@ -1007,7 +1009,7 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
         PoolCommand::Import(ImportArgs {
             pool: "prod".to_owned(),
             member: "r2".to_owned(),
-            prefix: Some("raw/".to_owned()),
+            prefix: Some("second".to_owned()),
             remove_source: true,
             dry_run: false,
             json: true,
@@ -1019,7 +1021,7 @@ fn import_ingests_foreign_objects_and_only_removes_the_source_after_commit() {
     assert_eq!(json["ingested"], 1, "{}", removed.text);
     assert_eq!(json["sources_removed"], 1, "{}", removed.text);
     assert!(!objects_hold(&world, "r2", "raw/second.bin"));
-    assert_eq!(world.read("foreign/r2/raw/second.bin"), b"second");
+    assert_eq!(world.read("foreign/r2/second.bin"), b"second");
 }
 
 #[test]
