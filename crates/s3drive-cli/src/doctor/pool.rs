@@ -437,13 +437,31 @@ fn journal_check(pool: &PoolConfig, state: &PoolFacts) -> Check {
 
 fn gc_check(pool: &PoolConfig, state: &PoolFacts) -> Check {
     let label = format!("pool gc ({})", pool.name);
+    let grace_hours = pool.chunks.gc_grace_hours;
+    if grace_hours == 0 {
+        let mut detail = String::from(
+            "gc_grace_hours is 0: with no grace a manual `s3drive pool gc` (or a mount's sweep) \
+             can delete a chunk the moment it becomes unreachable, before a writer that is about \
+             to reference it again commits; set pool.chunks.gc_grace_hours above 0",
+        );
+        if let Some(facts) = &state.facts
+            && facts.gc_candidates > 0
+        {
+            detail.push_str(&format!(
+                " ({} candidate(s), {} estimated, oldest marked {} ago)",
+                facts.gc_candidates,
+                crate::cache::human_bytes(facts.gc_candidate_bytes),
+                crate::engine_state::human_age(facts.gc_oldest_marked_age_ms.unwrap_or(0) / 1_000)
+            ));
+        }
+        return Check::warn(label, detail);
+    }
     let Some(facts) = &state.facts else {
         return Check::pass(label, "no readable catalog yet, nothing to count");
     };
     if facts.gc_candidates == 0 {
         return Check::pass(label, "no GC candidates");
     }
-    let grace_hours = pool.chunks.gc_grace_hours;
     let grace_ms = u64::from(grace_hours).saturating_mul(3_600_000);
     let oldest_age = facts.gc_oldest_marked_age_ms.unwrap_or(0);
     let due = oldest_age >= grace_ms;
