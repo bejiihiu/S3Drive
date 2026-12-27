@@ -162,8 +162,9 @@ jobs:
         shell: pwsh
         run: |
           $found = git grep -n -I -E '§[0-9]' -- 'crates' 'docs' 'README.md' 'CHANGELOG.md'
-          # the RFC 8949 citations are a standard's own numbering, keep them
-          $hits = @($found | Where-Object { $_ -notmatch 'RFC 8949 §' })
+          # the RFC 8949 citations are a standard's own numbering, keep them;
+          # matched on the ASCII part alone so the filter survives either console codepage
+          $hits = @($found | Where-Object { $_ -notmatch 'RFC 8949' })
           if ($hits.Count -gt 0) {
             $hits | ForEach-Object { Write-Host $_ }
             Write-Error "the tree cites the working design by section number (see the lines above)"
