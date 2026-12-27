@@ -121,7 +121,7 @@ jobs:
 
   # Working notes are not part of this repository, and the tree must not point
   # at them in any form: not the folder name, not a design document's name.
-  # A plain grep for "notes/" misses every one of those, so the gate spells out
+  # A plain grep for the folder name misses every one of those, so the gate spells out
   # the shapes that actually occurred.
   #
   # A bare section sign is deliberately not on the list any more: comments all
