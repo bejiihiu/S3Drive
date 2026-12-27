@@ -43,10 +43,10 @@ pub enum MemberSetError {
     OverlappingPrefix {
         first: MemberId,
         second: MemberId,
-        endpoint: String,
-        bucket: String,
-        first_prefix: String,
-        second_prefix: String,
+        endpoint: Box<str>,
+        bucket: Box<str>,
+        first_prefix: Box<str>,
+        second_prefix: Box<str>,
     },
     #[error("member {id}: {source}")]
     Member {
@@ -190,10 +190,10 @@ fn check_locations(earlier: &MemberSpec, member: &MemberSpec) -> Result<(), Memb
         return Err(MemberSetError::OverlappingPrefix {
             first: earlier.id.clone(),
             second: member.id.clone(),
-            endpoint: member.endpoint.as_str().to_owned(),
-            bucket: member.bucket.clone(),
-            first_prefix: earlier.prefix.clone(),
-            second_prefix: member.prefix.clone(),
+            endpoint: member.endpoint.as_str().into(),
+            bucket: member.bucket.as_str().into(),
+            first_prefix: earlier.prefix.as_str().into(),
+            second_prefix: member.prefix.as_str().into(),
         });
     }
     Ok(())
