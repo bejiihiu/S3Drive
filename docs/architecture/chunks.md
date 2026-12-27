@@ -178,9 +178,12 @@ One member object per piece:
 prefix, and never adopted as a file by an import or an index rebuild.
 Every piece is created `CreateNew` and never overwritten; a repair writes
 only a missing key. The physical key is derived from the chunk id and
-shard index, and each piece row records a digest of that derivation,
-re-checked on every read and move — a catalog row cannot silently point
-at a different object in the bucket.
+shard index **inside the member's own prefix** — the member table's
+`prefix` is part of every key the pool derives, which is what lets two
+members share one bucket — and each piece row records a digest of that
+derivation (prefix, pool name, chunk id, shard), re-checked on every
+read and move: a catalog row cannot silently point at a different
+object in the bucket.
 
 ## The write path
 
@@ -215,7 +218,10 @@ reverse: an intent first, then a delete carrying the etag the catalog
 recorded — a piece with no recorded etag is deferred, never deleted
 unconditionally. `NotFound` counts as success; only a confirmed delete
 removes the row and moves the ledger, so `Free` never grows before the
-bytes are actually gone.
+bytes are actually gone. Whether a member honours `If-Match` on a
+delete at all is what `s3drive pool member probe --write` measures; an
+endpoint that ignores the header answers `unavailable` and the pool
+defers its deletes rather than trusting them.
 
 ### The chunk commit
 
@@ -234,7 +240,10 @@ transaction with a state machine — `prepare → generate → upload → verify
    protocol, under a bounded write concurrency (2 by default);
 4. **verify** — every piece is asked back; EC's distinct-domain rule is
    re-asserted from the rows;
-5. **commit** — build the manifest, put it `CreateNew`, commit the
+5. **commit** — build the manifest, verify its chunk table against the
+   catalog first (every referenced chunk present, ready, and matching in
+   size, digest and encoding — a mismatch aborts the transaction before
+   anything is written), put the manifest `CreateNew`, commit the
    transaction row, **publish the head** (`If-Match` against the
    generation the caller based on), then one local transaction lands the
    generation, its refs and the file's new revision. The head is the
@@ -429,18 +438,25 @@ working. There is no background scheduler: repair is a command.
      block is reconstructed, then verified like any other.
 5. A range is served from the assembled chunks, `fewer bytes only at
    EOF`; a caller's expected checksum is honoured when the range covers
-   the whole file.
+   the whole file, and only a SHA-256 whole-file expectation is accepted
+   — anything else is refused before a member is asked.
 
 `head` is a catalog read — size, revision, modified time — and costs no
 member call. `list_page` walks the catalog's live files in keyset pages.
 `copy` is a manifest-level reference clone: the destination generation
 points at the same chunk ids and no bytes move.
 
-One known gap, kept honest: a read that meets wrong bytes does not
-demote the piece row in the catalog — the caller gets a typed failure or
-a good copy, and `pool verify`/`pool repair` are what record and fix the
-piece. Marking a degraded piece from the read path is tracked in the
-test suite and not shipped yet.
+One degraded case the read path handles itself: when a copy answers
+wrong bytes — a block digest or shard checksum that does not match what
+the catalog recorded — the piece row is marked `stale` (best effort,
+after the caller has already been served from a good copy) and the next
+read starts elsewhere. Only a confirmed content mismatch moves the row:
+a member that is offline, answers `404` or fails transport stays
+`present`, because unreachable is not the same as corrupt. The mark
+never moves the ledger — the bytes may still be there — and
+`pool verify`/`pool repair` are what re-verify and fix a `stale` piece;
+`read_order` puts it last but still tries it, and a successful repair
+returns the piece to service.
 
 ## Garbage collection
 
@@ -628,8 +644,9 @@ The invariants the engine enforces, and the honest edges around them:
   hashes, not plaintext digests. No key material appears in manifests,
   snapshots, logs or error messages.
 - **Repairs and deletes are conditional.** Nothing on a member is
-  overwritten; a delete without a recorded etag is deferred; a restore
-  that finds a disagreement writes nothing.
+  overwritten; a delete without a recorded etag is deferred, and so is
+  a delete on a member whose delete answer the probe has not confirmed;
+  a restore that finds a disagreement writes nothing.
 - **Restoring unpinned history is not a thing.** Only the current
   generation of a live file and pinned snapshot generations are
   restorable; older generations may have been swept by GC, and the

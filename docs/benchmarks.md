@@ -24,6 +24,7 @@ cargo bench -p s3drive-bench --bench fs         # staging read/write, multipart 
 cargo bench -p s3drive-bench --bench placement      # one piece placement decision as the pool grows
 cargo bench -p s3drive-bench --bench capacity       # free, totals, piece admission, footprints
 cargo bench -p s3drive-bench --bench catalog        # chunk catalog commits, piece lookups, listing pages
+cargo bench -p s3drive-bench --bench chunks         # chunk split/digests, CoW plan, EC, block cache
 ```
 
 Useful variations:
@@ -133,10 +134,45 @@ fsync.
   through the same door the store pays (`spawn_blocking` and its lock),
   so the numbers are the store's cost, not a sqlite microbenchmark.
 
-A chunk-engine target (`chunking`, digests, EC encode/decode, the block
-read model) is being added with the live-provider wave; until it lands,
-the chunk paths are covered only indirectly, through `catalog` and the
-fs suite.
+### The `chunks` target
+
+`chunks` measures the chunk engine's own CPU work, all of it pure
+computation over in-memory buffers: chunk digests (SHA-256 over the
+chunk plus per-1-MiB-block digests at 16 and 64 MiB), the split/plan
+arithmetic (zero-copy slices and the chunk plan), the copy-on-write
+plan for a 4-chunk generation with one changed chunk, Reed-Solomon 4+2
+encode and reconstruct (one data shard missing) on a 16 MiB chunk, and
+the engine's 1 MiB block cache (hit, miss, verified insert with
+eviction, block digest verification).
+
+Indicative numbers, one machine, criterion's default release profile
+run with `--warm-up-time 0.2 --measurement-time 0.5` (2026-12-27):
+
+| Benchmark | Time | Throughput |
+| --- | --- | --- |
+| `chunk_digests/16mib` | ~14.9 ms | ~1.05 GiB/s |
+| `chunk_digests/64mib` | ~59.6 ms | ~1.05 GiB/s |
+| `chunk_split_plan/split_bytes_16mib_by_4mib` | ~270 ns | — (zero-copy slices) |
+| `chunk_split_plan/plan_chunks_16mib_by_4mib` | ~13 ns | — |
+| `chunk_split_plan/plan_chunks_1000_chunks` | ~7.8 ns | — |
+| `chunk_cow_plan/4_chunks_one_changed` (16 MiB) | ~28 ms | ~570 MiB/s |
+| `erasure_encode_16mib/4_2` | ~23.6 ms | ~680 MiB/s |
+| `erasure_reconstruct_16mib/4_2_one_data_shard_missing` | ~59.3 ms | ~270 MiB/s |
+| `chunk_block_cache/hit_1mib` | ~204 ns | — |
+| `chunk_block_cache/miss_1mib` | ~75 ns | — |
+| `chunk_block_cache/insert_verified_1mib_with_eviction` | ~874 µs | ~1.1 GiB/s |
+| `chunk_block_cache/verify_block_digest_1mib` | ~663 µs | ~1.47 GiB/s |
+| `chunk_block_verify/verify_block_1mib_of_4mib_chunk` | ~888 µs | ~1.1 GiB/s |
+
+These are synthetic, local-CPU numbers, and two honest limits apply.
+First, the usual one: order of magnitude, machine-bound, read the
+interval — a digest of a 16 MiB chunk takes ~15 ms and EC encode ~24 ms
+*on that host*, and other hardware moves both lines. Second, one these
+numbers cannot answer: nothing here measures a live provider — every
+byte stays in memory, so member round trips, egress shaping and
+per-request latency are outside the suite. What it catches is a
+regression in the arithmetic a pool volume pays per chunk, which is
+exactly the part that would otherwise hide behind the network.
 
 No snapshot numbers for these are published here: run them on the machine
 that matters, and read criterion's interval, not the third digit.

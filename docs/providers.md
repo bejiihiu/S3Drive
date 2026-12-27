@@ -70,6 +70,7 @@ way to learn it:
 [mounts.production.capabilities]
 conditional_writes = "confirmed"    # If-Match / If-None-Match on put, delete, copy
 conditional_complete = "confirmed"  # the same on CompleteMultipartUpload
+conditional_delete = "confirmed"    # If-Match on DeleteObject
 multipart = "confirmed"             # multipart at all
 checksums = ["sha256"]              # checksums the endpoint accepts
 addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style)
@@ -79,6 +80,7 @@ addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style
 | --- | --- | --- |
 | `conditional_writes` | `confirmed` / `unavailable` / `unknown` | probed and honoured / probed and ignored / not probed (the default) |
 | `conditional_complete` | the same three | a multipart complete may answer differently from a put; `unknown` follows `conditional_writes` |
+| `conditional_delete` | the same three | `If-Match` on a delete — the axis garbage collection and piece moves rely on; measured only by `probe --write`, `unknown` follows `conditional_writes` |
 | `multipart` | the same three | a commit above the single-put threshold (8 MiB by default) takes the multipart lifecycle; without it such a commit is refused before an upload starts |
 | `checksums` | list of algorithm names | what `put` / `upload-part` / `complete` may carry; an empty list claims nothing |
 | `addressing` | `auto` / `path` | not a probe result: `path` forces `endpoint/bucket/key`, which MinIO and most S3 clones need |
@@ -137,16 +139,19 @@ above:
   filters a member whose profile says otherwise out of every piece
   placement. A member without confirmed conditional writes can hold
   copies but takes no new ones. `s3drive pool member probe` measures
-  each member the way `s3drive probe --write` measures a mount; the
-  operator states the answer with
+  each member the way `s3drive probe` measures a mount (`--write` for
+  the write side); the operator states the answer with
   `pool member add --conditional-writes` when a probe is not possible.
-- **Conditional deletes are a second axis, stated not probed.** The pool
+- **Conditional deletes are a second axis, measured separately.** The pool
   deletes pieces under the etag it recorded, so a member that ignores
   `If-Match` on a delete is a member whose garbage never goes away. The
-  probe does not measure deletes; `pool member add|update
-  --conditional-delete confirmed` is the operator's opt-in, and a member
-  whose answer is not confirmed has its piece deletes deferred rather
-  than sent unconditionally.
+  probe measures it — but only under `--write`, because the check deletes
+  its scratch object under a condition, and a read-only probe leaves the
+  answer `unknown`. A member whose answer is not confirmed has its piece
+  deletes deferred rather than sent unconditionally; the operator's
+  `pool member add|update --conditional-delete confirmed` is still the
+  opt-in when a probe is not possible, and `s3drive doctor` warns while
+  the axis is unanswered.
 - **The control member is the strictest one.** Heads, manifests,
   transaction records and the journal chain all live on the pinned
   control member and are all conditional writes, so a pool refuses to
@@ -191,7 +196,9 @@ concurrent delete during a conditional write returns 409
 multipart upload must be re-initiated. An in-progress multipart upload
 is invisible to another client's conditional put — the later complete
 fails 412, which is why the engine's commit path aborts and stops on a
-conflict instead of retrying.
+conflict instead of retrying. Conditional deletes are documented too:
+`DeleteObject` honours `If-Match`, the one axis of the three the
+adapter uses that AWS confirms end to end.
 
 Limits: 5 GB single request, parts 5 MiB – 5 GiB (last part free),
 10,000 parts, ~48.8 TiB per object (the limits page has historically
@@ -209,7 +216,9 @@ cleaned only by a configured lifecycle rule
 | Addressing | both styles documented by example; no policy sentence — probe the account endpoint |
 
 Conditional `PutObject` and `CompleteMultipartUpload` are documented
-and atomic. Details that matter to the adapter: `If-Match` uses strong
+and atomic. Conditional `DeleteObject` is not documented — there is no
+blanket guarantee here, so the probe decides. Details that matter to
+the adapter: `If-Match` uses strong
 comparison, `If-None-Match` weak, ETags must be double-quoted;
 conditions on `CreateMultipartUpload` are checked once at initiation
 and *not* stored with the upload id, so create-only semantics must send
@@ -233,7 +242,8 @@ transient.
 Conditional writes are **not documented** — the S3 `PutObject` header
 table lists no conditional header, and one independent measurement
 (2026-12-04) reports `501 NotImplemented` for `If-None-Match: *` on
-`PUT`. Treat B2 as having no optimistic concurrency until a live probe
+`PUT`. Conditional deletes are in the same boat. Treat B2 as having no
+optimistic concurrency until a live probe
 disproves that: the engine will refuse conditional commits and ask for
 the explicit opt-in above. Every bucket is versioned by default, so a
 delete by name removes only the newest version.
@@ -261,7 +271,8 @@ the create-only case S3Drive depends on. Deployments older than that
 fix cannot be trusted with `If-Match` even though the feature is
 documented. Conditional `CompleteMultipartUpload` is **absent** from
 the compatibility table, so conditional completion is unproven here
-too.
+too; the documented delete header makes MinIO the one non-AWS endpoint
+worth probing for the delete axis.
 
 Limits: 5 TiB single PUT, ~48 PiB objects, parts 5 MiB – 5 TiB, keys
 1,024 bytes (safe mode), user metadata capped at 2 KiB. Quirks the
@@ -282,7 +293,8 @@ the recovery grace periods comfortably exceed.
 
 Conditional writes are **not documented** — the API reference describes
 variations from AWS in other areas and never mentions conditional
-headers, and the error table has no `PreconditionFailed` entry. Probe
+headers, and the error table has no `PreconditionFailed` entry.
+Conditional deletes are equally undocumented. Probe
 before enabling. A trap to remember: a wrong region host lets **GET**
 succeed while **PUT/DELETE fail**, so a read-only smoke test will not
 catch a misconfigured endpoint. Wasabi rejects 4-byte UTF-8 characters
@@ -313,6 +325,7 @@ bucket of its own:
 | 10.2 conditional create | yes — a scratch key, then the same create again; `412` is the answer that confirms the flag |
 | 10.3 conditional complete | with `--write` (it needs a multipart upload to ask) |
 | 10.4 conditional overwrite | not yet (`If-Match` with a stale etag — the engine's conflict path covers it in the live suite) |
+| conditional delete | with `--write` — a delete of the scratch object under a wrong etag has to fail with `412`, then a delete under the fresh etag confirms the flag |
 | 10.6 multipart boundaries | with `--write`: two parts at the 5 MiB minimum; the error codes per boundary are the live suite's job |
 | 10.7 ranged GET | yes — one span, compared byte for byte |
 | 10.8 checksum round-trip | with `--write`: SHA256 written, read back and checked locally |
@@ -323,6 +336,20 @@ The probe writes one object under `<prefix>/.s3drive/probe/<uuid>` (plus a
 two-part upload with `--write`) and deletes both again. It never claims
 anything it did not ask: a check it skipped stays `unknown`, which the
 engine treats as unavailable.
+
+The conditional delete question is asked twice, because a single
+question cannot tell an honoured condition from an ignored one: a
+delete under the *correct* etag answers `204` on both a strict and a
+condition-ignoring endpoint. So the probe first deletes under an etag
+that cannot match — `412` means the header is read, `204` means it was
+ignored and the object is gone — and only then deletes under the fresh
+etag (`204` = confirmed). A refusal code (`501`, `InvalidArgument`, …)
+is an answer too: `unavailable`, and the engine stops sending guarded
+deletes. `412` on the fresh etag, a `409`, or a vanished object record
+nothing (`unknown`) — they are broken expectations, not a capability
+answer. Without `--write` the question is not asked at all: it deletes
+the scratch object, and a profile written from a skipped check would be
+a guess.
 
 The two checks that decide the `conditional_writes` flag remain section 10.2
 (one 200, then 412 on the same key — a 200 means the header is ignored)
@@ -337,6 +364,7 @@ guess); the CI suite additionally runs eight parallel creates, where any
 | Run `s3drive probe --mount <name> --write` against this exact endpoint | a doc quote is not a capability; account endpoints and custom domains behave differently, and the command records what it measured |
 | Confirm conditional writes (sections 10.2–10.4) before `Confirmed` | silently ignoring `If-Match` loses other clients' writes — the failure the capability gate exists to prevent |
 | Confirm conditional multipart complete (sections 10.3, 10.5) | R2 aborts the upload on a failed condition; MinIO does not document it at all |
+| Confirm conditional delete (`--write`) on non-AWS endpoints | AWS documents `If-Match` on `DeleteObject`; MinIO documents it; R2, B2 and Wasabi do not — a member whose answer is not confirmed defers garbage collection |
 | Verify addressing style and the region host | MinIO wants path-style; a wrong Wasabi region host passes reads and fails writes |
 | Verify multipart boundaries (section 10.6) | B2's decimal 5 MB minimum is not AWS's 5 MiB; a part one byte over the maximum and 10,001 parts must produce the documented errors |
 | Verify ranged GET forms (section 10.7) | one range per GET is documented; the suffix form `bytes=-N` is documented by none of the five |

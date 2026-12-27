@@ -77,7 +77,7 @@ overrides apply on top of the document, never instead of it).
 | `s3drive conflicts resolve <NAME> <ID> --keep local\|remote` | Keep one side of a conflict and settle the file | needs the bucket and an unmounted volume; `local` re-uploads the copy under the revision the bucket reports, `remote` adopts it; the copies stay in the area |
 | `s3drive status [NAME] [--json]` | Config, service, cache and the state each volume left on disk: journal, staging, conflicts, cache shard, recovery - and the pool's chunk numbers when the document has one | read-only, opens no engine; `--json` is a stable schema (`schema: 2`, see [Status and the engine state](#status-and-the-engine-state)); an invalid document exits 1 |
 | `s3drive doctor [--bundle DIR]` | Pre-flight: version, config, free drive letters, the provider profile, endpoint reachability (TCP connect, 3-second timeout), and five engine-state checks | one PASS/WARN/FAIL line per probe; exit 1 only when something failed, warnings do not fail a run; a mount nobody probed is a WARN with `s3drive probe --mount X --write` in the line; `--bundle` also writes a support folder — see [Sending a report](faq.md#how-do-i-send-a-report) |
-| `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
+| `s3drive probe [--mount NAME] [--write]` | Measure what this endpoint supports and print the `[capabilities]` profile | read-side checks a scratch object under the mount's prefix; `--write` also measures the write side — including whether a delete honours `If-Match` — and records the profile in the document (backup, atomic rename, diff) — see [Provider capabilities and keys](#provider-capabilities-and-keys); exit 5 when the endpoint is not proven to write |
 | `s3drive metrics [--serve ADDR [--allow-remote]]` | Print this process's metric surface, or serve it as `/metrics` | needs a build with the `metrics` feature; prints "not enabled in this build" and exits 0 without it; `--serve` is loopback only unless `--allow-remote` — see [Reading metrics](#reading-metrics) |
 | `s3drive service install [--start auto\|demand] [--autostart]` | Register the Windows service with the SCM | `--autostart` also installs the logon task that mounts drives for interactive users; `s3drive setup` installs the logon task by default, because the service itself mounts nothing yet |
 | `s3drive service uninstall` | Remove the service registration | |
@@ -284,7 +284,14 @@ with something worth knowing — and `1` when at least one check failed, with th
 same findings already printed. The summary line counts both:
 `9 checks, 1 failed, 0 warnings`.
 
-When the document has a `[pool]` table, ten pool checks run after the
+Two of the mount checks read the capability profile rather than files on
+disk. A mount nobody probed is a WARN that names
+`s3drive probe --mount <name> --write`, and a mount whose profile
+confirms conditional writes but leaves `conditional_delete` unanswered
+warns too — commits are guarded, but garbage collection and piece moves
+defer their deletes until the axis is measured or stated.
+
+When the document has a `[pool]` table, eleven pool checks run after the
 mount checks. They read what is on this machine — the document, the pool
 catalog and the control member's sealed key file; the one check that has
 to reach a bucket (the legacy journal probe) lists one page with a
@@ -296,6 +303,7 @@ three-second budget and reports "not checked" when it cannot ask:
 | `pool registry (<name>)` | every member of the document has a catalog row | a member the catalog does not know yet (the next mount syncs it), or a catalog row the document dropped (it keeps counting in Used until it is drained and detached) | — |
 | `pool control key (<name>)` | the control member's sealed credentials decrypt, so the chain key can be derived | — | no usable sealed credentials, or the control member signs with the SDK chain (`use_installer_credentials = false`) — the line says how to seal them |
 | `pool control writes (<name>)` | the control member states `conditional_writes = "confirmed"` | — | anything else: the control plane writes heads and journal records with `If-Match`, and the pool refuses to mount without it |
+| `pool conditional delete (<name>)` | every member states `conditional_delete = "confirmed"` | members whose answer is not confirmed: garbage collection, piece moves and `import --remove-source` defer deletes on them; the line carries the `pool member probe … --write` / `member update --conditional-delete confirmed` recipe | — |
 | `pool domains (<name>)` | the declared failure domains cover the default protection and every rule | a shortfall (the load-time refusal names the same thing) | — |
 | `pool journal (<name>)` | no open chunk transactions or piece intents | open work, with the stale count and the oldest age | — |
 | `pool gc (<name>)` | no GC candidates | candidates, with the estimate and whether the oldest is inside or past the grace | — |
@@ -712,7 +720,7 @@ s3drive pool analytics [NAME] [--days N] [--json]
 s3drive pool member add <pool> <id> --provider ... --endpoint ... --bucket ... [--write-config]
 s3drive pool member update <pool> <id> [flags]
 s3drive pool member remove <pool> <id>
-s3drive pool member probe <pool> [ID]
+s3drive pool member probe <pool> [ID] [--write]
 s3drive pool member drain <pool> <id> [--max-bytes B] [--max-moves N] [--max-bandwidth R] [--max-concurrency N] [--dry-run]
 s3drive pool member detach <pool> <id>
 s3drive pool rebalance <name> [--dry-run] [--resume] [--max-bytes B] [--max-moves N] [--max-bandwidth R] [--max-concurrency N]
@@ -796,7 +804,7 @@ add` seals them into the member's own DPAPI file at `--write-config` time.
 | `pool member add --write-config` | one `[[pool.members]]` table, plus the member's sealed key file when keys were given |
 | `pool member update` | only the member fields whose flags were given — including the member's failure domain and its `--conditional-delete` answer |
 | `pool member remove <pool> <id>` | the member's table — refused with exit `23` while the catalog says the member still holds pieces, because the document row is the only record of where those bytes are; drain and detach it first |
-| `pool member probe <pool> [ID]` | measures the member's endpoint (or every member's) the way `s3drive probe --write` measures a mount, records `[pool.members.capabilities]`, and writes the observed health into the catalog; a member that does not answer exits `21` and keeps the capabilities it had |
+| `pool member probe <pool> [ID] [--write]` | measures the member's endpoint (or every member's), records `[pool.members.capabilities]`, and writes the observed health into the catalog; without `--write` the read side only (a write-side pass spends megabytes in a bucket nobody asked to fill), with it the same write checks `s3drive probe --write` runs on a mount, including conditional delete; a member that does not answer exits `21` and keeps the capabilities it had |
 
 Two capability axes are operator statements, not probe results, and they
 are stated on the member:
@@ -807,11 +815,12 @@ are stated on the member:
   no new ones, and a control member without the confirmation refuses to
   mount at all. `pool member probe` measures it.
 - `--conditional-delete` — what the endpoint does with `If-Match` on a
-  delete. The probe does not measure deletes (a separate axis), so this
-  one is the operator's statement: `confirmed` opt-in, `unavailable`,
-  or `unknown` (the default). GC and the mover delete pieces under the
-  etag the catalog recorded; a member whose answer is not `confirmed`
-  simply has its pieces deferred rather than deleted unconditionally.
+  delete. GC and the mover delete pieces under the etag the catalog
+  recorded; a member whose answer is not `confirmed` simply has its
+  pieces deferred rather than deleted unconditionally. `pool member
+  probe --write` measures the axis; without `--write` the probe leaves
+  the member's stated answer untouched, so a deliberate opt-in survives
+  a read-only re-probe.
 
 ### Migrating a pre-chunk pool
 
@@ -1082,6 +1091,7 @@ namespace = "native"
 # unknown (the default) = nobody checked
 conditional_writes = "confirmed"    # If-Match / If-None-Match on put, delete, copy
 conditional_complete = "confirmed"  # the same on CompleteMultipartUpload
+conditional_delete = "confirmed"    # If-Match on DeleteObject (measured only with --write)
 multipart = "confirmed"             # without it a non-empty file cannot commit
 checksums = ["sha256"]              # algorithms the endpoint accepts
 addressing = "auto"                 # auto (virtual-hosted) or path (MinIO-style)
@@ -1099,6 +1109,7 @@ ok   range get: bytes=8-23 returned 16 bytes
 skip checksum round-trip: needs --write: it uploads and deletes the scratch object
 skip multipart: needs --write: it uploads two 5 MiB parts and deletes them
 skip conditional complete: needs --write: a multipart upload is the only way to ask
+skip conditional delete: needs --write: it deletes the scratch object under an If-Match condition
 
 [mounts.production.capabilities]
 addressing = "auto"
@@ -1111,12 +1122,13 @@ conditional writes are confirmed: the volume can save files.
 ```
 
 `--write` is the other half: it also measures the write side (a SHA256
-round-trip and a two-part, 5 MiB-per-part multipart upload — about 10 MiB
-written and deleted again) **and** puts the measured table into the
-document: the previous file is copied to `<config>.bak` first, the edit
-touches only `[mounts.<name>.capabilities]` (comments and ordering
-survive), and the new text lands by rename so a crash cannot leave half a
-document. The diff is printed.
+round-trip, a two-part 5 MiB-per-part multipart upload — about 10 MiB
+written and deleted again — and a delete of the scratch object under
+`If-Match`) **and** puts the measured table into the document: the
+previous file is copied to `<config>.bak` first, the edit touches only
+`[mounts.<name>.capabilities]` (comments and ordering survive), and the
+new text lands by rename so a crash cannot leave half a document. The
+diff is printed.
 
 ```console
 > s3drive probe --mount production --write
@@ -1126,6 +1138,7 @@ ok   range get: bytes=8-23 returned 16 bytes
 ok   checksum round-trip: SHA256 accepted on write and verified on read
 ok   multipart: two 5 MiB parts uploaded
 no   conditional complete: the endpoint completed over an existing key, so the condition was ignored
+ok   conditional delete: a wrong etag was refused with 412 and the fresh etag deleted the scratch object
 ...
 wrote C:\ProgramData\S3Drive\config.toml (the previous file is config.toml.bak)
  drive_letter = "S:"
@@ -1134,6 +1147,7 @@ wrote C:\ProgramData\S3Drive\config.toml (the previous file is config.toml.bak)
 +addressing = "auto"
 +checksums = ["sha256"]
 +conditional_complete = "unavailable"
++conditional_delete = "confirmed"
 +conditional_writes = "confirmed"
 +multipart = "confirmed"
 +
@@ -1152,11 +1166,15 @@ to tell). An endpoint that never answered — wrong keys, no network — is
 exit `1` and nothing is recorded.
 
 `conditional_complete` left at `unknown` follows `conditional_writes`, so
-a profile that only answers the put question keeps working. A mount whose
-document states nothing about the three write capabilities prints a note
-before it starts serving, and every commit refuses until the profile or
-the escape hatch below says otherwise. `s3drive doctor` says the same
-thing as a WARN, with the command that settles it.
+a profile that only answers the put question keeps working.
+`conditional_delete` behaves the same way, and the probe's summary says
+so when writes came back confirmed but the delete answer did not: the
+line names `--write` for a fresh measurement, or
+`conditional_delete = "confirmed"` for an operator's statement. A mount
+whose document states nothing about the three write capabilities prints
+a note before it starts serving, and every commit refuses until the
+profile or the escape hatch below says otherwise. `s3drive doctor` says
+the same thing as a WARN, with the command that settles it.
 
 `unconditional_commits = true` is the documented escape hatch: it commits
 without a condition and accepts the provider's last-writer-wins

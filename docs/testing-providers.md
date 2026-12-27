@@ -193,28 +193,78 @@ cargo test -p s3drive-provider-s3 --test provider_it --test provider_it_objects 
 
 and read the log the same way: `grep` for `SKIP` and for the `PROBE` lines.
 
-## A pool of real endpoints
+## A pool of real endpoints: the chunk engine's live suite
 
-The chunk engine's live contract against real endpoints — two members,
-pieces placed across both, ranged reads, EC reconstruction, a multipart
-resume and a conditional head measured on the wire — is being added as an
-environment-gated suite (`S3DRIVE_CHUNK_LIVE_*` variables, modelled on
-the unset-endpoint-means-skip behaviour of the suite above). Until it
-lands,
-the whole-object pool matrix that used to live here
-(`provider_it_federation`) is gone with the pool it tested: chunks
-replaced whole-object federation, and a suite wired to the old store had
-nothing left to measure.
+The chunk engine has its own environment-gated live contract:
+`crates/s3drive-fault-tests/tests/chunk_live.rs`. It runs a real
+`S3Store` adapter against the endpoint you name, over a real catalog,
+fleet, control plane and `ChunkStore` — so it measures the same path a
+pool volume takes, not the adapter in isolation.
 
-What covers the chunk engine today is the fault suite:
-`crates/s3drive-fault-tests/tests/chunk_crash.rs` (the crash matrix —
-piece intents, transaction states, lost answers, GC windows), `chunk_soak.rs`
-(a seeded oracle that writes, reads, commits and crashes through a real
-catalog and fleet over fake members) and `chunk_hostile.rs` (lying
-members, tampered control records, forged restore envelopes). Those
-members are real `ObjectStore` implementations holding bytes in memory,
-so they answer everything except the wire; the live suite is the missing
-half and is tracked as such.
+| variable | required | meaning |
+| --- | --- | --- |
+| `S3DRIVE_CHUNK_LIVE_ENDPOINT` | yes | base URL, e.g. `http://127.0.0.1:8333`. **Unset means all six tests print one `skip:` line and pass without touching the network.** |
+| `S3DRIVE_CHUNK_LIVE_BUCKET` | yes (when the endpoint is set) | an existing bucket the credentials may write to |
+| `S3DRIVE_CHUNK_LIVE_KEY` / `S3DRIVE_CHUNK_LIVE_SECRET` | yes (when the endpoint is set) | signing keys; never printed |
+| `S3DRIVE_CHUNK_LIVE_REGION` | no | signing region, default `us-east-1` (`auto` for R2) |
+| `S3DRIVE_CHUNK_LIVE_PROVIDER` | no | label `s3`/`r2`/`b2`/`minio`/`custom`, default `custom` |
+| `S3DRIVE_CHUNK_LIVE_PREFIX` | no | an optional key prefix the whole run lives under |
+
+The suite never creates the bucket, and a half-configured run — an
+endpoint set but a key or the bucket missing — panics instead of
+skipping, for the same reason the `provider_it` suite above refuses to
+report green for a run that never touched the network. Every key goes
+under `chunk-live/<run-uuid>/<test-name>/<member>/`, and each test
+cleans up under its own unique prefix.
+
+```powershell
+$env:S3DRIVE_CHUNK_LIVE_ENDPOINT="http://127.0.0.1:8333"
+$env:S3DRIVE_CHUNK_LIVE_BUCKET="s3drive-live"
+$env:S3DRIVE_CHUNK_LIVE_KEY="minioadmin"
+$env:S3DRIVE_CHUNK_LIVE_SECRET="minioadmin"
+
+cargo test -p s3drive-fault-tests --test chunk_live -- --test-threads=1
+```
+
+`--test-threads=1` is deliberate: the scenarios share one bucket and one
+ordering story, and a run that fans them out measures the endpoint's
+thread budget. Locally without the variables the suite is green and
+quiet:
+
+```
+test result: ok. 6 passed; 0 failed; 0 ignored
+skip: S3DRIVE_CHUNK_LIVE_ENDPOINT is not set ...
+```
+
+The six scenarios, each a pool story on the wire:
+
+| test | what it pins down |
+| --- | --- |
+| `raw_single_member_roundtrips_cow_copy_list_delete` | one member, `single`: create-new pieces, head and catalog rows, ranged reads across chunk borders and at the edges, `expected_checksum`, zero-byte files, a CoW overwrite that reuses unchanged chunks, a ref-clone `copy` that moves no bytes, keyset listing, and a conditional delete that turns the file into GC candidates |
+| `mirror_two_prefix_members_serves_the_surviving_replica` | two members on one bucket, `mirror-2`: a physically deleted copy is served from the surviving replica after a remount |
+| `ec42_six_prefix_members_reads_healthy_and_reconstructs_degraded` | six members, `ec-4-2`: healthy reads, reconstruction from five and from four shards, and an honest `Unavailable` at three |
+| `multipart_out_of_order_parts_resume_across_remount_complete_and_conflict` | parts arrive out of order, resume across a remount, complete is idempotent, a conflicting complete is refused and cleaned, and `abort` leaves nothing |
+| `conditional_head_cas_has_exactly_one_winner` | the probe first (no conditional writes → a loud failure, not a skip), then concurrent publishes of the same base: exactly one wins, the loser gets `PreconditionFailed` |
+| `conditional_delete_and_gc_respect_the_provider_guard` | the delete probe under a wrong etag; a confirmed endpoint gets guarded deletes and a GC sweep that frees everything, an endpoint without the answer gets deferrals and no unconditional delete |
+
+Honest limits of this suite as shipped: it has been compiled, type-checked
+and exercised on its skip path, but **none of the authors have run it
+against a real endpoint** — there were no keys in the build environment.
+The first live run is still to happen (any of S3, R2, SeaweedFS 4.59);
+providers without conditional writes fail the CAS scenario loudly with
+the remedy in the message, by design.
+
+What covers the chunk engine without an endpoint is the fault suite in
+the same crate: `chunk_crash.rs` (the crash matrix — piece intents,
+transaction states, lost answers, GC windows, multipart resumes),
+`chunk_soak.rs` (a seeded oracle that writes, reads, commits and crashes
+through a real catalog and fleet over fake members; `S3DRIVE_CHUNK_SOAK_SEEDS`
+and `S3DRIVE_CHUNK_SOAK_STEPS` set how many seeds and steps a run
+takes), `chunk_hostile.rs` (lying members, tampered control records,
+forged restore envelopes) and `s3drive-manifest`'s `limits.rs` (format
+caps and fuzzing at the parser boundary). Those members are real
+`ObjectStore` implementations holding bytes in memory, so they answer
+everything except the wire; the live suite above is the wire's half.
 
 ## What the scenarios prove
 
