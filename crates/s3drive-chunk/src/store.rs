@@ -83,9 +83,9 @@ use crate::policy::ChunkPolicy;
 ///
 /// The pool crate itself keeps no path index; the mount's namespace index is
 /// the only place a `s3drive/data/<entry id>` key maps back to a path. The
-/// mount wires its `IndexPaths` through [`ChunkStoreBuilder::with_paths`]. Without a
-/// resolver every write gets the default protection and no path-based
-/// placement rule.
+/// mount wires its `IndexPaths` through [`ChunkStoreBuilder::with_paths`].
+/// Without a resolver every write gets the default protection and no
+/// path-based placement rule.
 pub trait LogicalPathResolver: Send + Sync {
     /// The pool-relative logical path of `key`, when known.
     fn path_of(&self, key: &ObjectKey) -> Option<String>;

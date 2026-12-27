@@ -1,8 +1,9 @@
-//! Chunk engine primitives: policy, chunking, digests and copy-on-write
-//! generation planning.
+//! The chunk storage engine of a pool: policy, chunking, digests and
+//! copy-on-write generation planning, the piece writer and reader, the
+//! multipart seam, the chunk store (the pool's only `ObjectStore`) and the
+//! offline v2 -> v3 migration.
 //!
-//! This crate is the pure core of `s3drive-chunk` (the pool's only
-//! `ObjectStore`, design §3.1/§5). It owns:
+//! It owns:
 //!
 //! - the policy: chunk size profile, protection by logical path (longest
 //!   prefix), dedup switch and resource limits ([`ChunkPolicy`]);
