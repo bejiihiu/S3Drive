@@ -30,71 +30,26 @@ use s3drive_storage::StorageError;
 use crate::errors::TxnError;
 use crate::records::{TxnKind, TxnRecord, TxnState};
 
-impl TxnState {
-    /// The wire spelling, matching `chunk_transactions.state`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepare => "prepare",
-            Self::Generate => "generate",
-            Self::Upload => "upload",
-            Self::Verify => "verify",
-            Self::Commit => "commit",
-            Self::Complete => "complete",
-            Self::Aborted => "aborted",
-        }
-    }
-
-    /// The normal next state on the happy path, `None` for a terminal state.
-    #[must_use]
-    pub const fn successor(self) -> Option<Self> {
-        match self {
-            Self::Prepare => Some(Self::Generate),
-            Self::Generate => Some(Self::Upload),
-            Self::Upload => Some(Self::Verify),
-            Self::Verify => Some(Self::Commit),
-            Self::Commit => Some(Self::Complete),
-            Self::Complete | Self::Aborted => None,
-        }
-    }
-
-    /// Is `next` a legal move from here?
-    ///
-    /// Legal: the next happy-path step, any non-terminal -> `Aborted`, and a
-    /// state onto itself (idempotent re-apply). Nothing leaves `Complete` or
-    /// `Aborted`, and nothing jumps over a step.
-    #[must_use]
-    pub const fn can_transition(self, next: Self) -> bool {
-        match (self, next) {
-            (Self::Complete, _) | (Self::Aborted, _) => {
-                matches!(
-                    (self, next),
-                    (Self::Complete, Self::Complete) | (Self::Aborted, Self::Aborted)
-                )
-            }
-            (_, Self::Aborted) => true,
-            (Self::Prepare, Self::Prepare)
-            | (Self::Generate, Self::Generate)
-            | (Self::Upload, Self::Upload)
-            | (Self::Verify, Self::Verify)
-            | (Self::Commit, Self::Commit) => true,
-            (Self::Prepare, Self::Generate)
-            | (Self::Generate, Self::Upload)
-            | (Self::Upload, Self::Verify)
-            | (Self::Verify, Self::Commit)
-            | (Self::Commit, Self::Complete) => true,
-            _ => false,
-        }
-    }
-
-    /// Move to `next`, refusing every edge [`Self::can_transition`] refuses.
+/// Moves a [`TxnState`] against this crate's typed transition error.
+///
+/// The FSM table lives with the state itself ([`TxnState::can_transition`]);
+/// this door only wraps an illegal edge in [`TxnError::IllegalTransition`].
+pub trait TxnStateTransition {
+    /// Move to `next`, refusing every edge [`TxnState::can_transition`]
+    /// refuses.
     ///
     /// Returns the state reached (`next`).
     ///
     /// # Errors
     ///
     /// [`TxnError::IllegalTransition`] naming both ends.
-    pub fn advance(self, next: Self) -> Result<Self, TxnError> {
+    fn advance(self, next: Self) -> Result<Self, TxnError>
+    where
+        Self: Sized;
+}
+
+impl TxnStateTransition for TxnState {
+    fn advance(self, next: Self) -> Result<Self, TxnError> {
         if self.can_transition(next) {
             Ok(next)
         } else {
@@ -102,19 +57,6 @@ impl TxnState {
                 from: self,
                 to: next,
             })
-        }
-    }
-}
-
-impl TxnKind {
-    /// The wire spelling, matching `chunk_transactions.kind`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Put => "put",
-            Self::Multipart => "multipart",
-            Self::Delete => "delete",
-            Self::Copy => "copy",
         }
     }
 }

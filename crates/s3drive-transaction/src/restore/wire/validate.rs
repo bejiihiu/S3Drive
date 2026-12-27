@@ -355,20 +355,34 @@ pub(crate) fn validate_body(body: &SnapshotBody) -> Result<(), TxnError> {
 /// may prune the refs of an unreachable chunk from older/tombstoned/deleting
 /// generations.
 fn generation_is_pinned(body: &SnapshotBody, file_key: &str, generation: i64) -> bool {
-    let live_current = body.files.iter().any(|file| {
-        file.file_key == file_key && file.state == "live" && file.generation == generation
-    });
-    if live_current {
-        return true;
-    }
-    body.snapshots.iter().any(|snapshot| {
-        snapshot.state == "active"
-            && body.snapshot_refs.iter().any(|reference| {
-                reference.snapshot_id == snapshot.id
-                    && reference.file_key == file_key
-                    && reference.generation == generation
+    let Ok(generation) = u64::try_from(generation) else {
+        return false;
+    };
+    s3drive_catalog::pool::snapshots::generation_is_pinned(
+        file_key,
+        generation,
+        body.files
+            .iter()
+            .filter(|file| file.state == "live")
+            .filter_map(|file| {
+                u64::try_from(file.generation)
+                    .ok()
+                    .map(|current| (file.file_key.as_str(), current))
+            }),
+        body.snapshots
+            .iter()
+            .filter(|snapshot| snapshot.state == "active")
+            .flat_map(|snapshot| {
+                body.snapshot_refs
+                    .iter()
+                    .filter(move |reference| reference.snapshot_id == snapshot.id)
             })
-    })
+            .filter_map(|reference| {
+                u64::try_from(reference.generation)
+                    .ok()
+                    .map(|pinned| (reference.file_key.as_str(), pinned))
+            }),
+    )
 }
 
 fn check_encoding(text: &str) -> Result<(), TxnError> {

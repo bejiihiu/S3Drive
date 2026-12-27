@@ -18,7 +18,7 @@ use s3drive_manifest::{ChunkEncoding, ChunkId, Digest32, FileRef};
 use s3drive_transaction::commit::txn_chunks;
 use s3drive_transaction::{
     ChunkControlPlane, PublishOutcome, PublishRequest, TxnChunkState, TxnRecord, TxnState,
-    abort_txn_tx, advance_txn, publish,
+    TxnStateTransition, abort_txn_tx, advance_txn, publish,
 };
 use tokio_util::sync::CancellationToken;
 

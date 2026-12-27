@@ -174,7 +174,19 @@ pub(crate) async fn verify_restored(
         // A live current generation or an active snapshot pin keeps every ref:
         // GC prunes refs only from generations no live file or active snapshot
         // reads (older, tombstoned, deleting), so those may be a subset.
-        let pinned = generation_is_pinned(&restored, &generation.file_key, generation.generation);
+        let pinned = s3drive_catalog::pool::snapshots::generation_is_pinned(
+            &generation.file_key,
+            generation.generation,
+            restored
+                .files
+                .iter()
+                .filter(|file| file.state == FileState::Live)
+                .map(|file| (file.file_key.as_str(), file.generation)),
+            restored
+                .active_snapshot_refs
+                .iter()
+                .map(|reference| (reference.file_key.as_str(), reference.generation)),
+        );
         if pinned {
             if derived.len() != stored.len() {
                 return Err(disagree(
@@ -226,7 +238,7 @@ pub(crate) async fn verify_restored(
             };
             if row.size != u64::from(chunk.size)
                 || row.checksum.to_string() != format_chunk_checksum(chunk)?
-                || row.encoding != catalog_encoding(chunk.encoding)
+                || row.encoding != chunk.encoding
             {
                 return Err(disagree(
                     what.clone(),
@@ -525,19 +537,6 @@ fn collect(catalog: &PoolCatalog) -> Result<Restored, TxnError> {
     })
 }
 
-fn generation_is_pinned(restored: &Restored, file_key: &str, generation: u64) -> bool {
-    let live_current = restored.files.iter().any(|file| {
-        file.file_key == file_key && file.state == FileState::Live && file.generation == generation
-    });
-    if live_current {
-        return true;
-    }
-    restored
-        .active_snapshot_refs
-        .iter()
-        .any(|reference| reference.file_key == file_key && reference.generation == generation)
-}
-
 fn same_ref(want: &NewChunkRef, have: &ChunkRefRow) -> bool {
     want.chunk_index == have.chunk_index
         && want.chunk_id.as_str() == have.chunk_id.as_str()
@@ -575,11 +574,4 @@ fn format_chunk_checksum(chunk: &s3drive_manifest::ManifestChunk) -> Result<Stri
         detail: format!("chunk {} checksum is unusable: {error}", chunk.index),
     })?;
     Ok(s3drive_catalog::pool::model::Checksum::from_core(&core).to_string())
-}
-
-fn catalog_encoding(encoding: s3drive_manifest::ChunkEncoding) -> ChunkEncoding {
-    match encoding {
-        s3drive_manifest::ChunkEncoding::Raw => ChunkEncoding::Raw,
-        s3drive_manifest::ChunkEncoding::Ec42 => ChunkEncoding::Ec42,
-    }
 }

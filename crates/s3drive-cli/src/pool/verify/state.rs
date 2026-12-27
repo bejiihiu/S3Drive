@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use s3drive_catalog::pool::model::{FileState, GenerationRow, SnapshotRow, SnapshotState};
-use s3drive_catalog::pool::snapshots::{snapshot_list, snapshot_refs as snapshot_refs_of};
+use s3drive_catalog::pool::snapshots::{
+    generation_is_pinned as pinned_generation, snapshot_list, snapshot_refs as snapshot_refs_of,
+};
 use s3drive_catalog::pool::{ChunkRefRow, FileRow};
 
 use crate::engine::pool::Assembly;
@@ -100,18 +102,24 @@ fn read_rows<T>(
 /// active snapshot pin? GC prunes refs of unreachable chunks only from
 /// generations no live file or active snapshot reads.
 pub(super) fn generation_is_pinned(state: &CatalogState, file_key: &str, generation: u64) -> bool {
-    let live_current = state.files.iter().any(|file| {
-        file.file_key == file_key && file.state == FileState::Live && file.generation == generation
-    });
-    if live_current {
-        return true;
-    }
-    state.snapshots.iter().any(|snapshot| {
-        snapshot.state == SnapshotState::Active
-            && state.snapshot_refs.iter().any(|reference| {
-                reference.snapshot_id == snapshot.id
-                    && reference.file_key == file_key
-                    && reference.generation == generation
+    pinned_generation(
+        file_key,
+        generation,
+        state
+            .files
+            .iter()
+            .filter(|file| file.state == FileState::Live)
+            .map(|file| (file.file_key.as_str(), file.generation)),
+        state
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.state == SnapshotState::Active)
+            .flat_map(|snapshot| {
+                state
+                    .snapshot_refs
+                    .iter()
+                    .filter(move |reference| reference.snapshot_id == snapshot.id)
             })
-    })
+            .map(|reference| (reference.file_key.as_str(), reference.generation)),
+    )
 }

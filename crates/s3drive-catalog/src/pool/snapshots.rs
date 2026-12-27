@@ -562,6 +562,29 @@ pub fn active_snapshot_refs(conn: &Connection) -> CatalogResult<Vec<SnapshotRefR
     Ok(out)
 }
 
+/// Is `(file_key, generation)` kept complete by a live file's current
+/// generation or by a ref held by an active snapshot?
+///
+/// GC prunes the refs of unreachable chunks only from generations no live
+/// file or active snapshot reads; restore/verify insists on every manifest ref
+/// for a pinned generation. `live_files` yields `(file_key, generation)` for
+/// each live file row and `pinned_refs` yields `(file_key, generation)` for
+/// each ref of an active snapshot.
+#[must_use]
+pub fn generation_is_pinned<'a>(
+    file_key: &str,
+    generation: u64,
+    live_files: impl IntoIterator<Item = (&'a str, u64)>,
+    pinned_refs: impl IntoIterator<Item = (&'a str, u64)>,
+) -> bool {
+    live_files
+        .into_iter()
+        .any(|(key, current)| key == file_key && current == generation)
+        || pinned_refs
+            .into_iter()
+            .any(|(key, pinned)| key == file_key && pinned == generation)
+}
+
 fn stored(field: &'static str, value: u64) -> Result<i64, SnapshotError> {
     i64::try_from(value).map_err(|_| SnapshotError::OutOfRange { field, value })
 }

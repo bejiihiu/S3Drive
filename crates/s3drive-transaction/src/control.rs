@@ -84,7 +84,7 @@ impl ChunkControlPlane {
         let prefix = clean_prefix(reserved_prefix)?;
         let epoch = epoch.into();
         validate_epoch("control epoch", &epoch)?;
-        let base = format!("{prefix}/chunks");
+        let base = base_of(&prefix);
         Ok(Self {
             store: control,
             prefix,
@@ -169,7 +169,23 @@ impl ChunkControlPlane {
     /// `<cp>/catalog/snapshot.json`.
     #[must_use]
     pub fn catalog_snapshot_key(&self) -> String {
-        format!("{}/catalog/snapshot.json", self.base)
+        catalog_snapshot_key_in(&self.base)
+    }
+
+    /// Key of the signed catalog snapshot envelope under `reserved_prefix`:
+    /// `<reserved prefix trimmed of trailing '/'>/chunks/catalog/snapshot.json`.
+    ///
+    /// The layout [`Self::catalog_snapshot_key`] uses, available before the
+    /// plane is built: restore reads the envelope's epoch from this key before
+    /// it can construct a plane.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError::InvalidKey`] for a prefix that is not a safe relative
+    /// key prefix.
+    pub fn catalog_snapshot_key_for(reserved_prefix: &str) -> Result<String> {
+        let prefix = clean_prefix(reserved_prefix)?;
+        Ok(catalog_snapshot_key_in(&base_of(&prefix)))
     }
 
     /// Key of one journal record: `<cp>/journal/<seq:020>.json`.
@@ -385,6 +401,14 @@ pub(crate) fn object_key(key: &str) -> Result<ObjectKey> {
             _ => "it has an empty, dot, backslash or control segment",
         },
     })
+}
+
+fn base_of(prefix: &str) -> String {
+    format!("{prefix}/chunks")
+}
+
+fn catalog_snapshot_key_in(base: &str) -> String {
+    format!("{base}/catalog/snapshot.json")
 }
 
 fn clean_prefix(raw: &str) -> Result<String> {

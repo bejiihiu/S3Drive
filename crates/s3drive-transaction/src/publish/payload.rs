@@ -1,12 +1,9 @@
 //! The `file-commit` journal payload and the manifest -> catalog ref
 //! conversion publish uses (and restore can reuse).
 
-use s3drive_catalog::pool::{
-    Checksum as CatalogChecksum, ChunkEncoding as CatalogEncoding, ChunkId as CatalogChunkId,
-    NewChunkRef,
-};
+use s3drive_catalog::pool::{Checksum as CatalogChecksum, ChunkId as CatalogChunkId, NewChunkRef};
 use s3drive_core::{Checksum, ChecksumAlgorithm};
-use s3drive_manifest::{ChunkEncoding, Manifest, ManifestChunk};
+use s3drive_manifest::{Manifest, ManifestChunk};
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_JOURNAL_PAYLOAD_BYTES;
@@ -24,7 +21,7 @@ pub const FILE_DELETE_PAYLOAD_FORMAT: u32 = 1;
 /// The generation row itself; its refs are derivable from the manifest the
 /// record names (`manifest_key` + `manifest_sha256`), which restore fetches
 /// and sha-verifies anyway. One record per file commit, never per chunk or
-/// piece (design §4.3/§5.3.2).
+/// piece.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileCommitPayload {
@@ -138,7 +135,7 @@ impl FileCommitPayload {
 }
 
 /// The compact payload of a `file-delete` journal record: the tombstone a
-/// delete transaction committed (design §4.3, §5.3.2 Delete).
+/// delete transaction committed.
 ///
 /// The delete commit has no manifest of its own; `manifest_sha256` is the last
 /// live manifest the tombstone row keeps so the delete revision
@@ -472,7 +469,7 @@ fn new_chunk_ref(chunk: &ManifestChunk) -> Result<NewChunkRef, TxnError> {
         chunk_id: CatalogChunkId::parse(&chunk.id.to_hex())?,
         size: u64::from(chunk.size),
         checksum,
-        encoding: catalog_encoding(chunk.encoding),
+        encoding: chunk.encoding,
         blocks_digest: chunk.blocks_digest.to_hex(),
     })
 }
@@ -484,13 +481,6 @@ fn manifest_checksum(chunk: &ManifestChunk) -> Result<CatalogChecksum, TxnError>
         },
     )?;
     Ok(CatalogChecksum::from_core(&core))
-}
-
-fn catalog_encoding(encoding: ChunkEncoding) -> CatalogEncoding {
-    match encoding {
-        ChunkEncoding::Raw => CatalogEncoding::Raw,
-        ChunkEncoding::Ec42 => CatalogEncoding::Ec42,
-    }
 }
 
 #[cfg(test)]

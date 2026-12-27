@@ -15,7 +15,7 @@ use s3drive_catalog::pool::ledger::release_for_chunk;
 use s3drive_catalog::pool::uploads::{delete_upload, set_upload_state, upload_chunks, upload_get};
 use s3drive_catalog::pool::{ChunkUploadRow, UploadState};
 use s3drive_storage::{AbortMultipartRequest, StorageError, ensure_not_cancelled};
-use s3drive_transaction::{TxnState, abort_txn_tx};
+use s3drive_transaction::{TxnState, TxnStateTransition, abort_txn_tx};
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::ChunkError;

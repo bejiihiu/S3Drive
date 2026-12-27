@@ -106,7 +106,11 @@ fn snapshot_epoch(
     control: &Arc<dyn ObjectStore>,
     prefix: &str,
 ) -> Result<Option<String>, CliError> {
-    let key = format!("{prefix}/chunks/catalog/snapshot.json");
+    let key = ChunkControlPlane::catalog_snapshot_key_for(prefix).map_err(|error| {
+        CliError::message(format!(
+            "the catalog snapshot key under prefix {prefix:?} is not usable: {error}"
+        ))
+    })?;
     let object_key = ObjectKey::new(key.clone()).map_err(|error| {
         CliError::message(format!(
             "the catalog snapshot key {key:?} is not usable: {error}"
