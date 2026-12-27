@@ -41,6 +41,7 @@ body:
       options:
         - Mount / filesystem (WinFsp adapter)
         - S3 storage provider
+        - Pool (chunked storage across buckets)
         - Cache
         - Metadata / index
         - Namespace (paths, names, case)
@@ -50,11 +51,21 @@ body:
         - Other / not sure
     validations:
       required: true
+  - type: textarea
+    id: pool-diagnostics
+    attributes:
+      label: Pool diagnostics, if a pool is involved
+      description: |
+        Run `s3drive doctor --bundle <folder>` and paste the text files from
+        the folder. The bundle is written to be shareable: it leaves out
+        endpoints, keys and sealed values. If the doctor reports an old
+        catalog schema, say which one — a pre-chunk pool has to be migrated
+        with `s3drive pool migrate` before anything else can be judged.
   - type: input
     id: version
     attributes:
       label: S3Drive version
-      description: Output of the version command, or the release/commit you are running.
+      description: Output of `s3drive --version`, or the release/commit you are running.
     validations:
       required: true
   - type: input

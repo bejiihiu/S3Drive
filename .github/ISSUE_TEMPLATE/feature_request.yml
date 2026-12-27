@@ -35,7 +35,7 @@ body:
       options:
         - label: This is not already on the roadmap or covered by an existing issue.
           required: true
-        - label: This fits S3Drive's scope — one bucket mounted as a Windows drive.
+        - label: This fits S3Drive's scope — S3-backed drives on Windows, a single bucket or a pool of buckets.
           required: true
   - type: textarea
     id: context

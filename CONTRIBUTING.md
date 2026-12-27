@@ -37,7 +37,10 @@ cargo test --workspace
 
 Some integration tests require a local S3 endpoint and are gated behind
 environment variables; they skip silently when the endpoint is not
-configured, so an unconfigured run is still green.
+configured, so an unconfigured run is still green. The provider suite
+reads `S3DRIVE_IT_*` (see
+[testing providers](docs/testing-providers.md)), and the chunk engine's
+live contract reads `S3DRIVE_CHUNK_LIVE_*`.
 
 ## CI expectations
 
@@ -48,6 +51,12 @@ Every pull request runs:
    warnings block the build. The workspace lints also warn on
    `unwrap`/`expect` and `unsafe_code`.
 3. `cargo test --workspace` on Windows.
+
+Beyond those three, CI also runs the supply-chain gate (`cargo deny
+check`), a hygiene grep against references outside the repository, the
+feature builds with metrics, a smoke pass over the bench targets, the
+provider contract suite against a pinned SeaweedFS and the live WinFsp
+mount tests. None of them need extra setup from you.
 
 Run the same three commands locally before pushing.
 
