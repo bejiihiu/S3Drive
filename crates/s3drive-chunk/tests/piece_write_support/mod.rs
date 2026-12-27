@@ -361,7 +361,9 @@ impl Fixture {
                 format!("{}-bucket", plan.name),
             )
             .unwrap();
-            spec.prefix = format!("data/{}/", plan.name);
+            // chunk-writing tests address real fake-member keys directly; the
+            // member prefix has its own storage/fleet/cli tests
+            spec.prefix = String::new();
             spec.failure_domain = Some(domain(&plan.domain));
             spec.conditional_writes = ConditionalWriteSupport::Confirmed;
             spec.capacity_limit = Some(plan.limit);

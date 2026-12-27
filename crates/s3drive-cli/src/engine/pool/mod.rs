@@ -506,6 +506,17 @@ pub(crate) fn fleet(
              needs one that confirms conditional writes"
         ))
     })?;
+    // expose the fleet's prefix-applied member views, never the raw adapters:
+    // every pool verb (mover, import, verify, gc) talks pool keys
+    let members: Vec<Member> = members
+        .into_iter()
+        .map(|mut member| {
+            if let Some(view) = fleet.member(&member.spec.id) {
+                member.store = Arc::clone(view.store());
+            }
+            member
+        })
+        .collect();
     let chain_key = control_chain_key(document, &pool, layout.root(), adapters)?;
     Ok(PoolFleet {
         pool,

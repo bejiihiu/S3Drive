@@ -144,7 +144,7 @@ pub(super) async fn read_source(
         let answer = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".to_owned()),
-            outcome = member.store().get_range(request, cancel.clone()) => outcome,
+            outcome = member.raw_store().get_range(request, cancel.clone()) => outcome,
         };
         match answer {
             Ok(outcome) => {

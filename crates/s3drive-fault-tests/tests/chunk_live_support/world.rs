@@ -1,11 +1,13 @@
 //! The live chunk world: real `PoolCatalog` on a `TestDir`, real `Fleet` over
-//! real `S3Store` adapters (wrapped in [`PrefixedStore`]), real
+//! real `S3Store` adapters (each member's prefix applied by the fleet), real
 //! `ChunkControlPlane`, placement engine and `ChunkStore` over one live
 //! S3-compatible endpoint.
 //!
-//! Nothing about the network is faked: the only substitution is the key prefix
-//! wrapper (see the module docs in `mod.rs`). A live run is one process; the
-//! world's cleanup lists and deletes everything under its unique run prefix.
+//! Nothing about the network is faked and no test-side key rewriting happens:
+//! `Fleet` wraps each member adapter with its `MemberSpec.prefix`, exactly as
+//! the production assembly does. A live run is one process; the world's
+//! cleanup lists and deletes everything under its unique run prefix through a
+//! raw adapter.
 
 #![allow(dead_code, unused_imports, clippy::unwrap_used, clippy::expect_used)]
 
@@ -45,8 +47,8 @@ use s3drive_testkit::TestDir;
 use s3drive_transaction::ChunkControlPlane;
 
 use super::{
-    CHAIN_KEY, LIMIT, LiveEnv, OPENED, PrefixedStore, key, probe_conditional_put, sha256_checksum,
-    token, upload_dir_name,
+    CHAIN_KEY, LIMIT, LiveEnv, OPENED, key, probe_conditional_put, sha256_checksum, token,
+    upload_dir_name,
 };
 
 const POOL_NAME: &str = "chunk-live";
@@ -132,8 +134,7 @@ impl LiveWorld {
             spec.capacity_limit = Some(LIMIT);
             spec.validate().unwrap();
 
-            let raw = env.build_store(conditional_delete);
-            let store: Arc<dyn ObjectStore> = PrefixedStore::new(raw, member_prefix);
+            let store: Arc<dyn ObjectStore> = Arc::new(env.build_store(conditional_delete));
             adapters.insert(id.as_str().to_owned(), store);
             specs.push(spec);
         }
@@ -250,10 +251,17 @@ impl LiveWorld {
         &self.live.as_ref().expect("mount the world first").fleet
     }
 
-    pub fn member_store(&self, name: &str) -> &Arc<dyn ObjectStore> {
-        self.adapters
-            .get(name)
-            .unwrap_or_else(|| panic!("no live member named {name}"))
+    /// The member's store as the fleet holds it: pool keys in, member-prefixed
+    /// physical keys on the wire, listings stripped back to pool keys. The
+    /// prefix is applied once, by `Fleet`/`MemberStore`, never here.
+    pub fn member_store(&self, name: &str) -> Arc<dyn ObjectStore> {
+        let id = MemberId::new(name).unwrap_or_else(|error| {
+            panic!("no live member named {name}: {error}");
+        });
+        match self.fleet().member(&id) {
+            Some(member) => Arc::clone(member.store()),
+            None => panic!("no live member named {name} in the fleet"),
+        }
     }
 
     // -----------------------------------------------------------------------

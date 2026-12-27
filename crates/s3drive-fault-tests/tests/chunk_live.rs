@@ -39,9 +39,9 @@
 //!
 //! What is not real here: all members share one endpoint and one bucket; their
 //! names/domains are declared `named:` labels, not physically separate failure
-//! domains (the engine only enforces the declared domains). The member prefix
-//! is applied by the harness's `PrefixedStore` because no production layer
-//! applies `MemberSpec.prefix` to object keys yet.
+//! domains (the engine only enforces the declared domains). Members are kept
+//! apart by their `MemberSpec.prefix`, applied on the production path by
+//! `Fleet`'s member stores (the same prefixing wrapper the mount uses).
 //!
 //! Cleanup is best-effort under each test's unique `chunk-live/<uuid>/<test>/`
 //! prefix: failures are warnings naming the prefix, never a masked success.

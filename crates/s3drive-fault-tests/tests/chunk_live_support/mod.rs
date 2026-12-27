@@ -25,23 +25,20 @@
 //! suite that never talked to the endpoint. Secrets are never printed (the env
 //! struct has no secret-revealing `Debug`, only [`LiveEnv::describe`]).
 //!
-//! # Prefixes and the production gap this harness works around
+//! # Prefixes
 //!
 //! Every test works under `chunk-live/<run-uuid>/<test-name>/` (plus the
 //! optional `S3DRIVE_CHUNK_LIVE_PREFIX`), one sub-prefix per member
 //! (`.../m0/`, `.../m1/`, ...), so parallel tests and parallel runs cannot
 //! collide and cleanup is one listing of the run prefix.
 //!
-//! Members in a pool are isolated by their `MemberSpec.prefix`. At the time of
-//! writing **no production layer applies that prefix to object keys**:
-//! `S3Store` has only a bucket, and `MemberSpec.prefix` is used for provenance
-//! (`key_digest`, endpoint fingerprint) and uniqueness in `members` only. So
-//! this harness wraps each real `S3Store` in [`PrefixedStore`], which prepends
-//! the member prefix to every key and strips it from listing answers. All wire
-//! behaviour (conditional PUTs, range GETs, checksums, errors) is still the
-//! real adapter's; only the key namespace is rewritten. A pool in production
-//! with two members that share `(endpoint, bucket)` and differ only by prefix
-//! would collide today - reported as a finding, not fixed here.
+//! Members in a pool are isolated by their `MemberSpec.prefix`. The harness
+//! hands each member its raw `S3Store` and lets `Fleet` apply the member prefix
+//! through its member store wrapper: the production path, once, with no
+//! test-side key rewriting. The member stores the world exposes speak pool
+//! keys, so reads, listings and deletes in the tests go through the same
+//! prefixed view the chunk store uses; only cleanup talks to a raw adapter
+//! under the full run prefix.
 
 #![allow(dead_code, unused_imports, clippy::unwrap_used, clippy::expect_used)]
 
@@ -244,231 +241,6 @@ pub fn upload_dir_name(upload_id: &str) -> String {
     let raw = upload_id.strip_prefix("chk1:").unwrap_or(upload_id);
     let hex: String = raw.chars().filter(char::is_ascii_hexdigit).collect();
     format!("chk1_{hex}")
-}
-
-// ---------------------------------------------------------------------------
-// key prefix wrapper over the real S3Store
-// ---------------------------------------------------------------------------
-
-/// A real `S3Store` seen under one member prefix: every key it is handed is
-/// prefixed, every key it answers with is stripped back. See the module docs
-/// for why this exists (production does not apply `MemberSpec.prefix` to keys
-/// yet).
-pub struct PrefixedStore {
-    inner: Arc<dyn ObjectStore>,
-    prefix: String,
-    capabilities: Capabilities,
-    conditional_delete: ConditionalWriteSupport,
-}
-
-impl PrefixedStore {
-    pub fn new(inner: S3Store, prefix: String) -> Arc<Self> {
-        assert!(
-            prefix.is_empty() || prefix.ends_with('/'),
-            "a member prefix must be normalized with a trailing slash: {prefix:?}"
-        );
-        let capabilities = inner.capabilities().clone();
-        let conditional_delete = inner.conditional_delete();
-        Arc::new(Self {
-            inner: Arc::new(inner) as Arc<dyn ObjectStore>,
-            prefix,
-            capabilities,
-            conditional_delete,
-        })
-    }
-
-    fn prefixed(&self, raw: &str) -> ObjectKey {
-        ObjectKey::new(format!("{}{raw}", self.prefix)).unwrap()
-    }
-
-    fn strip(&self, raw: &str) -> Option<String> {
-        raw.strip_prefix(self.prefix.as_str())
-            .filter(|rest| !rest.is_empty())
-            .map(str::to_owned)
-    }
-}
-
-impl ObjectStore for PrefixedStore {
-    fn capabilities(&self) -> &Capabilities {
-        &self.capabilities
-    }
-
-    fn conditional_delete(&self) -> ConditionalWriteSupport {
-        self.conditional_delete
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        mut request: GetRangeRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<GetRangeOutcome, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.get_range(request, cancel))
-    }
-
-    fn put<'a>(
-        &'a self,
-        mut request: PutRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<PutOutcome, StorageError>> {
-        let mapped = self.prefixed(request.key.as_str());
-        request.key = mapped.clone();
-        Box::pin(async move {
-            let mut outcome = self.inner.put(request, cancel).await?;
-            let stripped = mapped
-                .as_str()
-                .strip_prefix(self.prefix.as_str())
-                .unwrap_or(mapped.as_str())
-                .to_owned();
-            outcome.key = ObjectKey::new(stripped).unwrap();
-            Ok(outcome)
-        })
-    }
-
-    fn head<'a>(
-        &'a self,
-        mut request: HeadRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<ObjectMetadata, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(async move {
-            let mut meta = self.inner.head(request, cancel).await?;
-            if let Some(stripped) = self.strip(meta.key.as_str()) {
-                meta.key = ObjectKey::new(stripped).unwrap();
-            }
-            Ok(meta)
-        })
-    }
-
-    fn list_page<'a>(
-        &'a self,
-        mut request: ListRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<ListPageOutcome, StorageError>> {
-        request.prefix = format!("{}{}", self.prefix, request.prefix);
-        Box::pin(async move {
-            let mut page = self.inner.list_page(request, cancel).await?;
-            page.entries = page
-                .entries
-                .into_iter()
-                .filter_map(|mut meta| {
-                    meta.key = ObjectKey::new(self.strip(meta.key.as_str())?).unwrap();
-                    Some(meta)
-                })
-                .collect();
-            page.common_prefixes = page
-                .common_prefixes
-                .into_iter()
-                .filter_map(|prefix| self.strip(&prefix))
-                .collect();
-            Ok(page)
-        })
-    }
-
-    fn delete<'a>(
-        &'a self,
-        request: DeleteRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        let mut request = request;
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.delete(request, cancel))
-    }
-
-    fn copy<'a>(
-        &'a self,
-        mut request: CopyRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<CopyOutcome, StorageError>> {
-        request.source = self.prefixed(request.source.as_str());
-        request.destination = self.prefixed(request.destination.as_str());
-        let destination = request.destination.clone();
-        Box::pin(async move {
-            let mut outcome = self.inner.copy(request, cancel).await?;
-            if let Some(stripped) = destination.as_str().strip_prefix(self.prefix.as_str()) {
-                outcome.key = ObjectKey::new(stripped.to_owned()).unwrap();
-            }
-            Ok(outcome)
-        })
-    }
-
-    fn create_multipart<'a>(
-        &'a self,
-        mut request: CreateMultipartRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<CreateMultipartOutcome, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.create_multipart(request, cancel))
-    }
-
-    fn upload_part<'a>(
-        &'a self,
-        mut request: UploadPartRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<UploadPartOutcome, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.upload_part(request, cancel))
-    }
-
-    fn complete_multipart<'a>(
-        &'a self,
-        mut request: CompleteMultipartRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<CompleteMultipartOutcome, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.complete_multipart(request, cancel))
-    }
-
-    fn abort_multipart<'a>(
-        &'a self,
-        mut request: AbortMultipartRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.abort_multipart(request, cancel))
-    }
-
-    fn list_parts<'a>(
-        &'a self,
-        mut request: ListPartsRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<ListPartsOutcome, StorageError>> {
-        request.key = self.prefixed(request.key.as_str());
-        Box::pin(self.inner.list_parts(request, cancel))
-    }
-
-    fn list_uploads<'a>(
-        &'a self,
-        mut request: ListUploadsRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<ListUploadsOutcome, StorageError>> {
-        request.prefix = request
-            .prefix
-            .map(|prefix| format!("{}{}", self.prefix, prefix));
-        request.key_marker = request
-            .key_marker
-            .map(|marker| format!("{}{}", self.prefix, marker));
-        Box::pin(async move {
-            let mut outcome = self.inner.list_uploads(request, cancel).await?;
-            outcome.uploads = outcome
-                .uploads
-                .into_iter()
-                .filter_map(|mut upload| {
-                    upload.key = ObjectKey::new(self.strip(upload.key.as_str())?).unwrap();
-                    Some(upload)
-                })
-                .collect();
-            outcome.common_prefixes = outcome
-                .common_prefixes
-                .into_iter()
-                .filter_map(|prefix| self.strip(&prefix))
-                .collect();
-            outcome.next_key_marker = outcome
-                .next_key_marker
-                .and_then(|marker| self.strip(&marker).or(Some(marker)));
-            Ok(outcome)
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------

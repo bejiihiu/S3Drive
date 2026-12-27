@@ -85,8 +85,8 @@ mod crash_intents;
 #[path = "chunk_support/crash_multipart.rs"]
 mod crash_multipart;
 
-/// The one member whose member prefix holds a data object; fails when zero or
-/// several members hold one (a single-piece crash leaves exactly one).
+/// The one member holding a data object; fails when zero or several members
+/// hold one (a single-piece crash leaves exactly one).
 async fn landed_data_member(world: &ChunkWorld) -> &'static str {
     let mut members = Vec::new();
     for member in ["a", "b", "c"] {

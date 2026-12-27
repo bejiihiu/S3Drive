@@ -17,7 +17,7 @@ use s3drive_pool::{
     HealthOutcome, HealthTracker, LifecycleError, MemberHealth, MemberId, MemberLifecycle,
     MemberRuntime, MemberSpec,
 };
-use s3drive_storage::{Capabilities, ObjectStore};
+use s3drive_storage::{Capabilities, ObjectStore, PrefixedStore};
 
 use crate::health::FailureKind;
 
@@ -33,6 +33,11 @@ use crate::health::FailureKind;
 pub struct MemberStore {
     spec: MemberSpec,
     store: Arc<dyn ObjectStore>,
+    /// The adapter before the configured key prefix: bucket-relative keys for
+    /// the legacy-v2 migration, which has to read and delete copies written
+    /// before the prefix was applied on the wire. Everything else uses
+    /// [`Self::store`].
+    raw_store: Arc<dyn ObjectStore>,
     caps: Capabilities,
     runtime: Mutex<MemberRuntime>,
     /// The error-rate EWMA that turns a run of failed calls into `degraded`/`offline`.
@@ -45,13 +50,24 @@ impl MemberStore {
     /// Pair a pool member with the store that talks to it.
     ///
     /// A member starts `healthy` and `attached` with no measurements behind it.
+    /// The adapter is wrapped in [`PrefixedStore`] with the member's normalized
+    /// key prefix, so every caller of [`Self::store`] speaks pool keys while the
+    /// wire sees `<prefix><key>`. An empty prefix keeps the adapter pointer as
+    /// given (the bucket root is the member's whole key space).
     #[must_use]
     pub fn new(spec: MemberSpec, store: Arc<dyn ObjectStore>) -> Self {
         let caps = store.capabilities().clone();
+        let raw_store = store;
+        let store: Arc<dyn ObjectStore> = if spec.prefix.is_empty() {
+            Arc::clone(&raw_store)
+        } else {
+            Arc::new(PrefixedStore::new(Arc::clone(&raw_store), &spec.prefix))
+        };
         let runtime = Mutex::new(MemberRuntime::attached(spec.id.clone()));
         Self {
             spec,
             store,
+            raw_store,
             caps,
             runtime,
             tracker: Mutex::new(HealthTracker::new()),
@@ -70,10 +86,19 @@ impl MemberStore {
         &self.spec
     }
 
-    /// The store that answers for this member.
+    /// The store that answers for this member, with its key prefix applied.
     #[must_use]
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
+    }
+
+    /// The underlying member adapter in bucket-relative keys, without the
+    /// member prefix. Only the legacy-v2 migration uses this, because v2
+    /// `locations.physical_key` values are already bucket keys; pool code must
+    /// use [`Self::store`] so the prefix is applied exactly once.
+    #[must_use]
+    pub fn raw_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.raw_store
     }
 
     /// What this member's adapter says it can do.

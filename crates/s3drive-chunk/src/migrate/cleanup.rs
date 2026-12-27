@@ -92,7 +92,7 @@ async fn cleanup_one(
     let head = tokio::select! {
         biased;
         _ = cancel.cancelled() => return CopyOutcome::Left("cancelled".to_owned()),
-        outcome = member.store().head(HeadRequest::new(key.clone()), cancel.clone()) => outcome,
+        outcome = member.raw_store().head(HeadRequest::new(key.clone()), cancel.clone()) => outcome,
     };
     let meta = match head {
         Ok(meta) => meta,
@@ -132,7 +132,7 @@ async fn cleanup_one(
     let deleted = tokio::select! {
         biased;
         _ = cancel.cancelled() => return CopyOutcome::Left("cancelled".to_owned()),
-        outcome = member.store().delete(request, cancel.clone()) => outcome,
+        outcome = member.raw_store().delete(request, cancel.clone()) => outcome,
     };
     match deleted {
         Ok(()) => CopyOutcome::Deleted,

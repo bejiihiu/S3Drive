@@ -766,7 +766,9 @@ impl ChunkWorld {
                 format!("{}-bucket", plan.name),
             )
             .unwrap();
-            spec.prefix = format!("data/{}/", plan.name);
+            // chunk crash/soak tests inspect fake-bucket keys directly; member
+            // prefixes are covered by the storage/fleet/cli tests
+            spec.prefix = String::new();
             spec.failure_domain = Some(domain(&plan.domain));
             spec.conditional_writes = PoolConditional::Confirmed;
             spec.capacity_limit = Some(plan.limit);
